@@ -37,6 +37,7 @@ import {
   type InputSizes,
 } from "./input-size-plan.js";
 import { BATCH_ROWS } from "../vector/vector.js";
+import type { PhysicalType } from "../types.js";
 import type { ParameterValue } from "./executor.js";
 import { childrenOf } from "./recursive.js";
 import type { Program, QueryRuntime } from "./run.js";
@@ -113,12 +114,49 @@ function sitesOf(root: Rel, evaluates: (expr: ScalarExpr) => boolean): readonly 
 
 /** Whether `site` computes a text, bytes, JSON or array value: as wide as what it reads. */
 export function makesValues(site: Site): boolean {
-  const visit = (expr: ScalarExpr): boolean =>
-    (expr.op !== "column" &&
-      expr.op !== "literal" &&
-      ["text", "bytes", "json", "array"].includes(expr.type.kind)) ||
-    operandsOf(expr).some(visit);
-  return siteExprs(site).some(visit);
+  return siteExprs(site).some(makesValue);
+}
+const holdsAnyWidth = (type: PhysicalType): boolean =>
+  ["text", "bytes", "json", "array"].includes(type.kind);
+function makesValue(expr: ScalarExpr): boolean {
+  return (
+    (expr.op !== "column" && expr.op !== "literal" && holdsAnyWidth(expr.type)) ||
+    operandsOf(expr).some(makesValue)
+  );
+}
+
+/** Aggregates whose value is one of those they read. */
+const PICKS_A_VALUE = new Set(["min", "max", "single_value", "mode", "percentile_disc"]);
+
+/** Whether `rel` can make a value wider than those it reads. True where that is not known. */
+export function widensValues(rel: Rel): boolean {
+  switch (rel.op) {
+    case "scan":
+    case "fetch":
+    case "keyLookup":
+    case "indexRange":
+    case "fts":
+    case "series":
+    case "sort":
+    case "limit":
+    case "distinct":
+    case "setOp":
+      return false;
+    case "filter":
+    case "project":
+      return makesValues(rel);
+    case "join":
+      return [rel.residual, rel.filter ?? null].some((expr) => expr !== null && makesValue(expr));
+    case "aggregate":
+      return rel.aggregates.some(
+        (call) =>
+          (holdsAnyWidth(call.type) && !PICKS_A_VALUE.has(call.fn)) || call.args.some(makesValue),
+      );
+    case "window":
+      return rel.functions.some((call) => holdsAnyWidth(call.type));
+    default:
+      return true;
+  }
 }
 
 /** An integer literal's value; null for any other expression. */

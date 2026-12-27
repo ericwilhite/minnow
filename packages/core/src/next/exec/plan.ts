@@ -55,6 +55,7 @@ import {
   expansionTightens,
   tightenExpansion,
   makesValues,
+  widensValues,
   expansionSites,
   sitesUnderAggregates,
 } from "./expansion.js";
@@ -329,6 +330,9 @@ import type { FrameBound } from "./window-frames.js";
 import { intervalSign, temporalKey } from "./window-interval.js";
 
 import { windowSuppliesOrder } from "./window-order.js";
+
+/** Joins keep their full buffers while the plan's minimum is at most the room divided by this. */
+const FULL_JOIN_SHARE = 16;
 
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
@@ -1885,6 +1889,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     { shape: StarDictionaryShape; identity: OperatorIdentity }
   >();
   const starCompilers = new Map<number, number>();
+  /** The bytes that a join's compact buffers save (`HashJoinSpec.compact`). */
+  const compactSavings = new Map<number, number>();
   const starChoices = new WeakMap<
     QueryRuntime,
     { shape: StarDictionaryShape; identity: OperatorIdentity; bound: StarBound }
@@ -4710,6 +4716,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ),
             // Runtime filters are optional acceleration; scans still evaluate every predicate.
             publishes: [],
+            compact: runtime?.compactJoins.has(rel.id) === true,
             unusedBuild: unusedOf(actual, lt.length, rt.length, rk.types.length),
             unusedProbe: unusedOf(actual, 0, lt.length, lk.types.length),
           };
@@ -4818,6 +4825,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (context) => {
             const value = make(context, null, DISCARD);
             base = hashJoinMinimumBytes(value.spec);
+            compactSavings.set(
+              rel.id,
+              base - hashJoinMinimumBytes({ ...value.spec, compact: true }),
+            );
             return value;
           },
           (value) => {
@@ -4847,11 +4858,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           levels: ((join: HashJoin, probe: Operator) => MaybePromise<void>) | null,
         ): MaybePromise<void> => {
           const complete = starChoices.get(runtime)?.bound.joins.get(rel.id);
+          const saved = runtime.compactJoins.has(rel.id) ? (compactSavings.get(rel.id) ?? 0) : 0;
           return instantiate(
             runtime,
             rel,
             lt,
-            (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
+            (complete ?? minimum - saved) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
             BATCH_ROWS,
             (context, grant) =>
               make(context, grant, counted(runtime, rel, downstream), runtime, stops),
@@ -6130,7 +6142,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (!nativeParentIds.has(entry.rel.id)) continue;
         const base = nativeBase.get(entry.rel.id);
         if (!base) throw new Error("Missing retained-parent admission");
-        entry.minimum = base.minimum + (saved?.minimumBytes ?? 0);
+        const compact = runtime.compactJoins.has(entry.rel.id);
+        entry.minimum =
+          base.minimum -
+          (compact ? (compactSavings.get(entry.rel.id) ?? 0) : 0) +
+          (saved?.minimumBytes ?? 0);
         entry.loanSlots = base.loanSlots + (saved?.restoreLoanSlots ?? 0);
         progress = Math.max(progress, saved?.progressBytes ?? 0);
       }
@@ -6180,6 +6196,43 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     const configureChoice = (id: number, strategy: AggregateStrategy) => {
       const planner = aggregatePlanners.get(id);
       if (planner) runtime.aggregateProgress(id, strategy.kind, aggregateLayout(planner.rel));
+    };
+    /** The cap less what is held now. */
+    const unusedRoom = (): number => {
+      const { governor } = runtime.request;
+      // A query can share its governor with the native write owner too. Try
+      // smaller optional source recipes before queuing behind retained storage.
+      // This pressure bound selects alternatives only: admission still waits
+      // cancellably for temporary holders, and refusal uses the whole cap.
+      const creditBytes =
+        runtime.governor instanceof PreparationGovernor
+          ? runtime.governor.preparationCreditBytes
+          : 0;
+      return Math.min(
+        runtime.sizingBytes,
+        Math.max(0, governor.capBytes - governor.usedBytes + creditBytes),
+      );
+    };
+    /**
+     * Gives the plan's joins compact buffers when the full ones would take a large part of the
+     * room: first those that read stored values alone, whose steps are bounded, and the others
+     * only where the plan would not fit.
+     */
+    const fitJoins = (): void => {
+      if (compactSavings.size === 0) return;
+      const compact = (only: (id: number) => boolean): void => {
+        for (const entry of entries) {
+          const { id } = entry.rel,
+            saved = compactSavings.get(id);
+          if (saved === undefined || runtime.compactJoins.has(id) || !only(id)) continue;
+          entry.minimum -= saved;
+          runtime.compactJoins.add(id);
+        }
+      };
+      if (runtime.minimumBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
+      const room = Math.min(unusedRoom(), servableCap());
+      compact((id) => runtime.readsStoredValues(id));
+      if (runtime.minimumBytes(entries) > room) compact(() => true);
     };
     let choicesReady = false;
     const chooseAggregates = () => runSliced(choose(), new Slice(Infinity), () => undefined);
@@ -6293,6 +6346,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         entry.minimum = strategy.minimum;
         entry.loanSlots = strategy.loans;
       }
+      fitJoins();
       // A certified hash workspace is optional. Prefer external spilling when it has a smaller
       // complete minimum and is what makes this execution admissible. No credit is held yet.
       while (runtime.minimumBytes(entries) > runtime.sizingBytes) {
@@ -6385,12 +6439,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             [identity.id, bound.books],
             [shape.aggregate.id, bound.aggregate],
           ]);
+          const compact: number[] = [];
           const saved = entries.flatMap((entry) => {
             const minimum = minima.get(entry.rel.id);
             if (minimum === undefined) return [];
             const prior = { entry, minimum: entry.minimum, loanSlots: entry.loanSlots };
             entry.minimum = minimum;
             entry.loanSlots = 0;
+            // The complete workspace is that of the full buffers.
+            if (runtime.compactJoins.delete(entry.rel.id)) compact.push(entry.rel.id);
             return [prior];
           });
           const priorStrategy = choices.get(shape.aggregate.id);
@@ -6404,6 +6461,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ) > runtime.sizingBytes
           ) {
             if (priorStrategy) configureChoice(shape.aggregate.id, priorStrategy);
+            for (const id of compact) runtime.compactJoins.add(id);
             for (const prior of saved) {
               prior.entry.minimum = prior.minimum;
               prior.entry.loanSlots = prior.loanSlots;
@@ -6707,7 +6765,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
       const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
       if (smaller !== null) return smaller(runtime, sink);
-      if (!hasJson) return execute();
+      runtime.compactJoins.clear();
+      if (!hasJson) {
+        if (!needsChoices) fitJoins();
+        return execute();
+      }
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
       runtime.readMinimum(
@@ -6726,6 +6788,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (boundWidth) => jsonWidths.set(runtime, boundWidth),
         );
       for (const entry of entries) entry.minimum += (jsonWorkspaces.get(entry.rel.id) ?? 0) * width;
+      if (!needsChoices) fitJoins();
       return execute();
     }
     const sizeSources = function* (): SlicedJob<void> {
@@ -6755,7 +6818,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         exactValues = false,
         coarseValues = false as boolean,
         // Skip the full indexRange sizing pre-scan when OrderedPage will read only a page from the
-        // same index; enable it on retry if whole-table sizing exceeds budgetRoom.
+        // same index; enable it on retry if whole-table sizing exceeds the room.
         probePagedLookups = false,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
@@ -7192,6 +7255,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             jsonProgressColumns,
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
+        runtime.compactJoins.clear();
         for (const [index, entry] of entries.entries()) {
           // Each round chooses again, and a probe that succeeded in the last one may be refused in
           // this one: the slots a choice gave up come back with the plan that needs them.
@@ -7223,35 +7287,25 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             widens: (rel) => expansionStepBytes(runtime, rel.id) > 0,
             widened: (bytes) => expansionProgressBytes(runtime, bytes),
             expressions: (rel) => expressions.get(rel.id) ?? null,
+            makes: widensValues,
           }),
         );
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.
         if (needsChoices) yield* readValue(chooseAggregates());
+        else fitJoins();
         const minimum = runtime.minimumBytes(entries);
-        // A query can share its governor with the native write owner too. Try
-        // smaller optional source recipes before queuing behind retained storage.
-        // This pressure bound selects alternatives only: admission still waits
-        // cancellably for temporary holders, and refusal uses the whole cap.
-        const creditBytes =
-          runtime.governor instanceof PreparationGovernor
-            ? runtime.governor.preparationCreditBytes
-            : 0;
-        const producerRoom = Math.max(
-          0,
-          runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
-        );
         const servable =
           runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
-        const budgetRoom = Math.min(runtime.sizingBytes, producerRoom, servable);
-        const overCap = minimum > budgetRoom;
+        const room = Math.min(unusedRoom(), servable);
+        const overCap = minimum > room;
         // Leave at least one row-width (`progress`) of headroom when a multi-row scan batch would
         // consume nearly the entire servable budget, so downstream single-row expressions such as
         // `upper(body)` do not run out of scratch beside an unflushed memtable.
-        const tightHeadroom = !overCap && progress > 0 && minimum + progress > budgetRoom;
+        const tightHeadroom = !overCap && progress > 0 && minimum + progress > room;
         // Beyond half of what is servable now, the looser value bounds could choose a tighter
         // recipe or wait for memory the statement does not need: measure the values first.
-        if (coarseValues && !exactValues && 2 * (minimum + progress) > budgetRoom) {
+        if (coarseValues && !exactValues && 2 * (minimum + progress) > room) {
           exactValues = true;
           continue;
         }
@@ -7270,7 +7324,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           scanLookups = false;
           continue;
         }
-        if (runtime.fullBatches && 4 * minimum > budgetRoom) {
+        if (runtime.fullBatches && 4 * minimum > room) {
           // The rows were kept before there was a need. Whole batches are for when memory is
           // plenty: the statement may have more plans to run beside this one, or the caller more
           // cursors to open, and each needs what this one leaves.
@@ -7640,7 +7694,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
           }
-          return runOuter(runtime, sink);
+          const first = runtime.beforeSizing?.();
+          return first === undefined
+            ? runOuter(runtime, sink)
+            : first.then(() => runOuter(runtime, sink));
         };
   return fts.wrap(program, () => nextPhysicalId++);
 }

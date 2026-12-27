@@ -17,6 +17,7 @@ const plan = (widths: Record<number, number>, over: Partial<PlanInputs> = {}): P
   widens: () => false,
   widened: (progress) => 2 * progress,
   expressions: () => null,
+  makes: () => false,
   ...over,
 });
 const widthOf = (root: Rel, inputs: PlanInputs, id: number) =>
@@ -54,6 +55,15 @@ it("an aggregate's rows reach only the operators over it", () => {
   );
   expect(found.get(3)?.expressions).toBeNull();
   expect(found.get(4)?.expressions).toEqual(made);
+});
+
+it("values are stored ones up to the operator that makes others", () => {
+  const made = rel("project", 2, { input: scan(1) });
+  const found = operatorInputs(
+    join(4, made, scan(3)),
+    plan({ 1: 10, 3: 20 }, { makes: (of) => of.id === 2 }),
+  );
+  expect([1, 2, 3, 4].map((id) => found.get(id)?.stored)).toEqual([true, false, true, false]);
 });
 
 it("a lookup's rows are those of the operator that reads them", () => {

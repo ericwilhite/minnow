@@ -29,6 +29,7 @@ import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
+  BehindOwnWorkError,
   BesideOthersError,
   Governor,
   STORAGE_FULL_HOLDS,
@@ -125,6 +126,8 @@ export interface OperatorInputs {
   readonly expressions: ExpressionEnvelope | null;
   /** The step of a row that a projection under it widened (exec/expansion.ts), else 0. */
   readonly expanded: number;
+  /** Every value in them is one a source stores, so `progress` bounds it. */
+  readonly stored: boolean;
 }
 
 /** The rows that the producer a phase restores hands to the operators over it. */
@@ -138,6 +141,9 @@ export interface RestoredRows {
   /** The step of the widest row that any projection of the plan makes. */
   readonly expanded: number;
 }
+
+/** The least step of a join with compact buffers: a page it reads back and the pairs it makes. */
+const COMPACT_JOIN_STEP_BYTES = 256 * 1024;
 
 interface Reservation {
   readonly rel: OperatorIdentity;
@@ -516,7 +522,7 @@ export class QueryRuntime {
       }
       return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
     }
-    const work = runner().finally(() => {
+    const work = this.#beside(slot, runner()).finally(() => {
       this.#initPlanInFlight?.delete(slot);
       if (this.#initPlanSlots?.has(slot) === true) {
         this.#pendingInitPlans?.delete(slot);
@@ -525,6 +531,33 @@ export class QueryRuntime {
     });
     (this.#initPlanInFlight ??= new Map()).set(slot, work);
     return work;
+  }
+  /**
+   * Whether this plan can start over: an inner plan refused memory beside it then fails with
+   * `InnerPlanRefused`, and is computed before this plan takes memory of its own (`computeFirst`).
+   */
+  startsOver = false;
+  #beside(slot: number, work: Promise<void>): Promise<void> {
+    if (!this.startsOver) return work;
+    return work.catch((error: unknown) => {
+      if (!refusedMemory(error)) throw error;
+      throw this.hasActiveInitPlans()
+        ? new NestedInitPlanWouldWait(slot)
+        : new InnerPlanRefused(this, slot, error);
+    });
+  }
+  /** Done when the inner plans are known, before anything is sized or asked for (`computeFirst`). */
+  beforeSizing: (() => Promise<void>) | null = null;
+  /** Has the inner plans at `slots` computed while this plan holds nothing, then goes on with `next`. */
+  computeFirst(slots: Iterable<number>, next?: () => Promise<void>): void {
+    const first = [...slots];
+    if (first.length === 0) return;
+    this.beforeSizing = async () => {
+      this.startsOver = false;
+      for (const slot of first) await this.resolveInitPlan(slot);
+      this.startsOver = true;
+      await next?.();
+    };
   }
   setInitPlanValue(
     slot: number,
@@ -541,6 +574,10 @@ export class QueryRuntime {
       for (const account of accountsOf(grant)) this.#grants.push(account);
     }
     if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
+  }
+  /** The grants of the inner plans' values. */
+  get keptRows(): readonly Grant[] {
+    return this.#initPlanGrants?.flatMap(accountsOf) ?? [];
   }
   #getFtsSlotSet(): ReadonlySet<number> | null {
     if (this.#ftsSlotSet === undefined) {
@@ -587,6 +624,15 @@ export class QueryRuntime {
   #savedSteps: ReadonlyMap<number, number> | null = null;
   #restored: RestoredRows | null = null;
   #operatorInputs: ReadonlyMap<number, OperatorInputs> | null = null;
+  /**
+   * The joins this execution runs with compact buffers (`HashJoinSpec.compact`). The step each one
+   * reserves is no more than its widest row needs, instead of 1 MiB at least.
+   */
+  readonly compactJoins = new Set<number>();
+  /** Whether every value that reaches operator `id` is one a source stores. */
+  readsStoredValues(id: number): boolean {
+    return this.#operatorInputs?.get(id)?.stored === true;
+  }
   #resultProgressOverride: number | null = null;
   #resultOwnedMinimum = false;
   #resultCopies = 1;
@@ -1342,9 +1388,11 @@ export class QueryRuntime {
       readonly copies?: number;
       readonly savedCopies?: number;
       readonly fixedBytes?: number;
+      readonly least?: number;
     },
   ): number {
     const { read, saved, expressions, copies = 1, savedCopies = copies, fixedBytes = 0 } = of;
+    const { least = MAX_BLOB_BYTES } = of;
     // ReadBound.progress already covers a complete source prefix, not one cell.
     // Add newly materialized inline/literal/owned-parameter columns; multiply only
     // for repeated group-key positions, never again for the number of source columns.
@@ -1356,7 +1404,7 @@ export class QueryRuntime {
           4 * inputs * expressions.multiplicity;
     // Fixed frame construction costs are funded once per step, whichever payload
     // envelope (a retired producer's saved step or the current one) dominates.
-    return Math.max(MAX_BLOB_BYTES, Math.max(savedCopies * saved, copies * current) + fixedBytes);
+    return Math.max(least, Math.max(savedCopies * saved, copies * current) + fixedBytes);
   }
   /** The plan's whole read envelope: what an operator of unknown inputs, and the result, can get. */
   #planRead(): number {
@@ -1416,11 +1464,13 @@ export class QueryRuntime {
     const { read, expressions, saved } = of;
     const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
     const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
+    const least = this.compactJoins.has(rel.id) ? COMPACT_JOIN_STEP_BYTES : MAX_BLOB_BYTES;
     if (columns !== undefined && columns !== null)
       return Math.ceil(
-        Math.max(MAX_BLOB_BYTES, saved, copies * (read / 4 + columns.row + columns.repeated)),
+        Math.max(least, saved, copies * (read / 4 + columns.row + columns.repeated)),
       );
-    if (copies === 1) return this.#stepBytes(inputs, largestInput, { read, saved, expressions });
+    if (copies === 1)
+      return this.#stepBytes(inputs, largestInput, { read, saved, expressions, least });
     // ReadBound.progress and the aggregate expression/parameter envelope already
     // cover FOUR copies. A raw parameter largestSlot does not. Normalize those
     // units before applying this operator's compound bound, and never multiply
@@ -1438,6 +1488,7 @@ export class QueryRuntime {
             expressions,
             copies: expressions === null ? copies : copies / 4,
             savedCopies: 1,
+            least,
           },
         ),
       ),
@@ -3016,7 +3067,9 @@ export class QueryExecution implements Execution {
   #result: Grant | null = null;
   #modifySpool: ModifySpool | null = null;
   /** Preparation admissions never wait while holding (exec/preparation.ts). */
-  readonly #preparation: PreparationGovernor | null;
+  #preparation: PreparationGovernor | null;
+  /** Inner plans that found no memory beside this one: computed before it (`InnerPlanRefused`). */
+  readonly #first = new Set<number>();
   /** Preparation restarts of this execution without a larger need (`#restart`, `checkRetries`). */
   #restarts = 0;
   #restartNeed = 0;
@@ -3059,8 +3112,7 @@ export class QueryExecution implements Execution {
     this.#resolve = resolve as (summary: ExecutionSummary) => void;
     this.#reject = reject as (reason: unknown) => void;
     this.executed.catch(() => undefined);
-    this.#preparation = preparationGovernor(request.governor, `query#${String(request.queryId)}`);
-    this.#preparation?.besides(() => this.#beside());
+    this.#preparation = this.#newPreparation();
     this.results = new ResultChannel(plan.columns, {
       windowBytes,
       onCancel: (reason) => this.cancel(reason),
@@ -3309,9 +3361,29 @@ export class QueryExecution implements Execution {
       this.#fail(this.#abortReason);
       return;
     }
-    this.#result = grant;
     const runtime = this.#runtime;
     if (runtime === null) throw new TypeError("execution runtime missing");
+    this.#open(runtime, grant);
+    try {
+      const work = this.#attempt(program);
+      if (work instanceof Promise) {
+        this.#async = true;
+        producers.set(this, work);
+        work
+          .then(
+            () => this.#finish(),
+            (error: unknown) => this.#sourceFailed(error),
+          )
+          .catch((error: unknown) => this.#fail(error));
+      } else this.#finish();
+    } catch (error) {
+      this.#sourceFailed(error);
+    }
+  }
+
+  /** The sink of `runtime`'s rows, over the grant that keeps them until they are read. */
+  #open(runtime: QueryRuntime, grant: Grant): void {
+    this.#result = grant;
     // An empty result window must not prevent admission of its producer. Allocated frame
     // bytes remain held until credit; unused holdings can be reclaimed at any time.
     returnIdleOnReclaim(grant);
@@ -3340,21 +3412,15 @@ export class QueryExecution implements Execution {
       },
     );
     this.#bind(runtime, grant);
-    try {
-      const work = this.#attempt(program);
-      if (work instanceof Promise) {
-        this.#async = true;
-        producers.set(this, work);
-        work
-          .then(
-            () => this.#finish(),
-            (error: unknown) => this.#sourceFailed(error),
-          )
-          .catch((error: unknown) => this.#fail(error));
-      } else this.#finish();
-    } catch (error) {
-      this.#sourceFailed(error);
-    }
+  }
+
+  #newPreparation(): PreparationGovernor | null {
+    const preparation = preparationGovernor(
+      this.request.governor,
+      `query#${String(this.request.queryId)}`,
+    );
+    preparation?.besides(() => this.#beside());
+    return preparation;
   }
 
   #newRuntime(): QueryRuntime {
@@ -3376,20 +3442,50 @@ export class QueryExecution implements Execution {
     const runtime = this.#runtime,
       sink = this.#sink;
     if (runtime === null || sink === null) throw new TypeError("execution runtime missing");
+    const again = (error: unknown): Promise<void> => {
+      if (error instanceof InnerPlanRefused) return this.#startOver(error, program);
+      if (!this.#restartable(error)) throw error;
+      return this.#restart(error, program);
+    };
     let work: MaybePromise<void>;
     try {
       work = program(runtime, sink);
     } catch (error) {
       // Any other failure stays synchronous, exactly as without the facade.
-      if (!this.#restartable(error)) throw error;
-      return this.#restart(error, program);
+      return again(error);
     }
-    return work instanceof Promise
-      ? work.catch((error: unknown) => {
-          if (!this.#restartable(error)) throw error;
-          return this.#restart(error, program);
-        })
-      : work;
+    return work instanceof Promise ? work.catch(again) : work;
+  }
+
+  /** Begins again with the inner plan that found no memory beside this one computed first. */
+  async #startOver({ slot, refusal }: InnerPlanRefused, program: Program): Promise<void> {
+    const runtime = this.#runtime,
+      atomic = this.#atomic;
+    if (
+      runtime === null ||
+      atomic === null ||
+      this.#aborted ||
+      this.#sink?.rowCount !== 0 ||
+      runtime.modification !== null ||
+      this.#modifySpool !== null ||
+      runtime.sequenceLsn > 0
+    )
+      throw refusal;
+    this.#first.add(slot);
+    runtime.abort(RESTART);
+    await runtime.close();
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
+    this.#sink.abort(RESTART);
+    atomic.result.close();
+    this.#preparation?.close();
+    this.#preparation = this.#newPreparation();
+    const result = new DeferredGrant(`query#${String(this.request.queryId)}/result`);
+    this.#atomic = { ...atomic, result };
+    const fresh = (this.#runtime = this.#newRuntime());
+    fresh.atomicResult(result, atomic.window);
+    this.#open(fresh, result);
+    fresh.computeFirst(this.#first);
+    return this.#attempt(program);
   }
 
   /** A would-wait before the reservation installed: the attempt can be prepared again. */
@@ -3429,8 +3525,11 @@ export class QueryExecution implements Execution {
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
-    await preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    // The plans computed first need the room that the credit would hold.
+    if (this.#first.size === 0) await regrow();
     const fresh = this.#newRuntime();
+    fresh.computeFirst(this.#first, regrow);
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;
@@ -3446,7 +3545,10 @@ export class QueryExecution implements Execution {
    */
   #beside(view = this.#runtime?.view): StatementHoldings {
     const writer = writerOf(this.request);
-    const grants = this.#result === null ? [] : [this.#result];
+    const grants = [
+      ...(this.#result === null ? [] : [this.#result]),
+      ...(this.#runtime?.keptRows ?? []),
+    ];
     const pins = pinsOf(view);
     return withTriggers(
       this.request,
@@ -3456,6 +3558,7 @@ export class QueryExecution implements Execution {
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */
   #bind(runtime: QueryRuntime, grant: Grant): void {
+    runtime.startsOver = this.#atomic !== null;
     runtime.resultGrant(grant);
     runtime.onSequenceLsn((lsn) => this.#sink?.requireLsn(lsn));
     runtime.resultAllocator((bytes) => {
@@ -3661,6 +3764,29 @@ export class NestedInitPlanWouldWait extends Error {
   }
 }
 
+/**
+ * An inner plan was refused memory beside the plan that waits for its rows (`owner`), which itself
+ * holds what is missing. That plan gives its memory back and starts over, with the inner plan
+ * computed first, unless it has given a row or taken a number of a sequence: then the refusal
+ * stands.
+ */
+export class InnerPlanRefused extends Error {
+  constructor(
+    readonly owner: QueryRuntime,
+    readonly slot: number,
+    readonly refusal: unknown,
+  ) {
+    super(`The inner plan of slot ${String(slot)} found no memory beside the plan that reads it`);
+    this.name = "InnerPlanRefused";
+  }
+}
+
+/** A refusal that other work does not end by itself (owner/starting-over.ts waits for that). */
+const refusedMemory = (error: unknown): boolean =>
+  error instanceof MemoryAdmissionError
+    ? !(error instanceof BesideOthersError || error instanceof BehindOwnWorkError)
+    : error instanceof ExecutionError && error.sqlState === "53200";
+
 /** The request of a plan that runs inside `parent`'s execution, over the slots it reads. */
 export function initPlanRequest(
   parent: QueryRuntime,
@@ -3748,6 +3874,9 @@ export async function runInnerPlan(
   let restartEpoch = macrotaskEpoch();
   let restarts = 0;
   const resolvedNested = new Set<number>();
+  /** Plans inside this one that found no memory beside it (`InnerPlanRefused`). */
+  const first = new Set<number>();
+  let waited: PreparationWouldWait | null = null;
   // The plan's own signal, so that before it waits it settles its own reads only (`trackSizing`).
   // A read of the statement's may be what waits for this plan's value: the search for an ordered
   // page resolves the subqueries of its conditions, and both waited for good.
@@ -3783,6 +3912,18 @@ export async function runInnerPlan(
       runtime.onSequenceLsn((lsn) => {
         parent.recordSequenceLsn(lsn);
       });
+      runtime.startsOver = true;
+      runtime.computeFirst(first, async () => {
+        const wait = waited;
+        waited = null;
+        if (wait !== null) await preparation?.regrow(wait, parent.signal, holdings);
+      });
+      const again = async (error: unknown): Promise<void> => {
+        await stop(error);
+        preparation?.close();
+        await rows.discard();
+        await settled();
+      };
       try {
         parent.enterInitPlan();
         try {
@@ -3797,11 +3938,17 @@ export async function runInnerPlan(
           // The plan starts over. Numbers a sequence gave would then be taken twice.
           if (runtime.sequenceLsn > 0) throw memoryExceeded(`${label} could not run`);
           resolvedNested.add(error.slot);
-          await stop(error);
-          preparation?.close();
-          await rows.discard();
-          await settled();
+          await again(error);
           await parent.resolveInitPlan(error.slot);
+          preparation = makePreparation();
+          await rows.open();
+          continue;
+        }
+        if (error instanceof InnerPlanRefused && error.owner === runtime) {
+          if (runtime.sequenceLsn > 0) throw error.refusal;
+          first.add(error.slot);
+          waited = null;
+          await again(error);
           preparation = makePreparation();
           await rows.open();
           continue;
@@ -3825,7 +3972,8 @@ export async function runInnerPlan(
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
         await settled();
-        await preparation.regrow(error, parent.signal, holdings);
+        if (first.size > 0) waited = error;
+        else await preparation.regrow(error, parent.signal, holdings);
       }
     }
     preparation?.close();

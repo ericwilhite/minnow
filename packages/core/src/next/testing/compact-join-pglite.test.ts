@@ -1,0 +1,211 @@
+/**
+ * Joins that a plan gives compact buffers (exec/join.ts `COMPACT_BUFFERS`), as they run in plans.
+ *
+ * Law (exec/run.ts `COMPACT_JOIN_STEP_BYTES`, next/memory/README.md): such a join reserves the step
+ * that its own widest stored row needs, instead of 1 MiB at least, and runs to its end with that.
+ * So every request for more memory is refused here, over rows of a few bytes to almost 1 MiB on
+ * either side, and the rows are PostgreSQL's.
+ *
+ * Limits: up to four joins and rows of up to 900 KB. join-replay-passes.test.ts bounds how often a
+ * join reads its spilled rows, and many-operators-pglite.test.ts has plans of many joins.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import { COMPACT_JOIN_REACH, createReach } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { HashJoin } from "../exec/join.js";
+import { Governor } from "../memory/governor.js";
+import { oracleRows } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+let pg: PGlite;
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+}, 60_000);
+afterAll(async () => {
+  await pg.close();
+});
+const reach = createReach("compact joins", COMPACT_JOIN_REACH);
+afterAll(() => {
+  reach.assertReached();
+});
+
+const SUBQUERIES = ["EXISTS", "NOT EXISTS", "NOT IN"];
+/** Bytes of a wide value, and how many rows a table of them has at most. */
+const WIDTHS = [
+  [0, 3000],
+  [40, 3000],
+  [3000, 1200],
+  [20_000, 200],
+  [70_000, 80],
+  [300_000, 16],
+  [900_000, 9],
+] as const;
+/** So little that most plans here use compact buffers, and enough for rows of `widest` bytes. */
+const capFor = (widest: number): number => (widest >= 300_000 ? 64 << 20 : 16 << 20);
+
+const table = fc.record({
+  width: fc.constantFrom(...WIDTHS),
+  /** One row in so many has the wide value, the others a short one. */
+  every: fc.constantFrom(1, 3, 10),
+  rows: fc.integer({ min: 1, max: 3000 }),
+  /** Different keys: one, a few, or about as many as rows. */
+  keys: fc.constantFrom(1, 7, 2000),
+});
+const query = fc.record({
+  // A RIGHT or FULL JOIN is the only one of its FROM clause.
+  kinds: fc.oneof(
+    fc.array(fc.constantFrom("JOIN", "LEFT JOIN", ...SUBQUERIES), { minLength: 1, maxLength: 4 }),
+    fc
+      .tuple(
+        fc.constantFrom("RIGHT JOIN", "FULL JOIN"),
+        fc.array(fc.constantFrom(...SUBQUERIES), { maxLength: 2 }),
+      )
+      .map(([kind, others]) => [kind, ...others]),
+  ),
+  key: fc.constantFrom("k", "t"),
+  residual: fc.boolean(),
+});
+const bag = (rows: readonly unknown[]): string[] => rows.map((row) => JSON.stringify(row)).sort();
+
+/** `a` joined with `b`, then with `a` and `b` in turn under other names. */
+function sqlOf({ kinds, key, residual }: typeof query extends fc.Arbitrary<infer Q> ? Q : never) {
+  const from = ["a x0"],
+    where: string[] = [],
+    shown = ["x0.id AS i0", "length(x0.w) AS l0", "md5(x0.w) AS w0"];
+  kinds.forEach((kind, at) => {
+    const name = `x${String(at + 1)}`,
+      other = at % 2 === 0 ? "b" : "a",
+      // Later joins are by row number, so that the rows of one key do not multiply.
+      on =
+        (at === 0 ? `${name}.${key}=x0.${key}` : `${name}.id=x0.id`) +
+        (residual ? ` AND (${name}.id+x0.id)%3<>0` : "");
+    if (kind === "NOT IN")
+      where.push(
+        `x0.${key} NOT IN (SELECT ${name}.${key} FROM ${other} ${name} WHERE ${name}.${key} IS NOT NULL AND ${name}.id%2=0${residual ? ` AND length(${name}.w)<>x0.id` : ""})`,
+      );
+    else if (kind.endsWith("EXISTS"))
+      where.push(`${kind} (SELECT 1 FROM ${other} ${name} WHERE ${on})`);
+    else {
+      // PostgreSQL has a FULL JOIN on equal keys alone.
+      from.push(
+        `${kind} ${other} ${name} ON ${kind === "FULL JOIN" ? on.replace(/ AND .*/, "") : on}`,
+      );
+      shown.push(`${name}.id AS i${String(at + 1)}`, `md5(${name}.w) AS w${String(at + 1)}`);
+    }
+  });
+  return `SELECT ${shown.join(",")} FROM ${from.join(" ")}${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}`;
+}
+
+it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
+  "return PostgreSQL's rows in the memory they reserve (seed %i)",
+  async (seed) => {
+    await fc.assert(
+      fc.asyncProperty(
+        table,
+        table,
+        fc.array(query, { minLength: 8, maxLength: 8 }),
+        fc.boolean(),
+        fc.integer(),
+        async (a, b, queries, stored, history) => {
+          const random = mulberry32(history);
+          const core = await new StorageCore().open(),
+            prepare = core.executor.prepare.bind(core.executor);
+          let governor = new Governor(256 << 20);
+          core.executor.prepare = (plan) => {
+            const prepared = prepare(plan);
+            return {
+              ...prepared,
+              execute: (request) => prepared.execute({ ...request, governor }),
+            };
+          };
+          const joins = new Set<HashJoin>();
+          // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+          const { probe } = HashJoin.prototype;
+          vi.spyOn(HashJoin.prototype, "probe").mockImplementation(function (
+            this: HashJoin,
+            ...of
+          ) {
+            joins.add(this);
+            return probe.apply(this, of);
+          });
+          try {
+            const widest: number[] = [];
+            await pg.exec("DROP TABLE IF EXISTS a; DROP TABLE IF EXISTS b");
+            for (const [name, { width, every, rows, keys }] of Object.entries({ a, b })) {
+              const bytes = width[0],
+                count = Math.min(rows, width[1] * every, 3000);
+              widest.push(bytes);
+              const w = `CASE WHEN g%${String(every)}=0 THEN repeat(chr(97+g%26),${String(bytes)}+g%7) WHEN g%5=1 THEN NULL ELSE 's'||g END`;
+              for (const sql of [
+                `CREATE TABLE ${name}(id INTEGER PRIMARY KEY,k INTEGER,t TEXT,w TEXT)`,
+                `INSERT INTO ${name} SELECT g,nullif((g*7919)%${String(keys)},3),'key '||((g*7919)%${String(keys)}),${w} FROM generate_series(1,${String(count)}) s(g)`,
+              ]) {
+                await core.execute(sql);
+                await pg.exec(sql);
+              }
+            }
+            if (stored) await core.harness.path.quiesce();
+            for (const drawn of queries) {
+              const sql = sqlOf(drawn);
+              // Rows of one key multiply: a result of many MB takes PostgreSQL too long.
+              const { rows: size } = await pg.query<{ n: number }>(
+                `SELECT count(*)::int n FROM a x0 JOIN b x1 ON x0.${drawn.key}=x1.${drawn.key}`,
+              );
+              const pairs = size[0]?.n ?? 0;
+              if (pairs > 20_000 || pairs * Math.max(...widest) > 3e7) continue;
+              reach.beginHistory();
+              const from = performance.now();
+              const expected = bag((await pg.query(sql)).rows);
+              const mid = performance.now();
+              governor = new Governor(capFor(Math.max(...widest)));
+              joins.clear();
+              // What a join asks for past its reservation is refused, or all but the first few times.
+              let given = random() < 0.3 ? Math.floor(random() * 20) : 0;
+              // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+              const { grow } = governor;
+              vi.spyOn(governor, "grow").mockImplementation(
+                (...of) => (joins.size === 0 || given-- > 0) && grow.apply(governor, of),
+              );
+              const where = `${sql} [a: ${JSON.stringify(a)}, b: ${JSON.stringify(b)}${stored ? ", stored" : ""}]`;
+              let actual: string[];
+              try {
+                const result = await core.execute(sql);
+                if (!("batches" in result)) throw new Error("Expected rows");
+                actual = bag(oracleRows(result));
+              } catch (error) {
+                throw new Error(`${String(error)}: ${where}`, { cause: error });
+              }
+              (globalThis as any).process.getBuiltinModule('fs').appendFileSync((globalThis as any).process.env.OUT, `${Math.round(mid-from)} ${Math.round(performance.now()-mid)} ${where}\n`);
+              expect(governor.usedBytes, where).toBe(0);
+              expect(core.spill.bytesInUse, where).toBe(0);
+              expect(actual.length, where).toBe(expected.length);
+              expect(
+                actual.every((row, k) => row === expected[k]),
+                where,
+              ).toBe(true);
+              for (const { spec, profile } of joins) {
+                if (spec.compact !== true) continue;
+                reach.reach(spec.kind);
+                if (profile.spilledBytes === 0) continue;
+                reach.reach(`${spec.kind} spilled`);
+                if (profile.loans > 0) reach.reach("a step was lent");
+                if (Math.max(...widest) >= 300_000) reach.reach("rows of 300 KB and more spilled");
+                if (profile.chunkPasses > 0) reach.reach("joined in chunks");
+                if ((profile.maxLevel ?? 0) > 1) reach.reach("a partition split again");
+              }
+            }
+          } finally {
+            vi.restoreAllMocks();
+            await core.close();
+          }
+        },
+      ),
+      { seed, numRuns: 8, endOnFailure: true },
+    );
+  },
+);

@@ -3368,6 +3368,28 @@ export const SCAN_INTERVAL_REACH = [
   "join",
 ] as const;
 
+/** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
+export const COMPACT_JOIN_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "mark",
+  "inner spilled",
+  "left spilled",
+  "right spilled",
+  "full spilled",
+  "semi spilled",
+  "anti spilled",
+  "mark spilled",
+  "a step was lent",
+  "rows of 300 KB and more spilled",
+  "joined in chunks",
+  "a partition split again",
+] as const;
+
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
 export const OPERATOR_MINIMUM_REACH = [
   "filtered scan",

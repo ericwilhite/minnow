@@ -22,6 +22,8 @@ export interface PlanInputs {
   widened(progress: number): number;
   /** What `rel` makes, when it is an aggregate that restores its rows. */
   expressions(rel: Rel): ExpressionEnvelope | null;
+  /** Whether `rel` can make a value wider than those it reads. */
+  makes(rel: Rel): boolean;
 }
 
 interface Reach {
@@ -29,6 +31,7 @@ interface Reach {
   readonly json: boolean;
   readonly wide: boolean;
   readonly expressions: ExpressionEnvelope | null;
+  readonly stored: boolean;
   /** False when some rows come from outside the operator's own inputs. */
   readonly known: boolean;
 }
@@ -37,6 +40,7 @@ const NOTHING: Reach = {
   json: false,
   wide: false,
   expressions: null,
+  stored: true,
   known: true,
 };
 
@@ -74,12 +78,13 @@ export function operatorInputs(root: Rel, plan: PlanInputs): Map<number, Operato
   const out = new Map<number, OperatorInputs>();
   const reach = (rel: Rel, enclosed: boolean): Reach => {
     const together = rel.op === "recursive" || rel.op === "apply";
-    let { progress, json, wide, expressions, known } = NOTHING;
+    let { progress, json, wide, expressions, stored, known } = NOTHING;
     const add = (under: Reach): void => {
       progress = Math.max(progress, under.progress);
       json ||= under.json;
       wide ||= under.wide;
       expressions = widest(expressions, under.expressions);
+      stored &&= under.stored;
       known &&= under.known;
     };
     for (const child of childrenOf(rel)) add(reach(child, enclosed || together));
@@ -89,14 +94,16 @@ export function operatorInputs(root: Rel, plan: PlanInputs): Map<number, Operato
     json ||= plan.buildsJson(rel);
     wide ||= plan.widens(rel);
     expressions = widest(expressions, plan.expressions(rel));
+    stored &&= !json && !wide && !plan.makes(rel);
     known &&= !together && rel.op !== "workTableScan" && rel.op !== "cteScan";
     if (known && !enclosed)
       out.set(rel.id, {
         progress: json ? plan.documents(progress) : progress,
         expressions,
         expanded: wide ? plan.widened(progress) : 0,
+        stored,
       });
-    return { progress, json, wide, expressions, known };
+    return { progress, json, wide, expressions, stored, known };
   };
   reach(root, false);
   return out;
