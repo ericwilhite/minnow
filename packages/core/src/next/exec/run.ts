@@ -2328,41 +2328,16 @@ export class QueryRuntime {
 
   /** Bytes currently held by this statement's own accounted grants (and lent writer, if any). */
   get ownHeldBytes(): number {
-    const holdings = this.waitingHoldings();
-    const seen = new Set<Grant>();
-    let total = 0;
-    for (const grant of holdings.grants) {
-      if (!seen.has(grant)) {
-        seen.add(grant);
-        total += grant.held;
-      }
-    }
-    if (holdings.lent !== undefined) {
-      for (const grant of holdings.lent.grants) {
-        if (!seen.has(grant)) {
-          seen.add(grant);
-          total += grant.held;
-        }
-      }
-    }
-    return total;
+    const { grants, lent } = this.waitingHoldings();
+    return heldBy(new Set([...grants, ...(lent?.grants ?? [])]));
   }
 
-  /** Bytes held by this statement's own grants and snapshot pins (excluding writer-account grants
-   * whose permanent share is in `permanentBytes` and whose memtables/idle credit flush on relief). */
+  /** `ownHeldBytes` without the writer's, which a write counts by itself, but with the space only
+   * this statement's snapshot keeps. */
   get ownGrantHeldBytes(): number {
-    const holdings = this.waitingHoldings();
-    const seen = new Set<Grant>();
-    let total = 0;
-    for (const grant of holdings.grants) {
-      if (!seen.has(grant)) {
-        seen.add(grant);
-        total += grant.held;
-      }
-    }
-    const set = holdings.pins?.();
-    if (set !== undefined) total += Math.max(0, set.space.union([set]));
-    return total;
+    const { grants, pins } = this.waitingHoldings();
+    const set = pins?.();
+    return heldBy(new Set(grants)) + (set === undefined ? 0 : Math.max(0, set.space.union([set])));
   }
 
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
@@ -3639,6 +3614,12 @@ export async function runInnerPlan(
     if (left === undefined) unfollow();
     else void trackSizing(parent.signal, left.finally(unfollow));
   }
+}
+
+function heldBy(grants: ReadonlySet<Grant>): number {
+  let bytes = 0;
+  for (const grant of grants) bytes += grant.held;
+  return bytes;
 }
 
 export const memoryExceeded = (message: string) =>

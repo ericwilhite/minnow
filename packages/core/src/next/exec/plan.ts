@@ -2908,40 +2908,27 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (
-                  bytes,
-                  ownNeed,
-                  borrowBytes,
-                  singleRowPayloadBytes,
-                  singleRowColumnPayloads,
-                  singleRowBatchBytes,
-                ) => {
-                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path holds the
-                  // statement's other grants, the batch vector, and the memtable step charge
-                  // simultaneously (`write/step-charge.ts`). Computing that exact floor prevents
-                  // an impossible write from reporting `overCap: false` while a cursor is parked.
-                  const exactStepFloor =
-                    singleRowPayloadBytes > 0 &&
-                    runtime.plan.root.op === "modify" &&
-                    runtime.plan.root.kind !== "delete"
-                      ? (runtime.request.statement?.singleRowWriteFloor?.(
-                          runtime.plan.root.tableId,
-                          runtime.plan.root.kind === "update" ? [] : singleRowColumnPayloads,
-                        ) ?? 0)
-                      : 0;
-                  const stepFloor =
-                    exactStepFloor > 0
-                      ? exactStepFloor
-                      : singleRowPayloadBytes > 0 &&
-                          runtime.plan.root.op === "modify" &&
-                          runtime.plan.root.kind !== "delete"
-                        ? singleRowPayloadBytes * 2
-                        : 0;
-                  const batchHeld = Math.max(minimum, singleRowBatchBytes);
-                  const writeRowFloor =
-                    stepFloor > 0
-                      ? runtime.ownGrantHeldBytes - grant.held + batchHeld + stepFloor
-                      : 0;
+                onRefuse: (bytes, ownNeed, borrowBytes, row) => {
+                  // A write of one row holds the statement's other grants, the row's batch and
+                  // the memtable step at once (`write/step-charge.ts`). Where they never fit
+                  // together, closing a cursor cannot help.
+                  let writeRowFloor = 0;
+                  const { root } = runtime.plan;
+                  if (row !== null && root.op === "modify" && root.kind !== "delete") {
+                    const step =
+                      (root.kind === "update"
+                        ? null
+                        : runtime.request.statement?.singleRowWriteFloor?.(
+                            root.tableId,
+                            row.payloads,
+                          )) ?? 2 * row.payloads.reduce((sum, bytes) => sum + bytes, 0);
+                    if (step > 0)
+                      writeRowFloor =
+                        runtime.ownGrantHeldBytes -
+                        grant.held +
+                        Math.max(minimum, row.batchBytes) +
+                        step;
+                  }
                   return throwExpressionAdmissionError(
                     runtime,
                     grant,

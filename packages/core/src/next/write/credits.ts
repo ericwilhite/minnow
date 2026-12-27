@@ -654,21 +654,6 @@ export class WriteCredits {
    * nothing that could fit is refused on the owner's account; the owner wakes the queue when its
    * work ends, and a waiting request is decided then.
    */
-  /** Non-row writer holdings that stay beside a write step even after relief flushes every
-   * memtable and the step uses all free row credit: metadata, commit and merge floors. */
-  nonRowRetainedWhileOpen(ownWorkIdle = true, stayingMetadata = 0): number {
-    if (!ownWorkIdle) return 0;
-    const idle = (grant: Grant, floor: number) =>
-      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
-    return (
-      // Allocated, so never beside the idle term's bytes: the account holds both.
-      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
-      idle(this.metadata, this.#metadataFloor()) +
-      Math.max(0, idle(this.commits, this.commits.held) - this.#sequenceLog) +
-      idle(this.merge, this.merge.held)
-    );
-  }
-
   retainedWhileOpen(
     rowsLifetime = 0,
     stayingRows = 0,
@@ -682,6 +667,20 @@ export class WriteCredits {
     return (
       Math.max(rowFloor - rowsLifetime - (this.#rowWait > 0 ? returningRows : 0), rows) +
       this.nonRowRetainedWhileOpen(ownWorkIdle, stayingMetadata)
+    );
+  }
+
+  /** The part of `retainedWhileOpen` that is not rows: metadata, commit and merge forecasts. */
+  nonRowRetainedWhileOpen(ownWorkIdle = true, stayingMetadata = 0): number {
+    if (!ownWorkIdle) return 0;
+    const idle = (grant: Grant, floor: number) =>
+      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
+    return (
+      // Allocated, so never beside the idle term's bytes: the account holds both.
+      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
+      idle(this.metadata, this.#metadataFloor()) +
+      Math.max(0, idle(this.commits, this.commits.held) - this.#sequenceLog) +
+      idle(this.merge, this.merge.held)
     );
   }
 

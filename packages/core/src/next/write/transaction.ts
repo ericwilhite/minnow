@@ -1508,22 +1508,17 @@ export class StatementImpl implements Statement {
     return this.triggers?.grants ?? [];
   }
 
-  singleRowWriteFloor(tableId: number, columnPayloads: readonly number[]): number {
+  singleRowWriteFloor(tableId: number, columnPayloads: readonly number[]): number | null {
     const def = this.catalog.table(tableId);
-    if (def === undefined) return 0;
-    if (columnPayloads.length !== def.columns.length) return 0;
+    if (def?.columns.length !== columnPayloads.length) return null;
     const hooks = this.tx.hooks;
     const { indexById } = tableDefMeta(def);
-    const dummyColumns: FlatVector[] = new Array<FlatVector>(def.columns.length);
-    for (let c = 0; c < def.columns.length; c++) {
-      const col = need(def.columns[c]);
-      const vec = allocateFlat(col.type, 1);
-      if (vec.data.layout === "varlen") {
-        vec.data.offsets[0] = 0;
-        vec.data.offsets[1] = columnPayloads[c] ?? 0;
-      }
-      dummyColumns[c] = vec;
-    }
+    // A row of these widths, without its bytes: a step's charge reads only the offsets.
+    const row = def.columns.map((column, c) => {
+      const vector = allocateFlat(column.type, 1);
+      if (vector.data.layout === "varlen") vector.data.offsets[1] = columnPayloads[c] ?? 0;
+      return vector;
+    });
     const step: StepTable = {
       def,
       invalid: (indexId) => this.catalog.index(indexId)?.invalid === true,
@@ -1532,12 +1527,12 @@ export class StatementImpl implements Statement {
       key: (input, columnId) => need(input[need(indexById.get(columnId))]),
     };
     const oneRow: RowPlan = { rows: null, from: 0, count: 1 };
-    const meta = stepCharges.rowMetadata(step, dummyColumns, oneRow);
-    const withLive = stepCharges.stepCharge(step, dummyColumns, oneRow);
+    const meta = stepCharges.rowMetadata(step, row, oneRow);
+    const withLive = stepCharges.stepCharge(step, row, oneRow);
     const fresh =
       step.live() === undefined
         ? withLive
-        : stepCharges.stepCharge({ ...step, live: () => undefined }, dummyColumns, oneRow);
+        : stepCharges.stepCharge({ ...step, live: () => undefined }, row, oneRow);
     return (
       meta +
       Math.min(withLive, fresh) +

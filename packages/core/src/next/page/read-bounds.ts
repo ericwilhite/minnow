@@ -1,12 +1,7 @@
 /** Size a complete source step before admitting any execution-owned buffers. */
 type MaybePromise<T> = T | Promise<T>;
 type ReadJob<T> = Generator<Promise<void>, T, void>;
-import type {
-  ByteBudget,
-  ExtentReader as SpaceReader,
-  BlobRef,
-  ReadLease,
-} from "../storage/extents.js";
+import type { ByteBudget, ExtentReader as SpaceReader, BlobRef } from "../storage/extents.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { blobAddress, ReadDeniedError } from "../storage/extents.js";
 import { MetadataReader, metadataCachesFor } from "../format/metadata-reader.js";
@@ -527,41 +522,7 @@ export function boundSource(
     const groupBounds = cacheEligible ? groupBoundCacheFor(view.pages) : null;
     const columnsKey = cacheEligible ? source.columns.join(",") : "";
     const batchRowsKey = source.batchRows ?? 0;
-    const tryAdmitCarry = admitAhead(governor, "read-step/read-ahead");
-    const carried = new Map<number, { readonly bytes: Uint8Array; readonly grant: Grant }>();
-    let carryEpoch = 0;
-    const peekCarried = (ref: BlobRef): Uint8Array | null => {
-      const hit = carried.get(blobAddress(ref));
-      return hit?.bytes.length === ref.length ? hit.bytes : null;
-    };
-    const keepBlobs = (refs: readonly BlobRef[], lease: ReadLease, epoch: number): ReadLease => {
-      if (carryEpoch !== epoch || signal.aborted) return lease;
-      for (let k = 0; k < refs.length; k++) {
-        const ref = refs[k];
-        const raw = lease.bytes[k];
-        if (ref === undefined || raw?.length !== ref.length) continue;
-        const address = blobAddress(ref);
-        if (carried.has(address)) continue;
-        if (view.pages.peek(ref, { once: true }) !== null) continue;
-        const grant = tryAdmitCarry(ref.length);
-        if (grant === null) continue;
-        carried.set(address, { bytes: raw.slice(), grant });
-      }
-      return lease;
-    };
-    const dropCarried = (): void => {
-      carryEpoch++;
-      for (const entry of carried.values()) entry.grant.close();
-      carried.clear();
-    };
-    const readWithCarry = (
-      refs: readonly BlobRef[],
-      options: Parameters<SpaceReader["read"]>[1],
-    ): Promise<ReadLease> => {
-      const epoch = carryEpoch;
-      return view.pages.read(refs, options).then((lease) => keepBlobs(refs, lease, epoch));
-    };
-    const plainSizingPages: SpaceReader =
+    const sizingPages: SpaceReader =
       retention.retain === false
         ? {
             ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
@@ -569,28 +530,48 @@ export function boundSource(
             read: (refs, options) => view.pages.read(refs, { ...options, ...retention }),
           }
         : view.pages;
-    const carriedViewPages: SpaceReader = {
-      ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
-      peek: (ref, options) => peekCarried(ref) ?? view.pages.peek(ref, options),
-      parsed: (ref) => view.pages.parsed?.(ref) ?? null,
-      attach: (ref, parsed, bytes, of) => view.pages.attach?.(ref, parsed, bytes, of) ?? false,
-      read: (refs, options) => readWithCarry(refs, options),
+    // Blobs a sizing attempt read and the page cache did not keep, held until the segment is
+    // sized: a retry with more memory does not read them again. Each has an optional grant.
+    const carried = new Map<number, { readonly bytes: Uint8Array; readonly grant: Grant }>();
+    const admitCarried = admitAhead(governor, "read-step/read-ahead");
+    let carryEpoch = 0;
+    const peekCarried = (ref: BlobRef): Uint8Array | null => {
+      const bytes = carried.get(blobAddress(ref))?.bytes;
+      return bytes?.length === ref.length ? bytes : null;
     };
-    const sizingPages: SpaceReader =
-      retention.retain === false
-        ? {
-            ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
-            peek: (ref, options) =>
-              peekCarried(ref) ?? view.pages.peek(ref, { ...options, once: true }),
-            read: (refs, options) => readWithCarry(refs, { ...options, ...retention }),
-          }
-        : carriedViewPages;
+    const dropCarried = (): void => {
+      carryEpoch++;
+      for (const { grant } of carried.values()) grant.close();
+      carried.clear();
+    };
+    const carrying = (pages: SpaceReader): SpaceReader => ({
+      ...(pages.dataLength === undefined ? {} : { dataLength: pages.dataLength }),
+      peek: (ref, options) => peekCarried(ref) ?? pages.peek(ref, options),
+      parsed: (ref) => pages.parsed?.(ref) ?? null,
+      attach: (ref, parsed, bytes, of) => pages.attach?.(ref, parsed, bytes, of) ?? false,
+      read: async (refs, options) => {
+        const epoch = carryEpoch;
+        const lease = await pages.read(refs, options);
+        // A read that ends after its segment was sized has no one left to drop its blobs.
+        if (epoch !== carryEpoch || signal.aborted) return lease;
+        for (const [k, ref] of refs.entries()) {
+          const bytes = lease.bytes[k];
+          if (bytes?.length !== ref.length || carried.has(blobAddress(ref))) continue;
+          if (view.pages.peek(ref, { once: true }) !== null) continue;
+          const grant = admitCarried(ref.length);
+          if (grant !== null) carried.set(blobAddress(ref), { bytes: bytes.slice(), grant });
+        }
+        return lease;
+      },
+    });
+    const carriedPages = carrying(sizingPages);
+    const carriedViewPages = carrying(view.pages);
     const sharedMetadata = retention.retain === false ? undefined : metadataCachesFor(view.pages);
     const metadata = new MetadataReader(
       {
-        peek: (ref, options) => sizingPages.peek(ref, options),
+        peek: (ref, options) => carriedPages.peek(ref, options),
         read: (refs, options) =>
-          sizingPages.read(refs, { ...options, ...retention, signal, reuseBuffers: false }),
+          carriedPages.read(refs, { ...options, ...retention, signal, reuseBuffers: false }),
       },
       sharedMetadata,
     );
@@ -617,8 +598,8 @@ export function boundSource(
     const queryColumns =
       source.domainColumn === undefined ? source.columns : [...source.columns, source.domainColumn];
     const cachePages: SpaceReader = {
-      peek: (ref, options) => sizingPages.peek(ref, options),
-      read: (refs, options) => sizingPages.read(refs, { ...options, signal, reuseBuffers: false }),
+      peek: (ref, options) => carriedPages.peek(ref, options),
+      read: (refs, options) => carriedPages.read(refs, { ...options, signal, reuseBuffers: false }),
     };
     const peekOptions = retention.retain === false ? ({ once: true } as const) : undefined;
     const dirPinning =
@@ -678,7 +659,7 @@ export function boundSource(
                       maxRows: 1,
                       targetBytes: target,
                     },
-                    { budget, pages: plainSizingPages, signal },
+                    { budget, pages: sizingPages, signal },
                   ),
                 );
                 if (hint.rowCount !== 1)
@@ -702,7 +683,7 @@ export function boundSource(
                   ? yield* readValue(
                       segment.readSummary(
                         { columns: source.columns, chunk: 0, rows },
-                        { budget, pages: plainSizingPages, signal },
+                        { budget, pages: sizingPages, signal },
                       ),
                     )
                   : null;
@@ -740,7 +721,7 @@ export function boundSource(
                         ),
                         targetBytes: target,
                       },
-                      { budget, pages: plainSizingPages, signal },
+                      { budget, pages: sizingPages, signal },
                     ),
                   );
                   if (
@@ -1034,8 +1015,7 @@ export function boundSource(
               ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
               peek: (ref, options) =>
                 ahead.peek(ref) ??
-                peekCarried(ref) ??
-                view.pages.peek(
+                carriedViewPages.peek(
                   ref,
                   peekOptions === undefined ? options : { ...options, once: true },
                 ),
@@ -1043,7 +1023,7 @@ export function boundSource(
               attach: (ref, parsed, bytes, of) =>
                 view.pages.attach?.(ref, parsed, bytes, of) ?? false,
               read: (refs, options) =>
-                readWithCarry(refs, {
+                carriedViewPages.read(refs, {
                   ...options,
                   ...retention,
                   once: false,

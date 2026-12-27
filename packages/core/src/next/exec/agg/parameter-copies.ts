@@ -129,27 +129,26 @@ export function aggregateProgressLayout(
     }
     return { op: "unknown" };
   };
-  const measuredColumn = (index: number): Width | null => {
-    const bytes = measured?.columns?.[index];
-    if (bytes === undefined || bytes < 0) return null;
+  const measuredBytes = (index: number): number | null => {
+    const bytes = measured?.columns?.[index] ?? -1;
     const type = rel.input.output[index]?.type;
-    return type && simpleAggregateType(type) ? { op: "bytes", bytes } : null;
+    return bytes >= 0 && type && simpleAggregateType(type) ? bytes : null;
   };
-  const inputWidths = rel.input.output.map((_, i) => measuredColumn(i) ?? column(rel.input, i));
+  const input = rel.input.output.map((_, index): Width => {
+    const bytes = measuredBytes(index);
+    return bytes === null ? column(rel.input, index) : { op: "bytes", bytes };
+  });
   return {
     simple: rel.input.output.every((c) => simpleAggregateType(c.type)),
-    input: inputWidths,
-    keys: rel.groupBy.map((i) => inputWidths[i] ?? column(rel.input, i)),
+    input,
+    keys: rel.groupBy.map((index) => input[index] ?? { op: "unknown" }),
     calls: rel.aggregates.map((call, index) => {
       const arg = call.args[0];
-      const known = arg?.op === "column" ? measuredColumn(arg.index) : null;
-      const saved = measured?.calls?.[index];
-      const width =
-        known !== null && known.op === "bytes"
-          ? { op: "bytes" as const, bytes: Math.max(known.bytes, saved ?? 0) }
-          : arg
-            ? expr(arg, rel.input)
-            : zero;
+      const known = arg?.op === "column" ? measuredBytes(arg.index) : null;
+      let width: Width = zero;
+      if (known !== null)
+        width = { op: "bytes", bytes: Math.max(known, measured?.calls?.[index] ?? 0) };
+      else if (arg) width = expr(arg, rel.input);
       return {
         width,
         variable: arg ? variable(arg) : false,
