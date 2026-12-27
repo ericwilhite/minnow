@@ -361,6 +361,9 @@ for the semver and stored-format compatibility policy.
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
   functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV
   export, Kysely result decoding, and inserts of long texts all do less work.
+- **Window offsets and defaults (`@minnowdb/core`).** `LAG` and `LEAD` with non-volatile per-row offset
+  or default expressions evaluate whole batches at once and emit full-sized result frames instead of one
+  row per frame, while preserving lazy error and volatile-call ordering.
 - **IndexedDB (`@minnowdb/core`).** The first query on a table, and opening a database with many tables,
   read their data in a few large transactions instead of one for each page or table.
 

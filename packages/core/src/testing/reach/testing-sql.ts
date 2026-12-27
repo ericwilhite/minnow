@@ -2267,6 +2267,23 @@ export const WINDOW_OFFSET_DEMAND_REACH = [
   "zero demand",
   "error demanded",
   "error after demand",
+  "column offset",
+  "expression offset",
+  "NULL offset",
+  "negative offset",
+  "zero offset",
+  "offset larger than partition",
+  "default error demanded",
+  "default error after demand",
+  "volatile offset with non-volatile default",
+  "non-volatile offset with volatile default",
+  "multiple functions",
+  "multiple partitions",
+  "text values",
+  "numeric values",
+  "spilled cap",
+  "resident cap",
+  "cancelled cursor",
 ] as const;
 
 /** Partition/order reuse must preserve global ordering and incremental frame demand. */

@@ -210,7 +210,8 @@ export class ResultChannel implements ResultStream {
   #parked = false;
   /** Producer waits for a frame release outside `ready()` (`waitForRelease`). */
   #releaseWaits = 0;
-  readonly #queue: ResultFrame[] = [];
+  #queue: Array<ResultFrame | undefined> = [];
+  #queueHead = 0;
   #state: State = { kind: "open" };
   #outstanding = 0;
   #sequence = 0;
@@ -343,9 +344,23 @@ export class ResultChannel implements ResultStream {
 
   // ---- consumer side (the owner) ----
 
+  #dequeue(): ResultFrame | undefined {
+    if (this.#queueHead >= this.#queue.length) return undefined;
+    const frame = this.#queue[this.#queueHead];
+    this.#queue[this.#queueHead++] = undefined;
+    if (this.#queueHead === this.#queue.length) {
+      this.#queue.length = 0;
+      this.#queueHead = 0;
+    } else if (this.#queueHead >= 1024 && this.#queueHead * 2 >= this.#queue.length) {
+      this.#queue = this.#queue.slice(this.#queueHead);
+      this.#queueHead = 0;
+    }
+    return frame;
+  }
+
   next(): Promise<ResultFrame | null> {
     if (this.#consumer !== null) return Promise.reject(new TypeError("next() is already pending"));
-    const frame = this.#queue.shift();
+    const frame = this.#dequeue();
     if (frame !== undefined) return Promise.resolve(frame);
     switch (this.#state.kind) {
       case "ended":
@@ -362,7 +377,7 @@ export class ResultChannel implements ResultStream {
 
   poll(): ResultFrame | null | undefined {
     if (this.#consumer !== null) throw new TypeError("next() is pending");
-    const frame = this.#queue.shift();
+    const frame = this.#dequeue();
     if (frame !== undefined) return frame;
     switch (this.#state.kind) {
       case "ended":
@@ -380,7 +395,10 @@ export class ResultChannel implements ResultStream {
     const wasOpen = this.#state.kind === "open";
     const error = new QueryCancelledError(reason);
     this.#state = { kind: "cancelled", error };
-    for (const frame of this.#queue.splice(0)) frame.release();
+    const queued = this.#queue.splice(this.#queueHead);
+    this.#queue.length = 0;
+    this.#queueHead = 0;
+    for (const frame of queued) frame?.release();
     const consumer = this.#consumer;
     this.#consumer = null;
     consumer?.reject(error);
@@ -436,7 +454,7 @@ export class ResultChannel implements ResultStream {
   }
 
   #maybeSettle(): void {
-    if (this.#settled || this.#queue.length > 0 || this.#outstanding > 0) return;
+    if (this.#settled || this.#queueHead < this.#queue.length || this.#outstanding > 0) return;
     if (this.#state.kind === "ended") {
       this.#settled = true;
       this.#settle.resolve();

@@ -1115,6 +1115,7 @@ function setupWindow(
   rel: Extract<Rel, { op: "window" }>,
   input: readonly PhysicalType[],
   scalarAmounts: boolean,
+  volatileInitSlots?: ReadonlySet<number>,
 ) {
   const amounts = rel.functions.map((call) =>
     scalarAmounts ? literalWindowAmount(call.args[call.fn === "ntile" ? 0 : 1]) : undefined,
@@ -1214,7 +1215,12 @@ function setupWindow(
         arg,
         type: call.type,
         ...(lazyOffset !== null
-          ? { offsetValue: (batch: Batch) => lazyOffset.evaluate(batch, batch.selection) }
+          ? {
+              offsetValue: (batch: Batch) => lazyOffset.evaluate(batch, batch.selection),
+              ...(offset !== undefined && !exprContainsVolatile(offset, volatileInitSlots)
+                ? { plainOffset: true as const }
+                : {}),
+            }
           : amountAt === undefined
             ? {}
             : amountAt === -1 && scalarAmount !== undefined
@@ -1224,7 +1230,9 @@ function setupWindow(
           ? {}
           : {
               defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection),
-              ...(fallback?.op === "column" ? { plainDefault: true as const } : {}),
+              ...(fallback !== undefined && !exprContainsVolatile(fallback, volatileInitSlots)
+                ? { plainDefault: true as const }
+                : {}),
             }),
         fallback:
           fallback === undefined || lazyDefault !== null
@@ -4271,7 +4279,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 input,
                 rel.keys.map((key) => key.expr),
               )
-            : setupWindow(rel, input, true);
+            : setupWindow(rel, input, true, volatileInitSlots);
         const physical = windowInputLayout(keys.exprs, inputBindings(rel.input), true);
         const sortKeys = rel.op === "sort" ? order(rel.keys, keys.indexes.map(physical.index)) : [];
         if (
@@ -4393,7 +4401,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             if (windowSpec === null) throw new TypeError("missing window specification");
             breaker = new WindowOperator(
               windowSpec,
-              { ...shared, stopped: () => stops.some((stop) => stop()) },
+              {
+                ...shared,
+                stopped: () => stops.some((stop) => stop()),
+                retireVarlen: () => context.arena.retireVarlen(),
+              },
               output,
             );
           }

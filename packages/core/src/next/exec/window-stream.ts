@@ -26,7 +26,8 @@
  * resident limit.
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
-import { NumericOutOfRangeError, noRoom } from "./errors.js";
+import { noRoom } from "./errors.js";
+import { expressionDataError } from "./expression-errors.js";
 import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
 import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
@@ -75,6 +76,7 @@ const NTH_LIMIT = 4096;
 interface StreamFunction {
   readonly offsetValue?: (batch: Batch) => Vector;
   readonly defaultValue?: (batch: Batch) => Vector;
+  readonly plainDefault?: true;
   readonly fn: string;
   readonly arg: number | null;
   readonly amount?: number | { readonly column: number } | null;
@@ -1360,11 +1362,13 @@ export class PartitionStream {
             this.#decimalChunk(run, arg, row),
           );
     }));
-    const hasLazyDefault = this.#calls.some((s) => s.call.defaultValue !== undefined);
+    const hasVolatileDefault = this.#calls.some(
+      (s) => s.call.defaultValue !== undefined && s.call.plainDefault !== true,
+    );
     const usesDefault = (row: number): boolean =>
-      hasLazyDefault &&
+      hasVolatileDefault &&
       this.#calls.some((s) => {
-        if (s.call.defaultValue === undefined) return false;
+        if (s.call.defaultValue === undefined || s.call.plainDefault === true) return false;
         const offset = typeof s.call.amount === "number" ? s.call.amount : 1;
         const target = s.call.fn === "lag" ? row - offset : row + offset;
         return target < 0 || target >= this.#total();
@@ -1581,7 +1585,7 @@ export class PartitionStream {
                 if (computation !== undefined) yield* computation;
               }
             } catch (error) {
-              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              if (!expressionDataError(error)) throw error;
               yield* flush();
               if (this.host.stopped?.()) return;
               throw error;
