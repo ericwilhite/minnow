@@ -1,5 +1,6 @@
-/** Omitted-update follow is a complete original-target uniqueness group. Explicit CASCADE
- * retains PostgreSQL per-action behavior. A failed group precedes subsequent user AFTER work. */
+/** Omitted-update follow is a complete original-target uniqueness group. Explicit CASCADE acts
+ * parent by parent, and unique keys wait until the last child has moved. A failed group precedes
+ * subsequent user AFTER work. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -66,6 +67,12 @@ for (const seed of seedsFor("next-native-follow-groups", [0xb66b, 0xb66c]))
                 } catch (e) {
                   expected = state(e);
                 }
+                if (!bad) {
+                  // PostgreSQL refuses a permutation for the parent's own key, which has two rows for
+                  // a moment. Unique keys are checked when the statement ends (sql/ddl.mdx).
+                  expect(expected).toBe("23505");
+                  expected = null;
+                }
                 reach.reach("explicit CASCADE PG");
               } else {
                 // Product authority (engine/rekeying.mdx): omitted ON UPDATE follows the whole
@@ -94,7 +101,7 @@ for (const seed of seedsFor("next-native-follow-groups", [0xb66b, 0xb66c]))
                 fault = e;
               }
               expect(actual).toBe(expected);
-              expect(actual).toBe(explicit || bad ? "23505" : null);
+              expect(actual).toBe(bad ? "23505" : null);
               if (bad) {
                 const child = f.statement.catalog.tableByName("c"),
                   index = child?.indexes.find((i) => i.name === "child_value_unique");

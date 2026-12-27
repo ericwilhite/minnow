@@ -30,7 +30,7 @@
  * - subqueries and full-text calls.
  *
  * ON DELETE SET DEFAULT and the actions ON UPDATE names (`explicitActions`) run for every parent
- * row together too, in the writer (write/transaction.ts `#actions`). PostgreSQL runs them parent by
+ * row together too, in the writer (write/transaction.ts `#rounds`). PostgreSQL runs them parent by
  * parent, so they qualify only where no row is written twice and no table is both written and
  * asked for references. What depends on the keys themselves is decided there.
  */

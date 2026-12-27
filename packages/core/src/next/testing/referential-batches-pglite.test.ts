@@ -1,6 +1,6 @@
 /**
  * ON DELETE SET DEFAULT and the actions ON UPDATE names, run for all parent rows of a statement
- * together (write/transaction.ts `#actions`), against PostgreSQL (PGlite) and against the same
+ * together (write/transaction.ts `#checkWritten`), against PostgreSQL (PGlite) and against the same
  * engine running them parent by parent, on the ordinary writer (owner/row-trigger-hooks.ts) and by
  * its own commands (owner/referential-mutations.ts).
  *
@@ -383,7 +383,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
         const work = { ...triggerBatchWork };
         const reference = await rowByRow(() => outcome(on.single.execute(sql)));
         expect(native, context).toEqual(reference);
-        const settled = vi.spyOn(StatementImpl.prototype, "settled");
+        const settled = vi.spyOn(StatementImpl.prototype, "settleUnique");
         const written = await onItsWriter(() => outcome(on.writer.execute(sql)));
         if (settled.mock.calls.length > 0 && !own && statement !== "none") {
           if (!deletes) reach.reach(`on the ordinary writer, ON UPDATE ${updated}`);

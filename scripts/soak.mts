@@ -86,8 +86,20 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
   },
   {
+    name: "next-referential-first-rule",
+    file: "packages/core/src/next/testing/referential-first-rule-pglite.test.ts",
+  },
+  {
     name: "next-referential-order",
     file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
+  },
+  {
+    name: "next-merge-children",
+    file: "packages/core/src/next/testing/merge-children-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-body-rows",
+    file: "packages/core/src/next/testing/trigger-body-rows-pglite.test.ts",
   },
   { name: "next-shared-rows", file: "packages/core/src/next/testing/shared-rows-pglite.test.ts" },
   { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },

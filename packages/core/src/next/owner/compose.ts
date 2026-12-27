@@ -22,7 +22,7 @@ import {
   triggerBatchTuning,
   triggerBatchWork,
 } from "./trigger-batches.js";
-import { StatementImpl, type RowLimit } from "../write/transaction.js";
+import { ActionsTogetherError, StatementImpl, type RowLimit } from "../write/transaction.js";
 import { inspectReply } from "./admin-reply.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
@@ -88,6 +88,7 @@ import {
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
 import {
+  ConstraintError,
   RepeatedTargetError,
   type ReferentialActions,
   type Statement,
@@ -2201,7 +2202,7 @@ class ComposedSession implements EngineSession {
   /**
    * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
    * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time on the ordinary
-   * writer (`#executeRowHooks`), where nothing its bodies and actions write has triggers too; one row
+   * writer (`#executeOnWriter`), where nothing its bodies and actions write has triggers too; one row
    * at a time by native-command.ts, which also nests, and keeps on disk what AFTER triggers need.
    * What that refuses (`NativeRefusal`) goes to the ordinary writer too. Each computes the statement
    * anew, and only the one that succeeds shows its values: `run.execution` has the rows of RETURNING.
@@ -2237,17 +2238,47 @@ class ComposedSession implements EngineSession {
       stopped = batched.stopped;
       if (stopped instanceof MemoryAdmissionError)
         rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
+      // No trigger fires: the writer finds the rule to name without going row by row.
+      const isNamed =
+        batches.events.length === 0 &&
+        (stopped instanceof ConstraintError ||
+          (stopped instanceof ActionsTogetherError && stopped.isRefused));
+      for (let tries = 0; isNamed && tries < 2; tries++) {
+        try {
+          return await this.#executeOnWriter(
+            lowered,
+            params,
+            context,
+            tx,
+            batches.tables,
+            run,
+            { rowLimit: null, actions: batches.actions, refusal: stopped as Error },
+            batchInput,
+          );
+        } catch (error) {
+          context.signal.throwIfAborted();
+          if (error !== stopped && !(error instanceof MemoryAdmissionError)) throw error;
+          await run.execution?.settled?.().catch(() => undefined);
+          run.execution = null;
+          if (error === stopped) break;
+          if (tries === 0 && (await this.#reclaimIdle(tx, context.signal))) continue;
+          // The batches met a broken rule, if not the first: no reason to run for minutes.
+          if (stopped instanceof ConstraintError)
+            rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
+          break;
+        }
+      }
     }
     // Only the writer of a table with rules goes row by row.
     const byRow = (tables: readonly number[], modify: ModifyRel, plan = lowered.plan) =>
-      this.#executeRowHooks(
+      this.#executeOnWriter(
         { ...lowered, plan: { ...plan, root: { ...modify, usesRules: true } } },
         params,
         context,
         tx,
         tables,
         run,
-        { rowLimit, actions: batches?.actions ?? null },
+        { rowLimit, actions: batches?.actions ?? null, refusal: null },
         batchInput,
       );
     const hookTables =
@@ -2329,6 +2360,19 @@ class ComposedSession implements EngineSession {
   }
 
   /**
+   * Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
+   * committed rows not flushed yet, and memory set aside for its next steps. A statement may start
+   * beside those and still be refused later: it is then rolled back and tried once more.
+   */
+  async #reclaimIdle(tx: WriteTransaction, signal: AbortSignal): Promise<boolean> {
+    const { writePath } = this.#engine;
+    if (writePath.hasReclaimableIdleState?.() !== true) return false;
+    const freed = await writePath.reclaimIdleForRetry?.(signal, tx).catch(() => false);
+    signal.throwIfAborted();
+    return freed === true;
+  }
+
+  /**
    * The statement on the ordinary write path, with its row triggers run for many rows at a time
    * (trigger-batches.ts), or what stopped it: it left nothing behind, and `#executeNativeOnTx` runs
    * the statement row by row, which decides its result or its error. Refused memory, it is tried
@@ -2367,16 +2411,7 @@ class ComposedSession implements EngineSession {
         );
       },
     });
-    // Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
-    // committed rows not flushed yet, and memory set aside for its next steps. The statement may
-    // start beside those and still be refused later: it is then rolled back and tried once more.
     const { writePath } = this.#engine;
-    const reclaimIdle = async (): Promise<boolean> => {
-      if (writePath.hasReclaimableIdleState?.() !== true) return false;
-      const freed = await writePath.reclaimIdleForRetry?.(context.signal, tx).catch(() => false);
-      context.signal.throwIfAborted();
-      return freed === true;
-    };
     // Not after a refusal: a transaction's COMMIT may be refused, and then nothing is tried again.
     if (this.#tx === tx)
       await writePath.flushCommittedRows?.(context.signal).catch((error: unknown) => {
@@ -2391,7 +2426,7 @@ class ComposedSession implements EngineSession {
       let triggers = TriggerBatches.start(options(), reclaimed);
       if (triggers === null && !reclaimed) {
         reclaimed = true;
-        await reclaimIdle();
+        await this.#reclaimIdle(tx, context.signal);
         triggers = TriggerBatches.start(options(), true);
       }
       if (triggers === null) {
@@ -2459,7 +2494,7 @@ class ComposedSession implements EngineSession {
       }
       if (!reclaimed) {
         reclaimed = true;
-        if (await reclaimIdle()) continue;
+        if (await this.#reclaimIdle(tx, context.signal)) continue;
       }
       if (refusal instanceof BatchMemoryError && rows > LEAST_BATCH_ROWS) {
         rows = Math.max(LEAST_BATCH_ROWS, rows >>> 2);
@@ -2472,15 +2507,27 @@ class ComposedSession implements EngineSession {
     return { stopped: refusal };
   }
 
-  /** One row at a time on the ordinary write path, its triggers between the rows. */
-  async #executeRowHooks(
+  /**
+   * On the ordinary write path: one row at a time with its triggers between the rows, or with
+   * `refusal`, where none fires, to find the rule that refuses the statement
+   * (`StatementImpl.refusal`).
+   */
+  async #executeOnWriter(
     lowered: LoweredModify,
     params: readonly WireValue[],
     context: RunContext,
     tx: WriteTransaction,
     tables: readonly number[],
     run: NativeRun,
-    { rowLimit, actions }: { rowLimit: RowLimit | null; actions: ReferentialActions | null },
+    {
+      rowLimit,
+      actions,
+      refusal,
+    }: {
+      readonly rowLimit: RowLimit | null;
+      readonly actions: ReferentialActions | null;
+      readonly refusal: Error | null;
+    },
     batchInput?: BatchInput,
   ) {
     const { root } = lowered.plan;
@@ -2499,8 +2546,11 @@ class ComposedSession implements EngineSession {
     });
     let execution: Execution;
     try {
-      if (statement instanceof StatementImpl) statement.rowLimit = rowLimit;
-      this.#fireRowTriggers(statement, rowRules, lowered.plan, context);
+      if (statement instanceof StatementImpl) {
+        statement.rowLimit = rowLimit;
+        statement.refusal = refusal;
+      }
+      if (refusal === null) this.#fireRowTriggers(statement, rowRules, lowered.plan, context);
       execution = this.#execute(
         lowered.plan,
         params,

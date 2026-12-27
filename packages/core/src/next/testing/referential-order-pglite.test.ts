@@ -1,6 +1,6 @@
 /**
  * Which foreign-key action of a DELETE runs first, and which rule of two refuses it
- * (write/transaction.ts `#actions`, write/referential-order.ts), against PostgreSQL (PGlite).
+ * (write/transaction.ts `#checkWritten`, write/referential-order.ts), against PostgreSQL (PGlite).
  *
  * Law: PostgreSQL's rows, SQLSTATEs and constraint names. The actions are its AFTER ROW triggers:
  * for each deleted row in order its foreign keys in the order they were made; what an action's own

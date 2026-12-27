@@ -1,15 +1,17 @@
 /**
  * What foreign-key actions may cost, in counts and not in time, how a statement that runs them
- * together ends when it is cancelled, and which definitions keep them parent by parent.
+ * together ends when it is cancelled or short of memory, and which definitions keep them parent by
+ * parent.
  *
  * Law: next/README.md, "Foreign-key actions in batches". Writes, plans and admissions are the
  * statement's, never its rows'; a statement that is stopped leaves nothing behind. Rows and errors
  * are referential-batches-pglite.test.ts's; the expected rows here are PostgreSQL's too.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { triggerBatchWork } from "../owner/trigger-batches.js";
-import { TableWriterImpl } from "../write/transaction.js";
+import { StatementImpl, TableWriterImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1 << 20;
@@ -83,6 +85,209 @@ for (const [action, statement, query, expected] of CASES)
     expect(many.admissions).toBeLessThanOrEqual(40);
     expect(await rows(query)).toEqual(expected);
   });
+
+it("finds the refused one of many parent rows in a few writes, not one for each", async () => {
+  const parents = 6000;
+  // Both keys refuse the last row, d's first: it is the older one.
+  for (const sql of [
+    "CREATE TABLE p (id INT PRIMARY KEY)",
+    "CREATE TABLE d (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE CASCADE, CONSTRAINT must_d CHECK (id <> 6000 OR pid = 6000))",
+    "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE CASCADE, CONSTRAINT must_c CHECK (id <> 6000 OR pid = 6000))",
+    `INSERT INTO p SELECT g FROM generate_series(1, ${String(parents)}) s(g)`,
+    `INSERT INTO d SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+    `INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+  ])
+    await db.execute(sql);
+  const written = vi.spyOn(TableWriterImpl.prototype, "applyFollowBatch");
+  await expect(db.execute("UPDATE p SET id = id + 100000")).rejects.toMatchObject({
+    sqlState: "23514",
+    constraintName: "must_d",
+  });
+  // Up to it 4,096 rows at a time, and from there half as many each time.
+  expect(written.mock.calls.length).toBeGreaterThan(0);
+  expect(written.mock.calls.length).toBeLessThan(80);
+  expect(await rows("SELECT count(*), min(pid), max(pid) FROM c")).toEqual([[parents, 1, parents]]);
+});
+
+it.each([
+  ["ON DELETE SET DEFAULT", "DELETE FROM p WHERE id > 0"],
+  ["ON DELETE SET NULL", "DELETE FROM p WHERE id > 0"],
+  ["ON UPDATE CASCADE", "UPDATE p SET id = id + 100000 WHERE id > 0"],
+  ["ON UPDATE SET NULL", "UPDATE p SET id = id + 100000 WHERE id > 0"],
+  ["ON UPDATE SET DEFAULT", "UPDATE p SET id = id + 100000 WHERE id > 0"],
+])(
+  "%s: a refused statement costs a few writes more, not one for each parent row",
+  async (action, sql) => {
+    const parents = 6_000;
+    for (const refused of [1, 3_000, parents]) {
+      await db.execute("DROP TABLE IF EXISTS c");
+      await db.execute("DROP TABLE IF EXISTS p");
+      await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+      await db.execute(
+        `CREATE TABLE c (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p (id) ${action}, CONSTRAINT must CHECK (id <> ${String(refused)} OR (pid IS NOT NULL AND pid = id)))`,
+      );
+      await db.execute(`INSERT INTO p SELECT g FROM generate_series(0, ${String(parents)}) s(g)`);
+      await db.execute(
+        `INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+      );
+      const written = (["applyDelete", "applyUpdate", "applyFollowBatch"] as const).map((name) =>
+        vi.spyOn(TableWriterImpl.prototype, name),
+      );
+      await expect(db.execute(sql)).rejects.toMatchObject({
+        sqlState: "23514",
+        constraintName: "must",
+      });
+      const writes = written.reduce((sum, { mock }) => sum + mock.calls.length, 0);
+      vi.restoreAllMocks();
+      expect(writes).toBeGreaterThan(0);
+      expect(writes).toBeLessThan(60);
+      expect(await rows("SELECT count(*), sum(pid)::int FROM c")).toEqual([
+        [parents, (parents * (parents + 1)) / 2],
+      ]);
+    }
+  },
+);
+
+it.each([
+  ["", 20],
+  ["", 6_000],
+  [" UNIQUE", 20],
+  [" UNIQUE", 6_000],
+])(
+  "names the broken rule where each row takes the next one's key (children%s, %i rows)",
+  async (unique, parents) => {
+    const count = String(parents);
+    for (const sql of [
+      "CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE)",
+      // `once` refuses a child that follows two rows.
+      `CREATE TABLE c (id INT PRIMARY KEY, pid INT${unique} REFERENCES p (id) ON UPDATE CASCADE, CONSTRAINT once CHECK (pid <= id + 2))`,
+      "CREATE TABLE d (id INT PRIMARY KEY, code INT CONSTRAINT held REFERENCES p (code) ON UPDATE RESTRICT)",
+      `INSERT INTO p SELECT g * 2, g * 2 FROM generate_series(1, ${count}) s(g)`,
+      `INSERT INTO c SELECT g * 2, g * 2 FROM generate_series(1, ${count}) s(g)`,
+      `INSERT INTO d VALUES (1, ${String(parents * 2 - 4)})`,
+    ])
+      await db.execute(sql);
+    const shift = "UPDATE p SET id = id + 2, code = code + 2 WHERE id > 4";
+    await expect(db.execute(shift)).rejects.toMatchObject({
+      sqlState: "23001",
+      constraintName: "held",
+    });
+    expect(await rows("SELECT count(*)::int FROM c WHERE pid <> id")).toEqual([[0]]);
+    await db.execute("DELETE FROM d");
+    await db.execute(shift);
+    expect(await rows("SELECT count(*)::int FROM c WHERE pid = id + 2")).toEqual([[parents - 2]]);
+  },
+);
+
+it("without memory to find the first broken rule, a large statement names the one it met", async () => {
+  const parents = 6_000;
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
+  await db.execute(
+    `CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON UPDATE CASCADE, CONSTRAINT must CHECK (id <> ${String(parents)} OR pid = id))`,
+  );
+  await db.execute(`INSERT INTO p SELECT g FROM generate_series(1, ${String(parents)}) s(g)`);
+  await db.execute(`INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`);
+  let writes = 0;
+  let refused = 0;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called on its writer below
+  const { applyFollowBatch, applyUpdate } = TableWriterImpl.prototype;
+  const count = (writer: TableWriterImpl): void => {
+    writes++;
+    const { statement } = writer as unknown as { readonly statement: StatementImpl };
+    if (statement.refusal === null) return;
+    refused++;
+    throw new MemoryAdmissionError("test", MiB, 0);
+  };
+  vi.spyOn(TableWriterImpl.prototype, "applyUpdate").mockImplementation(function (
+    this: TableWriterImpl,
+    ...input
+  ) {
+    count(this);
+    return applyUpdate.apply(this, input);
+  });
+  vi.spyOn(TableWriterImpl.prototype, "applyFollowBatch").mockImplementation(function (
+    this: TableWriterImpl,
+    ...input
+  ) {
+    count(this);
+    return applyFollowBatch.apply(this, input);
+  });
+  await expect(db.execute("UPDATE p SET id = id + 100000")).rejects.toMatchObject({
+    sqlState: "23514",
+    constraintName: "must",
+  });
+  vi.restoreAllMocks();
+  expect(refused).toBeGreaterThan(0);
+  expect(writes).toBeLessThan(parents / 2);
+  expect(await rows("SELECT count(*)::int, max(pid) FROM c")).toEqual([[parents, parents]]);
+});
+
+it.each([
+  ["SET NULL", "SET NULL"],
+  ["NO ACTION", "RESTRICT"],
+  ["CASCADE", "NO ACTION"],
+  ["SET DEFAULT", "CASCADE"],
+])(
+  "ON DELETE %s and %s: a flush between any two lookups of the actions changes nothing",
+  async (first, second) => {
+    const parents = 3_000;
+    let renewed = 0;
+    /** The statement's end and the children it leaves, with or without a new view each time. */
+    const run = async (sql: string, refused: boolean, renews: boolean): Promise<unknown> => {
+      for (const text of [
+        "DROP TABLE IF EXISTS c",
+        "DROP TABLE IF EXISTS d",
+        "DROP TABLE IF EXISTS p",
+        "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+        `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 0 REFERENCES p (id) ON DELETE ${first}, CONSTRAINT must CHECK (id <> ${refused ? "1500" : "0"} OR (x IS NOT NULL AND x = id)))`,
+        `CREATE TABLE d (id INT PRIMARY KEY, x INT REFERENCES p (id) ON DELETE ${second})`,
+        `INSERT INTO p SELECT g, g FROM generate_series(0, ${String(parents)}) s(g)`,
+        `INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
+        "INSERT INTO d VALUES (1, 1502)",
+      ])
+        await db.execute(text);
+      if (renews) {
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called on its statement below
+        const { current } = StatementImpl.prototype;
+        vi.spyOn(StatementImpl.prototype, "current").mockImplementation(function (
+          this: StatementImpl,
+        ) {
+          renewed++;
+          const { hooks } = this.tx;
+          const state = hooks.state();
+          // The same rows in another object: `current` releases the view it gave out before.
+          const spy = vi
+            .spyOn(hooks, "state")
+            .mockReturnValue(
+              Object.assign(Object.create(Object.getPrototypeOf(state) as object), state) as never,
+            );
+          try {
+            return current.call(this);
+          } finally {
+            spy.mockRestore();
+          }
+        });
+      }
+      const end = await db.execute(sql).then(
+        ({ affectedRows }) => affectedRows,
+        (error: unknown) => {
+          const { sqlState, constraintName } = error as Record<string, unknown>;
+          return sqlState === undefined ? error : [sqlState, constraintName];
+        },
+      );
+      vi.restoreAllMocks();
+      const left = "SELECT count(*)::int, count(x)::int, max(x) FROM";
+      return [end, await rows(`${left} c`), await rows(`${left} d`)];
+    };
+    for (const refused of [false, true])
+      for (const sql of [
+        "DELETE FROM p WHERE id > 0",
+        `MERGE INTO p USING (SELECT g FROM generate_series(1, ${String(parents)}) s(g)) s ON p.id = s.g WHEN MATCHED AND p.v % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET id = p.id + 100000`,
+      ])
+        expect(await run(sql, refused, true), sql).toEqual(await run(sql, refused, false));
+    expect(renewed).toBeGreaterThan(0);
+  },
+);
 
 it("a cancelled statement stops between two writes of its actions and leaves nothing", async () => {
   await family("ON DELETE SET DEFAULT", 6_000);

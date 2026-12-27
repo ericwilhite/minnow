@@ -56,6 +56,8 @@ function invalid(): never {
 function corrupt(): never {
   throw new SpillCorruptionError("Invalid native follow binding");
 }
+const asks = (action: ForeignKeyDef["onUpdate"]): boolean =>
+  action === "restrict" || action === "noAction";
 const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 export class RegistryFollowing {
@@ -69,6 +71,10 @@ export class RegistryFollowing {
   #nextVisited = 0;
   /** Whether `#reserve` recorded any key. */
   #leftLateOnce = false;
+  /** Per child table, the actions still to run that move children off a key left late. */
+  readonly #toMove = new Map<number, number>();
+  readonly #writtenOnce = new Map<number, boolean>();
+  readonly #apart = new Map<number, boolean>();
   readonly #bytes: number;
   #keys: Float64Array | null = null;
   #groups: Array<{ command: CommandToken | null; heads: Float64Array }> = [];
@@ -224,8 +230,10 @@ export class RegistryFollowing {
             this.#check(inner);
             if (entry.kind !== "follow") {
               if (entry.event === "parentUpdate" && entry.kind !== "noAction")
-                if (await this.#leftLate(entry, row, first, inner))
+                if (await this.#leftLate(entry, row, first, inner)) {
                   await this.#reserve(entry, row, null, inner);
+                  if (entry.kind === "cascade") this.#moves(entry, 1);
+                }
               continue;
             }
             const { child, fk } = this.#foreignKey(entry);
@@ -476,7 +484,8 @@ export class RegistryFollowing {
    * Whether another row took the key that `row` left before `row` left it. PostgreSQL refuses such
    * a statement (23505). In all others, the children of a key are read when its action runs, as in
    * PostgreSQL. (Except where the actions are not in row order, `#outOfOrder`, and children may
-   * come to any key: PostgreSQL has no key that follows.) `first`: no row was written before this.
+   * come to any key: PostgreSQL has no key that follows.) `first`: the first row of its step. A key is
+   * left late there only if one was before, by a row of a parent.
    */
   async #leftLate(
     entry: ReferentialEntry,
@@ -486,11 +495,57 @@ export class RegistryFollowing {
   ): Promise<boolean> {
     const { child, fk } = this.#parentKey(entry);
     if (entry.kind !== "follow" && this.#outOfOrder(child, fk)) return true;
-    if (first) return false;
+    if (first && !this.#leftLateOnce) return false;
     const holder = await this.scope.checks.parentKeyHolder(row, fk.parentIndexId, signal);
     this.#check(signal);
     // Row IDs ascend in the order the versions are written.
     return holder !== null && holder < (row.newRowId ?? invalid());
+  }
+  #moves(entry: ReferentialEntry, by: 1 | -1): void {
+    const { child } = this.#parentKey(entry);
+    if (this.#staysApart(child)) this.#toMove.set(child.id, (this.#toMove.get(child.id) ?? 0) + by);
+  }
+  /**
+   * Whether two rows of `table` may hold one key for a while and still keep their own children. A
+   * row that took a key must hold it until the row before it leaves (`#leftLate` looks for it), so
+   * each row there, and in every table that follows it, is written once.
+   */
+  #staysApart(table: TableDef): boolean {
+    let apart = this.#apart.get(table.id);
+    if (apart !== undefined) return apart;
+    const { tables } = this.scope.catalog,
+      below = new Set([table]);
+    // (The walk meets what it adds.)
+    for (const parent of below)
+      for (const child of tables)
+        if (child.foreignKeys.some((fk) => fk.parentTableId === parent.id && !asks(fk.onUpdate)))
+          below.add(child);
+    apart = [...below].every((each) => this.#isWrittenOnce(each));
+    this.#apart.set(table.id, apart);
+    return apart;
+  }
+  /** Whether foreign-key actions write each row of `table` at most once, and no trigger does. */
+  #isWrittenOnce(table: TableDef): boolean {
+    const known = this.#writtenOnce.get(table.id);
+    if (known !== undefined) return known;
+    // (A cycle of foreign keys meets this answer.)
+    this.#writtenOnce.set(table.id, false);
+    const { catalog } = this.scope,
+      writers = table.foreignKeys.filter((fk) => !asks(fk.onDelete) || !asks(fk.onUpdate)),
+      parent = writers[0] && catalog.table(writers[0].parentTableId),
+      once =
+        writers.length < 2 &&
+        !catalog.triggers.some(({ statements }) =>
+          statements.some(({ targetTableId }) => targetTableId === table.id),
+        ) &&
+        (parent === undefined || this.#isWrittenOnce(parent));
+    this.#writtenOnce.set(table.id, once);
+    return once;
+  }
+  /** Whether rows of `tableId` may hold a key that another one is still to leave: its unique keys
+   * are not to be checked yet. */
+  movesPending(tableId: number): boolean {
+    return (this.#toMove.get(tableId) ?? 0) > 0;
   }
   /** Records the children of the key `row` left as those of `entry`, until it has run. */
   async #reserve(
@@ -581,17 +636,18 @@ export class RegistryFollowing {
       return holder === null;
     });
   }
-  /** Action `id` has run: what references its key from here on is not its own. */
-  settle(id: number, signal: AbortSignal): MaybePromise<void> {
+  /** The action has run: what references its key from here on is not its own. */
+  settle(entry: ReferentialEntry, signal: AbortSignal): MaybePromise<void> {
     if (!this.#leftLateOnce) return;
     return this.#work(signal, async (stop) => {
       const record = this.#record ?? invalid(),
-        late = await this.scope.directory.get(LATE_KEY, id, record);
+        late = await this.scope.directory.get(LATE_KEY, entry.id, record);
       this.#check(stop);
-      if (!late) return;
+      if (!late || viewOf(record).getUint8(24) === 1) return;
       viewOf(record).setUint8(24, 1);
-      await this.scope.directory.put(LATE_KEY, id, record);
+      await this.scope.directory.put(LATE_KEY, entry.id, record);
       this.#check(stop);
+      if (entry.kind === "cascade") this.#moves(entry, -1);
     });
   }
   completeGroup(id: number, signal: AbortSignal): Promise<void> {

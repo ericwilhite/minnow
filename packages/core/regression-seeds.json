@@ -30,7 +30,9 @@
     "Interaction simulator over next/ seeds 5-12 of base, constraints, schema changes and full text once failed on read-queues-behind-own-write: a read on a session queued behind that session's own write waiting for the writer turn.",
     "Next-write merge seeds 203 and 204 preserve compaction flushing a table beside a scheduled flush of the same frozen memtable: 204 failed on CI (oldest Node 3/7) with an ExtentSinkError, 203 wrote every index entry of the memtable twice. The ordering is forced in compaction-flush-race.test.ts. Seeds 920005 and 920015 preserve compact() cutting into a sorted run of more than 16 pieces, which it then rewrote on every pass without ever finishing.",
     "next-regex seed 699002079 divides a match between parts without a group side by side: a group after them took text that belongs to them. next-catalog-expression-types 699002079/1648900830 name a CHECK's column with a dot. next-row-count 992986501 is a NULL count WITH TIES after an OFFSET past BIGINT.",
-    "Seeds where a test was wrong and the engine right: executor-late-sort 699002079 a winner that is still in memory; live-queries-generated 699002079 one id for two parents; native-credit 1640936306 a buffer of no bytes; follow-nested-after 1648900830 a repeated key before the failing body; next-subquery-forms-live 1255409770 a watched statement with an ambiguous name; next-regex-bytes 1255409770 more patterns too long for automata than a hundredth of its answers."
+    "Seeds where a test was wrong and the engine right: executor-late-sort 699002079 a winner that is still in memory; live-queries-generated 699002079 one id for two parents; native-credit 1640936306 a buffer of no bytes; follow-nested-after 1648900830 a repeated key before the failing body; next-subquery-forms-live 1255409770 a watched statement with an ambiguous name; next-regex-bytes 1255409770 more patterns too long for automata than a hundredth of its answers.",
+    "Referential-batches seeds 880295239 and 1131398110 named a missing parent (23503) where PostgreSQL first meets a unique key (23505), 1923732134 and 788203557 where it first meets RESTRICT (23001).",
+    "Trigger-body-rows seed 1950199742 is a test that was wrong: a division by zero with no row to update, which PostgreSQL raised or not by which plan its cache picked."
   ],
   "suites": {
     "next-execution-retirement": [8850, 8851],
@@ -84,6 +86,7 @@
     "next-escape-strings": [770102],
     "next-except-spill": [770102, 770107],
     "next-index-build": [],
+    "next-merge-children": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
     "next-operator-sqlstate": [770107, 770108],
@@ -100,10 +103,14 @@
     "next-regex-bytes": [1255409770],
     "next-row-count": [992986501],
     "next-subquery-forms-live": [1255409770],
-    "next-referential-batches": [770109],
+    "next-referential-batches": [
+      770109, 747366766, 788203557, 880295239, 992986501, 1072130429, 1131398110, 1923732134
+    ],
+    "next-referential-first-rule": [1189641421],
     "next-referential-order": [],
     "next-shared-rows": [770109, 770110],
     "next-to-char": [6, 770106],
+    "next-trigger-body-rows": [1950199742],
     "next-volatile-cte": [770106, 770108],
     "next-window-faults": [659194134, 1350322185],
     "next-window-grouped": [196704],

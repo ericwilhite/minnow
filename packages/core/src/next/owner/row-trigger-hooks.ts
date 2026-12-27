@@ -10,7 +10,8 @@
  *
  * A body is a statement of its own: its foreign keys act and are checked as it ends. Those of the
  * statement's rows wait until every row is written and have their turn among the AFTER triggers,
- * row by row, by name (`REFERENTIAL_TRIGGER`).
+ * row by row, by name (`REFERENTIAL_TRIGGER`). What a turn's own writes call for waits behind all
+ * that waits already, as in PostgreSQL's one queue of a statement's AFTER triggers.
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
 import type { Snapshot } from "../access/snapshot.js";
@@ -36,7 +37,7 @@ import type { Grant, MemoryGovernor } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
-import type { StatementImpl, Unchecked } from "../write/transaction.js";
+import type { References, StatementImpl, Unchecked } from "../write/transaction.js";
 import { SnapshotImpl } from "../write/view.js";
 import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import { compareNames } from "./command-reach.js";
@@ -504,12 +505,10 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     }
     await statement.settle(unchecked);
   };
-  /** In turn: the bodies of AFTER triggers, and the foreign keys of the rows between two marks. */
+  /** In turn: the bodies of AFTER triggers, and the foreign keys of written rows. */
   const noted: Array<
-    | { readonly body: TriggerBody; readonly values: readonly WireValue[] }
-    | { readonly from: Unchecked; readonly to: Unchecked }
+    { readonly body: TriggerBody; readonly values: readonly WireValue[] } | References
   > = [];
-  let checked: Unchecked = statement.unchecked();
   const note = (entry: (typeof noted)[number], bytes: number): void => {
     if (!memory.allocate(bytes)) {
       const held = memory.grant?.held ?? 0;
@@ -524,10 +523,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   };
   /** The foreign keys of the row just written wait for their turn. */
   const noteReferences = (): void => {
-    const to = statement.unchecked();
-    if (to.children > checked.children || to.parents > checked.parents)
-      note({ from: checked, to }, NOTED_BYTES);
-    checked = to;
+    const references = statement.takeReferences();
+    if (references !== null) note(references, NOTED_BYTES);
   };
   let rows = 0;
   return {
@@ -579,24 +576,23 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     flushAfter: async () => {
       // UNIQUE is not a trigger: every row met it before the first of these runs.
-      const { suspects, children, parents } = statement.unchecked();
-      await statement.settle(NOTHING_UNCHECKED, { ...NOTHING_UNCHECKED, suspects });
+      await statement.settleUnique();
       // A row took a key before another one left it, which PostgreSQL refuses. Row by row, the
       // children of the first would go along with the second: only together each finds its own.
-      let together = suspects > 0;
+      let together = statement.unchecked().suspects > 0;
+      if (together) for (const entry of noted) if (!("body" in entry)) statement.putBack(entry);
+      const inTurn = !together;
+      // (The walk meets what the turns add.)
       for (const entry of noted) {
         const pause = pauseIfDue({ signal });
         if (pause !== undefined) await pause;
         if ("body" in entry) await runBody(entry.body, entry.values);
-        else if (suspects === 0)
-          await statement.settle({ ...entry.from, suspects }, { ...entry.to, suspects });
+        else if (inTurn) await statement.turn(entry, (next) => note(next, NOTED_BYTES));
         else if (together) {
           together = false;
-          const from = { ...NOTHING_UNCHECKED, suspects };
-          await statement.settle(from, { suspects, children, parents });
+          await statement.settle(NOTHING_UNCHECKED);
         }
       }
-      statement.settled();
       noted.length = 0;
     },
     get grants() {
