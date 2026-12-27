@@ -664,11 +664,12 @@ export class QueryRuntime {
   async waitForRequiredStep(grant: Grant, bytes: number): Promise<boolean> {
     if (writerOf(this.request) === null) return false;
     const { statement } = this.request;
-    let account = grant;
-    while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
-    if (account instanceof ReservedGrant) account = account.extra;
+    const account = accountOf(grant);
+    if (allocatableFree(grant) >= bytes) return true;
+    // What is free here would be asked back while this waits: it is given back now and waited for
+    // with the rest.
+    releaseIdle(account);
     const minimumBytes = bytes - allocatableFree(grant);
-    if (minimumBytes <= 0) return true;
     const { label } = grant;
     const start = performance.now();
     let credit: Grant | undefined;
@@ -679,7 +680,13 @@ export class QueryRuntime {
         signal: this.signal,
         holdings: () => statement?.waitingHoldings?.() ?? this.heldWhileWaiting(),
       });
-      return credit !== undefined && this.governor.transferCredit(credit, account, minimumBytes);
+      // Moving the credit and closing its grant serve the queue, which asks for idle memory.
+      account.keepForStep?.();
+      return (
+        credit !== undefined &&
+        this.governor.transferCredit(credit, account, minimumBytes) &&
+        allocatableFree(grant) >= bytes
+      );
     } catch (error) {
       if (error instanceof MemoryAdmissionError) return false;
       throw error;
@@ -2771,6 +2778,13 @@ export class QueryRuntime {
   }
 }
 
+/** The grant that holds what a step allocates from `grant`. */
+function accountOf(grant: Grant): Grant {
+  let account = grant;
+  while (account instanceof DeferredGrant && account.inner !== null) account = account.inner;
+  return account instanceof ReservedGrant ? account.extra : account;
+}
+
 /**
  * The writer's holdings a statement keeps while it waits: a modification's statement's, or those
  * the owner passes with a query inside a writable transaction (both hold the writer turn).
@@ -3491,8 +3505,16 @@ export function initPlanRequest(
       if (value !== undefined) subParameters.push(value);
     }
   }
+  const { statement } = parent.request;
   return {
     ...baseRequest,
+    ...(statement === null
+      ? {}
+      : {
+          // It runs for the write, and waits as the write does: beside all that it keeps.
+          writerHoldings: () => writerOf(parent.request),
+          outerGrants: () => [...(statement.waitingHoldings?.().grants ?? [])],
+        }),
     parameters: subParameters,
     snapshot: parent.view,
     statement: null,

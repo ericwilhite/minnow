@@ -235,6 +235,44 @@ export function rowExpressionHostOf(arena: OutputArena): RowExpressionHost | und
   return rowHosts.get(arena);
 }
 
+/**
+ * The charge of an arena whose steps grow a grant of their own: what `base` refuses is taken there.
+ * Without it such a step would ask again and again for room that its output can never use.
+ */
+export class KeyStepCharge implements ByteCharge {
+  #grant: Grant | null = null;
+  #base = 0;
+  #own = 0;
+  constructor(readonly base: ByteCharge) {}
+
+  useGrant(grant: Grant): void {
+    this.#grant = grant;
+  }
+
+  get allocated(): number {
+    return this.#base + (this.#grant?.allocated ?? 0);
+  }
+
+  allocate(bytes: number): boolean {
+    if (this.base.allocate(bytes)) {
+      this.#base += bytes;
+      return true;
+    }
+    if (this.#grant?.allocate(bytes) !== true) return false;
+    this.#own += bytes;
+    return true;
+  }
+
+  /** The step's grant first: its loan is repaid when the step ends. */
+  free(bytes: number): void {
+    const own = Math.min(bytes, this.#own);
+    if (own > 0) this.#grant?.free(own);
+    this.#own -= own;
+    if (bytes > own) this.base.free(bytes - own);
+    this.#base -= bytes - own;
+  }
+}
+
 /** Returns the existing `RowExpressionHost` on `arena`, or installs a new one. */
 export function ensureRowExpressionHost(
   arena: OutputArena,

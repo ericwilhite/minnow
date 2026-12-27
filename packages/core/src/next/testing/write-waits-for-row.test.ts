@@ -278,3 +278,65 @@ for (const [name, write] of Object.entries(ROW_BY_ROW))
       await close();
     }
   });
+
+// The holder's room goes to the write first, and a request behind it asks for what is idle.
+const BESIDE = {
+  insert: WRITES.insert,
+  upsert: WRITES.upsert,
+  values: (tx: Db) => tx.execute("INSERT INTO t VALUES (1, repeat($1, 200000) || 'x')", ["w"]),
+  projection: (tx: Db) => tx.execute(Object.keys(STEPS)[1] ?? ""),
+  filter: (tx: Db) => tx.execute("DELETE FROM t WHERE length(repeat(pad, 50000) || 'x') = 200001"),
+  "join key": (tx: Db) =>
+    tx.execute("DELETE FROM t USING t b WHERE repeat(t.pad, 50000) = repeat(b.pad, 50000)"),
+} as const;
+for (const [name, write] of Object.entries(BESIDE))
+  for (const less of [50_000, 150_000, 400_000])
+    it(`${name} beside a request that waits for all but ${String(less)} bytes`, async () => {
+      const { db, governor, close } = await open();
+      try {
+        await db.execute("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT)");
+        await db.execute("CREATE TABLE log (id INT)");
+        await db.execute("INSERT INTO t VALUES (0, 'zero')");
+        let served: Promise<void> | undefined;
+        await db.transaction(async (tx) => {
+          await tx.execute("INSERT INTO log (id) VALUES (-1)");
+          const batch = name === "insert" || name === "upsert";
+          const other = batch ? starveRows(governor, 100) : starveSteps(governor, 100);
+          const writing = write(tx);
+          await vi.waitFor(() => {
+            expect(other.taken).toBeGreaterThan(0);
+          });
+          const minimumBytes = other.holders().reduce((sum, grant) => sum + grant.held, -less);
+          served = governor
+            .admit({ label: "live query", minimumBytes, spillable: true })
+            .then((grant) => {
+              grant.close();
+            });
+          await writing;
+        });
+        await served;
+        expect(await rowsOf(db, "SELECT id FROM log")).toEqual([[-1]]);
+      } finally {
+        await close();
+      }
+    });
+
+it("a scalar subquery of a write waits as the write does", async () => {
+  const { db, governor, close } = await open();
+  try {
+    await db.execute("CREATE TABLE t (id INT PRIMARY KEY, pad TEXT)");
+    await db.execute("CREATE TABLE log (id INT)");
+    await db.execute("INSERT INTO t VALUES (0, 'zero')");
+    let taken = 0;
+    await db.transaction(async (tx) => {
+      await tx.execute("INSERT INTO log (id) VALUES (-1)");
+      const other = starveSteps(governor, 100);
+      await tx.execute("UPDATE t SET pad = (SELECT repeat('q', 3000000) || 'x')");
+      ({ taken } = other);
+    });
+    expect(taken).toBeGreaterThan(0);
+    expect(await rowsOf(db, "SELECT id, length(pad) FROM t ORDER BY id")).toEqual([[0, 3_000_001]]);
+  } finally {
+    await close();
+  }
+});

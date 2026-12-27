@@ -435,7 +435,7 @@ written by 0.x or a beta are refused and left unchanged.
 - **Small writes beside loading live queries (`@minnowdb/core`).** An `upsert()` of one row could be
   refused with a retryable memory error (`53200`) while two or more live queries were loading, even
   on tiny tables. So could the key and foreign key checks of other writes, a write inside a
-  transaction beside many live queries, and a write that fires row triggers. They now wait for memory, as the rest of the write already did.
+  transaction beside many live queries, a write that fires row triggers, and a subquery of a write. They now wait for memory, as the rest of the write already did.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
@@ -574,6 +574,9 @@ written by 0.x or a beta are refused and left unchanged.
 - **Upserts of existing rows in wide tables (`@minnowdb/core`).** An upsert that updates its rows one by
   one, such as one with `RETURNING`, could fail with `53200` on a table with many columns while plenty of
   memory was free. It no longer does.
+- **Triggers that change many rows (`@minnowdb/core`).** A trigger statement that updated or deleted
+  more than about 2 MB of rows, or inserted a subquery's value of that size, waited for ever, and so
+  did every write after it. It now finishes.
 - **Grouped aggregates over large text (`@minnowdb/core`).** Some `GROUP BY` queries with `max()` or
   `min()` over computed text asked for more memory than they need, and failed with `53200` under a small
   `memoryLimitBytes`. They now run. When a query like this can never fit, `err.overCap` is now `true`.

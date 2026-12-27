@@ -390,3 +390,27 @@ it.each(seedsFor("next-memory-idle", [0xc701, 0xc702]))(
     reach.assertReached();
   },
 );
+
+it.each(["free already", "grown"] as const)(
+  "what a required step got (%s) is not asked back before its task ended",
+  async (how) => {
+    const gov = new Governor(16 * MiB);
+    const step = await gov.admit({ label: "step", minimumBytes: 0, spillable: true });
+    step.onReclaimRequest(() => {
+      step.release(step.held - step.allocated);
+    });
+    if (how === "free already") expect(step.tryGrow(4 * MiB)).toBe(true);
+    const got = step.reclaimRoom?.(4 * MiB, undefined, true);
+    // It comes before the step sees its room, and asks for all that is left and the idle room.
+    const waiting = gov.admit({ label: "next", minimumBytes: 14 * MiB, spillable: true });
+    expect(await got).toBe(true);
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+    expect(step.held - step.allocated).toBe(4 * MiB);
+    // The step used none of it: it goes to the request that waits, without another event.
+    const next = await waiting;
+    expect(step.held).toBe(0);
+    next.close();
+    step.close();
+    expect(gov.usedBytes).toBe(0);
+  },
+);

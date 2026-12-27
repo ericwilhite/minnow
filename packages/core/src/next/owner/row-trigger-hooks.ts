@@ -42,7 +42,7 @@ import { SnapshotImpl } from "../write/view.js";
 import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import { compareNames } from "./command-reach.js";
 import { resultColumn } from "../lower/result.js";
-import type { ResultFrame } from "../exec/result.js";
+import { frameByteLength, type FramePayload } from "../exec/result.js";
 import { StreamDictionaries, type WireDictionary } from "./frame.js";
 import type { WireValue } from "./protocol.js";
 import { scalarValue } from "./result-values.js";
@@ -270,11 +270,11 @@ function materialize(
 
 /** The rows of a body's query. */
 function* frameBatches(
-  frames: readonly ResultFrame[],
+  frames: readonly FramePayload[],
   types: readonly PhysicalType[],
 ): Generator<Batch> {
   const dictionaries = new StreamDictionaries();
-  for (const { payload } of frames) {
+  for (const payload of frames) {
     dictionaries.apply(payload);
     if (payload.rowCount === 0) continue;
     const columns = payload.columns.map((wire, index): Vector => {
@@ -448,7 +448,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       throw new TypeError("Unsupported trigger body kind");
     const unchecked = statement.unchecked();
     const ownView = statement.readOwn();
-    const frames: ResultFrame[] = [];
+    const frames: FramePayload[] = [];
+    let kept = 0;
     const outer = running;
     try {
       const rows = await rowsOf(body, plan, values, ownView);
@@ -473,7 +474,16 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
         for (;;) {
           const frame = await exec.results.next();
           if (frame === null) break;
-          frames.push(frame);
+          // The query goes on only once its frames are given back, and the body writes only once
+          // the query has ended: the rows are kept here until then.
+          const bytes = frameByteLength(frame.payload);
+          try {
+            await take(bytes);
+            kept += bytes;
+            frames.push(structuredClone(frame.payload, { transfer: [...frame.transfer] }));
+          } finally {
+            frame.release();
+          }
         }
         await exec.executed;
       }
@@ -512,7 +522,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
         if (count > 0 && kind !== "insert") statement.noteFtsMutation(written.id, kind);
       }
     } finally {
-      for (const frame of frames) frame.release();
+      memory.free(kept);
       ownView.release();
       running = outer;
     }

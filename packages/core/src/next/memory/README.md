@@ -81,7 +81,11 @@ statement for something its own statement does not need.
   that had to borrow, a projection borrows once for as many rows as fit in that.
   A write that still lacks the room waits for it in the session tier, beside all it keeps, as its row
   reads do (`QueryRuntime.waitForRequiredStep`). So do a query that runs for a write and what a write
-  keeps for its row triggers (`rowTriggerHooks`). A read outside a write does not: it starts over.
+  keeps for its row triggers (`rowTriggerHooks`). So does a subquery of a write (`initPlanRequest`).
+  A read outside a write does not: it starts over. The write first gives back what it has free, then
+  waits for the whole amount. What a step has then taken or waited for is not asked back as idle memory before
+  the task that allocates it ends (`Grant.keepForStep`): a request in the queue asks at every
+  release, also at one inside the step.
 - **What is kept for the next write.** The writer keeps room for the next write's rows and for its
   commit. While no transaction is open and no write runs, both are idle, though a flush, a merge, a
   compaction or a log recycle runs: those use the metadata and merge credit. So a required step, and
