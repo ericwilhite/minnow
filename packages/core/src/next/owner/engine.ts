@@ -79,7 +79,9 @@ import type {
   WireColumnMeta,
   WireUpsertConflictWhere,
   WireValue,
+  ResolvedKeys,
 } from "./protocol.js";
+import type { OwnedAdminReply } from "./admin-reply.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -222,6 +224,12 @@ export interface EngineSession {
     params: readonly WireValue[],
     context: RunContext,
   ): SyncRun | { readonly continued: Run } | null;
+  /** The current keys of `keys` of `table`, as this session sees them; absent on test doubles. */
+  resolveKeys?(
+    table: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>>;
   /** Runs `statement` (re-planned by the engine if the catalog moved). */
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run;
   /** A batch write (protocol.ts `WriteRequest`); RETURNING follows the completions above. */

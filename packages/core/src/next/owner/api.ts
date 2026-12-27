@@ -67,7 +67,7 @@ export type Row = Record<string, Value>;
 export type KeyValue = string | number | bigint | boolean | Uint8Array;
 /** A primary key: its column's value, or for a composite key one value per column in key order. */
 export type Key = KeyValue | readonly KeyValue[];
-/** A primary key as a caller names it: `Key`, where a date or time column also takes a `Date`. */
+/** A primary key as a caller names it: `Key`, where a timestamp column also takes a `Date`. */
 export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;
 
 /**

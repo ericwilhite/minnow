@@ -238,7 +238,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  */
 import type { PhysicalType } from "../types.js";
 import type { WireError } from "./errors.js";
-import type { FramePayload, WireInputColumn } from "./frame.js";
+import type { FramePayload, WireFlat, WireInputColumn } from "./frame.js";
 
 /** A session's transaction state as the owner reports it. */
 export type TransactionState = "idle" | "open" | "failed" | "timedOut";
@@ -543,14 +543,33 @@ export interface AdminRequest extends RequestHeader {
   readonly args: readonly WireValue[];
 }
 
+/** Administration that reads what a SQL session sees; every other op names no session. */
+const SESSION_ADMIN_OPS = ["describeCatalog", "explain", "resolveKeys"] as const;
+export type SessionAdminOp = (typeof SESSION_ADMIN_OPS)[number];
+export const isSessionAdminOp = (op: string): op is SessionAdminOp =>
+  (SESSION_ADMIN_OPS as readonly string[]).includes(op);
+
+/**
+ * The value of `resolveKeys`, whose args are the table and the keys (composite ones as arrays). A
+ * key in no part names no row and comes back as it was given.
+ */
+export interface ResolvedKeys {
+  /** The primary key's columns. */
+  readonly columns: readonly WireColumnMeta[];
+  /** `rows`: positions among the keys given; `columns`: their current keys. */
+  readonly parts: ReadonlyArray<{
+    readonly rows: Uint32Array;
+    readonly columns: readonly WireFlat[];
+  }>;
+}
+
 /**
  * The administrative surface (devtools, Kysely introspection). Each op's argument and value shape
  * is fixed by its client method in api.ts. Snapshot export streams through `rows` frames of bytes.
  */
 export type AdminOp =
   | SnapshotOp
-  | "describeCatalog"
-  | "explain"
+  | SessionAdminOp
   | "catalog"
   | "storageStats"
   | "memoryStats"

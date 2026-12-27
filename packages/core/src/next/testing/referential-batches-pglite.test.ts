@@ -15,6 +15,9 @@
  * access/modify.ts) are compared with the row-by-row run alone; key-shift-pglite.test.ts has
  * PostgreSQL's rows for them.
  *
+ * Without key forwarding (`keyForwardRetentionMs: 0`): the statements put rows on keys that other
+ * rows left, which forwarding refuses and PostgreSQL allows.
+ *
  * Limits: one row reached by two keys, a table that references itself and defaults that are not
  * constants run row by row (referential-batches-work.test.ts); memory refusals are
  * referential-pressure.test.ts's.
@@ -172,9 +175,11 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const label = `seed ${String(seed)} history ${String(history)}`;
       const chosen = CHOSEN[history];
       const backend = new MemoryBackend();
-      let batched = await MinnowDatabase.open({ backend });
-      const writer = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      const single = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      let batched = await MinnowDatabase.open({ backend, keyForwardRetentionMs: 0 });
+      const plain = () =>
+        MinnowDatabase.open({ backend: new MemoryBackend(), keyForwardRetentionMs: 0 });
+      const writer = await plain();
+      const single = await plain();
       const outside = (): Databases => ({ batched, writer, single });
       const ran: string[] = [];
       const all = async (on: Databases, sql: string, pgSql = sql): Promise<void> => {
@@ -500,7 +505,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       expect((await batched.checkIntegrity()).ok, label).toBe(true);
       if (chance(0.3)) {
         await batched.close();
-        batched = await MinnowDatabase.open({ backend });
+        batched = await MinnowDatabase.open({ backend, keyForwardRetentionMs: 0 });
         reach.reach("reopened");
         await compare(outside(), "reopened", false);
       }

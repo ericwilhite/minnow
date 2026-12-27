@@ -308,8 +308,13 @@ export interface WritePath {
 
   /** A read snapshot (synchronous, O(1)). The caller releases it. */
   pin(options?: PinOptions): Snapshot;
-  /** The forwards stored at a snapshot of this write path; null when there are none. */
+  /**
+   * The forwards stored at a snapshot of this write path; null when there are none, or this owner
+   * follows none (`keyForwardRetentionMs` 0).
+   */
   keyForwards(snapshot: Snapshot): KeyForwards | null;
+  /** Whether a snapshot may have some: false in a database that never changed a key. */
+  readonly hasKeyForwards: boolean;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */

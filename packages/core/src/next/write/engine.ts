@@ -6900,8 +6900,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   readonly keyChanges = keyChanges;
 
+  get hasKeyForwards(): boolean {
+    return this.forwarding.retentionMs !== 0 && this.#tables.has(KEY_FORWARDS_TABLE_ID);
+  }
+
   keyForwards(snapshot: Snapshot): KeyForwards | null {
     if (!(snapshot instanceof SnapshotImpl)) throw new TypeError("Not a snapshot of this database");
+    // Asked for every read: without a stored forward nothing is made.
+    if (this.forwarding.retentionMs === 0 || !snapshot.state.tables.has(KEY_FORWARDS_TABLE_ID))
+      return null;
     const forwards = forwardsAt(snapshot);
     return forwards.any ? forwards : null;
   }

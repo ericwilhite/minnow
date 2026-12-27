@@ -91,6 +91,7 @@ import {
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
+  isSessionAdminOp,
   type OwnerMessage,
   type PreparedStatementKind,
   type Request,
@@ -3154,10 +3155,7 @@ export class ProtocolClient {
             );
           return;
         }
-        if (
-          pending.body.t === "admin" &&
-          (pending.body.op === "describeCatalog" || pending.body.op === "explain")
-        )
+        if (pending.body.t === "admin" && isSessionAdminOp(pending.body.op))
           this.#queueRelease(message.seq, 0, 1, 1); // Immediate receipt ACK; no engine-held copy escapes credit.
         this.#settle(message.seq);
         pending.resolve(

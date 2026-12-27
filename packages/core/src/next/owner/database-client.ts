@@ -45,6 +45,8 @@ import type {
   KeyChange,
   KeyChangeOptions,
   KeyInput,
+  KeyValue,
+  Value,
   KeyedChanges,
   Param,
   PreparedStatement,
@@ -78,8 +80,10 @@ import {
   DEFAULT_RESULT_WINDOW_BYTES,
   type WireUpsertConflictWhere,
   type WireValue,
+  type ResolvedKeys,
 } from "./protocol.js";
 import { decodeResult } from "./result.js";
+import { decodeFlat, required } from "./result-values.js";
 import { LiveStore, type LiveStoreOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
@@ -365,6 +369,25 @@ function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer
   return [...buffers];
 }
 
+/** `keys` with those the owner resolved in the form that a query returns. */
+function resolvedKeys(keys: readonly KeyInput[], { columns, parts }: ResolvedKeys): KeyInput[] {
+  const current = [...keys];
+  for (const { rows, columns: vectors } of parts) {
+    const values = vectors.map(({ data, validity, length }, c) => {
+      const out: Value[] = [];
+      decodeFlat(required(columns[c]), data, validity, length, out, 0);
+      return out as KeyValue[];
+    });
+    const [only] = values;
+    for (const [k, row] of rows.entries())
+      current[row] =
+        values.length === 1 && only !== undefined
+          ? required(only[k])
+          : values.map((column) => required(column[k]));
+  }
+  return current;
+}
+
 /** A public method whose body is still to come. */
 const notImplemented = (method: string, ...args: readonly unknown[]): Promise<never> =>
   Promise.reject(new Error(`${method} is not implemented yet (${String(args.length)} arguments)`));
@@ -636,12 +659,22 @@ class ClientSql implements SqlExecutor {
     const [current] = await this.resolveKeys(table, [key], options);
     return current ?? key;
   }
-  resolveKeys(
+  async resolveKeys(
     table: string,
     keys: readonly KeyInput[],
-    options?: CallOptions,
+    options: CallOptions = {},
   ): Promise<KeyInput[]> {
-    return notImplemented("resolveKeys", table, keys, options);
+    this.check();
+    const signal = this.signal(options.signal);
+    signal?.throwIfAborted();
+    // The keys as they are now: the caller may change its arrays while the reply is on its way.
+    const args = localClone([table, keys]);
+    const task = this.shared.protocol.send(
+      { t: "admin", session: this.session, op: "resolveKeys", args },
+      signal === undefined ? {} : { signal },
+    );
+    const { value } = await this.track(callTask(this.shared.protocol, task, signal));
+    return resolvedKeys(args[1] as readonly KeyInput[], value as ResolvedKeys);
   }
   mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void> {
     return notImplemented("mergeKey", table, from, to, options);

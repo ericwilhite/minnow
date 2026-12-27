@@ -388,9 +388,7 @@ export class NativeCommandRoot {
       finishRoot: async () => {
         if (this.#running) invalid("unfinished root input");
         try {
-          const controller = this.#controller ?? invalid("missing controller");
-          await controller.finishRoot();
-          await keyMoves.finish(controller.root);
+          await (this.#controller ?? invalid("missing controller")).finishRoot();
         } finally {
           this.scope.funding.releaseIdleStep();
         }
@@ -484,6 +482,9 @@ export class NativeCommandRoot {
           charge,
           signal,
           abortRoot: (r) => this.#abort(r),
+          beforeRetire: async (command) => {
+            if (command.id === this.#controller?.root.id) await keyMoves.finish(command);
+          },
           runReferential: (e, h, s) => actions.run(e, h, s),
         }),
         (v) => v.close(),

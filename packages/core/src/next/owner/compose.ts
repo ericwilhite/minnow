@@ -23,11 +23,18 @@ import {
   triggerBatchWork,
 } from "./trigger-batches.js";
 import { ActionsTogetherError, StatementImpl, type RowLimit } from "../write/transaction.js";
-import { inspectReply } from "./admin-reply.js";
+import { inspectReply, type OwnedAdminReply } from "./admin-reply.js";
+import { resolveKeys } from "./resolve-keys.js";
+import { followBatchKeys, followKeys, followKeysBytes, keyLiteral } from "./follow-keys.js";
+import { batchInputMinimumBytes } from "../exec/batch-input.js";
+import { keyTypes } from "../write/key-forwards.js";
+import { need } from "../write/bytes.js";
+import { keyUses, rewritten, withViews, type KeyUses } from "../lower/key-uses.js";
+import type { KeyForwards } from "../access/key-forwards.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
-import { UnsupportedPlanError } from "../exec/errors.js";
+import { QueryCancelledError, UnsupportedPlanError } from "../exec/errors.js";
 import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
 import { RunningReads, startingOver, type StartingOver } from "./starting-over.js";
 import type { ModifyRel } from "../exec/modify-returning.js";
@@ -163,6 +170,7 @@ import type { WireInputColumn } from "./frame.js";
 import type { OwnerLedger } from "./outcomes.js";
 import type {
   LoweredModify,
+  LoweredQuery,
   LoweredStatement,
   StatementPlanner,
   PlannerContext,
@@ -173,6 +181,7 @@ import {
   type WireColumnMeta,
   type WireUpsertConflictWhere,
   type WireValue,
+  type ResolvedKeys,
 } from "./protocol.js";
 
 export interface ComposeOptions {
@@ -251,6 +260,85 @@ function emptyStream(): ResultStream {
   const channel = new ResultChannel([]);
   channel.end();
   return channel;
+}
+
+/** A run whose beginning is still being prepared; it changes nothing itself. */
+function deferredRun(columns: readonly WireColumnMeta[], beginning: Promise<Run>): Run {
+  const stream = new DeferredStream(toOutputColumns(columns));
+  const run = makeRun(stream, false, columns);
+  run.done = beginning.then(
+    (begun) => {
+      if (begun.columns !== undefined) run.columns = begun.columns;
+      if (begun.catalogVersion !== undefined) run.catalogVersion = begun.catalogVersion;
+      stream.attach(begun.results);
+      return begun.done;
+    },
+    (error: unknown) => {
+      stream.fail(error);
+      throw error;
+    },
+  );
+  run.done.catch(() => undefined);
+  run.cleaned = beginning.then(
+    (begun) => begun.cleaned,
+    () => undefined,
+  );
+  return run;
+}
+
+/** A statement as it runs. */
+interface Bound<Lowered> {
+  readonly lowered: Lowered;
+  readonly params: readonly WireValue[];
+  /** A batch write's rows, when they are not the caller's, and what gives back their memory. */
+  readonly input?: BatchInput;
+  readonly release?: () => void;
+}
+/**
+ * The statement with the current keys in place of the retired ones it names, at a read's snapshot
+ * or at a statement of the writing transaction; null when it can name none.
+ */
+type Follow<Lowered> = (view: Snapshot, writer: boolean) => Promise<Bound<Lowered>> | null;
+
+/** An autocommit write whose statement runs. */
+interface StartedWrite {
+  readonly executed: Promise<{
+    command: string;
+    rowCount: number | null;
+    counts: Record<string, number> | null;
+    tables: readonly number[];
+  }>;
+  readonly results?: ResultStream;
+  /** Updated output columns if the statement re-lowered against `tx.catalog`. */
+  readonly columns?: readonly WireColumnMeta[];
+  /** Catalog version the statement actually lowered against. */
+  readonly catalogVersion?: number;
+  readonly acknowledge: () => void;
+  readonly abort: (reason: unknown) => void;
+  /** The statement's execution has given back its resources (`Run.cleaned`). */
+  readonly settled?: () => Promise<void>;
+  /** Grants/pins held by the execution across `tx.commit()` (autocommit `atCommit` RETURNING). */
+  readonly holdings?: () => StatementHoldings;
+  /** True if the execution advanced/observed any non-transactional sequence LSN. */
+  readonly usedSequence?: () => boolean;
+  /** `NativeRun.refused`. */
+  readonly refused?: () => boolean;
+}
+
+interface Followed {
+  readonly statement: PlannedStatement;
+  readonly params: readonly WireValue[];
+}
+const kindChanged = () => new PlanningError("Statement kind changed after catalog update", "0A000");
+function boundQuery({ statement, params }: Followed): Bound<LoweredQuery> {
+  const { lowered } = statement;
+  if (lowered.kind !== "query") throw kindChanged();
+  return { lowered, params: boundParameters(statement, params) };
+}
+function boundModify({ statement, params }: Followed): Bound<LoweredModify> {
+  const { lowered } = statement;
+  if (lowered.kind !== "modify") throw kindChanged();
+  return { lowered, params: boundParameters(statement, params) };
 }
 
 /** One frame of text values, for SHOW. */
@@ -538,6 +626,8 @@ class ComposedEngine implements CatalogOwnerEngine {
   readonly #now: () => number;
   readonly #plans: PlanCache<CachedPlan>;
   readonly #sessionPlans = new Set<PlanCache<PlannedStatement>>();
+  /** Of the statements that ran while a key was retired. */
+  readonly #keyUses: PlanCache<{ readonly uses: KeyUses | null }>;
   #statistics: PlanningStatistics;
   /** Compiled table rules for the committed catalog (rule-cache.ts). */
   readonly #rules: RuleCache;
@@ -561,6 +651,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     };
     this.#rules = new RuleCache(options.governor);
     this.#plans = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
+    this.#keyUses = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
   }
 
   get snapshots(): OwnerSnapshotOperations | undefined {
@@ -569,6 +660,7 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   installWritePath(path: WritePath): void {
     this.#plans.clear();
+    this.#keyUses.clear();
     this.#rules.clear();
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
@@ -710,13 +802,36 @@ class ComposedEngine implements CatalogOwnerEngine {
     return ++this.#sessionId;
   }
 
-  #context(catalog: CatalogView): PlannerContext {
-    return { catalog, statistics: this.#statistics, costs: this.#options.costs ?? EXECUTOR_COSTS };
+  #context(catalog: CatalogView, parameterTypes?: readonly PhysicalType[]): PlannerContext {
+    return {
+      catalog,
+      statistics: this.#statistics,
+      costs: this.#options.costs ?? EXECUTOR_COSTS,
+      ...(parameterTypes === undefined ? {} : { parameterTypes }),
+    };
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
-  lower(text: string, catalog: CatalogView): PlannedStatement {
-    return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
+  lower(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    return toPlanned(this.#options.planner.lower(text, this.#context(catalog, parameterTypes)));
+  }
+
+  /** Where a planned statement compares keys with constants (lower/key-uses.ts). */
+  keyUses(statement: PlannedStatement, catalog: CatalogView): KeyUses | null {
+    const read = () => keyUses(statement.text, catalog, statement.parameters);
+    // Another catalog of the same version is a transaction's own.
+    if (catalog !== this.#options.writePath.catalog) return read();
+    const key = `${String(catalog.version)}\u0000${statement.text}`;
+    let known = this.#keyUses.get(key);
+    if (known === undefined) {
+      known = { uses: read() };
+      this.#keyUses.set(key, known);
+    }
+    return known.uses;
   }
 
   #drifted(statement: LoweredStatement): boolean {
@@ -728,8 +843,12 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
-  plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
-    const context = this.#context(catalog);
+  plan(
+    text: string,
+    catalog: CatalogView = this.#options.writePath.catalog,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    const context = this.#context(catalog, parameterTypes);
     const paramTypes =
       context.parameterTypes === undefined ? "[]" : JSON.stringify(context.parameterTypes);
     const prefix = `${String(catalog.version)}\u0000${paramTypes}\u0000`;
@@ -886,6 +1005,14 @@ class ComposedEngine implements CatalogOwnerEngine {
     context?: RunContext,
     session?: EngineSession,
   ): Promise<unknown> {
+    if (op === "resolveKeys") {
+      const [table, keys] = args;
+      if (args.length !== 2 || typeof table !== "string" || !Array.isArray(keys))
+        return Promise.reject(new TypeError("Invalid resolveKeys arguments"));
+      if (session?.resolveKeys === undefined || context === undefined)
+        return Promise.reject(new TypeError("resolveKeys requires a SQL session"));
+      return session.resolveKeys(table, keys as readonly WireValue[], context);
+    }
     if (op === "describeCatalog" || op === "explain") {
       if (
         op === "describeCatalog"
@@ -1194,7 +1321,10 @@ interface NativeRun {
 }
 
 /** Resolves once the execution that wrote a statement has given back its resources. */
-async function retiredWith(executed: Promise<unknown>, run: NativeRun): Promise<void> {
+async function retiredWith(
+  executed: Promise<unknown>,
+  run: Pick<NativeRun, "execution">,
+): Promise<void> {
   await executed.catch(() => undefined);
   await (run.execution?.settled?.() ?? run.execution?.delivered);
 }
@@ -1300,7 +1430,11 @@ class ComposedSession implements EngineSession {
     return this.#planAt(text, this.#catalog());
   }
 
-  #planAt(text: string, catalog: CatalogView): PlannedStatement {
+  #planAt(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
     if (
@@ -1308,13 +1442,15 @@ class ComposedSession implements EngineSession {
       catalog !== this.#tx.catalog ||
       catalog.version === this.#writePath().catalog.version
     )
-      return this.#engine.plan(text, catalog);
+      return this.#engine.plan(text, catalog, parameterTypes);
     const cache = (this.#privatePlans ??= this.#engine.privatePlans());
-    const cached = cache.get(text);
+    const key =
+      parameterTypes === undefined ? text : `${JSON.stringify(parameterTypes)}\u0000${text}`;
+    const cached = cache.get(key);
     if (cached?.catalogVersion === catalog.version) return cached;
-    if (cached !== undefined) cache.delete(text);
-    const planned = this.#engine.lower(text, catalog);
-    cache.set(text, planned);
+    if (cached !== undefined) cache.delete(key);
+    const planned = this.#engine.lower(text, catalog, parameterTypes);
+    cache.set(key, planned);
     return planned;
   }
 
@@ -1536,7 +1672,15 @@ class ComposedSession implements EngineSession {
     return null;
   }
 
-  /** Inside an open transaction a failure aborts it (PostgreSQL 25P02 afterwards). */
+  /** Refuses every call but its end on a transaction that failed or timed out. */
+  #checkUsable(): void {
+    if (this.#state === "failed") throw new InFailedTransactionError();
+    if (this.#state === "timedOut")
+      throw new TransactionIdleTimeoutError(
+        this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+      );
+  }
+
   /**
    * Fails the transaction a statement belonged to when the statement fails. `owner` is that
    * transaction (its epoch), captured when the statement starts: "opens" for transaction control
@@ -1589,6 +1733,15 @@ class ComposedSession implements EngineSession {
       releasePin();
       return null;
     }
+    const uses =
+      this.#writePath().keyForwards(pin) === null
+        ? null
+        : this.#engine.keyUses(statement, pin.catalog);
+    // A row found by its primary key has that key now. When there is none, the key may be old.
+    if (uses !== null && !this.#findsByKey(lowered, uses, pin.catalog)) {
+      releasePin();
+      return null;
+    }
     let execution: Execution;
     try {
       execution = this.#execute(
@@ -1604,6 +1757,12 @@ class ComposedSession implements EngineSession {
       throw error;
     }
     const summary = execution.summary;
+    if (uses !== null && (execution.state !== "executed" || summary?.rowCount === 0)) {
+      execution.executed.catch(() => undefined);
+      execution.cancel(new QueryCancelledError("The key is looked up as an old one"));
+      void retiredWith(execution.executed, { execution }).finally(releasePin);
+      return null;
+    }
     const durability =
       execution.state === "executed" && summary !== null
         ? this.#engine.durable(summary.requiresLsn)
@@ -1688,24 +1847,25 @@ class ComposedSession implements EngineSession {
       this.#hasWrites = true;
     switch (lowered.kind) {
       case "query":
-        return this.#query(lowered, boundParameters(statement, params), context, (catalog) => {
-          const fresh = this.#relowerStatement(statement.text, catalog);
-          if (fresh.lowered.kind !== "query")
-            throw new PlanningError("Statement kind changed after catalog update", "0A000");
-          return { lowered: fresh.lowered, params: boundParameters(fresh, params) };
-        });
+        return this.#query(
+          lowered,
+          boundParameters(statement, params),
+          context,
+          (catalog) =>
+            boundQuery({ statement: this.#relowerStatement(statement.text, catalog), params }),
+          (view, writer) =>
+            this.#followed(statement, params, view, writer, context)?.then(boundQuery) ?? null,
+        );
       case "modify":
         return this.#modify(
           lowered,
           boundParameters(statement, params),
           context,
           undefined,
-          (catalog) => {
-            const fresh = this.#relowerStatement(statement.text, catalog);
-            if (fresh.lowered.kind !== "modify")
-              throw new PlanningError("Statement kind changed after catalog update", "0A000");
-            return { lowered: fresh.lowered, params: boundParameters(fresh, params) };
-          },
+          (catalog) =>
+            boundModify({ statement: this.#relowerStatement(statement.text, catalog), params }),
+          (view, writer) =>
+            this.#followed(statement, params, view, writer, context)?.then(boundModify) ?? null,
         );
       case "ddl":
         return this.#ddl(statement, lowered, context);
@@ -1738,17 +1898,174 @@ class ComposedSession implements EngineSession {
     return this.#planAt(text, catalog);
   }
 
+  // ---- Statements that name a row by an old key (docs: guides/changing-keys) ----
+
+  /** Whether the only key a query names is the primary key it looks its row up by. */
+  #findsByKey({ plan }: LoweredQuery, { uses }: KeyUses, catalog: CatalogView): boolean {
+    const [use] = uses;
+    if (use === undefined || uses.length > 1 || this.#engine.prepare(plan).usesSequences)
+      return false;
+    let { root: rel } = plan;
+    while (rel.op === "project" || rel.op === "filter") rel = rel.input;
+    return (
+      rel.op === "keyLookup" &&
+      rel.tableId === use.tableId &&
+      rel.arrayKeys === undefined &&
+      rel.keys.length === 1 &&
+      rel.indexId === catalog.table(rel.tableId)?.primaryKey &&
+      use.columnIds.length === rel.keys[0]?.length
+    );
+  }
+
+  /** Null when `statement` can name no retired key at `view`. */
+  #followed(
+    statement: PlannedStatement,
+    params: readonly WireValue[],
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<Followed> | null {
+    const forwards = this.#writePath().keyForwards(view);
+    if (forwards === null) return null;
+    const planned =
+      statement.catalogVersion === view.catalog.version
+        ? statement
+        : this.#planAt(statement.text, view.catalog);
+    const uses = this.#engine.keyUses(planned, view.catalog);
+    // Another number of values is an error of the statement.
+    if (uses === null || params.length !== planned.parameters.length) return null;
+    return this.#follow({ statement: planned, params }, uses, forwards, view, writer, context);
+  }
+
+  async #follow(
+    { statement, params }: Followed,
+    uses: KeyUses,
+    forwards: KeyForwards,
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<Followed> {
+    const { governor } = this.#engine.options;
+    const { signal } = context;
+    const grant = await this.#followingGrant(followKeysBytes(uses), view, writer, signal);
+    try {
+      const replaced = await followKeys({
+        uses,
+        params,
+        forwards,
+        catalog: view.catalog,
+        now: this.#runTime(context),
+        statementTime: this.#statementTime(context),
+        governor,
+        grant,
+        signal,
+      });
+      signal.throwIfAborted();
+      if (replaced.size === 0) return { statement, params };
+      const { text, parameters, views } = rewritten(
+        uses,
+        new Map(
+          [...replaced].map(([at, key]) => [
+            at,
+            uses.constants[at]?.view == null ? "" : keyLiteral(key),
+          ]),
+        ),
+      );
+      const slots = parameters.map((slot) => {
+        if ("constant" in slot) return need(replaced.get(slot.constant));
+        return {
+          type: need(uses.parameterTypes[slot.parameter]),
+          value: params[slot.parameter] ?? null,
+        };
+      });
+      const types = slots.map(({ type }) => type);
+      return {
+        statement:
+          views.size === 0
+            ? this.#planAt(text, view.catalog, types)
+            : this.#engine.lower(text, withViews(view.catalog, views), types),
+        params: slots.map(({ value }) => value),
+      };
+    } finally {
+      grant.close();
+    }
+  }
+
+  #followingGrant(
+    minimumBytes: number,
+    view: Snapshot,
+    writer: boolean,
+    signal: AbortSignal,
+  ): Promise<Grant> {
+    const pins = view.pinSet?.bind(view);
+    const held = (): StatementHoldings =>
+      writer
+        ? { grants: [], lent: this.#writePath().writerHoldings() }
+        : { grants: [], ...(pins === undefined ? {} : { pins }) };
+    const { governor } = this.#engine.options;
+    const options = {
+      label: "followed keys",
+      minimumBytes,
+      spillable: true,
+      holdings: () => this.waitHoldings() ?? held(),
+    };
+    const now = governor.tryAdmit(options);
+    return now === null ? governor.admit({ ...options, signal }) : Promise.resolve(now);
+  }
+
+  /** What `follow` gives at the state the open transaction is in; null when it gives nothing. */
+  #atTransaction<T>(
+    tx: WriteTransaction,
+    context: RunContext,
+    follow: (view: Snapshot, writer: boolean) => Promise<T> | null,
+  ): Promise<T> | null {
+    if (!this.#writePath().hasKeyForwards) return null;
+    const statement = tx.statement({
+      forwardingTime: this.#runTime(context),
+      readOnly: true,
+      rules: this.#rules(() => statement.catalog),
+      signal: context.signal,
+    });
+    let followed: Promise<T> | null;
+    try {
+      followed = follow(statement.view, true);
+    } catch (error) {
+      statement.rollback();
+      throw error;
+    }
+    if (followed === null) {
+      statement.rollback();
+      return null;
+    }
+    return followed.then(
+      async (value) => {
+        await statement.end();
+        return value;
+      },
+      (error: unknown) => {
+        statement.rollback();
+        throw error;
+      },
+    );
+  }
+
   #query(
-    lowered: Extract<LoweredStatement, { kind: "query" }>,
+    lowered: LoweredQuery,
     params: readonly WireValue[],
     context: RunContext,
-    relower?: (catalog: CatalogView) => {
-      readonly lowered: Extract<LoweredStatement, { kind: "query" }>;
-      readonly params: readonly WireValue[];
-    },
+    relower?: (catalog: CatalogView) => Bound<LoweredQuery>,
+    follow?: Follow<LoweredQuery>,
   ): Run {
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
+      if (follow !== undefined) {
+        const followed = this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return deferredRun(
+            lowered.columns,
+            followed.then((active) => this.#query(active.lowered, active.params, context)),
+          );
+      }
       const statement = tx.statement({
         forwardingTime: this.#runTime(context),
         readOnly: true,
@@ -1826,60 +2143,87 @@ class ComposedSession implements EngineSession {
     const releasePin = () => {
       if (!inReadOnly && !resting) pin.release();
     };
-    let execution: Execution | StartingOver;
-    let activeLowered = lowered;
-    try {
-      const active =
-        relower !== undefined && pin.catalog.version !== lowered.plan.catalogVersion
-          ? relower(pin.catalog)
-          : { lowered, params };
-      activeLowered = active.lowered;
+    const bound = (): Bound<LoweredQuery> =>
+      relower !== undefined && pin.catalog.version !== lowered.plan.catalogVersion
+        ? relower(pin.catalog)
+        : { lowered, params };
+    const executed = (active: Bound<LoweredQuery>): Execution =>
+      this.#execute(
+        active.lowered.plan,
+        active.params,
+        context,
+        { snapshot: pin, statement: null },
+        "atExecuted",
+      );
+    const begin = (active: Bound<LoweredQuery>): Run => {
+      let execution: Execution | StartingOver;
       const { plan } = active.lowered;
-      const run = () =>
-        this.#execute(
-          plan,
-          active.params,
-          context,
-          { snapshot: pin, statement: null },
-          "atExecuted",
-        );
-      execution = run();
-      // A sequence's numbers are not taken twice.
-      if (execution.state === "running" && !this.#engine.prepare(plan).usesSequences)
-        execution = startingOver(execution, {
-          start: () => {
-            if (resting) pin = takePin();
-            resting = false;
-            return pin.catalog.version === plan.catalogVersion ? run() : null;
-          },
-          rest: () => {
-            releasePin();
-            resting = true;
-          },
-          signal: context.signal,
-          running: this.#engine.runningReads,
-          endsByItself: context.pacedByCaller !== true,
-        });
+      try {
+        execution = executed(active);
+        // A sequence's numbers are not taken twice.
+        if (execution.state === "running" && !this.#engine.prepare(plan).usesSequences)
+          execution = startingOver(execution, {
+            start: () => {
+              if (resting) pin = takePin();
+              resting = false;
+              if (pin.catalog.version !== plan.catalogVersion) return null;
+              return follow?.(pin, false)?.then(executed) ?? executed(bound());
+            },
+            rest: () => {
+              releasePin();
+              resting = true;
+            },
+            signal: context.signal,
+            running: this.#engine.runningReads,
+            endsByItself: context.pacedByCaller !== true,
+          });
+      } catch (error) {
+        releasePin();
+        if (inReadOnly) this.#state = "failed";
+        return failedRun(error);
+      }
+      return this.#runOf(execution, active.lowered, context, releasePin, inReadOnly);
+    };
+    try {
+      const followed = follow?.(pin, false) ?? null;
+      if (followed === null) return begin(bound());
+      return deferredRun(
+        lowered.columns,
+        followed.then(begin, (error: unknown) => {
+          releasePin();
+          throw error;
+        }),
+      );
     } catch (error) {
       releasePin();
       if (inReadOnly) this.#state = "failed";
       return failedRun(error);
     }
+  }
+
+  /** The run of a read outside the writing transaction; `release` gives back its snapshot. */
+  #runOf(
+    execution: Execution | StartingOver,
+    lowered: LoweredQuery,
+    context: RunContext,
+    release: () => void,
+    inReadOnly: boolean,
+  ): Run {
     const done = execution.executed
       .then(
         (summary) => ({
-          command: activeLowered.command,
+          command: lowered.command,
           rowCount: summary.rowCount,
           counts: null,
           lsn: null,
         }),
-        (error: unknown) => closedEarlyOr(error, context, activeLowered.command),
+        (error: unknown) => closedEarlyOr(error, context, lowered.command),
       )
-      .finally(releasePin);
+      .finally(release);
     return {
       results: execution.results,
-      columns: activeLowered.columns,
-      catalogVersion: activeLowered.plan.catalogVersion,
+      columns: lowered.columns,
+      catalogVersion: lowered.plan.catalogVersion,
       get cleaned() {
         return "delivered" in execution
           ? (execution.settled?.() ?? execution.delivered)
@@ -1896,13 +2240,24 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     batchInput?: BatchInput,
-    relower?: (catalog: CatalogView) => {
-      readonly lowered: LoweredModify;
-      readonly params: readonly WireValue[];
-    },
+    relower?: (catalog: CatalogView) => Bound<LoweredModify>,
+    follow?: Follow<LoweredModify>,
   ): Run {
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
+      if (follow !== undefined) {
+        const followed = this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return deferredRun(
+            lowered.columns,
+            followed.then(({ lowered: active, params: values, input = batchInput, release }) => {
+              const run = this.#modify(active, values, context, input);
+              if (release !== undefined)
+                void Promise.allSettled([run.done, run.cleaned]).then(release);
+              return run;
+            }),
+          );
+      }
       let active: LoweredModify;
       let activeParams: readonly WireValue[];
       let openRoot: Extract<PhysicalPlan["root"], { op: "modify" }>;
@@ -2064,72 +2419,91 @@ class ComposedSession implements EngineSession {
         commits: false,
       };
     }
+    const start = (
+      tx: WriteTransaction,
+      { lowered: active, params: activeParams, input = batchInput }: Bound<LoweredModify>,
+    ): StartedWrite => {
+      const activeRoot = active.plan.root;
+      if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
+      if (!(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)) {
+        const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
+        if (reach.triggers || reach.unsupportedReferentialActions)
+          return this.#startNative(active, activeParams, context, tx, input);
+      }
+      const rowRules = new StatementRules(
+        tx.catalog,
+        activeRoot.tableId,
+        this.#rules(() => tx.catalog),
+        activeRoot,
+      );
+      const statement = tx.statement({
+        forwardingTime: this.#runTime(context),
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+      });
+      let execution: Execution;
+      let tables: readonly number[] | null = null;
+      try {
+        if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
+        if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
+        execution = this.#execute(
+          active.plan,
+          activeParams,
+          context,
+          { snapshot: null, statement, rowRules },
+          "atCommit",
+          input,
+        );
+      } catch (error) {
+        rowHooksFor(statement)?.close();
+        statement.rollback();
+        throw error;
+      }
+      return {
+        executed: execution.executed.then((summary) => ({
+          command: active.command,
+          rowCount: summary.rowCount,
+          counts: countsOf(summary, active, statement.catalog),
+          tables: tables ?? active.writes,
+        })),
+        results: execution.results,
+        columns: active.columns,
+        catalogVersion: active.plan.catalogVersion,
+        acknowledge: () => {
+          execution.acknowledgeCommit();
+        },
+        holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
+        usedSequence: () => execution.usedSequence?.() === true,
+        abort: (reason: unknown) => {
+          execution.cancel(reason);
+        },
+        settled: () => execution.settled?.() ?? execution.delivered,
+      };
+    };
     return this.#autocommit(
       lowered.columns,
       (tx) => {
-        const resolved =
+        const followed = follow === undefined ? null : this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return followed.then((active) => {
+            const { release } = active;
+            if (release === undefined) return start(tx, active);
+            try {
+              const started = start(tx, active);
+              void Promise.allSettled([started.executed, started.settled?.()]).then(release);
+              return started;
+            } catch (error) {
+              release();
+              throw error;
+            }
+          });
+        return start(
+          tx,
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
-            : { lowered, params };
-        const active = resolved.lowered;
-        const activeParams = resolved.params;
-        const activeRoot = active.plan.root;
-        if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-        if (!(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)) {
-          const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
-          if (reach.triggers || reach.unsupportedReferentialActions)
-            return this.#startNative(active, activeParams, context, tx, batchInput);
-        }
-        const rowRules = new StatementRules(
-          tx.catalog,
-          activeRoot.tableId,
-          this.#rules(() => tx.catalog),
-          activeRoot,
+            : { lowered, params },
         );
-        const statement = tx.statement({
-          forwardingTime: this.#runTime(context),
-          rules: (id) => rowRules.table(id),
-          targets: rowRules.targets,
-          signal: context.signal,
-        });
-        let execution: Execution;
-        let tables: readonly number[] | null = null;
-        try {
-          if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
-          if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
-          execution = this.#execute(
-            active.plan,
-            activeParams,
-            context,
-            { snapshot: null, statement, rowRules },
-            "atCommit",
-            batchInput,
-          );
-        } catch (error) {
-          rowHooksFor(statement)?.close();
-          statement.rollback();
-          throw error;
-        }
-        return {
-          executed: execution.executed.then((summary) => ({
-            command: active.command,
-            rowCount: summary.rowCount,
-            counts: countsOf(summary, active, statement.catalog),
-            tables: tables ?? active.writes,
-          })),
-          results: execution.results,
-          columns: active.columns,
-          catalogVersion: active.plan.catalogVersion,
-          acknowledge: () => {
-            execution.acknowledgeCommit();
-          },
-          holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
-          usedSequence: () => execution.usedSequence?.() === true,
-          abort: (reason: unknown) => {
-            execution.cancel(reason);
-          },
-          settled: () => execution.settled?.() ?? execution.delivered,
-        };
       },
       context,
     );
@@ -2663,32 +3037,7 @@ class ComposedSession implements EngineSession {
    */
   #autocommit(
     columns: readonly WireColumnMeta[],
-    body: (
-      tx: WriteTransaction,
-      stream: DeferredStream,
-    ) => {
-      readonly executed: Promise<{
-        command: string;
-        rowCount: number | null;
-        counts: Record<string, number> | null;
-        tables: readonly number[];
-      }>;
-      readonly results?: ResultStream;
-      /** Updated output columns if the statement re-lowered against `tx.catalog`. */
-      readonly columns?: readonly WireColumnMeta[];
-      /** Catalog version the statement actually lowered against. */
-      readonly catalogVersion?: number;
-      readonly acknowledge: () => void;
-      readonly abort: (reason: unknown) => void;
-      /** The statement's execution has given back its resources (`Run.cleaned`). */
-      readonly settled?: () => Promise<void>;
-      /** Grants/pins held by the execution across `tx.commit()` (autocommit `atCommit` RETURNING). */
-      readonly holdings?: () => StatementHoldings;
-      /** True if the execution advanced/observed any non-transactional sequence LSN. */
-      readonly usedSequence?: () => boolean;
-      /** `NativeRun.refused`. */
-      readonly refused?: () => boolean;
-    },
+    body: (tx: WriteTransaction) => StartedWrite | Promise<StartedWrite>,
     context: RunContext,
   ): Run {
     const stream = new DeferredStream(toOutputColumns(columns));
@@ -2705,9 +3054,10 @@ class ComposedSession implements EngineSession {
           throw error;
         }
         const startLsn = writePath.appliedLsn;
-        let started: ReturnType<typeof body> | null = null;
+        let started: StartedWrite | null = null;
         try {
-          started = body(tx, stream);
+          const begun = body(tx);
+          started = begun instanceof Promise ? await begun : begun;
           const activeColumns = started.columns ?? columns;
           if (started.columns !== undefined) {
             run.columns = started.columns;
@@ -2819,8 +3169,7 @@ class ComposedSession implements EngineSession {
       let lowered = first;
       if (tx.catalog.version !== planned.catalogVersion) {
         const fresh = this.#relowerStatement(planned.text, tx.catalog).lowered;
-        if (fresh.kind !== "ddl")
-          throw new PlanningError("Statement kind changed after catalog update", "0A000");
+        if (fresh.kind !== "ddl") throw kindChanged();
         lowered = fresh;
       }
       const statement = tx.statement({
@@ -3111,13 +3460,11 @@ class ComposedSession implements EngineSession {
     },
     context: RunContext,
   ): Run {
-    if (this.#state === "failed") return failedRun(new InFailedTransactionError());
-    if (this.#state === "timedOut")
-      return failedRun(
-        new TransactionIdleTimeoutError(
-          this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
-        ),
-      );
+    try {
+      this.#checkUsable();
+    } catch (error) {
+      return failedRun(error);
+    }
     this.#takeSnapshot();
     const command = batchWriteCommand(input);
     if (this.#modes.readOnly) return failedRun(new ReadOnlyTransactionError(command));
@@ -3130,10 +3477,131 @@ class ComposedSession implements EngineSession {
     }
     if (this.#state === "open") this.#hasWrites = true;
     const batchInput: BatchInput = { columns: input.columns, rowCount: input.rowCount };
-    return this.#modify(lowered, [], context, batchInput, (catalog) => ({
-      lowered: this.#lowerBatchWrite(input, catalog),
-      params: [],
-    }));
+    return this.#modify(
+      lowered,
+      [],
+      context,
+      batchInput,
+      (catalog) => ({ lowered: this.#lowerBatchWrite(input, catalog), params: [] }),
+      // An insert names no row, and an upsert's writer finds its rows.
+      input.op === "insert" || input.op === "upsert"
+        ? undefined
+        : (view) => this.#followedBatch(input, view, context),
+    );
+  }
+
+  /** A batch update or delete by its rows' current keys; null when it can name no retired one. */
+  #followedBatch(
+    input: BatchWritePayload,
+    view: Snapshot,
+    context: RunContext,
+  ): Promise<Bound<LoweredModify>> | null {
+    const forwards = this.#writePath().keyForwards(view);
+    if (forwards === null) return null;
+    const { catalog } = view;
+    const table = tableNamed(catalog, input.table);
+    const primary = table.indexes.find(({ id }) => id === table.primaryKey);
+    const positions = (primary?.columnIds ?? []).map((id) =>
+      input.names.indexOf(need(table.columns.find((column) => column.id === id)).name),
+    );
+    // Without its key the write is refused, or has no rows.
+    if (positions.length === 0 || positions.includes(-1)) return null;
+    const follow = async (): Promise<Bound<LoweredModify>> => {
+      const { governor } = this.#engine.options;
+      const { signal } = context;
+      const bytes = batchInputMinimumBytes(keyTypes(table));
+      const grant = await this.#followingGrant(bytes, view, true, signal);
+      let kept = false;
+      try {
+        const keys = await followBatchKeys({
+          table,
+          keys: {
+            columns: positions.map((at) => need(input.columns[at])),
+            rowCount: input.rowCount,
+          },
+          forwards,
+          now: this.#runTime(context),
+          governor,
+          grant,
+          signal,
+        });
+        const columns = input.columns.map((column, at) => keys?.[positions.indexOf(at)] ?? column);
+        const lowered = this.#lowerBatchWrite({ ...input, columns }, catalog);
+        if (keys === null) return { lowered, params: [] };
+        kept = true;
+        return {
+          lowered,
+          params: [],
+          input: { columns, rowCount: input.rowCount },
+          release: () => {
+            grant.close();
+          },
+        };
+      } finally {
+        if (!kept) grant.close();
+      }
+    };
+    return follow();
+  }
+
+  resolveKeys(
+    table: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>> {
+    return this.#abortOnFailure(this.#resolveKeys(table, keys, context));
+  }
+
+  async #resolveKeys(
+    name: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>> {
+    this.#checkUsable();
+    this.#takeSnapshot();
+    const { signal } = context;
+    const now = this.#runTime(context);
+    const at = async (view: Snapshot): Promise<OwnedAdminReply<ResolvedKeys>> => {
+      const reply = await resolveKeys({
+        table: tableNamed(view.catalog, name),
+        keys,
+        forwards: this.#writePath().keyForwards(view),
+        now,
+        governor: this.#engine.options.governor,
+        holdings: () => this.waitHoldings(),
+        signal,
+      });
+      try {
+        await this.#engine.durable(view.observedLsn);
+        return reply;
+      } catch (error) {
+        reply.close();
+        throw error;
+      }
+    };
+    if (this.#state === "open" && this.#tx !== null) {
+      const statement = this.#tx.statement({
+        forwardingTime: now,
+        readOnly: true,
+        rules: this.#rules(() => statement.catalog),
+        signal,
+      });
+      try {
+        const reply = await at(statement.view);
+        await statement.end();
+        return reply;
+      } catch (error) {
+        statement.rollback();
+        throw error;
+      }
+    }
+    if (this.#state === "open") return at(this.#transactionPin());
+    const pin = this.#writePath().pin(this.#pinOptions());
+    try {
+      return await at(pin);
+    } finally {
+      pin.release();
+    }
   }
 
   #lowerBatchWrite(
@@ -3149,9 +3617,7 @@ class ComposedSession implements EngineSession {
     },
     catalog: CatalogView,
   ): LoweredModify {
-    const table = catalog.tableByName(input.table);
-    if (table === undefined)
-      throw new PlanningError(`relation "${input.table}" does not exist`, "42P01");
+    const table = tableNamed(catalog, input.table);
     const returning = resolveBatchReturning(table, input.returning);
     if (input.op === "insert" || input.op === "upsert") {
       const options = this.#engine.options;
@@ -3331,6 +3797,12 @@ class ComposedSession implements EngineSession {
       this.#txRules = null;
     }
   }
+}
+
+function tableNamed(catalog: CatalogView, name: string): TableDef {
+  const table = catalog.tableByName(name);
+  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  return table;
 }
 
 interface BatchWritePayload {

@@ -54,6 +54,8 @@ export interface NativeCommandExecutionScope {
     hooks: NativeRowHooks,
     signal: AbortSignal,
   ): Promise<void>;
+  /** The last work of a command, once all its bodies and checks are through. */
+  beforeRetire?(command: CommandToken): Promise<void>;
 }
 function sameEntry(a: ReferentialEntry, b: ReferentialEntry): boolean {
   return (
@@ -256,6 +258,8 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         },
         stop,
       );
+      this.#check(stop);
+      await this.scope.beforeRetire?.(command);
       this.#check(stop);
       commands.retireCommand(command);
     });

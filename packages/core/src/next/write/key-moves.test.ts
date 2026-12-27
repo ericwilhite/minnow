@@ -77,9 +77,10 @@ async function resolved(
 ): Promise<number[]> {
   const view = path.pin();
   try {
-    const found = await path
-      .keyForwards(view)
-      ?.resolve({ id: table }, [kind.vector(keys)], null, keys.length, now);
+    const forwards = forwardsAt(view);
+    const found = forwards.any
+      ? await forwards.resolve({ id: table }, [kind.vector(keys)], null, keys.length, now)
+      : undefined;
     return keys.map((key, row) => {
       const current = found?.get(row)?.[0];
       if (current === undefined) return key;

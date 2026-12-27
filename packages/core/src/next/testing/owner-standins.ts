@@ -324,6 +324,7 @@ export interface StandinWritePathOptions {
 export class StandinWritePath implements WritePath {
   readonly databaseId = 1n;
   /** The stand-in keeps no key forwards. */
+  readonly hasKeyForwards = false;
   keyForwards(): null {
     return null;
   }
