@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseJson, parsePortableJson } from "./json-parse.js";
+import { parseJson, parseWithPlainKeys } from "./json-parse.js";
 
 /** Deterministic, so a failure names the case that produced it. */
 function lcg(seed: number): (bound: number) => number {
@@ -66,7 +66,7 @@ describe("parseJson", () => {
   });
 });
 
-describe("parsePortableJson", () => {
+describe("parseWithPlainKeys", () => {
   const sample = (next: (bound: number) => number, depth: number): unknown => {
     const choice = next(depth > 3 ? 5 : 8);
     if (choice === 0) return null;
@@ -101,7 +101,7 @@ describe("parsePortableJson", () => {
       for (const text of [compact, pretty]) {
         // Compared with the value itself, which JSON.stringify round-trips exactly here: a native
         // parse is no oracle, since the escaped keys sampled are the ones V8 can rename.
-        expect(parsePortableJson(text), text).toStrictEqual(value);
+        expect(parseWithPlainKeys(text), text).toStrictEqual(value);
       }
     }
   });
@@ -114,14 +114,14 @@ describe("parsePortableJson", () => {
       "[-0, 0.5e+3, 1E-2, 9007199254740993]",
       ' \n\t {"2":0,"1":1,"b":2} \r\n',
     ]) {
-      expect(parsePortableJson(text), text).toStrictEqual(JSON.parse(text));
+      expect(parseWithPlainKeys(text), text).toStrictEqual(JSON.parse(text));
     }
   });
 
   it("parses nesting deeper than the call stack allows recursion", () => {
     const depth = 200_000;
     const text = "[".repeat(depth) + "]".repeat(depth);
-    let value = parsePortableJson(text);
+    let value = parseWithPlainKeys(text);
     let levels = 0;
     while (Array.isArray(value) && value.length > 0) {
       value = value[0];

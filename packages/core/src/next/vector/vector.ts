@@ -63,7 +63,7 @@ import { int128At, smallInt128 } from "./int128.js";
 /** Most rows in a batch: keeps selections in Uint16Array and a narrow column in L1/L2. */
 export const BATCH_ROWS = 2048;
 /** Target bytes of one batch across all its columns; wide rows get fewer rows. */
-export const BATCH_TARGET_BYTES = 1024 * 1024;
+export const BATCH_TARGET_BYTES = 1 << 20;
 
 /** A validity bitmap: bit `i % 32` of word `i >>> 5`, set = valid. */
 export type Validity = Uint32Array;
