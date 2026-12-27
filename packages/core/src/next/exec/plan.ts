@@ -6417,7 +6417,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         best.minimum = external.minimum;
         best.loanSlots = external.loans;
       }
-      if (runtime.requiredBytes(entries) > Math.min(unusedRoom(), servableCap()))
+      // The phase after a hand-over restores one aggregate beside those that have not started.
+      let restored = 0;
+      for (const [id, choice] of choices)
+        if (choice.kind === "hybrid")
+          restored = Math.max(
+            restored,
+            (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
+          );
+      if (runtime.requiredBytes(entries) + restored > Math.min(unusedRoom(), servableCap()))
         leastSpillBuffers(entries);
       starChoices.delete(runtime);
       if (runtime.request.statement === null)

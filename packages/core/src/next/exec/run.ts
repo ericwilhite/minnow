@@ -539,12 +539,11 @@ export class QueryRuntime {
    */
   startsOver = false;
   #beside(slot: number, work: Promise<void>): Promise<void> {
-    if (!this.startsOver) return work;
     return work.catch((error: unknown) => {
       if (!refusedMemory(error)) throw error;
-      throw this.hasActiveInitPlans()
-        ? new NestedInitPlanWouldWait(slot)
-        : new InnerPlanRefused(this, slot, error);
+      // Another inner plan waits for this one: it gives its memory back and has it computed first.
+      if (this.hasActiveInitPlans()) throw new NestedInitPlanWouldWait(slot);
+      throw this.startsOver ? new InnerPlanRefused(this, slot, error) : error;
     });
   }
   /** Done when the inner plans are known, before anything is sized or asked for (`computeFirst`). */
@@ -1029,6 +1028,7 @@ export class QueryRuntime {
     this.#progressBytes = progress;
     this.#savedProgressBytes = savedProgress;
     this.#operatorInputs = inputs;
+    this.#knownWidths.clear();
     this.#savedSteps = null;
     this.#restored = null;
   }
@@ -1046,6 +1046,7 @@ export class QueryRuntime {
     this.#readBytes = bytes;
     this.#progressBytes = progress;
     this.#savedProgressBytes = savedProgress;
+    this.#knownWidths.clear();
     this.#savedSteps = this.#operatorProgress;
     this.#restored = restored;
   }
@@ -1508,9 +1509,9 @@ export class QueryRuntime {
   ): number {
     const { read, expressions, saved } = of;
     const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
-    const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
+    const columns = this.#columnWidths(rel.id, slots, largestInput);
     const least = this.compactJoins.has(rel.id) ? COMPACT_JOIN_STEP_BYTES : MAX_BLOB_BYTES;
-    if (columns !== undefined && columns !== null)
+    if (columns !== null)
       return Math.ceil(
         Math.max(least, saved, copies * (read / 4 + columns.row + columns.repeated)),
       );
@@ -1543,10 +1544,38 @@ export class QueryRuntime {
     number,
     (slots: readonly number[], largest: number) => { row: number; repeated: number } | null
   > | null = null;
+  /** The widths that each operator's columns were found to have since the last `readMinimum`. */
+  readonly #knownWidths = new Map<
+    number,
+    {
+      readonly slots: readonly number[];
+      readonly largest: number;
+      readonly widths: { row: number; repeated: number } | null;
+    }
+  >();
+  #columnWidths(
+    id: number,
+    slots: readonly number[],
+    largest: number,
+  ): { row: number; repeated: number } | null {
+    const measure = this.#columnProgress?.get(id);
+    if (measure === undefined) return null;
+    const known = this.#knownWidths.get(id);
+    if (
+      known?.largest === largest &&
+      known.slots.length === slots.length &&
+      known.slots.every((bytes, slot) => bytes === slots[slot])
+    )
+      return known.widths;
+    const widths = measure(slots, largest);
+    this.#knownWidths.set(id, { slots, largest, widths });
+    return widths;
+  }
   operatorColumnProgress(
     id: number,
     bound: (slots: readonly number[], largest: number) => { row: number; repeated: number } | null,
   ): void {
+    this.#knownWidths.delete(id);
     (this.#columnProgress ??= new Map()).set(id, bound);
   }
   aggregateProgress(id: number, kind: string, layout: AggregateProgressLayout): void {
@@ -2022,7 +2051,7 @@ export class QueryRuntime {
       this.dispose(() => {
         for (const grant of grants) if (!retained.has(grant)) grant.close();
       });
-      for (const grant of grants) this.#meter(grant);
+      for (const grant of grants) this.#meter(grant, undefined, true, grant === grants.at(-1));
       const governor = baseGovernor(this.governor);
       const pool =
         turns === null ||
@@ -2040,7 +2069,8 @@ export class QueryRuntime {
           grant = pool?.take(own.node, own.label, own.minimumBytes);
           if (grant !== undefined) {
             taken.set(index, grant);
-            this.#meter(grant);
+            // Its bytes were counted with the pool's.
+            this.#meter(grant, undefined, true, false);
           }
         }
         if (!grant) throw new TypeError("missing native minimum part");
@@ -2984,7 +3014,7 @@ export class QueryRuntime {
     this.#grants.push(grant);
   }
 
-  #meter(grant: Grant, rel?: OperatorIdentity, account = true): void {
+  #meter(grant: Grant, rel?: OperatorIdentity, account = true, counts = account): void {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.
     if (account) this.#grants.push(grant);
@@ -3001,10 +3031,12 @@ export class QueryRuntime {
       operatorGrants.push(grant);
     }
     const grants = this.#grants;
-    const observe = () => {
-      let total = 0;
-      for (const g of grants) total += g.held;
-      if (total > this.#peak) this.#peak = total;
+    const observe = (counted = true) => {
+      if (counted) {
+        let total = 0;
+        for (const g of grants) total += g.held;
+        if (total > this.#peak) this.#peak = total;
+      }
       if (profile !== undefined && operatorGrants !== undefined) {
         let opTotal = 0;
         for (const g of operatorGrants) opTotal += g.held;
@@ -3067,7 +3099,7 @@ export class QueryRuntime {
         return loan;
       });
     };
-    observe();
+    observe(counts);
   }
 }
 
