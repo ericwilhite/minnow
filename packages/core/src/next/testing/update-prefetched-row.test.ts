@@ -255,7 +255,7 @@ it.each(seedsFor("next-update-prefetched-row", [0x9f01, 0x9f02]))(
 );
 
 it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
-  "copies computed assigned vectors across chunks when a referenced key changes in bulk upsert or MERGE (seed %i)",
+  "copies computed assigned vectors across chunks and batches when a referenced key changes in bulk upsert or MERGE (seed %i)",
   async (seed) => {
     const pg = new PGlite();
     await pg.waitReady;
@@ -263,17 +263,23 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
     const int = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
     try {
       const scenarios: ReadonlyArray<{
-        readonly keyKind: "int" | "text";
+        readonly keyKind: "int" | "date" | "text";
         readonly stmtKind: "upsert" | "merge";
+        readonly generated: boolean;
+        readonly multiBatch: boolean;
         readonly keepKey: boolean;
       }> = [
-        { keyKind: "int", stmtKind: "merge", keepKey: false },
-        { keyKind: "text", stmtKind: "merge", keepKey: false },
-        { keyKind: "int", stmtKind: "upsert", keepKey: false },
-        { keyKind: "text", stmtKind: "upsert", keepKey: false },
-        { keyKind: "int", stmtKind: "upsert", keepKey: true },
+        { keyKind: "int", stmtKind: "merge", generated: false, multiBatch: false, keepKey: false },
+        { keyKind: "text", stmtKind: "merge", generated: false, multiBatch: false, keepKey: false },
+        { keyKind: "int", stmtKind: "upsert", generated: false, multiBatch: true, keepKey: false },
+        { keyKind: "date", stmtKind: "upsert", generated: false, multiBatch: true, keepKey: false },
+        { keyKind: "text", stmtKind: "upsert", generated: false, multiBatch: true, keepKey: false },
+        { keyKind: "int", stmtKind: "upsert", generated: true, multiBatch: true, keepKey: false },
+        { keyKind: "date", stmtKind: "upsert", generated: true, multiBatch: false, keepKey: false },
+        { keyKind: "text", stmtKind: "upsert", generated: true, multiBatch: false, keepKey: false },
+        { keyKind: "int", stmtKind: "upsert", generated: true, multiBatch: false, keepKey: true },
       ];
-      for (const { keyKind, stmtKind, keepKey } of scenarios) {
+      for (const { keyKind, stmtKind, generated, multiBatch, keepKey } of scenarios) {
         reach.beginHistory();
         const core = await new StorageCore(32).open();
         try {
@@ -282,11 +288,21 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
             await pg.exec(theirs);
           };
           await pg.exec("DROP TABLE IF EXISTS d; DROP TABLE IF EXISTS q");
-          await both("CREATE TABLE q (id INT PRIMARY KEY, n INT UNIQUE, code TEXT UNIQUE, w INT)");
+          const genCol = generated
+            ? ", g TEXT GENERATED ALWAYS AS (code || ':' || n::text) STORED"
+            : "";
+          await both(
+            `CREATE TABLE q (id INT PRIMARY KEY, n INT UNIQUE, dt DATE UNIQUE, code TEXT UNIQUE, w INT${genCol})`,
+          );
           if (keyKind === "int") {
             await both(
               "CREATE TABLE d (id INT PRIMARY KEY, r INT REFERENCES q (n))",
               "CREATE TABLE d (id INT PRIMARY KEY, r INT REFERENCES q (n) ON UPDATE CASCADE)",
+            );
+          } else if (keyKind === "date") {
+            await both(
+              "CREATE TABLE d (id INT PRIMARY KEY, rd DATE REFERENCES q (dt))",
+              "CREATE TABLE d (id INT PRIMARY KEY, rd DATE REFERENCES q (dt) ON UPDATE CASCADE)",
             );
           } else {
             await both(
@@ -294,20 +310,35 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
               "CREATE TABLE d (id INT PRIMARY KEY, rc TEXT REFERENCES q (code) ON UPDATE CASCADE)",
             );
           }
-          const total = int(600, 900);
-          const count = int(320, 480);
+          // Multi-batch cases cross BATCH_ROWS (1024) as well as the 256-row writer chunk boundary;
+          // the plain INT upsert runs 6,000 rows to match the large multi-batch key-follow case.
+          const total =
+            multiBatch && keyKind === "int" && !generated
+              ? 6_000
+              : multiBatch
+                ? int(1_400, 1_800)
+                : int(600, 900);
+          const count =
+            multiBatch && keyKind === "int" && !generated
+              ? 6_000
+              : multiBatch
+                ? int(1_250, total)
+                : int(320, 480);
           await both(
-            `INSERT INTO q SELECT x, x, 'k' || x::text, x * 2 FROM generate_series(1, ${String(total)}) AS s(x)`,
+            `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'k' || x::text, x * 2 FROM generate_series(1, ${String(total)}) AS s(x)`,
           );
           await both(
             keyKind === "int"
               ? "INSERT INTO d SELECT id, n FROM q"
-              : "INSERT INTO d SELECT id, code FROM q",
+              : keyKind === "date"
+                ? "INSERT INTO d SELECT id, dt FROM q"
+                : "INSERT INTO d SELECT id, code FROM q",
           );
-          const offset = 100_000 + int(1, 50_000);
+          const offset = 1_000_000 + int(1, 50_000);
+          const dateShift = 20_000 + int(1, 500);
           let sql: string;
           if (keepKey) {
-            sql = `INSERT INTO q SELECT x, x, 'k' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET w = q.w + EXCLUDED.w + 7`;
+            sql = `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'k' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET w = q.w + EXCLUDED.w + 7`;
           } else if (stmtKind === "merge") {
             sql =
               keyKind === "int"
@@ -316,15 +347,28 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
           } else {
             sql =
               keyKind === "int"
-                ? `INSERT INTO q SELECT x, x + ${String(offset)}, 'u-' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET n = q.n + EXCLUDED.n`
-                : `INSERT INTO q SELECT x, x + ${String(offset)}, 'u-' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code || '-' || q.code`;
+                ? `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'u-' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET n = q.n + ${String(offset)}`
+                : keyKind === "date"
+                  ? `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'u-' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET dt = q.dt + ${String(dateShift)}`
+                  : `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'u-' || x::text, x FROM generate_series(1, ${String(count)}) AS s(x) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code || '-' || q.code`;
           }
           await both(sql);
+          const mismatchSql =
+            keyKind === "int"
+              ? "SELECT count(*)::int AS bad FROM q JOIN d ON d.id = q.id WHERE d.r IS DISTINCT FROM q.n"
+              : keyKind === "date"
+                ? "SELECT count(*)::int AS bad FROM q JOIN d ON d.id = q.id WHERE d.rd IS DISTINCT FROM q.dt"
+                : "SELECT count(*)::int AS bad FROM q JOIN d ON d.id = q.id WHERE d.rc IS DISTINCT FROM q.code";
+          const mismatch = await core.execute(mismatchSql);
+          if (!("batches" in mismatch)) throw new Error("expected rows");
+          expect(oracleRows(mismatch), `${sql}: ${mismatchSql}`).toEqual([{ bad: 0 }]);
           for (const select of [
-            "SELECT id, n, code, w FROM q ORDER BY id",
+            `SELECT id, n, dt::text AS dt, code, w${generated ? ", g" : ""} FROM q ORDER BY id`,
             keyKind === "int"
               ? "SELECT id, r FROM d ORDER BY id"
-              : "SELECT id, rc FROM d ORDER BY id",
+              : keyKind === "date"
+                ? "SELECT id, rd::text AS rd FROM d ORDER BY id"
+                : "SELECT id, rc FROM d ORDER BY id",
           ]) {
             const actual = await core.execute(select);
             if (!("batches" in actual)) throw new Error("expected rows");
@@ -333,11 +377,19 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
           reach.reach("referenced key");
           reach.reach("accepted");
           reach.reach("several conflicting rows");
+          if (generated) reach.reach("bulk with generated column");
+          if (multiBatch) reach.reach("bulk across multiple batches");
           if (keepKey) {
             reach.reach("referenced key kept");
           } else {
             reach.reach("children followed");
-            reach.reach(keyKind === "int" ? "bulk computed integer key" : "bulk computed text key");
+            reach.reach(
+              keyKind === "int"
+                ? "bulk computed integer key"
+                : keyKind === "date"
+                  ? "bulk computed date key"
+                  : "bulk computed text key",
+            );
             reach.reach(stmtKind === "upsert" ? "bulk upsert" : "bulk merge");
           }
         } finally {

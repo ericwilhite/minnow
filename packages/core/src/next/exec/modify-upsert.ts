@@ -546,8 +546,16 @@ export class UpsertWriter implements Operator {
     );
     this.#oldColumns = oldColumns;
     this.#readsExcludedGenerated = this.#generatedPositions.some((pos) => excludedColumns.has(pos));
+    const hasUncheckableUpdateIndexKey = this.#updateIndexLimitSpecs.some(
+      (spec) =>
+        spec.alwaysExceeds ||
+        spec.hasUnchangedDynamic ||
+        (!spec.scalar && spec.fixedCost > spec.limit),
+    );
     this.#canBatchUpdate =
-      !hasVolatileOrSequence && (context.params.pendingInitSlots?.size ?? 0) === 0;
+      !hasVolatileOrSequence &&
+      !hasUncheckableUpdateIndexKey &&
+      (context.params.pendingInitSlots?.size ?? 0) === 0;
   }
   push(batch: Batch, transfer?: Transfer): "blocked" {
     this.#pending = this.#write(batch).finally(() => transfer?.release());

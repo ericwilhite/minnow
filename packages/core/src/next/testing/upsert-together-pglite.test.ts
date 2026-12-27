@@ -30,6 +30,8 @@ import { createReach, UPSERT_TOGETHER_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
+import type { FlatVector } from "../vector/vector.js";
+import { ColumnStore } from "../exec/column-store.js";
 import { TableWriterImpl } from "../write/transaction.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
@@ -210,7 +212,7 @@ interface GeneratedShape {
   readonly indexed: boolean;
   readonly unique: boolean;
   readonly check: boolean;
-  readonly triggers: boolean;
+  readonly triggers: "none" | "all" | "update-only";
   readonly sets: readonly string[];
   readonly wheres: readonly string[];
   readonly failSet: string | null;
@@ -226,7 +228,7 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
     indexed: true,
     unique: false,
     check: true,
-    triggers: false,
+    triggers: "none",
     sets: [
       "a = excluded.a, v = t.v + excluded.v",
       "b = excluded.b",
@@ -246,7 +248,7 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
     indexed: true,
     unique: true,
     check: false,
-    triggers: false,
+    triggers: "none",
     sets: [
       "a = excluded.a, v = excluded.v",
       "b = excluded.b, a = NULL",
@@ -265,7 +267,7 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
     indexed: true,
     unique: false,
     check: true,
-    triggers: false,
+    triggers: "none",
     sets: ["v = t.v + excluded.v", "n = excluded.n", "v = excluded.v, n = t.n + excluded.n"],
     wheres: ["", " WHERE excluded.total > t.total", " WHERE t.total < 500"],
     failSet:
@@ -280,7 +282,7 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
     indexed: true,
     unique: false,
     check: true,
-    triggers: false,
+    triggers: "none",
     sets: ["j = excluded.j", "v = excluded.v", "j = excluded.j, v = t.v + excluded.v"],
     wheres: ["", " WHERE excluded.jtag <> t.jtag", " WHERE t.jtag LIKE 'k%'"],
     failSet:
@@ -295,11 +297,26 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
     indexed: true,
     unique: false,
     check: true,
-    triggers: true,
+    triggers: "all",
     sets: ["a = excluded.a, v = excluded.v", "b = excluded.b", "a = excluded.a, b = excluded.b"],
     wheres: ["", " WHERE excluded.g <> t.g"],
     failSet:
       "a = CASE excluded.v WHEN 999 THEN repeat('x', 30) ELSE excluded.a END, v = CASE excluded.v WHEN 998 THEN NULL ELSE excluded.v END",
+  },
+  {
+    name: "text-update-only-triggers",
+    ddl: "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, a TEXT, b TEXT, n NUMERIC(9, 2), j JSONB, g TEXT GENERATED ALWAYS AS (CASE WHEN a IS NULL THEN coalesce(b, 'nil') ELSE a || '-' || coalesce(b, 'nil') END) STORED)",
+    indexSql: "CREATE INDEX idx_t_g ON t (g)",
+    genCol: "g",
+    inputKind: "text",
+    indexed: true,
+    unique: false,
+    check: false,
+    triggers: "update-only",
+    sets: ["a = excluded.a, v = excluded.v", "b = excluded.b", "a = excluded.a, b = excluded.b"],
+    wheres: ["", " WHERE excluded.g <> t.g"],
+    failSet:
+      "v = CASE excluded.v WHEN 999 THEN NULL WHEN 998 THEN 10 / (excluded.v - 998) ELSE excluded.v END, a = excluded.a",
   },
 ];
 
@@ -358,7 +375,7 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
         await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
         await both(shape.ddl);
         if (shape.indexSql !== null) await both(shape.indexSql);
-        if (shape.triggers) {
+        if (shape.triggers === "all") {
           await both("CREATE TABLE audit (tag TEXT, id INT, g TEXT)");
           await db.execute(
             `CREATE TRIGGER trg_bi BEFORE INSERT ON t FOR EACH ROW BEGIN
@@ -390,6 +407,31 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
             CREATE TRIGGER trg_bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_bu();
             CREATE TRIGGER trg_au AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_au();
           `);
+        } else if (shape.triggers === "update-only") {
+          // Separate audit targets per timing qualify for TriggerBatches, so BEFORE/AFTER UPDATE
+          // triggers run in batches alongside the batched generated-column DO UPDATE path.
+          await both(
+            "CREATE TABLE audit_bu (aid SERIAL PRIMARY KEY, id INT, old_g TEXT, new_a TEXT)",
+          );
+          await both(
+            "CREATE TABLE audit_au (aid SERIAL PRIMARY KEY, id INT, old_g TEXT, new_g TEXT)",
+          );
+          await db.execute(
+            `CREATE TRIGGER trg_bu BEFORE UPDATE ON t FOR EACH ROW BEGIN
+              INSERT INTO audit_bu (id, old_g, new_a) VALUES (OLD.id, OLD.g, NEW.a);
+            END`,
+          );
+          await db.execute(
+            `CREATE TRIGGER trg_au AFTER UPDATE ON t FOR EACH ROW BEGIN
+              INSERT INTO audit_au (id, old_g, new_g) VALUES (OLD.id, OLD.g, NEW.g);
+            END`,
+          );
+          await pg.exec(`
+            CREATE FUNCTION f_bu() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit_bu (id, old_g, new_a) VALUES (OLD.id, OLD.g, NEW.a); RETURN NEW; END $$;
+            CREATE FUNCTION f_au() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit_au (id, old_g, new_g) VALUES (OLD.id, OLD.g, NEW.g); RETURN NEW; END $$;
+            CREATE TRIGGER trg_bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_bu();
+            CREATE TRIGGER trg_au AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f_au();
+          `);
         }
 
         const count = int(40, 100);
@@ -402,10 +444,10 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
           await both(`INSERT INTO t ${columns} VALUES ${seedRows.slice(cut).join(", ")}`);
 
         // Statement 0: non-failing, no-RETURNING, partly conflicting batch with >= 2 existing
-        // updates so the work counter asserts batched execution.
+        // updates so the work counter asserts batched execution (including UPDATE-only triggers).
         for (let k = 0; k < 6; k++) {
           reach.beginHistory();
-          const guaranteedBatch = k === 0 && !shape.triggers;
+          const guaranteedBatch = k === 0 && shape.triggers !== "all";
           const returning = !guaranteedBatch && k === 1;
           const failing = !guaranteedBatch && !returning && k === 4;
           const repeatKey = !guaranteedBatch && !returning && !failing && k === 5;
@@ -516,7 +558,9 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
               reach.reach("generated column partly conflicting");
           }
           if (returning) reach.reach("generated column RETURNING");
-          if (shape.triggers) reach.reach("generated column triggers");
+          if (shape.triggers === "all") reach.reach("generated column triggers");
+          if (shape.triggers === "update-only" && ranBatched)
+            reach.reach("generated column batched UPDATE triggers");
 
           const all = `SELECT id, v, a, b, n::text, j::text, ${shape.genCol}::text FROM t ORDER BY id`;
           expect((await db.query(all)).tuples(), sql).toEqual(
@@ -540,11 +584,20 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
               );
             }
           }
-          if (shape.triggers) {
+          if (shape.triggers === "all") {
             const auditSql = "SELECT tag, id, g FROM audit ORDER BY tag, id, g";
             expect((await db.query(auditSql)).tuples(), sql).toEqual(
               (await pg.query<unknown[]>(auditSql, [], { rowMode: "array" })).rows,
             );
+          } else if (shape.triggers === "update-only") {
+            for (const auditSql of [
+              "SELECT id, old_g, new_a FROM audit_bu ORDER BY id, old_g, new_a",
+              "SELECT id, old_g, new_g FROM audit_au ORDER BY id, old_g, new_g",
+            ]) {
+              expect((await db.query(auditSql)).tuples(), sql).toEqual(
+                (await pg.query<unknown[]>(auditSql, [], { rowMode: "array" })).rows,
+              );
+            }
           }
         }
       } finally {
@@ -596,3 +649,128 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
     }
   },
 );
+
+it("skips batch halving when an updated composite index keeps an unassigned dynamic column", async () => {
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 32 << 20,
+  });
+  try {
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const ddl =
+      "CREATE TABLE u_dyn (id INT PRIMARY KEY, tenant TEXT, a TEXT, slug TEXT GENERATED ALWAYS AS (coalesce(a, '') || '-' || id::text) STORED, UNIQUE (tenant, slug))";
+    await db.execute(ddl);
+    await pg.exec(ddl);
+    const seed =
+      "INSERT INTO u_dyn (id, tenant, a) SELECT x, 'ten-' || (x % 10)::text, 'v0-' || x::text FROM generate_series(1, 200) AS s(x)";
+    await db.execute(seed);
+    await pg.exec(seed);
+
+    let batchReadRows = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+    const { read } = TableWriterImpl.prototype;
+    vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
+      this: TableWriterImpl,
+      locators,
+    ) {
+      batchReadRows += locators.length;
+      return read.call(this, locators);
+    });
+
+    const sql =
+      "INSERT INTO u_dyn (id, tenant, a) SELECT x, 'ignored', 'v1-' || x::text FROM generate_series(1, 200) AS s(x) ON CONFLICT (id) DO UPDATE SET a = excluded.a";
+    await db.execute(sql);
+    await pg.exec(sql);
+
+    // Unassigned dynamic `tenant` in UNIQUE (tenant, slug) is known in the constructor, so no
+    // batched reads or halving retries should occur before falling back to row-by-row updates.
+    expect(batchReadRows).toBe(0);
+    const checkSql = "SELECT id, tenant, a, slug FROM u_dyn ORDER BY id";
+    expect((await db.query(checkSql)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkSql, [], { rowMode: "array" })).rows,
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+it("retains proposed generated values in a live store across update retirements (borrow fence)", async () => {
+  // BoundTableRules.retireGenerated() closes each generated column's ColumnStore and frees its
+  // pool charge. Poisoning closed ColumnStore backing buffers verifies that UpsertWriter never
+  // reads proposed generated vectors after scope.retire() closes the preparation store — neither
+  // during later inserts (!insertsFirst) nor during later EXCLUDED.<gen> reads (!twoWrites).
+  const issued = new WeakMap<ColumnStore, readonly FlatVector[]>();
+  const poison = (store: ColumnStore): void => {
+    const vecs = issued.get(store);
+    if (vecs === undefined) return;
+    for (const vec of vecs) {
+      if (vec.data.layout === "varlen") vec.data.bytes.fill(0x5a);
+      else if (vec.data.layout === "i32") vec.data.values.fill(-1);
+    }
+    issued.delete(store);
+  };
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const { vectors, close, reset } = ColumnStore.prototype;
+  vi.spyOn(ColumnStore.prototype, "vectors").mockImplementation(function (this: ColumnStore) {
+    const out = vectors.call(this);
+    issued.set(this, out);
+    return out;
+  });
+  vi.spyOn(ColumnStore.prototype, "close").mockImplementation(function (this: ColumnStore) {
+    poison(this);
+    return close.call(this);
+  });
+  vi.spyOn(ColumnStore.prototype, "reset").mockImplementation(function (
+    this: ColumnStore,
+    release?: boolean,
+  ) {
+    if (release) poison(this);
+    return reset.call(this, release);
+  });
+
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 32 << 20,
+  });
+  try {
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const ddl =
+      "CREATE TABLE fence (id INT PRIMARY KEY, u INT UNIQUE, a TEXT, b TEXT, g TEXT GENERATED ALWAYS AS (coalesce(a, '') || '-' || coalesce(b, '')) STORED)";
+    await db.execute(ddl);
+    await pg.exec(ddl);
+    const seed =
+      "INSERT INTO fence (id, u, a, b) SELECT x, x, 'a' || x::text, 'b' || x::text FROM generate_series(1, 40) AS s(x)";
+    await db.execute(seed);
+    await pg.exec(seed);
+
+    // Case 1: updates precede inserts (!insertsFirst); the later insert reads proposed `g`.
+    const rows1: string[] = [];
+    for (let id = 1; id <= 10; id++)
+      rows1.push(`(${String(id)}, ${String(id)}, 'u1_${String(id)}', 'b${String(id)}')`);
+    for (let id = 101; id <= 110; id++)
+      rows1.push(`(${String(id)}, ${String(id)}, 'n1_${String(id)}', 'nb${String(id)}')`);
+    const sql1 = `INSERT INTO fence (id, u, a, b) VALUES ${rows1.join(", ")} ON CONFLICT (id) DO UPDATE SET a = excluded.a`;
+    await db.execute(sql1);
+    await pg.exec(sql1);
+
+    // Case 2: three turns (update -> insert -> update) on a table with a second UNIQUE index
+    // (!twoWrites), reading EXCLUDED.g in both SET and WHERE across turns.
+    const rows2: string[] = [];
+    for (let id = 11; id <= 20; id++)
+      rows2.push(`(${String(id)}, ${String(id)}, 'u2_${String(id)}', 'x${String(id)}')`);
+    for (let id = 201; id <= 205; id++)
+      rows2.push(`(${String(id)}, ${String(id)}, 'n2_${String(id)}', 'y${String(id)}')`);
+    for (let id = 21; id <= 30; id++)
+      rows2.push(`(${String(id)}, ${String(id)}, 'u3_${String(id)}', 'z${String(id)}')`);
+    const sql2 = `INSERT INTO fence (id, u, a, b) VALUES ${rows2.join(", ")} ON CONFLICT (id) DO UPDATE SET b = excluded.g WHERE excluded.g <> fence.g`;
+    await db.execute(sql2);
+    await pg.exec(sql2);
+
+    const checkSql = "SELECT id, u, a, b, g FROM fence ORDER BY id";
+    expect((await db.query(checkSql)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkSql, [], { rowMode: "array" })).rows,
+    );
+  } finally {
+    await db.close();
+  }
+});

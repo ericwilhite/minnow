@@ -925,6 +925,7 @@ export const UPSERT_TOGETHER_REACH = [
   "generated column RETURNING",
   "generated column partly conflicting",
   "generated column triggers",
+  "generated column batched UPDATE triggers",
   "cut into halves",
   "two rows that fail in different ways",
   "ends with 21000",
