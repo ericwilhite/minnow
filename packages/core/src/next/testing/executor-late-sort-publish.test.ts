@@ -1,12 +1,14 @@
 /** Snapshot/locator authority: access/snapshot.ts and vector/locator.ts lifetime. */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { LateFetchOperator } from "../exec/late-fetch.js";
+import { SortOperator } from "../exec/sort.js";
+import { RadixScratch } from "../exec/sort-keys.js";
 import type { Transfer } from "../exec/pipeline.js";
 import type { Batch } from "../vector/vector.js";
 
@@ -156,3 +158,62 @@ it.each(seedsFor("next-executor-late-sort-publish", [0xd109, 0xd10a]))(
   },
   120000,
 );
+
+it("permutes small single-batch and multi-batch late-fetch winners directly without an inner SortOperator and lazily sizes RadixScratch", async () => {
+  const scratch = new RadixScratch();
+  expect(scratch.countsFor(256).length).toBe(257);
+  expect(scratch.startsFor(256).length).toBe(257);
+  expect(scratch.countsFor(65_536).length).toBe(65_537);
+  expect(scratch.startsFor(65_536).length).toBe(65_537);
+
+  for (const groupRows of [256, 64]) {
+    const core = await new StorageCore(groupRows).open();
+    try {
+      const extraCols = Array.from({ length: 18 }, (_, i) =>
+        i % 2 === 0 ? `t${String(i)} TEXT` : `n${String(i)} INT`,
+      );
+      await core.execute(
+        `CREATE TABLE lf_fast (id INT PRIMARY KEY, f INT NOT NULL, ${extraCols.join(", ")})`,
+      );
+      const rows = Array.from({ length: 200 }, (_, id) => {
+        const row: Record<string, number | string | null> = { id, f: (id * 37 + 11) % 97 };
+        for (let i = 0; i < 18; i++)
+          row[i % 2 === 0 ? `t${String(i)}` : `n${String(i)}`] =
+            (id + i) % 4 === 0
+              ? null
+              : i % 2 === 0
+                ? `val_${String(i)}_${String(id)}`
+                : id * 10 + i;
+        return row;
+      });
+      await core.writeBatch("insertBatch", "lf_fast", rows);
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+
+      let sortFinishes = 0;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with receiver
+      const origFinish = SortOperator.prototype.finish;
+      const spyFinish = vi.spyOn(SortOperator.prototype, "finish").mockImplementation(function (
+        this: SortOperator,
+      ) {
+        sortFinishes += 1;
+        return origFinish.call(this);
+      });
+      try {
+        const res = await core.execute("SELECT * FROM lf_fast ORDER BY f DESC, id ASC LIMIT 12");
+        if (!("batches" in res)) throw new Error("expected rows");
+        const expected = [...rows]
+          .sort((a, b) => Number(b.f) - Number(a.f) || Number(a.id) - Number(b.id))
+          .slice(0, 12);
+        expect(oracleRows(res), `groupRows=${String(groupRows)}`).toEqual(expected);
+        // Only the outer Top-N SortOperator finishes; LateFetchOperator permutes directly.
+        expect(sortFinishes, `groupRows=${String(groupRows)}`).toBe(1);
+      } finally {
+        spyFinish.mockRestore();
+      }
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }
+});

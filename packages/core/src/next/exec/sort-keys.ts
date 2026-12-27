@@ -1700,14 +1700,29 @@ const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
  * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
- * operator (a sort job pauses between slices).
+ * operator (a sort job pauses between slices). Arrays are allocated lazily on first use — and
+ * 8-bit MSD passes (all sorts below 65,536 rows) use 257-word scratch instead of 65,537 words.
  */
 export class RadixScratch {
   static readonly BYTES = 2 * 65_537 * 4 + 4 * PREFIX_WORDS;
-  readonly counts = new Int32Array(65_537);
-  readonly starts = new Int32Array(65_537);
+  #counts: Int32Array | null = null;
+  #starts: Int32Array | null = null;
+  #smallCounts: Int32Array | null = null;
+  #smallStarts: Int32Array | null = null;
   /** Per prefix word, the bits in which some tuple of a range differs from its first. */
   readonly diffs = new Uint32Array(PREFIX_WORDS);
+  get counts(): Int32Array {
+    return (this.#counts ??= new Int32Array(65_537));
+  }
+  get starts(): Int32Array {
+    return (this.#starts ??= new Int32Array(65_537));
+  }
+  countsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallCounts ??= new Int32Array(257)) : this.counts;
+  }
+  startsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallStarts ??= new Int32Array(257)) : this.starts;
+  }
 }
 
 /** Synchronous bounded MSD kernels: called from the sliced generator so V8 compiles tight loops. */
@@ -1949,8 +1964,8 @@ export function* msdSort(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
@@ -2065,8 +2080,8 @@ export function* msdSort4(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
