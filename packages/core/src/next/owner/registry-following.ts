@@ -1,7 +1,7 @@
 /** Original follow inputs bind by scalar RI ID. Queued entries never change, and every
  * range shares the root directory. Source capture is a checkpoint, not an AFTER drain. */
 import { ownedController, withLinkedSignal } from "../signals.js";
-import type { CatalogView, ForeignKeyDef, TableDef } from "../access/catalog.js";
+import type { CatalogView, ForeignKeyDef, IndexDef, TableDef } from "../access/catalog.js";
 import type {
   CommandToken,
   ReferentialEntry,
@@ -73,7 +73,6 @@ export class RegistryFollowing {
   #leftLateOnce = false;
   /** Per child table, the actions still to run that move children off a key left late. */
   readonly #toMove = new Map<number, number>();
-  readonly #writtenOnce = new Map<number, boolean>();
   readonly #apart = new Map<number, boolean>();
   readonly #bytes: number;
   #keys: Float64Array | null = null;
@@ -508,7 +507,7 @@ export class RegistryFollowing {
   /**
    * Whether two rows of `table` may hold one key for a while and still keep their own children. A
    * row that took a key must hold it until the row before it leaves (`#leftLate` looks for it), so
-   * each row there, and in every table that follows it, is written once.
+   * each unique key there, and in every table that follows it, is written once.
    */
   #staysApart(table: TableDef): boolean {
     let apart = this.#apart.get(table.id);
@@ -524,23 +523,36 @@ export class RegistryFollowing {
     this.#apart.set(table.id, apart);
     return apart;
   }
-  /** Whether foreign-key actions write each row of `table` at most once, and no trigger does. */
+  /**
+   * Whether foreign-key actions write the columns of each unique key of `table` at most once in a
+   * row, and no trigger does. A write of other columns leaves the row with its key: that of a table
+   * that references itself, for one, which changes the reference and not the key.
+   */
   #isWrittenOnce(table: TableDef): boolean {
-    const known = this.#writtenOnce.get(table.id);
-    if (known !== undefined) return known;
-    // (A cycle of foreign keys meets this answer.)
-    this.#writtenOnce.set(table.id, false);
+    return table.indexes.every((index) => !index.unique || this.#keyWrittenOnce(table, index, []));
+  }
+  /** `below`: the tables whose keys take their value from this one. */
+  #keyWrittenOnce(table: TableDef, index: IndexDef, below: readonly number[]): boolean {
     const { catalog } = this.scope,
-      writers = table.foreignKeys.filter((fk) => !asks(fk.onDelete) || !asks(fk.onUpdate)),
-      parent = writers[0] && catalog.table(writers[0].parentTableId),
-      once =
-        writers.length < 2 &&
-        !catalog.triggers.some(({ statements }) =>
-          statements.some(({ targetTableId }) => targetTableId === table.id),
-        ) &&
-        (parent === undefined || this.#isWrittenOnce(parent));
-    this.#writtenOnce.set(table.id, once);
-    return once;
+      writers = table.foreignKeys.filter(
+        (fk) =>
+          (!asks(fk.onDelete) || !asks(fk.onUpdate)) &&
+          fk.columnIds.some((id) => index.columnIds.includes(id)),
+      ),
+      [writer] = writers;
+    if (
+      writers.length > 1 ||
+      catalog.triggers.some(({ statements }) =>
+        statements.some(({ targetTableId }) => targetTableId === table.id),
+      )
+    )
+      return false;
+    if (writer === undefined) return true;
+    const tables = [...below, table.id],
+      parent = catalog.table(writer.parentTableId) ?? invalid(),
+      key = parent.indexes.find(({ id }) => id === writer.parentIndexId) ?? invalid();
+    // The statement itself may write a table it meets again.
+    return !tables.includes(parent.id) && this.#keyWrittenOnce(parent, key, tables);
   }
   /** Whether rows of `tableId` may hold a key that another one is still to leave: its unique keys
    * are not to be checked yet. */

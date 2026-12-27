@@ -476,8 +476,10 @@ for the semver and stored-format compatibility policy.
 - **Changing a key (`@minnowdb/core`).** An `UPDATE` of a key failed with `0A000` when a child table has a
   `NOT ENFORCED` foreign key, when the table references itself, or when a trigger fires another one, and
   a table on the way has a `CHECK` or generated column that builds or compares text, `NUMERIC`, UUID, or
-  JSON values. It now works, and the child rows follow the new key. A `MERGE` that changes no key no
-  longer fails because of the child tables. See
+  JSON values. It now works, and the child rows follow the new key. `MERGE` now takes the same foreign-key
+  actions and triggers as `UPDATE`; before, one that changed a key failed with `0A000` when a foreign key
+  names an `ON UPDATE` action. Two rows can also swap their keys when their table references itself and
+  a child table has the reference in its own key; before, this failed with `23505`. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are

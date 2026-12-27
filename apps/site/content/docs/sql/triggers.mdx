@@ -67,13 +67,13 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
 
 - `RETURNING`, `ON CONFLICT`, or `db.upsert()` when a trigger body fires another trigger, when a
   foreign-key action writes a table with triggers, or when a write of a `BEFORE` trigger changes the
-  statement's own table through a foreign key. The same can happen with an `ON DELETE SET DEFAULT` or
-  `ON UPDATE` action. Leave the clause out, and read the rows with a `SELECT` in the same transaction.
+  statement's own table through a foreign key. The same can happen with an `ON DELETE SET DEFAULT`
+  action, or an `ON UPDATE` action other than `CASCADE`. Leave the clause out, and read the rows with a
+  `SELECT` in the same transaction.
 - `MATCH`, or a subquery that reads no column of the rows around it (such as
   `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
   trigger body fires another trigger, and so on. Run the subquery first and pass its value.
-- A `MERGE` in the same cases. A `MERGE` that changes a key is also refused when the foreign key names
-  an `ON UPDATE` action. Use `UPDATE ... FROM` instead.
+- A `MERGE` that takes two values of one row from the same sequence, in the same cases.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
 
@@ -130,9 +130,10 @@ holds the memory: close it, or retry once it ends. See
 [Memory](/docs/engine/memory).
 
 Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
-the child rows of many parents at once. For `SET DEFAULT` and `ON UPDATE` actions, some schemas still
-take a millisecond or more per parent row: a table that references itself, two foreign keys that reach
-the same child table, or a default that is not a constant.
+the child rows of many parents at once. For `SET DEFAULT`, and for `ON UPDATE` actions other than
+`CASCADE`, some schemas still take a millisecond or more per parent row: a table that references itself,
+two foreign keys that reach the same child table, or a default that is not a constant. So does a
+`MERGE` that deletes some parent rows and changes the key of others.
 
 ## Dropping a trigger
 

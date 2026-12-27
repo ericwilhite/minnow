@@ -8,7 +8,7 @@
  * through keys no row holds, and its rows after them are the ones expected here.
  *
  * Generated: the kind of key, one or two foreign keys of the child (over the same column or not), a
- * table that references itself, a grandchild, triggers, which rows change and how, and whether the
+ * child whose own key holds the reference, a table that references itself, a grandchild, triggers, which rows change and how, and whether the
  * actions run for all parent rows together or parent by parent, on the ordinary writer or as native
  * commands.
  *
@@ -83,15 +83,21 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
       const second = self || chance(0.6) ? null : pick(["a", "b"] as const);
       const grandchild = !composite && !self && second === null && chance(0.4);
       const childrenKey = grandchild ? " UNIQUE" : "";
+      // The parent references itself beside its child, and the child's own key holds its reference.
+      const selfToo = !self && !composite && chance(0.35);
+      const line =
+        !self && !grandchild && second === null && chance(0.4)
+          ? pick([", UNIQUE (ct, a, b)", ", UNIQUE (a, b)", ", PRIMARY KEY (a, b)"])
+          : "";
       const modes = [mode(), mode(), mode()];
       const ddl = [
-        `CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT${self ? ", a INT" : ""}, UNIQUE ${key}${
-          self ? `, FOREIGN KEY (a) REFERENCES p (k)${modes[0] ?? ""}` : ""
+        `CREATE TABLE p (id INT PRIMARY KEY, t INT, k INT${self || selfToo ? ", a INT" : ""}, UNIQUE ${key}${
+          self || selfToo ? `, FOREIGN KEY (a) REFERENCES p (k)${modes[self ? 0 : 1] ?? ""}` : ""
         })`,
       ];
       if (!self)
         ddl.push(
-          `CREATE TABLE c (id INT PRIMARY KEY, ct INT, a INT${childrenKey}, b INT, CONSTRAINT first FOREIGN KEY ${child} REFERENCES p ${key}${modes[0] ?? ""}${
+          `CREATE TABLE c (id INT ${line.includes("PRIMARY") ? "UNIQUE" : "PRIMARY KEY"}, ct INT, a INT${childrenKey}, b INT${line}, CONSTRAINT first FOREIGN KEY ${child} REFERENCES p ${key}${modes[0] ?? ""}${
             second === null
               ? ""
               : `, CONSTRAINT second FOREIGN KEY ${composite ? `(ct, ${second})` : `(${second})`} REFERENCES p ${key}${modes[1] ?? ""}`
@@ -101,7 +107,9 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
         ddl.push(
           `CREATE TABLE g (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES c (a)${modes[2] ?? ""})`,
         );
-      const trigger = chance(0.25) ? pick(self ? ["p"] : ["p", "c"]) : null;
+      const trigger = chance(selfToo && line !== "" ? 0.6 : 0.25)
+        ? pick(self ? ["p"] : ["p", "c"])
+        : null;
       const minnowOnly =
         trigger === null
           ? []
@@ -118,19 +126,21 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
       const nullable = (value: number): string => (chance(0.1) ? "NULL" : String(value));
       const fill = [
         `INSERT INTO p VALUES ${list(
-          keys.map((k, at) => `(${String(at)}, 1, ${String(k)}${self ? ", NULL" : ""})`),
+          keys.map((k, at) => `(${String(at)}, 1, ${String(k)}${self || selfToo ? ", NULL" : ""})`),
         )}`,
       ];
-      if (self) fill.push(`UPDATE p SET a = (k * 7) % ${String(rows)} + 1 WHERE id % 5 > 0`);
-      else
+      if (self || selfToo)
+        fill.push(`UPDATE p SET a = (k * 7) % ${String(rows)} + 1 WHERE id % 5 > 0`);
+      if (!self)
         fill.push(
           `INSERT INTO c VALUES ${list(
             grandchild
               ? keys.map((k) => `(${String(k)}, 1, ${String(k)}, 0)`)
-              : Array.from(
-                  { length: rows * 2 },
-                  (_, id) =>
-                    `(${String(id)}, 1, ${nullable(1 + below(rows))}, ${second === "b" ? nullable(1 + below(rows)) : "0"})`,
+              : Array.from({ length: rows * 2 }, (_, id) =>
+                  // (Two lines of each parent; no row holds a line of a parent twice.)
+                  line !== ""
+                    ? `(${String(id)}, 1, ${String(1 + (id % rows))}, ${String(id < rows ? 0 : 1)})`
+                    : `(${String(id)}, 1, ${nullable(1 + below(rows))}, ${second === "b" ? nullable(1 + below(rows)) : "0"})`,
                 ),
           )}`,
         );
@@ -181,11 +191,8 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
                 ["part of the rows", "k + 1", `k >= ${String(1 + below(rows))}`],
                 ["part of the rows", "k + 1", `k <= ${String(1 + below(rows))}`],
               ] as const);
-        // (Named actions, and actions that fire triggers, refuse it: docs, sql/triggers.mdx.)
-        const returning =
-          trigger === "p" && !self && round > 0 && !ddl.some((table) => table.includes("ON UPDATE"))
-            ? " RETURNING id"
-            : "";
+        // (Actions that fire triggers refuse it: docs, sql/triggers.mdx.)
+        const returning = trigger === "p" && !self && !selfToo && round > 0 ? " RETURNING id" : "";
         const sql = `UPDATE p SET ${changed} = ${next} WHERE ${where}${returning}`;
         ran.push(sql);
         const after = `CASE WHEN ${where} THEN ${next} ELSE ${changed} END`;
@@ -214,11 +221,17 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
           continue;
         }
         reach.reach(kind);
-        reach.reach(together ? "all parents together" : "parent by parent");
+        reach.reach(
+          together && !(selfToo && trigger === "p") ? "all parents together" : "parent by parent",
+        );
         if (returning !== "") reach.reach("RETURNING");
         if (way === "ordinary writer") reach.reach("parent by parent on the ordinary writer");
         else expect(triggerBatchWork.fallbacks, label()).toBe(fallbacks);
         if (self) reach.reach("a table that references itself");
+        if (selfToo) reach.reach("a table that references itself, with a child");
+        if (line !== "") reach.reach("a reference in the child's own key");
+        if (selfToo && line !== "" && kind !== "part of the rows")
+          reach.reach(`both, ${trigger === null ? "no trigger" : "a trigger"}`);
         if (composite) reach.reach("a composite key");
         if (second === "a") reach.reach("two foreign keys over one column");
         if (second === "b") reach.reach("two foreign keys over two columns");
@@ -331,6 +344,8 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
         "INSERT INTO c (id, a) VALUES (NEW.id + 1000, NEW.k)",
       ]);
       const fires = trigger !== null && !name.startsWith("two keys that");
+      // A trigger that changes no row here: keys that only follow go row by row beside it.
+      const logs = !fires && random() < 0.5;
       await pg.exec(
         ["g", "c", "r", "q", "p"].map((table) => `DROP TABLE IF EXISTS ${table}`).join("; "),
       );
@@ -346,7 +361,12 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
         );
         await db.execute(`CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN ${trigger}; END`);
       }
-      const label = `seed ${String(seed)}, history ${String(history)}\n${[...ddl, ...fill, ...(fires ? [trigger] : []), change("")].join(";\n")}`;
+      const log = [
+        "CREATE TABLE seen (id INT)",
+        "CREATE TRIGGER z AFTER UPDATE ON p FOR EACH ROW BEGIN INSERT INTO seen VALUES (NEW.id); END",
+      ];
+      if (logs) for (const sql of log) await db.execute(sql);
+      const label = `seed ${String(seed)}, history ${String(history)}\n${[...ddl, ...fill, ...(fires ? [trigger] : logs ? log : []), change("")].join(";\n")}`;
       let expected = await stateOf(pg.exec(change("")));
       const accepted = expected === null;
       if (expected === "23505" && !fires) {
@@ -374,6 +394,8 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
           reach.reach(name);
           reach.reach(accepted ? "accepted by PostgreSQL" : "accepted by PostgreSQL in two steps");
           if (fires) reach.reach("accepted by PostgreSQL, with a trigger");
+          if (logs && !accepted && name === "a row that two keys change")
+            reach.reach("a row that two keys change, in two steps beside a trigger");
         }
       }
       expect((await db.checkIntegrity()).ok, label).toBe(true);
@@ -599,24 +621,23 @@ it.each(seedsFor("key-shift-pglite rules that build values", [6601, 6602, 6603, 
         const call = pick(["SQL", "SQL", "db.update()", "a transaction", "rolled back"] as const);
         // (RETURNING is refused where a statement's actions fire triggers: sql/triggers.mdx.)
         const returns =
-          audited.length === 0 && links.every(({ mode }) => !mode.startsWith("ON")) && chance(0.3);
-        // (MERGE is refused where a cascade, or a trigger of a child, comes with the changed key.)
-        const merges =
-          !chained &&
-          links.every(({ mode }) => !mode.startsWith("ON")) &&
-          audited.every((table) => table === "p" && !self);
-        const form = pick([
-          "UPDATE",
-          "UPDATE",
-          "UPDATE FROM",
-          merges ? "MERGE" : "UPDATE",
-        ] as const);
+          audited.length === 0 &&
+          links.every(({ mode }) => (FOLLOWS as readonly string[]).includes(mode)) &&
+          chance(0.3);
+        const form = pick(["UPDATE", "UPDATE", "UPDATE FROM", "MERGE"] as const);
+        const inserts = form === "MERGE" && call !== "db.update()" && chance(0.4);
         const sql = {
           UPDATE: `UPDATE p SET k = ${next} WHERE ${where}`,
           "UPDATE FROM": "UPDATE p SET k = s.n FROM s WHERE p.id = s.o",
-          MERGE: "MERGE INTO p USING s ON p.id = s.o WHEN MATCHED THEN UPDATE SET k = s.n",
+          MERGE: `MERGE INTO p USING s ON p.id = s.o WHEN MATCHED THEN UPDATE SET k = s.n${inserts ? " WHEN NOT MATCHED THEN INSERT (id, k, name, amount) VALUES (s.o, s.n, 'new', 1)" : ""}`,
         }[form];
-        const source = ["DELETE FROM s", `INSERT INTO s SELECT id, ${next} FROM p WHERE ${where}`];
+        const source = [
+          "DELETE FROM s",
+          `INSERT INTO s SELECT id, ${next} FROM p WHERE ${where}`,
+          ...(inserts
+            ? [`INSERT INTO s VALUES (${String(5_000 + round)}, ${key(5_000 + round)})`]
+            : []),
+        ];
         // A statement that changes no key, whatever references the table.
         const other = pick(
           chained && audited.includes("p")
@@ -706,6 +727,7 @@ it.each(seedsFor("key-shift-pglite rules that build values", [6601, 6602, 6603, 
         }
         if (call !== "db.update()" || !isPrimary) followed.reach(call);
         if (call !== "db.update()" || isPrimary) followed.reach(form);
+        if (inserts) followed.reach("MERGE that inserts too");
         followed.reach(`${other} of no key`);
         followed.reach(way);
         followed.reach(`${type} key`);
@@ -735,6 +757,40 @@ it.each(seedsFor("key-shift-pglite rules that build values", [6601, 6602, 6603, 
     await pg.exec(cleared);
   },
 );
+
+/** Law: docs, sql/ddl.mdx ("A swap is allowed"). PostgreSQL refuses it for the order of its checks. */
+it.each(
+  [
+    "REFERENCES p (id)",
+    "REFERENCES p (id) ON UPDATE SET NULL",
+    "REFERENCES p (id) NOT ENFORCED",
+  ].flatMap((up) =>
+    [
+      "UPDATE p SET id = CASE id WHEN 7 THEN 9 ELSE 7 END WHERE id IN (7, 9)",
+      "UPDATE p SET id = id + 2",
+      "MERGE INTO p USING (SELECT 7 AS a, 9 AS b UNION ALL SELECT 9, 7) s ON p.id = s.a WHEN MATCHED THEN UPDATE SET id = s.b",
+    ].map((sql) => ({ up, sql })),
+  ),
+)("a child whose own key holds its reference, and a parent with $up: $sql", async ({ up, sql }) => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  for (const statement of [
+    `CREATE TABLE p (id INTEGER PRIMARY KEY, up INTEGER ${up})`,
+    "CREATE TABLE d (r INTEGER REFERENCES p (id) ON UPDATE CASCADE, line INTEGER, n INTEGER, PRIMARY KEY (r, line))",
+    "INSERT INTO p VALUES (7, NULL), (9, 7)",
+    "INSERT INTO d VALUES (7, 3, 1), (9, 3, 2)",
+    sql,
+  ])
+    await db.execute(statement);
+  const [seven, nine] = sql.includes("id + 2") ? [9, 11] : [9, 7];
+  expect((await db.query("SELECT r, n FROM d ORDER BY n")).tuples()).toEqual([
+    [seven, 1],
+    [nine, 2],
+  ]);
+  expect((await db.query("SELECT up FROM p WHERE id = " + String(nine))).tuples()).toEqual([
+    [up.includes("NULL") ? null : seven],
+  ]);
+  await db.close();
+});
 
 /**
  * Without an index the children are found in the stored column, whose statistics and dictionary say

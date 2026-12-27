@@ -371,6 +371,10 @@ export const KEY_SHIFT_REACH = [
   "parent by parent on the ordinary writer",
   "RETURNING",
   "a table that references itself",
+  "a table that references itself, with a child",
+  "a reference in the child's own key",
+  "both, no trigger",
+  "both, a trigger",
   "a composite key",
   "two foreign keys over one column",
   "two foreign keys over two columns",
@@ -383,6 +387,7 @@ export const KEY_SHIFT_REACH = [
   "accepted by PostgreSQL",
   "accepted by PostgreSQL in two steps",
   "accepted by PostgreSQL, with a trigger",
+  "a row that two keys change, in two steps beside a trigger",
   "refused by PostgreSQL, with a trigger",
   "refused by a unique key",
 ] as const;
@@ -438,6 +443,7 @@ export const KEY_FOLLOW_REACH = [
   "UPDATE FROM",
   "MERGE",
   "UPDATE of no key",
+  "MERGE that inserts too",
   "MERGE of no key",
   "INSERT of no key",
   "RETURNING",
@@ -522,6 +528,15 @@ export const MERGE_CHILDREN_REACH = [
   "more keys changed than one write takes",
   "deletes and changes parents",
   "deletes and changes, refused",
+  "MERGE, a key with ON UPDATE CASCADE",
+  "MERGE, a key with ON UPDATE SET NULL",
+  "MERGE, a key with ON UPDATE NO ACTION",
+  "MERGE, a key with ON UPDATE RESTRICT",
+  "MERGE, a named action on rows that reference themselves",
+  "MERGE, a trigger of a child",
+  "MERGE, triggers of two children",
+  "MERGE, a trigger that fires another",
+  "MERGE, a trigger on rows that reference themselves",
 ] as const;
 
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */

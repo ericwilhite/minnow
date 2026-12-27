@@ -49,6 +49,7 @@ import type {
   TriggerEvent,
 } from "../access/trigger-def.js";
 import { tableRuleProgram } from "../exec/rule-program.js";
+import { statementRuleReach } from "../exec/statement-reach.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { Vector } from "../vector/vector.js";
@@ -135,6 +136,8 @@ interface Write {
   readonly assigned: ReadonlySet<number>;
   /** The foreign key whose action writes; null for the statement's own write. */
   readonly key: ForeignKeyDef | null;
+  /** That action. */
+  readonly action: ForeignKeyDef["onUpdate"] | ForeignKeyDef["onDelete"] | null;
 }
 
 /** What a statement and its foreign-key actions write and ask. */
@@ -162,7 +165,7 @@ export function triggerBatchPlan(
 
 function build(plan: PhysicalPlan, root: Modify, source: TriggerBatchSource): TriggerBatchPlan {
   const { catalog } = source;
-  const reach = rowWrites(catalog, root.tableId, ownWrites(catalog, root));
+  const reach = rowWrites(catalog, root);
   const rows = reach.writes;
   const written = new Set(rows.map((write) => write.tableId));
   const fired = rows.flatMap((write) => {
@@ -231,9 +234,12 @@ function explicitActions(source: TriggerBatchSource, { writes, asked }: Reach): 
   const written = new Set(writes.map(({ tableId }) => tableId));
   // A row that two keys reach, or one asked for by one key and written through another, is met in
   // PostgreSQL's order of the parent rows.
-  if (written.size < writes.length || [...asked].some((id) => written.has(id))) rowByRow();
+  // (No row is written by two of the statement's own writes.)
+  const own = writes.filter(({ key }) => key === null).length;
+  if (written.size < writes.length - own + 1 || [...asked].some((id) => written.has(id)))
+    rowByRow();
   const defaults = new Map<number, readonly Vector[]>();
-  for (const { tableId, event, assigned, key } of writes) {
+  for (const { tableId, event, assigned, key, action } of writes) {
     if (key === null || event !== "update") continue;
     const child = tableOf(catalog, tableId);
     if (child.columns.some((column) => column.generatedSql !== null && isKey(key, column.id)))
@@ -249,13 +255,12 @@ function explicitActions(source: TriggerBatchSource, { writes, asked }: Reach): 
       )
     )
       rowByRow();
-    const parentWrite = writes.find((write) => write.tableId === key.parentTableId);
-    if ((parentWrite?.event === "delete" ? key.onDelete : key.onUpdate) !== "setDefault") continue;
-    const own = source.defaults(child);
+    if (action !== "setDefault") continue;
+    const ownDefaults = source.defaults(child);
     defaults.set(
       key.id,
       key.columnIds.map((id) => {
-        const expr = own.find(({ columnId }) => columnId === id)?.expr ?? rowByRow();
+        const expr = ownDefaults.find(({ columnId }) => columnId === id)?.expr ?? rowByRow();
         const type = child.columns.find((column) => column.id === id)?.type ?? rowByRow();
         // Anything but a constant is left to the row path, which evaluates it for each parent.
         if (expr.op !== "literal" || !samePhysicalType(expr.type, type)) rowByRow();
@@ -277,9 +282,19 @@ function ownWrites(
   catalog: CatalogView,
   root: Modify,
 ): ReadonlyArray<{ readonly event: TriggerEvent; readonly assigned: readonly number[] }> {
-  const { kind, onConflict } = root;
+  const { kind, onConflict, merge } = root;
   if (kind === "insert" || kind === "update" || kind === "delete")
     return [{ event: kind, assigned: root.assigned }];
+  if (kind === "merge" && merge !== undefined) {
+    const assigned = new Map<TriggerEvent, readonly number[]>();
+    for (const { action } of merge.actions)
+      if (action.kind !== "nothing")
+        assigned.set(action.kind, [
+          ...(assigned.get(action.kind) ?? []),
+          ...(action.kind === "update" ? action.assigned : []),
+        ]);
+    return [...assigned].map(([event, columns]) => ({ event, assigned: columns }));
+  }
   if (kind !== "upsert" || onConflict === null) rowByRow();
   // BEFORE INSERT fires for the rows that conflict too, and only written rows are captured.
   if (
@@ -296,18 +311,17 @@ function ownWrites(
 }
 
 /** The statement's own writes and those of its foreign-key actions, one entry per foreign key. */
-function rowWrites(
-  catalog: CatalogView,
-  tableId: number,
-  own: ReturnType<typeof ownWrites>,
-): Reach {
-  const writes: Write[] = own.map(({ event, assigned }) => ({
+function rowWrites(catalog: CatalogView, root: Modify): Reach {
+  const { tableId } = root;
+  const writes: Write[] = ownWrites(catalog, root).map(({ event, assigned }) => ({
     tableId,
     event,
     assigned: changed(tableOf(catalog, tableId), assigned),
     key: null,
+    action: null,
   }));
   const asked = new Set<number>();
+  const needsActions = statementRuleReach(catalog, tableId, root).unsupportedReferentialActions;
   let explicit = false;
   const seen = new Set<string>();
   // (The walk meets the writes it adds.)
@@ -325,7 +339,7 @@ function rowWrites(
         } else {
           if (columns?.some((id) => write.assigned.has(id)) === false) continue;
           if (!key.enforced && !followsOnly(key)) continue;
-          if (key.onUpdate !== "follow") explicit = true;
+          if (key.onUpdate !== "follow" && needsActions) explicit = true;
         }
         const action = removed ? key.onDelete : key.onUpdate;
         if (action === "restrict" || action === "noAction") {
@@ -342,6 +356,7 @@ function rowWrites(
           event: next,
           assigned: changed(child, key.columnIds),
           key,
+          action,
         });
       }
   }

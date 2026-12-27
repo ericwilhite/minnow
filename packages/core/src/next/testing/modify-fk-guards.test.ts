@@ -1,4 +1,4 @@
-/** New catalog action modes require their actual RI driver, never legacy follow aliases. */
+/** Action modes the executor does not run are refused; ON UPDATE CASCADE follows the key. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -52,11 +52,11 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
               if (!parentIndex) throw new Error("k index");
               const deleting = mode === "deleteDefault",
                 info = mode === "informational",
-                // Without a named action a changed key is followed, NOT ENFORCED too.
-                follows = info || mode === "follow";
+                // CASCADE, or no named action: a changed key is followed, NOT ENFORCED too.
+                follows = info || mode === "follow" || mode === "CASCADE";
               const action = deleting
                 ? "ON DELETE SET DEFAULT"
-                : follows
+                : info || mode === "follow"
                   ? ""
                   : "ON UPDATE " + mode;
               if (info)
