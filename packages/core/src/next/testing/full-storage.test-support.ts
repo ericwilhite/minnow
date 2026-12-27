@@ -5,6 +5,7 @@
  */
 import { Broker } from "../owner/broker.js";
 import { connectClient, type ClientConnectionOptions } from "../owner/client-connect.js";
+import type { ProtocolClientOptions } from "../owner/client.js";
 import { workerOwner, type StartOwner } from "../owner/connector.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -44,12 +45,19 @@ export interface FullStorageWorldOptions {
   readonly tear?: boolean;
 }
 
+/** Connection options; `protocolOptions` also sets the versions that the page claims to have. */
+export interface TabOptions extends Partial<Omit<ClientConnectionOptions, "protocolOptions">> {
+  readonly protocolOptions?: ProtocolClientOptions;
+}
+
 /** A tab, and the owners it has hosted so far. */
 export interface Tab {
   readonly db: MinnowDatabaseClient;
   readonly hosts: OwnerHost[];
   /** Owner starts this tab asked for, also those that failed. */
   starts: number;
+  /** The server has this tab's worker file no more: each start from now on fails to load it. */
+  unloaded: boolean;
 }
 
 export class FullStorageWorld {
@@ -113,9 +121,14 @@ export class FullStorageWorld {
   }
 
   /** A tab: a client that finds an owner through the broker, or hosts one. */
-  tab(options: Partial<ClientConnectionOptions> = {}): Tab {
+  tab(options: TabOptions = {}): Tab {
     const locks = this.registry.context();
-    const tab: { -readonly [K in keyof Tab]: Tab[K] } = { db: null as never, hosts: [], starts: 0 };
+    const tab: { -readonly [K in keyof Tab]: Tab[K] } = {
+      db: null as never,
+      hosts: [],
+      starts: 0,
+      unloaded: false,
+    };
     tab.db = connectClient({
       database: "db",
       locks,
@@ -149,6 +162,15 @@ export class FullStorageWorld {
   }
 
   #worker(tab: Tab, context: WebLockManager): Worker {
+    if (tab.unloaded) {
+      const worker = {
+        onerror: null as (() => void) | null,
+        postMessage: () => undefined,
+        terminate: () => undefined,
+      };
+      setTimeout(() => worker.onerror?.(), 0);
+      return worker as unknown as Worker;
+    }
     const locks = this.locks;
     const life = new AbortController();
     const later = (deliver: () => void) =>

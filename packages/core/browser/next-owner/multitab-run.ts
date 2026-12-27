@@ -4,6 +4,7 @@
  * without the port broker, and times what each call waits for.
  */
 import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
+import type { ProtocolClientOptions } from "../../dist/next/owner/client.js";
 import type { MinnowDatabaseClient } from "../../dist/next/owner/database-client.js";
 
 type Store = "opfs" | "indexeddb";
@@ -107,7 +108,8 @@ export async function open(
     stopped: [],
     scriptMs: null,
   };
-  const version = options.engine === undefined ? {} : { engine: options.engine };
+  const version: ProtocolClientOptions =
+    options.engine === undefined ? {} : { engine: options.engine };
   s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,

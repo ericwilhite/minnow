@@ -6,9 +6,8 @@
  */
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { sleep, until } from "../async.test-support.js";
-import type { ClientConnectionOptions } from "../owner/client-connect.js";
 import { SupersededError } from "../owner/errors.js";
-import { FullStorageWorld, type Tab } from "./full-storage.test-support.js";
+import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 let world: FullStorageWorld;
 let tabs: Tab[];
@@ -20,7 +19,7 @@ afterEach(async () => {
   await Promise.allSettled(tabs.map(({ db }) => db.close()));
 });
 
-function open(options: Partial<ClientConnectionOptions> = {}): Tab {
+function open(options: TabOptions = {}): Tab {
   const tab = world.tab({ announcements: true, ...options });
   tabs.push(tab);
   return tab;

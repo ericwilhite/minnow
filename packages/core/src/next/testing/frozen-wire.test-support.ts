@@ -21,6 +21,26 @@ export const FROZEN_NAMES = {
   reloadNote: "minnow:superseded-reload:db",
 } as const;
 
+/**
+ * How each lock is asked for: always exclusive, and only the owner that has the engine open steals
+ * one, the host lock, from the page that started it.
+ */
+export const FROZEN_LOCKS = {
+  [FROZEN_NAMES.ownerLock]: ["wait"],
+  [FROZEN_NAMES.hostLock]: ["steal", "wait"],
+  "minnow:db:client:*": ["wait"],
+} as const;
+
+/** The value of that note: when the page reloaded, and whether that was the second in a row. */
+export const FROZEN_RELOAD_NOTES = { first: "1766793600000", second: "1766793660000 again" };
+
+export const FROZEN_TIMES = {
+  /** So long an older tab leaves the election to the one that asked the owner to make way. */
+  yieldMs: 2_000,
+  /** An owner ends a connection that says nothing for so long. */
+  helloMs: 10_000,
+} as const;
+
 /** On the database's BroadcastChannel. */
 export const FROZEN_SIGNALS = {
   whoOwns: { t: "whoOwns", protocol: 12, broker: "0011223344556677" },
@@ -48,7 +68,94 @@ export const FROZEN_LINK = {
   frame: { n: 0, message: {} },
 } as const;
 
-/** The part of the protocol that every version shares. A successor may carry `minAppVersion` too. */
+const REGISTRATION = { db: "db", ownerId: "8899aabbccddeeff" };
+
+/** Between a tab or an owner and the broker, whose script may be another build's at the same URL. */
+export const FROZEN_BROKER = {
+  instance: { t: "instance", v: 1, supportedMin: 1, instance: "0011223344556677" },
+  connect: {
+    t: "connect",
+    v: 1,
+    db: "db",
+    clientId: "00112233445566778899aabbccddeeff",
+    nonce: 1,
+  },
+  register: {
+    t: "register",
+    instance: "0011223344556677",
+    v: 1,
+    ...REGISTRATION,
+    protocol: 12,
+    build: "",
+    lockHolder: null,
+  },
+  unregister: { t: "unregister", v: 1, ...REGISTRATION },
+  registrationAck: { t: "registrationAck", ...REGISTRATION, instance: "0011223344556677" },
+  registered: { t: "registered", ...REGISTRATION },
+  noOwner: { t: "noOwner", nonce: 1 },
+  unreachable: { t: "unreachable", nonce: 1 },
+  versionMismatch: { t: "versionMismatch", v: 1, supportedMin: 1, supportedMax: 1, nonce: 1 },
+  ping: { t: "ping", v: 1, nonce: 1 },
+  pong: { t: "pong", nonce: 1 },
+} as const;
+/** These carry a `port` too, which is in the transfer list. */
+export const FROZEN_BROKER_PORTS = {
+  port: { t: "port", nonce: 1, ownerId: "8899aabbccddeeff" },
+  client: { t: "client", clientId: "00112233445566778899aabbccddeeff" },
+} as const;
+
+/** Between a page and its owner worker, whose file may be another build's in a cache. */
+export const FROZEN_WORKER = {
+  /** With `clientPort`, and `brokerPort` or null. */
+  host: {
+    t: "minnow:host",
+    database: "db",
+    build: "",
+    settings: {
+      protocol: 12,
+      minProtocol: 12,
+      appVersion: 0,
+      minAppVersion: 0,
+      progressBoundMs: 15_000,
+      serveForMs: 0,
+    },
+  },
+  lifecycle: { t: "minnow:lifecycle", event: "visible", platform: { mobile: false } },
+  stepDown: { t: "minnow:stepDown", reason: "closing" },
+  /** With `clientPort`. */
+  client: { t: "minnow:client" },
+  /** With `brokerPort`. */
+  broker: { t: "minnow:broker" },
+} as const;
+export const FROZEN_WORKER_STATUS = {
+  progress: { t: "minnow:progress", phase: "worker started" },
+  ready: { t: "minnow:ready", ownerId: "8899aabbccddeeff", durability: "relaxed" },
+  reattachBroker: { t: "minnow:reattachBroker", instance: "0011223344556677" },
+  closing: { t: "minnow:closing", owes: false },
+  stopped: { t: "minnow:stopped", reason: "closing", stepDownMs: 1.5 },
+  failed: {
+    t: "minnow:failed",
+    error: {
+      name: "StoreLockedError",
+      message: "The store is locked",
+      props: { code: "MINNOW_STORE_LOCKED", storeName: "db", waitedMs: 1 },
+    },
+  },
+} as const;
+
+/** Why an owner refuses a `hello`. An unknown reason makes 1.0.0 connect again. */
+export const FROZEN_REFUSALS = [
+  "version",
+  "superseded",
+  "steppingDown",
+  "staleGeneration",
+  "databaseReplaced",
+] as const;
+
+/** The successor where a client's version of the app is too old for the database's tabs. */
+export const FROZEN_APP_SUCCESSOR = { ...VERSIONS, minAppVersion: 2 } as const;
+
+/** The part of the protocol that every version shares. */
 export const FROZEN_MESSAGES = {
   hello: {
     t: "hello",
@@ -100,6 +207,7 @@ export const FROZEN_MESSAGES = {
     successor: VERSIONS,
   },
   held: { t: "held", seq: 1 },
+  bye: { t: "bye" },
   stepDown: {
     t: "stepDown",
     reason: "superseded",

@@ -374,7 +374,8 @@ written by 0.x or a beta are refused and left unchanged.
   hands the database over, and goes on as a client of the newer tab. A page that is too old for the
   newer build, or for the format it stored, reloads by itself at most once a minute
   (`whenSuperseded`, `onSuperseded`). `appVersion` and `minAppVersion` do the same for a change of
-  your own that older tabs cannot work with, such as a renamed column. See
+  your own that older tabs cannot work with, such as a renamed column. A tab whose worker file a
+  deploy removed from the server lets another tab run the database, or reloads. See
   [Different builds](/docs/engine/workers#different-builds).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
   the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
@@ -420,8 +421,8 @@ written by 0.x or a beta are refused and left unchanged.
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
-  `createView().temporary()`, and `thenDoNothing()` in a merge now run. `resultDecoding: { timestamp:
-"Date" }` returns a `Date` for every timestamp.
+  `createView().temporary()`, and `thenDoNothing()` in a merge now run. The
+  new option `timestamp: "Date"` of `resultDecoding` returns a `Date` for every timestamp.
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 - **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new

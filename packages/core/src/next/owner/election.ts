@@ -49,11 +49,13 @@
  * - The broker uses its own `BROKER_PROTOCOL` (importing only constants/types from `election.js`), so builds that share it share
  *   one SharedWorker (same script URL). Its `instance` announcement carries `v`, and it answers a
  *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
- *   once, never by silence: a context on the other side of a broker format change fails fast
- *   (`OwnerUnreachableError` naming both versions) instead of after `BROKER_REQUEST_BOUND_MS`. The owner tab's own client skips the broker: it talks to
- *   its owner worker over a MessageChannel it creates.
- * - Without a shared broker: no broker at all (`openBroker: null`, or a browser with no
- *   SharedWorker, `sharedWorkerMissing`), or another one than the owner's. A SharedWorker is found
+ *   once, never by silence. A client whose broker speaks only later versions goes on as one
+ *   without a broker (below); if it finds no owner either, a newer build has the database and the
+ *   page is superseded. One that speaks only earlier versions is an `OwnerUnreachableError` naming
+ *   both. The owner tab's own client skips the broker: it talks to its owner worker over a
+ *   MessageChannel it creates.
+ * - Without a shared broker: no broker at all (`openBroker: null`, a browser with no SharedWorker,
+ *   `sharedWorkerMissing`, or a broker of a later format), or another one than the owner's. A SharedWorker is found
  *   by its script's URL, and a bundler puts a content hash in it, so tabs of two builds may use
  *   two brokers, and the owner registers only with its own. The client then asks the owner
  *   itself: `SkewSignal` `connect` on the BroadcastChannel, naming a channel made for this

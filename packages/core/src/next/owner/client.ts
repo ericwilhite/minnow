@@ -512,6 +512,8 @@ interface WindowWaiter {
 /** In issue order. A waiter leaves it once it is about to be sent, or never will be. */
 type WaiterQueue = Set<WindowWaiter>;
 
+/** Lets the page's other work run first: a message, a timer, its reload. */
+export const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
@@ -648,6 +650,8 @@ export class ProtocolClient {
   #superseded: SupersededError | null = null;
   /** Live queries of a superseded client that were not told yet (`endLives`). */
   readonly #supersededLives: ClientLiveState[] = [];
+  /** The page is to reload: until it has, live queries wait instead of failing. */
+  #keepsLives = false;
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
@@ -1058,6 +1062,7 @@ export class ProtocolClient {
       live.params = EMPTY_LIVE_PARAMS;
       this.#supersededLives.push(live);
     }
+    this.#keepsLives = keepLives;
     if (!keepLives) this.endLives();
     this.#welcome?.reject(error);
     this.#welcome = null;
@@ -1091,6 +1096,7 @@ export class ProtocolClient {
 
   /** Ends the live queries of a superseded client with its error (`markSuperseded`). */
   endLives(): void {
+    this.#keepsLives = false;
     for (const live of this.#supersededLives.splice(0)) this.#liveError(live, this.#superseded);
   }
 
@@ -1223,7 +1229,6 @@ export class ProtocolClient {
   ): ClientLiveHandle {
     if (this.#closed) throw new ClientClosedError();
     if (this.#replaced !== null) throw this.#replaced;
-    if (this.#superseded !== null) throw this.#superseded;
     const state: ClientLiveState = {
       sql,
       params: structuredClone(params),
@@ -1241,7 +1246,8 @@ export class ProtocolClient {
     };
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
     if (this.#closed) throw new ClientClosedError();
-    this.#live.add(state);
+    // A superseded client says so in the query's snapshot: this may run inside a render.
+    if (this.#superseded === null) this.#live.add(state);
     this.#startLive(state);
     this.onActivity?.();
     return {
@@ -1282,10 +1288,6 @@ export class ProtocolClient {
       this.#liveError(state, this.#replaced);
       return;
     }
-    if (this.#superseded !== null) {
-      this.#liveError(state, this.#superseded);
-      return;
-    }
     const token = ++state.token;
     const generation = this.#generation;
     state.initialErrorHandled = false;
@@ -1299,6 +1301,11 @@ export class ProtocolClient {
     // Loading may close, refresh or reconnect synchronously. Only its current job registers.
     if (state.closed || this.#closed || state.token !== token || generation !== this.#generation)
       return;
+    if (this.#superseded !== null) {
+      this.#supersededLives.push(state);
+      if (!this.#keepsLives) this.endLives();
+      return;
+    }
     const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
       live: state,
     });
@@ -2607,16 +2614,23 @@ export class ProtocolClient {
    */
   #refuse(error: Error, cursor: CursorQueue | null, reason: unknown = error): ProtocolTask {
     formatted(error);
-    if (cursor !== null) {
-      cursor.error = error;
-      cursor.rejectColumns(error);
-      cursor.wake?.();
-    }
-    // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+    const refuse = () => {
+      if (cursor !== null) {
+        cursor.error = error;
+        cursor.rejectColumns(error);
+        cursor.wake?.();
+      }
+      // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+      throw reason;
+    };
     return {
       seq: -1,
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      promise: Promise.reject(reason),
+      // An application that calls again at once, each time, must not keep the page from its reload
+      // or from the next owner: this refusal lasts, so it comes after the page's other work.
+      promise:
+        error === this.#superseded || error instanceof OwnerUnreachableError
+          ? nextTask().then(refuse)
+          : new Promise(refuse),
       retired: Promise.resolve(),
       sent: () => false,
     };

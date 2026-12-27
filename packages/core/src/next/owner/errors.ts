@@ -383,11 +383,17 @@ export class SupersededError extends MinnowError {
    * - `protocol`: the newer build runs the database, and the two share no wire protocol version.
    * - `storedFormat`: the newer build stored the database in a format this one cannot read.
    * - `appVersion`: the newer build does not work beside this version of the app (`minAppVersion`).
+   * - `workerUnavailable`: this page has to run the database itself and cannot: its worker file no
+   *   longer loads (a deploy removed it, or the browser is offline), or is of another build.
    */
-  readonly reason: "protocol" | "storedFormat" | "appVersion";
+  readonly reason: "protocol" | "storedFormat" | "appVersion" | "workerUnavailable";
+  /** Nothing of the call that failed with this was stored. */
+  readonly effect = "none";
   constructor(reason: SupersededError["reason"], options?: ErrorOptions) {
     super(
-      `A newer build of this app ${reason === "storedFormat" ? "has stored" : "runs"} the database; reload the page`,
+      reason === "workerUnavailable"
+        ? "The database worker of this page's build cannot be loaded any more; reload the page"
+        : `A newer build of this app ${reason === "storedFormat" ? "has stored" : "runs"} the database; reload the page`,
       options,
     );
     this.reason = reason;

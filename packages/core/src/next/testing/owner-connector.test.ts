@@ -1,7 +1,7 @@
 /**
- * The connector against a broker of another format (connector.ts `#brokerIncompatible`): a
- * `versionMismatch` answer or an unreadable `instance` announcement fails discovery at once with
- * `OwnerUnreachableError`, never after `BROKER_REQUEST_BOUND_MS` (15 s) of silent retries. And
+ * The connector against a broker of a later format (connector.ts `#brokerIncompatible`): after a
+ * `versionMismatch` answer or an unreadable `instance` announcement it asks the owner itself, at
+ * once, and is superseded where none answers it. And
  * `workerOwner`: an owner worker that cannot be created or sent `minnow:host` leaves no worker
  * running and no port open.
  */
@@ -91,16 +91,17 @@ async function failureWithoutDeadline(start: () => Promise<void>) {
 }
 
 /** Polls until `condition()` holds or fails after `timeoutMs` (avoids fixed-sleep flakes). */
-/** The discovery bound's own message: a failure carrying it waited for the deadline. */
 /** What these tests wait for is due at once: one second, not the shared three. */
 const until = (condition: () => boolean): Promise<void> => pollUntil(condition, 1_000);
 
-const BOUND_MESSAGE = /no database owner was found or reached within/u;
-
 describe("connector against a broker of another format", () => {
-  it("fails at once when the broker answers versionMismatch", async () => {
+  it("is superseded at once when a later broker answers versionMismatch and nobody else does", async () => {
     let connects = 0;
-    const { connector: c, opened } = connector({
+    const {
+      connector: c,
+      client,
+      opened,
+    } = connector({
       message: (port, message) => {
         if (message.t !== "connect") return;
         connects++;
@@ -114,23 +115,15 @@ describe("connector against a broker of another format", () => {
       },
     });
     const { error } = await failureWithoutDeadline(() => c.start());
-    expect(error).toBeInstanceOf(OwnerUnreachableError);
-    expect((error as Error).message).toMatch(
-      new RegExp(`broker protocol ${String(BROKER_PROTOCOL + 1)}`, "u"),
-    );
-    expect((error as Error).message).not.toMatch(BOUND_MESSAGE);
+    expect(error).toBeNull();
     expect(connects).toBe(1);
-    expect(c.status).toBe("unreachable");
-    // The port to that broker was retired: the next attempt opens a fresh one (a replaced
-    // SharedWorker, once the other build's tabs are gone) and fails as fast while it is not.
-    const again = await failureWithoutDeadline(() => c.start());
-    expect(again.error).toBeInstanceOf(OwnerUnreachableError);
-    expect((again.error as Error).message).not.toMatch(BOUND_MESSAGE);
-    expect(opened).toHaveLength(2);
+    expect(opened).toHaveLength(1);
+    expect(c.status).toBe("superseded");
+    expect(client.supersededError).toMatchObject({ reason: "protocol" });
   });
 
-  it("fails at once when the broker announces a format it cannot read", async () => {
-    const { connector: c } = connector({
+  it("is superseded at once when the broker announces a format it cannot read", async () => {
+    const { connector: c, client } = connector({
       accept: (port) => {
         port.postMessage({
           t: "instance",
@@ -143,9 +136,8 @@ describe("connector against a broker of another format", () => {
       message: () => undefined,
     });
     const { error } = await failureWithoutDeadline(() => c.start());
-    expect(error).toBeInstanceOf(OwnerUnreachableError);
-    expect((error as Error).message).toMatch(/another build of this app/u);
-    expect((error as Error).message).not.toMatch(BOUND_MESSAGE);
+    expect(error).toBeNull();
+    expect(client.supersededError).toMatchObject({ reason: "protocol" });
   });
 
   it("keeps a newer broker that still reads this format", async () => {

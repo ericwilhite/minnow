@@ -14,7 +14,7 @@ import type { WebLockManager } from "../web-locks.js";
 export function watchLock(
   locks: WebLockManager,
   name: string,
-): { readonly gone: AbortSignal; stop(): void } {
+): { readonly gone: AbortSignal; readonly stop: () => void } {
   const gone = ownedController();
   // Handed to the Web Locks service, code outside the engine: a plain controller.
   const waiting = new AbortController();
