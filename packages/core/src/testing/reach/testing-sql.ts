@@ -6630,3 +6630,22 @@ export const START_OVER_REACH = [
   "beside a set subquery",
   "beside a shared subquery",
 ] as const;
+
+/** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
+export const PLAN_MINIMUM_REACH = [
+  "many operators under a small cap",
+  "a minimum above the cap",
+  "empty tables",
+  "small tables",
+  "larger tables",
+  "seven joins and more",
+  "conditions four deep and more",
+  "documents in a row",
+  "many text columns",
+  "a CTE read twice",
+  "groups",
+  "lists of distinct text in order",
+  "windows",
+  "a union",
+  "a sort",
+] as const;

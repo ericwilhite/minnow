@@ -415,6 +415,8 @@ function smallTableBytes(rows: number, input: readonly PhysicalType[]): number {
     4096,
   );
 }
+/** The smallest target of a scan whose plan has no room for the usual one. */
+const LEAST_BATCH_BYTES = 32 * 1024;
 /** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
  * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
  * ordinary batches. Any other table takes no more than the rows it holds need: a scan of a few
@@ -427,6 +429,11 @@ function sourceTarget(
   const rows = runtime.residentSourceRows(tableId),
     cap = runtime.sizingBytes;
   let target = batchTargetFor(cap, 4);
+  if (runtime.smallerBatches > 1)
+    target = Math.min(
+      target,
+      Math.max(LEAST_BATCH_BYTES, Math.floor(target / runtime.smallerBatches)),
+    );
   const stored = runtime.storedRows(tableId);
   if (stored !== null && stored < BATCH_ROWS)
     target = Math.min(target, smallTableBytes(stored, input));
@@ -6793,6 +6800,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     }
     const sizeSources = function* (): SlicedJob<void> {
       const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
+      /** The batches that the minimum of each table scan has room for. */
+      const batches = (): Map<number, number> =>
+        new Map(
+          sources.flatMap((source) =>
+            scanIds.has(source.id)
+              ? [[source.id, sourceTarget(runtime, source.tableId, source.types)]]
+              : [],
+          ),
+        );
+      const usual = batches();
       // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
       // part of the cap. Where that is below the 1 MiB that saves reads, one cursor at a time gets
       // 1 MiB (from 64 MiB on), and the others none.
@@ -6863,6 +6880,19 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (whole.length > 0)
           runtime.fullBatches = yield* readValue(runtime.retryResidentSources(whole, false));
       }
+      /** Halves the batches of the plan's scans until that saves `bytes`; false: they are the least. */
+      const smallerBatches = (bytes: number): boolean => {
+        const total = (): number =>
+          [...batches().values()].reduce((sum, target) => sum + target, 0);
+        const before = total(),
+          usual = batchTargetFor(runtime.sizingBytes, 4);
+        while (
+          before - total() < bytes &&
+          Math.floor(usual / runtime.smallerBatches) > LEAST_BATCH_BYTES
+        )
+          runtime.smallerBatches *= 2;
+        return total() < before;
+      };
       for (;;) {
         let io = 0,
           progress = 0;
@@ -7256,12 +7286,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
         runtime.compactJoins.clear();
+        const target = batches();
         for (const [index, entry] of entries.entries()) {
           // Each round chooses again, and a probe that succeeded in the last one may be refused in
           // this one: the slots a choice gave up come back with the plan that needs them.
           entry.loanSlots = fixedAdmissions[index]?.loanSlots ?? 0;
           entry.minimum =
             (fixedAdmissions[index]?.minimum ?? 0) +
+            (target.get(entry.rel.id) ?? 0) -
+            (usual.get(entry.rel.id) ?? 0) +
             (bounds.get(entry.rel.id)?.bytes ?? 0) +
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
@@ -7341,6 +7374,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           windows = false;
           continue;
         }
+        if ((overCap || tightHeadroom) && smallerBatches(minimum + progress - room)) continue;
         if (
           // A retained chunk's read is sized below the envelope that made it over the cap: keep
           // the cheaper emitted-row sizing it took then.
