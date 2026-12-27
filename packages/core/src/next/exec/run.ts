@@ -120,6 +120,18 @@ export interface OperatorInputs {
   readonly expanded: number;
 }
 
+/** The rows that the producer a phase restores hands to the operators over it. */
+export interface RestoredRows {
+  /** The producer and every operator over it. */
+  readonly over: ReadonlySet<number>;
+  /** The envelope (`ReadBound.progress`) of the widest row it measured; null when it can not tell. */
+  readonly progress: number | null;
+  /** The step of the widest row that an operator over it saved. */
+  readonly saved: number;
+  /** The step of the widest row that any projection of the plan makes. */
+  readonly expanded: number;
+}
+
 interface Reservation {
   readonly rel: OperatorIdentity;
   readonly minimum: number;
@@ -566,6 +578,7 @@ export class QueryRuntime {
   #documentProgress = 0;
   #savedProgressBytes = 0;
   #savedSteps: ReadonlyMap<number, number> | null = null;
+  #restored: RestoredRows | null = null;
   #operatorInputs: ReadonlyMap<number, OperatorInputs> | null = null;
   #resultProgressOverride: number | null = null;
   #resultOwnedMinimum = false;
@@ -922,12 +935,25 @@ export class QueryRuntime {
     this.#progressBytes = progress;
     this.#savedProgressBytes = savedProgress;
     this.#operatorInputs = inputs;
-    // A phase restores rows its operators already had room for: each keeps its own step, unless
-    // the rows turned out to need more than any of them had.
-    this.#savedSteps =
-      savedProgress > 0 && savedProgress <= this.retainedProgressEnvelope()
-        ? this.#operatorProgress
-        : null;
+    this.#savedSteps = null;
+    this.#restored = null;
+  }
+  /**
+   * `readMinimum` for a phase, over the inputs the statement was sized with. Its operators read the
+   * rows they already had room for, so each keeps its step. Only those that `restored` reaches can
+   * need more: its widest row was an estimate then, and is measured now.
+   */
+  phaseMinimum(
+    bytes: number,
+    progress: number,
+    savedProgress: number,
+    restored: RestoredRows,
+  ): void {
+    this.#readBytes = bytes;
+    this.#progressBytes = progress;
+    this.#savedProgressBytes = savedProgress;
+    this.#savedSteps = this.#operatorProgress;
+    this.#restored = restored;
   }
   readPages(pages: Snapshot["pages"]): Snapshot["pages"] {
     return this.#readBytes === 0
@@ -1335,14 +1361,54 @@ export class QueryRuntime {
     largestInput: number,
     slots: readonly number[] = [],
   ): number {
-    const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
-    const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
     const own =
       this.#operatorInputs?.get(rel.id) ?? this.#operatorInputs?.get(rel.profileAs?.id ?? -1);
-    const read =
-      own === undefined ? this.#planRead() : Math.max(own.progress, this.#documentProgress);
-    const expressions = own === undefined ? this.#expressions : own.expressions;
-    const saved = this.#savedSteps?.get(rel.id) ?? own?.expanded ?? this.#savedProgressBytes;
+    const kept = this.#savedSteps?.get(rel.id) ?? own?.expanded ?? this.#savedProgressBytes;
+    const restored = this.#restored?.over.has(rel.id) === true ? this.#restored : null;
+    const step = (read: number, expressions: ExpressionEnvelope | null, saved: number): number =>
+      this.#rowStepBytes(rel, inputs, largestInput, slots, {
+        read: Math.max(read, this.#documentProgress),
+        expressions,
+        saved,
+      });
+    if (own === undefined)
+      return step(this.#progressBytes, this.#expressions, Math.max(kept, restored?.saved ?? 0));
+    if (restored === null) return step(own.progress, own.expressions, kept);
+    // The widest row of the whole plan is the most any operator is sized for.
+    const widest = step(
+      this.#progressBytes,
+      this.#expressions,
+      Math.max(restored.saved, restored.expanded),
+    );
+    return restored.progress === null
+      ? Math.max(kept, widest)
+      : Math.max(
+          kept,
+          Math.min(
+            widest,
+            step(
+              Math.max(own.progress, restored.progress),
+              own.expressions,
+              Math.max(own.expanded, restored.saved),
+            ),
+          ),
+        );
+  }
+  /** The step of an operator over rows of `read`, or of `saved` where that is more. */
+  #rowStepBytes(
+    rel: OperatorIdentity,
+    inputs: number,
+    largestInput: number,
+    slots: readonly number[],
+    of: {
+      readonly read: number;
+      readonly expressions: ExpressionEnvelope | null;
+      readonly saved: number;
+    },
+  ): number {
+    const { read, expressions, saved } = of;
+    const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
+    const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
     if (columns !== undefined && columns !== null)
       return Math.ceil(
         Math.max(MAX_BLOB_BYTES, saved, copies * (read / 4 + columns.row + columns.repeated)),
@@ -2500,7 +2566,6 @@ export class QueryRuntime {
       this.#progressBytes = 0;
       this.#documentProgress = 0;
       this.#savedProgressBytes = 0;
-      this.#operatorInputs = null;
       this.#reserved?.clear();
       this.#phaseParts?.clear();
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their

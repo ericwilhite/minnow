@@ -3377,6 +3377,9 @@ export const OPERATOR_MINIMUM_REACH = [
   "DISTINCT",
   "DISTINCT ON",
   "join",
+  "join on text it builds",
+  "widened after a phase",
+  "a later phase",
   "semi join",
   "window",
   "ORDER BY",
@@ -6583,4 +6586,15 @@ export const KYSELY_NAMES_REACH = [
   "column: space",
   "column: quote",
   "column: upper case",
+] as const;
+
+/** What phase-wide-rows-pglite.test.ts must reach: each operator over each kind of wide group. */
+export const PHASE_WIDE_ROWS_REACH = [
+  "sort over a wide key",
+  "window over a wide key",
+  "projection over a wide key",
+  "sort over a document",
+  "window over a document",
+  "projection over a document",
+  "a value of 1 MB and more",
 ] as const;

@@ -52,6 +52,19 @@ const widest = (
         sourceMultiplicity: Math.max(a.sourceMultiplicity, b.sourceMultiplicity),
       };
 
+/** The operator `id` and every operator of the plan that its rows can reach. */
+export function operatorsOver(root: Rel, id: number): Set<number> {
+  const over = new Set<number>();
+  const reaches = (rel: Rel): boolean => {
+    let found = rel.id === id;
+    for (const child of childrenOf(rel)) found = reaches(child) || found;
+    if (found) over.add(rel.id);
+    return found;
+  };
+  reaches(root);
+  return over;
+}
+
 /**
  * The inputs of every operator under `root` whose rows all come from what is under it. The others
  * have no entry: a recursion's operators read each other's rows, an `apply`'s inner side reads

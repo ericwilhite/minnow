@@ -280,7 +280,7 @@ import {
   type ExpressionEnvelope,
   type OperatorIdentity,
 } from "./run.js";
-import { operatorInputs } from "./operator-inputs.js";
+import { operatorInputs, operatorsOver } from "./operator-inputs.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
@@ -393,7 +393,11 @@ async function growRequiredStep(
   );
 }
 
-/** A value of variable width in the target of a small table: most rows are far narrower. */
+/**
+ * A value of variable width in the target of a small table, whose real widths take a read to know.
+ * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into a few
+ * batches, which costs less than a reservation for wide rows in every plan over small tables.
+ */
 const ROOMY_VALUE_BYTES = 512;
 /** What a small table's scan may hold of `rows` rows: a batch of them all, and beside it each
  * column's page decoder (a lane of floats, the rows compared after decoding, a dictionary's
@@ -1926,6 +1930,35 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   type Cut =
     | { readonly kind: "aggregate"; readonly rel: number; readonly phase: HybridPhase }
     | { readonly kind: "json"; readonly rel: number; readonly phase: JsonPhase };
+  /** `ReadBound.progress` of the widest row the producer behind `cut` hands on; null: unknown. */
+  const restoredProgress = (cut: Cut): number | null => {
+    if (cut.kind === "json") return 4 * cut.phase.retainedBytes;
+    const aggregate = aggregatePlanners.get(cut.rel)?.rel;
+    const { columnBytes, callBytes } = cut.phase;
+    if (aggregate === undefined || columnBytes === undefined || callBytes === undefined)
+      return null;
+    let row = 0;
+    for (const key of aggregate.groupBy) {
+      const type = aggregate.input.output[key]?.type;
+      if (type === undefined) return null;
+      if (type.kind === "uuid") continue;
+      const bytes = columnBytes[key] ?? -1;
+      if (bytes < 0) return null;
+      row += bytes;
+    }
+    for (const [index, call] of aggregate.aggregates.entries()) {
+      // The rows still to come can make a longer value than any seen: only an extreme of a column
+      // is as wide as its widest input.
+      const [arg] = call.args;
+      if (!simpleAggregateType(call.type) && call.type.kind !== "uuid") return null;
+      if (call.type.kind === "text" || call.type.kind === "bytes") {
+        const bytes = arg?.op === "column" ? (columnBytes[arg.index] ?? -1) : -1;
+        if ((call.fn !== "min" && call.fn !== "max") || bytes < 0) return null;
+        row += Math.max(bytes, callBytes[index] ?? 0);
+      }
+    }
+    return 4 * row;
+  };
   const closePhase = (phase: HybridPhase | JsonPhase): Promise<void> =>
     "checkpoint" in phase ? closeHybridPhase(phase) : closeJsonPhase(phase);
   const jsonPlanners = new Map<number, number>();
@@ -2780,14 +2813,25 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       pace,
                     }),
                   );
-                if (members !== null)
+                if (members !== null) {
+                  const grant = await admit(runtime, members, seenMinimum);
                   seen = new RowSet(
                     input,
-                    await admit(runtime, members, seenMinimum),
+                    grant,
                     seenMinimum,
-                    runtime.governor.capBytes,
+                    (bytes) =>
+                      throwExpressionAdmissionError(
+                        runtime,
+                        grant,
+                        "recursive UNION rows",
+                        bytes,
+                        bytes,
+                        Math.max(0, bytes - grant.held),
+                        true,
+                      ),
                     runtime.signal,
                   );
+                }
                 const running = (recursion = new Recursion(
                   {
                     streaming: shape.streaming,
@@ -6532,14 +6576,22 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   io = Math.max(io, bound.io);
                   progress = Math.max(progress, bound.progress);
                 }
-              runtime.readMinimum(
+              const expanded = expansionProgressBytes(runtime, progress),
+                restored = restoredProgress(cut);
+              runtime.phaseMinimum(
                 io,
                 progress,
-                Math.max(
-                  cut.phase.progressBytes,
-                  parentProgress,
-                  expansionProgressBytes(runtime, progress),
-                ),
+                Math.max(cut.phase.progressBytes, parentProgress, expanded),
+                {
+                  over: operatorsOver(plan.root, cut.rel),
+                  progress: restored,
+                  // A document's row can be wider than any the plan reads.
+                  saved:
+                    cut.kind === "json" && restored !== null && restored <= cut.phase.progressBytes
+                      ? Math.max(parentProgress, restored)
+                      : parentProgress,
+                  expanded,
+                },
               );
               if (jsonPlanners.size > 0) {
                 const frontier = jsonFrontier.get(runtime) !== null;

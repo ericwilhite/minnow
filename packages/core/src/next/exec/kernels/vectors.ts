@@ -83,7 +83,7 @@ export class ExpressionMemoryError extends RangeError {
 /** Output buffers of compiled expressions, charged to one grant and freed together. */
 export class OutputArena {
   #charged = 0;
-  /** The part of `#charged` that `onVarlenRetire` hooks return. */
+  /** What `onVarlenRetire` hooks return, beside `#charged`. */
   #varlen = 0;
   readonly #retire: Array<() => void> = [];
   constructor(

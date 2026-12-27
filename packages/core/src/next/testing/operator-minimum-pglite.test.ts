@@ -17,6 +17,7 @@ import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, OPERATOR_MINIMUM_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { HybridAggregateOperator } from "../exec/agg/hybrid.js";
+import { QueryRuntime } from "../exec/run.js";
 import { Governor } from "../memory/governor.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -120,6 +121,26 @@ const condition = fc
     return op === "IN" ? `${c} IN (${values.join(",")})` : `${c} ${op} ${values[0] ?? ""}`;
   });
 
+/** A join condition that builds text of both sides, also by each row's own pattern, and of numbers past 38 digits. */
+const builtText = fc
+  .tuple(
+    fc.constantFrom(
+      "upper(a.s)",
+      "a.s||b.s",
+      "repeat(a.s,b.i%200)",
+      "md5(b.s)",
+      "repeat(a.s,b.i%200)||regexp_replace(a.s,b.i::text,b.s,'g')",
+    ),
+    fc.constantFrom("<>", "=", ">"),
+    fc.constantFrom("round", "trunc"),
+    fc.constantFrom("a.n", "b.n", "a.n*b.n", "b.n*123456789012345678901234567890.5"),
+    fc.integer({ min: 0, max: 4 }),
+  )
+  .map(
+    ([text, op, by, number, digits]) =>
+      `(${text} COLLATE "C") ${op} ${by}(${number},${String(digits)})::text`,
+  );
+
 /** `$x` is the row around the statement, or a constant. */
 interface Statement {
   readonly shape: (typeof OPERATOR_MINIMUM_REACH)[number];
@@ -146,10 +167,25 @@ const statement: fc.Arbitrary<Statement> = fc.oneof(
     shape: "join",
     sql: `SELECT ${list(["a.id", "b.id"])} FROM (SELECT * FROM t WHERE id%5<>$x) a ${kind} t b ON ${equal(on)} AND a.id=b.id+1`,
   })),
+  fc.tuple(builtText, fc.constantFrom("JOIN", "LEFT JOIN")).map(([condition, kind]): Statement => ({
+    shape: "join on text it builds",
+    sql: `SELECT ${list(["a.id", "b.id"])} FROM (SELECT * FROM t WHERE id%5<>$x) a ${kind} t b ON a.id=b.id+1 AND ${condition}`,
+  })),
   fc.tuple(keys, fc.boolean()).map(([on, not]): Statement => ({
     shape: "semi join",
     sql: `SELECT a.id o0 FROM t a WHERE ${not ? "NOT " : ""}EXISTS (SELECT 1 FROM t b WHERE ${equal(on)} AND b.id%5=$x)`,
   })),
+  // The projection widens the rows of a phase that restores what the aggregate kept.
+  fc
+    .tuple(
+      keysOf(FIXED),
+      fc.constantFrom("max(b.s)", "min(b.s)", "max(b.i)::text"),
+      fc.constantFrom("a.s||q.v||'x'", "upper(a.s||q.v)", "q.v"),
+    )
+    .map(([on, value, made]): Statement => ({
+      shape: "widened after a phase",
+      sql: `SELECT ${list(["a.id", made])} FROM t a CROSS JOIN LATERAL (SELECT ${value} v FROM t b WHERE ${equal(on)} AND b.s<>a.s AND b.id%5<>$x) q`,
+    })),
   fc
     .tuple(keys, fc.constantFrom("row_number()", "sum(d)", "lag(id)", "count(s)"))
     .map(([on, call]): Statement => ({
@@ -221,7 +257,12 @@ it.each(
             execute: (request) => prepared.execute({ ...request, governor }),
           };
         };
-        const seen = { refused: 0, held: false };
+        const seen: { refused: number; held: boolean; phases: number; wider: string | null } = {
+          refused: 0,
+          held: false,
+          phases: 0,
+          wider: null,
+        };
         const settled = () => seen;
         // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
         const { finish } = HybridAggregateOperator.prototype;
@@ -230,6 +271,21 @@ it.each(
         ) {
           seen.held ||= this.shared.handoff === undefined;
           return finish.call(this);
+        });
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+        const { restorePhase } = QueryRuntime.prototype;
+        vi.spyOn(QueryRuntime.prototype, "restorePhase").mockImplementation(function (
+          this: QueryRuntime,
+          ...phase
+        ) {
+          const before = phase[0].map(({ rel }) => [rel, this.operatorStep(rel)] as const);
+          const reserved = restorePhase.apply(this, phase);
+          for (const [rel, step] of before) {
+            const now = this.operatorStep(rel);
+            if (now > step) seen.wider = `${rel.op}: ${String(step)} to ${String(now)} bytes`;
+          }
+          seen.phases++;
+          return reserved;
         });
         try {
           if (statistics) core.useStoredStatistics();
@@ -255,6 +311,8 @@ it.each(
             governor = new Governor(256 << 20);
             seen.refused = 0;
             seen.held = false;
+            seen.phases = 0;
+            seen.wider = null;
             vi.spyOn(governor, "grow").mockImplementation(() => {
               seen.refused++;
               return false;
@@ -272,7 +330,10 @@ it.each(
             expect(core.spill.bytesInUse, where).toBe(0);
             expect(actual, where).toEqual(expected);
             reach.reach(around);
-            const { refused, held } = settled();
+            const { refused, held, phases, wider } = settled();
+            // None of these rows is wider than its operators were admitted for.
+            expect(wider, `a later phase takes a longer step: ${where}`).toBeNull();
+            if (phases > 0) reach.reach("a later phase");
             if (refused > 0 || shape === "filtered scan") reach.reach(shape);
             if (held) reach.reach("a hash aggregate that cannot hand over");
             if (stored && deleted > 0 && rows < BATCH_ROWS)

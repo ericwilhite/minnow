@@ -210,13 +210,12 @@ export async function evalPoolWithRetry<T>(
 
 /**
  * The charge of buffers an operator returns before one of its calls ends: its grant, and where that
- * is full the step it was admitted with (`ReservedGrant.progress`). A grant returns lent bytes
- * first, so all such buffers of one operator share one `StepCharge`.
+ * is full the step it was admitted with (`ReservedGrant.progress`). The grant counts what its step
+ * lent and takes that back first, so others may allocate and free from it at the same time.
  */
 export class StepCharge implements ByteCharge {
   readonly #grant: Grant;
   readonly #step: ByteCharge | null;
-  #lent = 0;
   constructor(grant: Grant) {
     this.#grant = grant;
     this.#step = grant instanceof ReservedGrant ? (grant.progress?.budget ?? null) : null;
@@ -226,17 +225,10 @@ export class StepCharge implements ByteCharge {
   }
   /** Room of the step alone. */
   lend(bytes: number): boolean {
-    if (this.#step?.allocate(bytes) !== true) return false;
-    this.#lent += bytes;
-    return true;
+    return this.#step?.allocate(bytes) === true;
   }
   free(bytes: number): void {
-    const lent = Math.min(bytes, this.#lent);
-    if (lent > 0) {
-      this.#lent -= lent;
-      this.#step?.free(lent);
-    }
-    if (bytes > lent) this.#grant.free(bytes - lent);
+    this.#grant.free(bytes);
   }
 }
 

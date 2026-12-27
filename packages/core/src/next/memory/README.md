@@ -65,7 +65,10 @@ statement for something its own statement does not need.
   above the others pay for it.
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. An admitted execution never asks for memory that another execution
-  keeps: it spills, or goes on within its minimum.
+  keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a
+  later phase, the operators of the first close and the later one is an admission of its own. Each
+  operator in it keeps the step it had. One over the aggregate takes a longer step where the groups
+  hold wider rows than the sizing expected, but none longer than the plan's widest row needs.
 - **What a statement keeps while it waits.** Its own grants, the memory its snapshots keep from
   release, and, while it has the writer's turn, what the writer keeps until the statement ends.
 - **One count for each byte.** A grant counts once by identity, whatever role names it. Snapshots

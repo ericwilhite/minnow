@@ -553,7 +553,11 @@ written by 0.x or a beta are refused and left unchanged.
   and generated keys could give out the same values again. They no longer do.
 - **Joins with a text condition under memory pressure (`@minnowdb/core`).** A join condition that builds
   text, such as `a.s = 'x' || b.n::text`, could fail with `53200` for a few bytes while other queries
-  held the memory. It now uses the room the join has reserved.
+  held the memory. So could `round()` and `trunc()` of numbers past 15 digits in such a condition. They
+  now use the room the join has reserved.
+- **Recursive `UNION` too large for the memory cap (`@minnowdb/core`).** The `MemoryAdmissionError` could
+  have `overCap: false`, which says that a later try can succeed. It is now `true` when no other work
+  holds the memory.
 - **Queries with many joins were refused for memory (`@minnowdb/core`).** One wide table, or one JSON
   object built from a joined row, made every operator of the query reserve room for its widest row.
   Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
