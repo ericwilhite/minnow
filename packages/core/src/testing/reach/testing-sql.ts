@@ -2606,6 +2606,10 @@ export const REGEX_REACH = [
   "word boundary",
   "pattern past ASCII",
   "pattern from a column",
+  "parts without a group side by side",
+  "a group repeated no times between them",
+  "a group in a group",
+  "a group repeated",
   "grouping key",
   "spooled plan",
 ] as const;
