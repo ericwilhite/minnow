@@ -261,7 +261,7 @@ it.each(seedsFor("next-regex", [0x4e01, 0x4e02]))(
           if (how.spool) reach.reach("spooled plan");
         },
       ),
-      { seed, numRuns: 500 },
+      { seed, numRuns: 850 },
     );
     reach.assertReached();
   },
