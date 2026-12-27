@@ -21,6 +21,7 @@ import {
 } from "../ir/functions.js";
 import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type {
   BinaryOperator,
@@ -75,7 +76,6 @@ import {
   type Collated,
   type Collating,
 } from "./collation.js";
-import { someChildExpr } from "../ir/json-expression.js";
 import { ChainFolder } from "./chains.js";
 import {
   lowerDocumentCall,
@@ -744,7 +744,7 @@ function hasCommonType(values: readonly Typed[]): boolean {
 /** Whether `expr` reads a column (of any query level: the front end moves an enclosing
  * query's values into the block reading them, so none is told apart here). */
 function readsColumn(expr: ScalarExpr): boolean {
-  return expr.op === "column" || someChildExpr(expr, readsColumn);
+  return expr.op === "column" || operandsOf(expr).some(readsColumn);
 }
 
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
@@ -1443,52 +1443,30 @@ function lowerCall(
       );
     }
     case "DATE_ADD": {
-      const [firstValue, , firstElapsed] = args;
-      const firstSource =
-        firstElapsed === undefined ? undefined : intervalArithmeticSource(firstElapsed);
-      if (firstSource === undefined || firstValue === undefined)
-        throw unsupported("function", "date_add without operator provenance");
-      // A chain of `+ INTERVAL` / `- INTERVAL` steps nests DATE_ADD on the left; unwind it
-      // iteratively and fold via ChainFolder so long chains stay shallow and linear.
-      const steps: Array<{ readonly text: string; readonly subtract: boolean }> = [firstSource];
-      let base: Expression = firstValue;
+      // `ts + INTERVAL … - INTERVAL …` is one call inside the other, the first step innermost.
+      const steps: Array<NonNullable<ReturnType<typeof intervalArithmeticSource>>> = [];
+      let first: Expression = expression;
       while (
-        base.kind === "call" &&
-        base.name === "DATE_ADD" &&
-        scope.match?.(base) === undefined &&
-        decorrelatedOriginOf(base) === undefined
+        first.kind === "call" &&
+        first.name === "DATE_ADD" &&
+        (first === expression ||
+          (scope.match?.(first) === undefined && decorrelatedOriginOf(first) === undefined))
       ) {
-        const [innerValue, , innerElapsed] = base.arguments;
-        const innerSource =
-          innerElapsed === undefined ? undefined : intervalArithmeticSource(innerElapsed);
-        if (innerSource === undefined || innerValue === undefined) break;
-        steps.push(innerSource);
-        base = innerValue;
+        const [value, , elapsed]: readonly Expression[] = first.arguments;
+        const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
+        if (source === undefined || value === undefined)
+          throw unsupported("function", "date_add without operator provenance");
+        steps.push(source);
+        first = value;
       }
-      if (steps.length === 1) {
-        return callFunction(
-          firstSource.subtract ? "sub" : "add",
-          [
-            lowerExpression(base, scope, state),
-            { expr: parseNativeInterval(firstSource.text), nullable: false, big: false },
-          ],
-          state,
-        );
-      }
-      const folder = new ChainFolder();
-      let current = lowerExpression(base, scope, state);
-      for (let i = steps.length - 1, stepIndex = 0; i >= 0; i--, stepIndex++) {
-        const step = steps[i];
-        if (step === undefined) continue;
-        current = callFunction(
+      steps.reverse();
+      return applySteps(lowerExpression(first, scope, state), steps, (value, step) =>
+        callFunction(
           step.subtract ? "sub" : "add",
-          [current, { expr: parseNativeInterval(step.text), nullable: false, big: false }],
+          [value, { expr: parseNativeInterval(step.text), nullable: false, big: false }],
           state,
-        );
-        if (stepIndex % CHAIN_STEPS === CHAIN_STEPS - 1)
-          current = { ...current, expr: folder.shallow(current.expr) };
-      }
-      return { ...current, expr: folder.finish(current.expr) };
+        ),
+      );
     }
     case "CAST": {
       const [operand, target] = args;
@@ -1906,6 +1884,22 @@ function lowerOperator(
 /** Steps lowered before a chain is folded: fewer would copy a long chain more often. */
 const CHAIN_STEPS = 64;
 
+/** `first` with each step applied to the value so far, folded so that a long chain is not deep. */
+function applySteps<Step>(
+  first: Collated,
+  steps: readonly Step[],
+  apply: (value: Collated, step: Step) => Collated,
+): Collated {
+  const folder = new ChainFolder();
+  let value = first;
+  for (const [index, step] of steps.entries()) {
+    value = apply(value, step);
+    if (index % CHAIN_STEPS === CHAIN_STEPS - 1)
+      value = { ...value, expr: folder.shallow(value.expr) };
+  }
+  return steps.length < CHAIN_STEPS ? value : { ...value, expr: folder.finish(value.expr) };
+}
+
 /** `a + b - c …`, one flat call for each long chain (`OPERATOR_CHAIN`). */
 function lowerChain(
   [first, ...rest]: readonly Expression[],
@@ -1913,22 +1907,16 @@ function lowerChain(
   state: ExpressionState,
 ): Collated {
   if (first === undefined) throw new PlanningError("Malformed operator chain", "42601");
-  const folder = new ChainFolder();
-  let value = lowerExpression(first, scope, state);
+  const steps: Array<readonly [BinaryOperator, Expression]> = [];
   for (let index = 0; index + 1 < rest.length; index += 2) {
     const [operator, operand] = [rest[index], rest[index + 1]];
     if (operator?.kind !== "literal" || operand === undefined)
       throw new PlanningError("Malformed operator chain", "42601");
-    value = lowerOperator(
-      operator.value as BinaryOperator,
-      value,
-      lowerExpression(operand, scope, state),
-      state,
-    );
-    if (index % (2 * CHAIN_STEPS) === 2 * (CHAIN_STEPS - 1))
-      value = { ...value, expr: folder.shallow(value.expr) };
+    steps.push([operator.value as BinaryOperator, operand]);
   }
-  return { ...value, expr: folder.finish(value.expr) };
+  return applySteps(lowerExpression(first, scope, state), steps, (value, [operator, operand]) =>
+    lowerOperator(operator, value, lowerExpression(operand, scope, state), state),
+  );
 }
 
 function lowerExpressionBody(

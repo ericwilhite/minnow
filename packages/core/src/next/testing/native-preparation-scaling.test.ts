@@ -93,6 +93,8 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
   "nested parentheses": (n) => `UPDATE t SET v = ${"(".repeat(n)}1${")".repeat(n)} WHERE id = 1`,
   "CASE arms": (n) =>
     `UPDATE t SET v = CASE ${Array.from({ length: n }, (_, i) => `WHEN v = ${String(i)} THEN ${String(i)}`).join(" ")} ELSE 0 END WHERE id = 1`,
+  "CASE arms in a condition": (n) =>
+    `SELECT id FROM t WHERE CASE ${Array.from({ length: n }, (_, i) => `WHEN v = ${String(i)} THEN ${String(i)}`).join(" ")} ELSE 0 END = 1`,
   "IN list": (n) =>
     `DELETE FROM t WHERE id IN (${Array.from({ length: n }, (_, i) => String(i)).join(", ")})`,
   "row IN list": (n) =>

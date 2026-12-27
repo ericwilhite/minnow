@@ -88,6 +88,7 @@ export function createAstConstEvaluator(
             key,
             isBoolType,
             isBareNull,
+            type: lowered.pending?.kind ?? settled.expr.type,
           };
         }
       }

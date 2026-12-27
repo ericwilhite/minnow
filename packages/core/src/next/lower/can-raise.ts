@@ -1,9 +1,9 @@
 /** Which expressions raise an error for some value of the columns they read. */
 import { KEEP_ERROR, KEEP_VALUE } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import type { PhysicalType } from "../types.js";
 import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
-import { operandsOf } from "./tree.js";
 
 /** Functions that raise for no value of their arguments. */
 const SAFE_FUNCTIONS: ReadonlySet<string> = new Set([

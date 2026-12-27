@@ -2475,6 +2475,7 @@ export const NATIVE_PREPARATION_SCALING_REACH = [
   "select column chain",
   "nested parentheses",
   "CASE arms",
+  "CASE arms in a condition",
   "IN list",
   "row IN list",
   "row NOT IN list",

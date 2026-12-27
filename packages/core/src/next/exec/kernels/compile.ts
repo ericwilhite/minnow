@@ -20,7 +20,8 @@ import {
   VOLATILE_FUNCTIONS,
   VOLATILE_OR_SEQUENCE_FUNCTIONS,
 } from "../../ir/functions.js";
-import { boundedTextcat, isOwnJsonExpression } from "../../ir/json-expression.js";
+import { boundedTextcat, runsInFrame } from "../../ir/json-expression.js";
+import { operandsOf } from "../../ir/operands.js";
 import { identity } from "../../ir/join-range.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
@@ -135,50 +136,11 @@ export interface CompileContext {
 }
 
 function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: number }): void {
-  switch (expr.op) {
-    case "column":
-    case "literal":
-    case "param":
-      return;
-    case "cast":
-      walkSequenceCalls(expr.input, counts);
-      return;
-    case "not":
-    case "isNull":
-      walkSequenceCalls(expr.arg, counts);
-      return;
-    case "compare":
-    case "distinctFrom":
-      walkSequenceCalls(expr.left, counts);
-      walkSequenceCalls(expr.right, counts);
-      return;
-    case "like":
-      walkSequenceCalls(expr.arg, counts);
-      walkSequenceCalls(expr.pattern, counts);
-      return;
-    case "and":
-    case "or":
-      for (const arg of expr.args) walkSequenceCalls(arg, counts);
-      return;
-    case "inList":
-      walkSequenceCalls(expr.arg, counts);
-      for (const item of expr.list) walkSequenceCalls(item, counts);
-      return;
-    case "case":
-      for (const branch of expr.branches) {
-        walkSequenceCalls(branch.when, counts);
-        walkSequenceCalls(branch.then, counts);
-      }
-      if (expr.otherwise !== null) walkSequenceCalls(expr.otherwise, counts);
-      return;
-    case "call":
-      if (expr.fn === "nextval" || expr.fn === "currval") {
-        counts.total += 1;
-        if (expr.fn === "nextval") counts.nextval += 1;
-      }
-      for (const arg of expr.args) walkSequenceCalls(arg, counts);
-      return;
+  if (expr.op === "call" && (expr.fn === "nextval" || expr.fn === "currval")) {
+    counts.total += 1;
+    if (expr.fn === "nextval") counts.nextval += 1;
   }
+  for (const operand of operandsOf(expr)) walkSequenceCalls(operand, counts);
 }
 
 const sequenceCallCache = new WeakMap<
@@ -321,32 +283,30 @@ const SINGLE_KINDS: ReadonlySet<PhysicalType["kind"]> = new Set([
   "uuid",
 ] as const);
 
-/** Bottom-up constant classification computed in one pass during compilation. */
-interface ConstState {
-  /** True when the last compiled node is a non-volatile, non-JSON, non-FTS constant subtree. */
-  pureConst: boolean;
-  /** True when the last compiled node is a maximal `SingleNode` candidate not yet wrapped. */
-  candidate: boolean;
+/** What `isConstant` found, so that a deep expression is walked once, not once for each level. */
+const constants = new WeakMap<ScalarExpr, boolean>();
+
+/** Whether `expr` has one value for every row and is computed here, not in the resumable frame. */
+function isConstant(expr: ScalarExpr): boolean {
+  if (expr.op === "literal" || expr.op === "param") return true;
+  if (expr.op !== "cast" && expr.op !== "call") return false;
+  let constant = constants.get(expr);
+  if (constant === undefined) {
+    const ownRows =
+      expr.op === "cast"
+        ? expr.jsonCanonical === true
+        : VOLATILE_FUNCTIONS.has(expr.fn) || expr.fn === "fts_match";
+    constant = !ownRows && !runsInFrame(expr) && operandsOf(expr).every(isConstant);
+    constants.set(expr, constant);
+  }
+  return constant;
 }
 
-/** Whether `part` is a pure non-JSON, non-FTS constant expression tree. */
-function isPureConstTree(part: ScalarExpr): boolean {
-  if (isOwnJsonExpression(part)) return false;
-  switch (part.op) {
-    case "literal":
-    case "param":
-      return true;
-    case "cast":
-      return part.jsonCanonical !== true && isPureConstTree(part.input);
-    case "call": {
-      if (VOLATILE_FUNCTIONS.has(part.fn) || part.fn === "fts_match") return false;
-      for (const arg of part.args) if (!isPureConstTree(arg)) return false;
-      return true;
-    }
-    default:
-      return false;
-  }
-}
+/** A computed fixed-width value that is the same in every row. */
+const computedConstant = (expr: ScalarExpr): boolean =>
+  (expr.op === "cast" || expr.op === "call") &&
+  SINGLE_KINDS.has(expr.type.kind) &&
+  isConstant(expr);
 
 class ParamNode implements Compiled {
   readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
@@ -730,21 +690,14 @@ function compileSequence(
 }
 
 export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled {
-  const state: ConstState = { pureConst: false, candidate: false };
-  const compiled = compileInner(expr, context, state);
-  return state.candidate ? new SingleNode(compiled) : compiled;
+  return computedConstant(expr)
+    ? new SingleNode(compileNode(expr, context))
+    : compileNode(expr, context);
 }
 
-function finalizeChild(compiled: Compiled, candidate: boolean): Compiled {
-  return candidate ? new SingleNode(compiled) : compiled;
-}
-
-function compileInner(expr: ScalarExpr, context: CompileContext, state: ConstState): Compiled {
+function compileNode(expr: ScalarExpr, context: CompileContext): Compiled {
   const { arena } = context;
-  const sub = (child: ScalarExpr): Compiled => {
-    const compiled = compileInner(child, context, state);
-    return finalizeChild(compiled, state.candidate);
-  };
+  const sub = (child: ScalarExpr) => compileExpr(child, context);
   switch (expr.op) {
     case "column": {
       const input = context.input[expr.index];
@@ -754,118 +707,61 @@ function compileInner(expr: ScalarExpr, context: CompileContext, state: ConstSta
         throw new TypeError(
           `Column ${String(expr.index)} is ${input.kind}, the plan says ${expr.type.kind}`,
         );
-      state.pureConst = false;
-      state.candidate = false;
       return new ColumnNode(expr.type, expr.index);
     }
     case "literal":
-      state.pureConst = true;
-      state.candidate = false;
       return new ConstantNode(expr.type, expr.value);
     case "param":
-      state.pureConst = true;
-      state.candidate = false;
       return new ParamNode(expr.type, expr.slot, context.params);
-    case "cast": {
-      if (expr.jsonCanonical) {
-        const input = sub(expr.input);
-        state.pureConst = false;
-        state.candidate = false;
-        return new RetypeNode(expr.type, input);
-      }
-      const rawInput = compileInner(expr.input, context, state);
-      const ownPure = state.pureConst && !isOwnJsonExpression(expr);
-      const canDefer = ownPure && SINGLE_KINDS.has(expr.type.kind);
-      const input = canDefer ? rawInput : finalizeChild(rawInput, state.candidate);
-      const compiled = compileCast(expr.type, input, arena, expr.assignment === true);
-      state.pureConst = ownPure;
-      state.candidate = canDefer;
-      return compiled;
-    }
-    case "compare": {
-      const compiled = compileCompare(
-        expr.cmp,
-        sub(expr.left),
-        sub(expr.right),
-        expr.collation,
-        arena,
-      );
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "distinctFrom": {
+    case "cast":
+      if (expr.jsonCanonical) return new RetypeNode(expr.type, sub(expr.input));
+      return compileCast(expr.type, sub(expr.input), arena, expr.assignment === true);
+    case "compare":
+      return compileCompare(expr.cmp, sub(expr.left), sub(expr.right), expr.collation, arena);
+    case "distinctFrom":
       // IS [NOT] TRUE and IS [NOT] FALSE: also what a bare boolean column in a WHERE is.
-      let compiled: Compiled;
       if (expr.right.op === "literal" && expr.right.type.kind === "bool") {
         const { value } = expr.right;
         if (value.data.layout === "bool" && isValidSlot(value, 0)) {
           const truth = value.data.values[0] === 1;
-          compiled = compileTest(
+          return compileTest(
             sub(expr.left),
             expr.negated ? [truth, !truth, false] : [!truth, truth, true],
             arena,
           );
-          state.pureConst = false;
-          state.candidate = false;
-          return compiled;
         }
       }
-      compiled = compileDistinctFrom(expr.negated, sub(expr.left), sub(expr.right), arena);
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
+      return compileDistinctFrom(expr.negated, sub(expr.left), sub(expr.right), arena);
     case "and":
-    case "or": {
-      const compiled = compileJunction(expr.op === "and", expr.args.map(sub), arena);
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "not": {
-      const compiled = compileNot(sub(expr.arg), arena);
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "isNull": {
-      const compiled = compileTest(
+    case "or":
+      return compileJunction(expr.op === "and", expr.args.map(sub), arena);
+    case "not":
+      return compileNot(sub(expr.arg), arena);
+    case "isNull":
+      return compileTest(
         sub(expr.arg),
         expr.negated ? [true, true, false] : [false, false, true],
         arena,
       );
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "case": {
-      const compiled = compileCase(
+    case "case":
+      return compileCase(
         expr.type,
         expr.branches.map((branch) => ({ when: sub(branch.when), then: sub(branch.then) })),
         expr.otherwise === null ? null : sub(expr.otherwise),
         arena,
       );
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "inList": {
+    case "inList":
       if (expr.collation !== null && expr.collation !== "C" && expr.collation !== "default")
         throw new UnsupportedPlanError(`IN under collation ${expr.collation}`);
-      const compiled = compileInList(
+      return compileInList(
         expr.negated,
         sub(expr.arg),
         expr.list.map(sub),
         expr.list.every((item) => item.op === "literal" || item.op === "param"),
         arena,
       );
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
-    case "like": {
-      const compiled = compileLike(
+    case "like":
+      return compileLike(
         expr.mode,
         expr.negated,
         sub(expr.arg),
@@ -874,86 +770,27 @@ function compileInner(expr: ScalarExpr, context: CompileContext, state: ConstSta
         expr.collation,
         arena,
       );
-      state.pureConst = false;
-      state.candidate = false;
-      return compiled;
-    }
     case "call":
-      return compileCall(expr, context, state);
+      return compileCall(expr, context);
   }
 }
 
-function compileCall(
-  expr: Extract<ScalarExpr, { op: "call" }>,
-  context: CompileContext,
-  state: ConstState,
-): Compiled {
-  const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context, state);
+function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: CompileContext): Compiled {
+  const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context);
   if (fusedMonthIndex !== null) return fusedMonthIndex;
   if (expr.fn === "textcat") {
-    const rawOperands = textcatOperands(expr);
-    let allPure = true;
-    const operands = new Array<Compiled>(rawOperands.length);
-    for (let i = 0; i < rawOperands.length; i++) {
-      const arg = rawOperands[i];
-      if (arg === undefined) continue;
-      const compiled = compileInner(arg, context, state);
-      if (!state.pureConst) allPure = false;
-      operands[i] = finalizeChild(compiled, state.candidate);
-    }
-    const bounded = boundedTextcat(expr);
-    state.pureConst = allPure && bounded;
-    state.candidate = false;
-    return bounded
+    const operands = textcatOperands(expr).map((arg) => compileExpr(arg, context));
+    return boundedTextcat(expr)
       ? compileBoundedTextcat(expr.type, operands, context.arena)
       : compileConcat(expr.fn, expr.type, operands, context.arena);
   }
   const [first] = expr.args;
-  if ((expr.fn === KEEP_VALUE || expr.fn === KEEP_ERROR) && first !== undefined) {
-    const compiled = compileKept(
-      expr.fn,
-      identity(first),
-      () => compileExpr(first, context),
-      context.arena,
-    );
-    const ownPure = isPureConstTree(first);
-    state.pureConst = ownPure;
-    state.candidate = ownPure && SINGLE_KINDS.has(expr.type.kind);
-    return compiled;
-  }
-  const argExprs = expr.args;
-  const args = new Array<Compiled>(argExprs.length);
-  let argCandidates: boolean[] | null = null;
-  let allPure = true;
-  for (let i = 0; i < argExprs.length; i++) {
-    const arg = argExprs[i];
-    if (arg === undefined) continue;
-    args[i] = compileInner(arg, context, state);
-    if (!state.pureConst) allPure = false;
-    if (state.candidate) {
-      argCandidates ??= new Array<boolean>(argExprs.length).fill(false);
-      argCandidates[i] = true;
-    }
-  }
-  const ownPure =
-    allPure &&
-    !VOLATILE_FUNCTIONS.has(expr.fn) &&
-    expr.fn !== "fts_match" &&
-    !isOwnJsonExpression(expr);
-  const canDefer = ownPure && SINGLE_KINDS.has(expr.type.kind);
-  if (!canDefer && argCandidates !== null) {
-    for (let i = 0; i < args.length; i++) {
-      if (argCandidates[i] === true) {
-        const compiledArg = args[i];
-        if (compiledArg !== undefined) args[i] = new SingleNode(compiledArg);
-      }
-    }
-  }
-  const compiled =
-    expr.fn === LEFT_FOLD ? compileLeftFold(expr, args, context) : bindKernel(expr, args, context);
-  state.pureConst = ownPure;
-  state.candidate = canDefer;
-  return compiled;
+  if ((expr.fn === KEEP_VALUE || expr.fn === KEEP_ERROR) && first !== undefined)
+    return compileKept(expr.fn, identity(first), () => compileExpr(first, context), context.arena);
+  const args = expr.args.map((arg) => compileExpr(arg, context));
+  return expr.fn === LEFT_FOLD
+    ? compileLeftFold(expr, args, context)
+    : bindKernel(expr, args, context);
 }
 
 function compileLeftFold(
@@ -1460,7 +1297,6 @@ function matchMulYearBy12(expr: ScalarExpr, targetKind: "decimal" | "float64"): 
 function tryCompileCalendarMonthIndex(
   expr: Extract<ScalarExpr, { op: "call" }>,
   context: CompileContext,
-  state: ConstState,
 ): Compiled | null {
   if (expr.fn !== "add" || expr.args.length !== 2) return null;
   const targetKind = expr.type.kind;
@@ -1482,15 +1318,5 @@ function tryCompileCalendarMonthIndex(
   if (yearInput === null || monthInput === null) return null;
   if (!sameScalarExpr(yearInput, monthInput)) return null;
   if (!isPureScalarExpr(yearInput)) return null;
-  const rawInput = compileInner(yearInput, context, state);
-  const ownPure = state.pureConst;
-  const canDefer = ownPure && SINGLE_KINDS.has(expr.type.kind);
-  const compiled = compileCalendarMonthIndex(
-    expr.type,
-    canDefer ? rawInput : finalizeChild(rawInput, state.candidate),
-    context.arena,
-  );
-  state.pureConst = ownPure;
-  state.candidate = canDefer;
-  return compiled;
+  return compileCalendarMonthIndex(expr.type, compileExpr(yearInput, context), context.arena);
 }

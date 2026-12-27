@@ -160,9 +160,10 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  runsInFrame,
   slicedJsonInspect,
-  someChildExpr,
 } from "../ir/json-expression.js";
+import { operandsOf } from "../ir/operands.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
 import {
@@ -318,14 +319,12 @@ import { windowSuppliesOrder } from "./window-order.js";
 
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
-  if (jsonExpression(expr)) return true;
-  const hasVarlenComputed = (node: ScalarExpr): boolean =>
-    (node.op !== "column" &&
-      node.op !== "literal" &&
-      node.op !== "param" &&
-      layoutOf(node.type) === "varlen") ||
-    someChildExpr(node, hasVarlenComputed);
-  return hasVarlenComputed(expr);
+  const computed = expr.op !== "column" && expr.op !== "literal" && expr.op !== "param";
+  return (
+    runsInFrame(expr) ||
+    (computed && layoutOf(expr.type) === "varlen") ||
+    operandsOf(expr).some(variableWidthExpr)
+  );
 }
 
 /**

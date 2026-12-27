@@ -30,20 +30,14 @@
 import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { accessPath } from "./access-path.js";
 import { isNonThrowingPureExpr, isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 import type { Typed } from "./coerce.js";
 import { evalActiveScalarConst } from "./active-const-eval.js";
 import { columnsIn, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
-import {
-  conjunctsOf,
-  identity,
-  mapInputs,
-  operandsOf,
-  rowExpressions,
-  sameColumn,
-} from "./tree.js";
+import { conjunctsOf, identity, mapInputs, rowExpressions, sameColumn } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type ScanRel = Extract<Rel, { op: "scan" }>;

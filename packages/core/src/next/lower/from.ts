@@ -50,6 +50,7 @@ import { lowerRecursive, WORK_TABLE_ROWS } from "./recursive.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
@@ -2030,94 +2031,22 @@ interface ScalarDeps {
   readonly hasCol: boolean;
   readonly hasVolatile: boolean;
 }
+/** What `scanScalarDeps` found, so that a deep expression is walked once. */
+const scalarDeps = new WeakMap<ScalarExpr, ScalarDeps>();
 
-function scanScalarDeps(expr: ScalarExpr, memo?: Map<ScalarExpr, ScalarDeps>): ScalarDeps {
-  const cached = memo?.get(expr);
-  if (cached !== undefined) return cached;
-  let result: ScalarDeps;
-  switch (expr.op) {
-    case "literal":
-      result = { hasCol: false, hasVolatile: false };
-      break;
-    case "param":
-    case "column":
-      result = { hasCol: true, hasVolatile: false };
-      break;
-    case "call": {
-      let hasCol = false;
-      let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg, memo);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      result = { hasCol, hasVolatile };
-      break;
-    }
-    case "not":
-    case "isNull":
-      result = scanScalarDeps(expr.arg, memo);
-      break;
-    case "cast":
-      result = scanScalarDeps(expr.input, memo);
-      break;
-    case "and":
-    case "or": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg, memo);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      result = { hasCol, hasVolatile };
-      break;
-    }
-    case "compare":
-    case "distinctFrom": {
-      const l = scanScalarDeps(expr.left, memo);
-      const r = scanScalarDeps(expr.right, memo);
-      result = { hasCol: l.hasCol || r.hasCol, hasVolatile: l.hasVolatile || r.hasVolatile };
-      break;
-    }
-    case "case": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const branch of expr.branches) {
-        const w = scanScalarDeps(branch.when, memo);
-        const t = scanScalarDeps(branch.then, memo);
-        hasCol ||= w.hasCol || t.hasCol;
-        hasVolatile ||= w.hasVolatile || t.hasVolatile;
-      }
-      if (expr.otherwise !== null) {
-        const o = scanScalarDeps(expr.otherwise, memo);
-        hasCol ||= o.hasCol;
-        hasVolatile ||= o.hasVolatile;
-      }
-      result = { hasCol, hasVolatile };
-      break;
-    }
-    case "like": {
-      const a = scanScalarDeps(expr.arg, memo);
-      const p = scanScalarDeps(expr.pattern, memo);
-      result = { hasCol: a.hasCol || p.hasCol, hasVolatile: a.hasVolatile || p.hasVolatile };
-      break;
-    }
-    case "inList": {
-      const a = scanScalarDeps(expr.arg, memo);
-      let hasCol = a.hasCol;
-      let hasVolatile = a.hasVolatile;
-      for (const item of expr.list) {
-        const d = scanScalarDeps(item, memo);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      result = { hasCol, hasVolatile };
-      break;
-    }
+function scanScalarDeps(expr: ScalarExpr): ScalarDeps {
+  let deps = scalarDeps.get(expr);
+  if (deps === undefined) {
+    const operands = operandsOf(expr).map(scanScalarDeps);
+    deps = {
+      hasCol: expr.op === "param" || expr.op === "column" || operands.some((one) => one.hasCol),
+      hasVolatile:
+        (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn)) ||
+        operands.some((one) => one.hasVolatile),
+    };
+    scalarDeps.set(expr, deps);
   }
-  memo?.set(expr, result);
-  return result;
+  return deps;
 }
 
 /**
@@ -2126,10 +2055,7 @@ function scanScalarDeps(expr: ScalarExpr, memo?: Map<ScalarExpr, ScalarDeps>): S
  * column/parameter, and whether it contains a column/parameter-free constant error. Delegates
  * pure-constant subtrees directly to the injected 1.0 scalar kernel evaluator.
  */
-function analyzeZeroSourceBool(
-  expr: ScalarExpr,
-  depsMemo = new Map<ScalarExpr, ScalarDeps>(),
-): ZeroSourceBoolAnalysis {
+function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
   if (expr.op === "literal") {
     if (expr.value.validity !== null) {
       return { value: null, mayError: false, hasCol: false, hasConstError: false };
@@ -2144,7 +2070,7 @@ function analyzeZeroSourceBool(
   if (expr.op === "param" || expr.op === "column") {
     return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
   }
-  const deps = scanScalarDeps(expr, depsMemo);
+  const deps = scanScalarDeps(expr);
   if (!deps.hasCol && !deps.hasVolatile) {
     const res = evalActiveScalarConst(expr);
     if (res !== undefined) {
@@ -2173,7 +2099,7 @@ function analyzeZeroSourceBool(
         let hasConstError = false;
         let hasVolatile = false;
         for (const arg of expr.args) {
-          const a = analyzeZeroSourceBool(arg, depsMemo);
+          const a = analyzeZeroSourceBool(arg);
           hasCol ||= a.hasCol;
           hasConstError ||= a.hasConstError;
           hasVolatile ||= a.hasVolatile === true;
@@ -2209,7 +2135,7 @@ function analyzeZeroSourceBool(
       let hasConstError = false;
       let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
       for (const arg of expr.args) {
-        const a = analyzeZeroSourceBool(arg, depsMemo);
+        const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
         hasConstError ||= a.hasConstError;
         hasVolatile ||= a.hasVolatile === true;
@@ -2223,7 +2149,7 @@ function analyzeZeroSourceBool(
       };
     }
     case "not": {
-      const inner = analyzeZeroSourceBool(expr.arg, depsMemo);
+      const inner = analyzeZeroSourceBool(expr.arg);
       if (inner.mayError) {
         return {
           value: undefined,
@@ -2251,7 +2177,7 @@ function analyzeZeroSourceBool(
       let hasConstError = false;
       let hasVolatile = false;
       for (const arg of expr.args) {
-        const a = analyzeZeroSourceBool(arg, depsMemo);
+        const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
         hasConstError ||= a.hasConstError;
         hasVolatile ||= a.hasVolatile === true;
@@ -2284,7 +2210,7 @@ function analyzeZeroSourceBool(
       };
     }
     case "cast": {
-      const inner = analyzeZeroSourceBool(expr.input, depsMemo);
+      const inner = analyzeZeroSourceBool(expr.input);
       const hasVolatile = inner.hasVolatile === true;
       if (inner.mayError) {
         return {
@@ -2304,7 +2230,7 @@ function analyzeZeroSourceBool(
       };
     }
     case "isNull": {
-      const inner = analyzeZeroSourceBool(expr.arg, depsMemo);
+      const inner = analyzeZeroSourceBool(expr.arg);
       if (inner.mayError) {
         return {
           value: undefined,
@@ -2324,8 +2250,8 @@ function analyzeZeroSourceBool(
     }
     case "compare":
     case "distinctFrom": {
-      const l = analyzeZeroSourceBool(expr.left, depsMemo);
-      const r = analyzeZeroSourceBool(expr.right, depsMemo);
+      const l = analyzeZeroSourceBool(expr.left);
+      const r = analyzeZeroSourceBool(expr.right);
       const hasCol = l.hasCol || r.hasCol;
       const hasVolatile = l.hasVolatile === true || r.hasVolatile === true;
       const hasConstError = l.hasConstError || r.hasConstError;
@@ -2345,7 +2271,7 @@ function analyzeZeroSourceBool(
       let hasVolatile = false;
       let hitAlwaysTrue = false;
       for (const branch of expr.branches) {
-        const w = analyzeZeroSourceBool(branch.when, depsMemo);
+        const w = analyzeZeroSourceBool(branch.when);
         hasCol ||= w.hasCol;
         hasConstError ||= w.hasConstError;
         hasVolatile ||= w.hasVolatile === true;
@@ -2354,7 +2280,7 @@ function analyzeZeroSourceBool(
           if (!w.hasCol && !w.hasVolatile) hasConstError = true;
         }
         if (!sawError && (w.value === false || w.value === null)) continue;
-        const t = analyzeZeroSourceBool(branch.then, depsMemo);
+        const t = analyzeZeroSourceBool(branch.then);
         hasCol ||= t.hasCol;
         hasConstError ||= t.hasConstError;
         hasVolatile ||= t.hasVolatile === true;
@@ -2378,7 +2304,7 @@ function analyzeZeroSourceBool(
         sawUnknownWhen = true;
       }
       if (!hitAlwaysTrue && expr.otherwise !== null) {
-        const o = analyzeZeroSourceBool(expr.otherwise, depsMemo);
+        const o = analyzeZeroSourceBool(expr.otherwise);
         hasCol ||= o.hasCol;
         hasConstError ||= o.hasConstError;
         hasVolatile ||= o.hasVolatile === true;
@@ -2414,8 +2340,8 @@ function analyzeZeroSourceBool(
       };
     }
     case "like": {
-      const a = analyzeZeroSourceBool(expr.arg, depsMemo);
-      const p = analyzeZeroSourceBool(expr.pattern, depsMemo);
+      const a = analyzeZeroSourceBool(expr.arg);
+      const p = analyzeZeroSourceBool(expr.pattern);
       const trailingEscape = hasTrailingLikeEscape(expr.pattern);
       const hasCol = a.hasCol || p.hasCol;
       const hasVolatile = a.hasVolatile === true || p.hasVolatile === true;
@@ -2430,13 +2356,13 @@ function analyzeZeroSourceBool(
       };
     }
     case "inList": {
-      const a = analyzeZeroSourceBool(expr.arg, depsMemo);
+      const a = analyzeZeroSourceBool(expr.arg);
       let hasCol = a.hasCol;
       let hasConstError = a.hasConstError;
       let hasVolatile = a.hasVolatile === true;
       let mayError = a.mayError;
       for (const item of expr.list) {
-        const r = analyzeZeroSourceBool(item, depsMemo);
+        const r = analyzeZeroSourceBool(item);
         hasCol ||= r.hasCol;
         hasConstError ||= r.hasConstError;
         hasVolatile ||= r.hasVolatile === true;
