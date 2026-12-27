@@ -206,6 +206,9 @@ export class History {
   ) {
     for (const { name } of world.tables) this.named.set(name, new Map());
   }
+  /** How often a rekey moves every row of its table. Parents then start with enough rows. */
+  wide = 0;
+  #wides = 0;
 
   get tables(): readonly Shaped[] {
     return this.world.tables;
@@ -296,6 +299,14 @@ export class History {
       const rows: Row[] = [];
       if (table.name === "p")
         rows.push(this.#row(table, [...Array<number>(composite).fill(FALLBACK), FALLBACK]));
+      if (table.name === "p" && this.wide > 0) {
+        const keys = Array.from({ length: 14 }, () => this.#free(table));
+        for (const key of new Map(keys.map((one) => [token(one), one])).values())
+          rows.push({
+            ...this.#row(table, key),
+            ...Object.fromEntries(table.unique.map((column) => [column, null])),
+          });
+      }
       const step = this.#insert(table, rows, "refuse", null, "literals");
       if (rows.length > 0) steps.push(step);
     }
@@ -703,6 +714,13 @@ export class History {
     const move = (from: Key, to: Key): void => {
       moves.set(token(from), [from, this.#name(table, to)]);
     };
+    if (this.wide > 0 && draw.chance(this.wide)) {
+      const first = 200 + 40 * this.#wides++;
+      live.slice(0, 40).forEach((key, at) => {
+        move(key, [...key.slice(0, -1), first + at]);
+      });
+      return this.#move(table, [...moves.values()], ["rekey"]);
+    }
     const [a, b, c] = draw.some(group, 3);
     const near = (key: Key): Key => {
       const old = this.#retired(table);

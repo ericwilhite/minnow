@@ -6,8 +6,9 @@
  * Each rekey is told once and in order, with the results that follow it, and to `onKeyChanges`
  * in every tab before those results, also when no query reads the table and when the owner changed
  * between the commit and the notice. A keyed result reports a rekeyed row as one change, unless it
- * showed the new key before, and its changes applied in order give the new rows. That holds with
- * forwarding turned off too, where nothing tells of a rekey.
+ * showed the new key before, and its changes applied in order give the new rows. New rows bring all
+ * rekeys since the last ones, however many, and also when they come as a reset. With
+ * forwarding turned off the changes still apply in order, and nothing tells of a rekey.
  *
  * The histories and the model are those of mutable-keys-generated.test.ts. Limits: a query is read
  * after each commit, so results that cover several commits come only from transactions and from
@@ -41,6 +42,8 @@ class Watched {
   rows: readonly LiveRow[] = [];
   readonly told: KeyChange[] = [];
   updates = 0;
+  /** The rows of the last check. */
+  checked = "";
   /** The table of a view by one key, and when it was last known to be up to date. */
   of: string | null = null;
   asOf = 0;
@@ -84,7 +87,11 @@ class Watched {
     const { table, key } = this.keyed;
     const { patch, changes, keyChanges = [] } = now;
     if (patch === undefined || changes === undefined) throw new Error("a keyed result has changes");
-    if (patch.type === "reset") return;
+    if (!this.forwarding) expect(keyChanges, "forwarding is off").toEqual([]);
+    if (patch.type === "reset") {
+      if (keyChanges.length > 0) this.reached("reset with key changes");
+      return;
+    }
     const next = now.rows;
     const before = new Map(rows.map((row) => [row[key], row]));
     const held = new Map(before);
@@ -128,7 +135,6 @@ class Watched {
       if (keyChanges.some((one) => one.table === table && one.from === from && before.has(one.to)))
         this.reached("a row merged into another of the result");
     }
-    if (!this.forwarding) expect(keyChanges, "forwarding is off").toEqual([]);
   }
   async close(): Promise<void> {
     this.#stop();
@@ -138,31 +144,44 @@ class Watched {
 
 /** Every rekey so far, by the statement that made it. Within one the order is not told. */
 class Expected {
-  readonly #groups: Change[][] = [];
+  readonly #groups: Array<{ readonly until: number; readonly changes: Change[] }> = [];
   length = 0;
-  constructor(private readonly world: World) {}
+  constructor(
+    private readonly world: World,
+    private readonly model: KeyModel,
+  ) {}
   add(changes: readonly Change[]): void {
+    const until = this.model.now + this.model.retention;
     let at = -1;
     for (const change of changes) {
-      if (change.statement !== at) this.#groups.push([]);
+      if (change.statement !== at) this.#groups.push({ until, changes: [] });
       at = change.statement;
-      this.#groups.at(-1)?.push(change);
+      this.#groups.at(-1)?.changes.push(change);
       this.length++;
     }
   }
-  /** Fails unless `told` is what was committed from `start` on, each once and in order. */
+  /**
+   * Fails unless `told` is what was committed from `start` on, each once and in order; `whole`:
+   * up to now. What expired before a result could bring it may be missing.
+   */
   check(told: readonly KeyChange[], start: number, whole: boolean, label: string): void {
-    if (whole) expect(told.length, `${label}: ${show(told)}`).toBe(this.length - start);
+    let from = 0;
     let at = 0;
-    for (const group of this.#groups) {
-      const from = at - start;
-      at += group.length;
-      if (from < 0) continue;
-      const part = told.slice(from, from + group.length).map(show);
-      const all = group.map((change) => show(this.world.notice(change)));
-      if (part.length === group.length) expect(part.sort(), label).toEqual(all.sort());
-      else expect(all, label).toEqual(expect.arrayContaining(part));
+    for (const { until, changes } of this.#groups) {
+      from += changes.length;
+      if (from <= start) continue;
+      const all = changes.map((change) => show(this.world.notice(change))).sort();
+      const part = told
+        .slice(at, at + changes.length)
+        .map(show)
+        .sort();
+      if (show(part) === show(all)) at += changes.length;
+      else if (this.model.now < until) {
+        if (whole || part.length > 0) expect(part, label).toEqual(all);
+        return;
+      }
     }
+    expect(told.slice(at), `${label}: more than was committed`).toEqual([]);
   }
 }
 
@@ -190,8 +209,9 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
       const watched: Array<Watched & { readonly tab: number; readonly since: number }> = [];
       try {
         const model = new KeyModel(tables, retention);
-        const expected = new Expected(world);
+        const expected = new Expected(world, model);
         const history = new History(world, model, draw);
+        history.wide = 0.25;
         // One listener in each tab. Live queries of the second table come from the second tab.
         const heard: KeyChange[][] = [[], []];
         const errors: unknown[] = [];
@@ -245,6 +265,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
           await settled(errors, () => {
             expect(store.getSnapshot().status, name).toBe("ready");
           });
+          one.checked = show(one.rows);
           return one;
         };
         for (const [at, table] of tables.entries()) {
@@ -308,6 +329,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
             },
             committed: async (changes, wasCutOff) => {
               expected.add(changes);
+              if (changes.length > 8) reach.reach("more than eight keys retired in one commit");
               if (wasCutOff) {
                 await world.reopen(draw.one(["close", "kill", "power loss"] as const));
                 peer.alone = false;
@@ -336,7 +358,16 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
                   expect(one.store.getSnapshot(), one.name).toMatchObject({ status: "ready" });
                   expect(one.rows, one.name).toEqual(fresh);
                 });
-                expected.check(one.told, one.since, false, `with the results of ${one.name}`);
+                // New rows bring every rekey since the last ones, of any table. Without new rows
+                // there may be no result to bring them.
+                const rows = show(one.rows);
+                expected.check(
+                  one.told,
+                  one.since,
+                  one.checked !== rows,
+                  `with the results of ${one.name}`,
+                );
+                one.checked = rows;
               }
               if (!wasCutOff) expect(turns.size, "turns of one commit").toBeLessThanOrEqual(1);
               if (watched.length < 12 && draw.chance(0.4)) {
