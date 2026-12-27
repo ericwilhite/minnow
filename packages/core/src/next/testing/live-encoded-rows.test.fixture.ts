@@ -85,7 +85,8 @@ function dataOf(type: PhysicalType, values: readonly number[], draw: Draw): Vect
       // The values lie in the buffer in any order, with bytes nobody points to between them.
       const texts = values.map((value) => new TextEncoder().encode(textOf(value)));
       const start = draw(5);
-      const offsets = Int32Array.of(start, ...texts.map(() => 0));
+      const offsets = new Int32Array(texts.length + 1);
+      offsets[0] = start;
       texts.forEach((text, at) => (offsets[at + 1] = (offsets[at] ?? 0) + text.length));
       const bytes = new Uint8Array((offsets.at(-1) ?? 0) + draw(5)).fill(65 + draw(20));
       texts.forEach((text, at) => {
