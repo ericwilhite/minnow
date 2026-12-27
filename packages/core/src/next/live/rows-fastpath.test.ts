@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  LiveRows,
-  applyLiveRowsMeasured,
-  cloneLiveValue,
-  liveValueBytes,
-  measureLiveRows,
-} from "./rows.js";
+import { LiveRows, applyOwnedLiveRows, cloneLiveValue, measureLiveRows } from "./rows.js";
 
 function trackedBudget() {
   let bytes = 0;
@@ -92,8 +86,7 @@ describe("LiveRows fast paths and key-token edge cases", () => {
         { id: 1, a: "x", b: 10 },
         { id: 2, a: "y", b: 20 },
       ];
-      const s1 = applyLiveRowsMeasured(rows, input1, 1, {
-        measured: measureLiveRows(input1, true),
+      const s1 = applyOwnedLiveRows(rows, input1, 1, {
         columns: ["id", "a", "b"],
       });
 
@@ -101,8 +94,7 @@ describe("LiveRows fast paths and key-token edge cases", () => {
         { id: 1, a: "x", b: 10 },
         { id: 2, a: "y", b: 21 },
       ];
-      const s2 = applyLiveRowsMeasured(rows, input2, 2, {
-        measured: measureLiveRows(input2, true),
+      const s2 = applyOwnedLiveRows(rows, input2, 2, {
         columns: ["id", "a", "b"],
       });
       expect(s2.rows[0]).toBe(s1.rows[0]);
@@ -114,8 +106,7 @@ describe("LiveRows fast paths and key-token edge cases", () => {
         { id: 1, a: "x", b: 10, c: null },
         { id: 2, a: "y", b: 21, c: null },
       ];
-      const s3 = applyLiveRowsMeasured(rows, input3, 3, {
-        measured: measureLiveRows(input3, true),
+      const s3 = applyOwnedLiveRows(rows, input3, 3, {
         columns: ["id", "a", "b", "c"],
       });
       expect(s3.rows[0]).not.toBe(s2.rows[0]);
@@ -143,7 +134,7 @@ describe("LiveRows fast paths and key-token edge cases", () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
-  it("keeps trusted and untrusted row measurement conservatively aligned", () => {
+  it("counts the same bytes for trusted and untrusted rows", () => {
     const sample = [
       {
         id: 1,
@@ -155,13 +146,6 @@ describe("LiveRows fast paths and key-token edge cases", () => {
       },
       { id: 2, name: "beta", big: 0n, flag: false, nested: [], bin: Uint8Array.of() },
     ];
-    const untrusted = measureLiveRows(sample, false);
-    const trusted = measureLiveRows(sample, true);
-    expect(trusted.total).toBeGreaterThanOrEqual(liveValueBytes(sample));
-    expect(untrusted.total).toBeGreaterThanOrEqual(liveValueBytes(sample));
-    expect(trusted.perRow.length).toBe(untrusted.perRow.length);
-    for (let i = 0; i < trusted.perRow.length; i++) {
-      expect(trusted.perRow[i]).toBeGreaterThanOrEqual(untrusted.perRow[i] ?? 0);
-    }
+    expect(measureLiveRows(sample, true)).toBe(measureLiveRows(sample, false));
   });
 });

@@ -249,13 +249,15 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
     reach.assertReached();
   }, 120000);
 
+/** Room for a live query and none for its 1,000-character result. */
+const SMALL_STORE_BYTES = 14_336;
 for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
   it(`fences native store disposal and decode refusal seed=${String(seed)}`, async () => {
     const reach = createReach("native store disposal", LIVE_STORE_DISPOSAL_REACH);
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom("loading", "ready", "decode", "client", "activity", "capture"),
-        fc.constantFrom(65536, 131072, 2097152),
+        fc.constantFrom(SMALL_STORE_BYTES, 131072, 2097152),
         async (phase, memoryBytes) => {
           reach.beginHistory();
           const f = await setup();
@@ -322,13 +324,14 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
           try {
             if (phase === "decode" || phase === "client") {
               await until(() => entered || store.getSnapshot().status === "error");
-              if (memoryBytes > 65536) expect(entered, "admitted decoder is reached").toBe(true);
+              if (memoryBytes > SMALL_STORE_BYTES)
+                expect(entered, "admitted decoder is reached").toBe(true);
               if (phase === "client") reach.reach("client teardown");
               closed = phase === "client" ? db.close() : store.close();
               release?.();
             } else {
               await until(() => store.getSnapshot().status !== "loading" || closed !== null);
-              if (memoryBytes > 65536 && phase !== "ready")
+              if (memoryBytes > SMALL_STORE_BYTES && phase !== "ready")
                 expect(store.getSnapshot().status).toBe("ready");
               if (phase === "loading" && store.getSnapshot().status === "ready") {
                 const a = store.refresh(),
@@ -372,7 +375,7 @@ for (const seed of seedsFor("next-live-store-disposal", [8892, 8893]))
           ["client", 2097152],
           ["activity", 2097152],
           ["capture", 2097152],
-          ["ready", 65536],
+          ["ready", SMALL_STORE_BYTES],
         ],
       },
     );
@@ -387,7 +390,8 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
     await fc.assert(
       fc.asyncProperty(fc.constantFrom(8, 32, 128), async (width) => {
         reach.beginHistory();
-        const client = new ProtocolClient();
+        const limit = 32 * 1048576;
+        const client = new ProtocolClient({ liveMemoryBytes: limit });
         const stores: LiveStore[] = [];
         let refused = false;
         try {
@@ -429,7 +433,7 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
             expect(LiveStore.clientUsedBytes(client)).toBe(0);
           }
           reach.reach("wide source metadata refused");
-          for (let i = 0; i < 4096; i++) {
+          for (let i = 0; i < 8192; i++) {
             try {
               stores.push(new LiveStore(client, "SELECT $1 v", ["x".repeat(width)]));
             } catch (error) {
@@ -439,10 +443,10 @@ for (const seed of seedsFor("next-live-store-account", [8896, 8897]))
             }
           }
           expect(stores.reduce((sum, store) => sum + store.usedBytes, 0)).toBeLessThanOrEqual(
-            64 * 1048576,
+            limit,
           );
           expect(stores.reduce((sum, store) => sum + store.usedBytes, 0)).toBeGreaterThan(
-            32 * 1048576,
+            limit - 1048576,
           );
           expect(refused).toBe(true);
           expect(client.liveCount).toBe(0);
