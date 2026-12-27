@@ -15,10 +15,12 @@ import { smallCoefficient, scaleAt } from "../vector/vector.js";
 export interface LiveResultBytes {
   /** The frames with their metadata: kept for the snapshot's `result`. */
   readonly frames: number;
-  /** Row objects and the values in them, without their characters. */
-  readonly rows: number;
-  /** The characters of the text in them, whose storage rows of one decode share. */
+  /** The values in the rows, each once and without the characters of text. */
+  readonly values: number;
+  /** The characters of that text, whose storage rows of one decode share. */
   readonly text: number;
+  /** One row object, without its values. */
+  readonly row: number;
   /** Column arrays that only the decode itself needs. */
   readonly work: number;
 }
@@ -31,6 +33,8 @@ const COLUMN = 768;
 /** A row object with its place in the row array. Fields: `ROW_FIELD` each, at least four. */
 const ROW = 88;
 const ROW_FIELD = 8;
+/** An entry of the hash table V8 keeps for fields named by an integer, when it is not an array. */
+const INDEXED_FIELD = 96;
 
 /** The header of a string of its own, or of one that points into a longer string. */
 const STRING = 40;
@@ -233,6 +237,60 @@ function frameBytes(frame: FramePayload): number {
   return bytes;
 }
 
+/**
+ * A row object with these fields. V8 keeps those named by an integer ("2020") apart, in an array
+ * up to the largest, which it grows by half each time, or in a hash table when there is a wide gap.
+ */
+function rowObjectBytes(columns: readonly WireColumnMeta[]): number {
+  let bytes = ROW + ROW_FIELD * Math.max(4, columns.length);
+  let slots = 0,
+    indexed = 0;
+  for (const { name } of columns) {
+    if (!/^(?:0|[1-9]\d{0,9})$/u.test(name)) continue;
+    indexed++;
+    const index = Number(name);
+    if (index >= slots && index - slots < 1024) slots = Math.ceil((index + 1) * 1.5) + 16;
+  }
+  if (indexed > 0) bytes += ROW_FIELD * slots + INDEXED_FIELD * (indexed + 2);
+  return bytes;
+}
+
+/** One value of a row, decoded for that row alone, with the characters or bytes in it. */
+export function liveCellBytes(type: PhysicalType, value: unknown): number {
+  switch (typeof value) {
+    case "number":
+      // Small integers are kept in the field itself.
+      return value === (value | 0) ? 0 : NUMBER;
+    case "bigint":
+      return BIGINT;
+    case "string":
+      return stringOverhead(type, value.length) + 2 * value.length;
+    case "object":
+      if (value instanceof Uint8Array) return BINARY + value.byteLength;
+      if (Array.isArray(value) && type.kind === "array") {
+        let bytes = 128;
+        // An array of more dimensions holds arrays of the same element type.
+        for (const item of value as readonly unknown[])
+          bytes += 16 + liveCellBytes(Array.isArray(item) ? type : type.element, item);
+        return bytes;
+      }
+      return 0;
+    default:
+      return 0;
+  }
+}
+function stringOverhead(type: PhysicalType, length: number): number {
+  switch (type.kind) {
+    case "decimal":
+      return length < SHORT_TEXT ? STRING : LONG_DECIMAL;
+    case "time":
+    case "interval":
+      return LONG_DECIMAL;
+    default:
+      return STRING;
+  }
+}
+
 export function liveMetadataBytes(columns: readonly WireColumnMeta[]): number {
   let bytes = 256;
   // The name and type text once as sent and once as the public column.
@@ -288,8 +346,9 @@ export function liveResultBytes(
     }
   return {
     frames: kept,
-    rows: values.rows + rowCount * (ROW + ROW_FIELD * Math.max(4, width)),
+    values: values.rows,
     text: values.text,
+    row: rowObjectBytes(columns),
     work: 512 + 16 * rowCount * (width + 1),
   };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LiveRows, applyOwnedLiveRows, cloneLiveValue, measureLiveRows } from "./rows.js";
+import { LiveRows, cloneLiveValue, measureLiveRows } from "./rows.js";
 
 function trackedBudget() {
   let bytes = 0;
@@ -78,7 +78,7 @@ describe("LiveRows fast paths and key-token edge cases", () => {
     expect(used()).toBe(0);
   });
 
-  it("handles known-columns fast path and falls back safely when columns change", () => {
+  it("makes a new row when a column comes to it", () => {
     const { budget, used } = trackedBudget();
     const rows = new LiveRows<{ id: number; a: string; b: number; c?: null }>(budget, "id");
     try {
@@ -86,29 +86,23 @@ describe("LiveRows fast paths and key-token edge cases", () => {
         { id: 1, a: "x", b: 10 },
         { id: 2, a: "y", b: 20 },
       ];
-      const s1 = applyOwnedLiveRows(rows, input1, 1, {
-        columns: ["id", "a", "b"],
-      });
+      const s1 = rows.apply(input1, 1);
 
       const input2 = [
         { id: 1, a: "x", b: 10 },
         { id: 2, a: "y", b: 21 },
       ];
-      const s2 = applyOwnedLiveRows(rows, input2, 2, {
-        columns: ["id", "a", "b"],
-      });
+      const s2 = rows.apply(input2, 2);
       expect(s2.rows[0]).toBe(s1.rows[0]);
       expect(s2.rows[1]).not.toBe(s1.rows[1]);
       expect(s2.changes).toHaveLength(1);
 
-      // Schema change adds column `c` with undefined or extra field; fast path must fall back.
+      // A schema change adds column `c`.
       const input3 = [
         { id: 1, a: "x", b: 10, c: null },
         { id: 2, a: "y", b: 21, c: null },
       ];
-      const s3 = applyOwnedLiveRows(rows, input3, 3, {
-        columns: ["id", "a", "b", "c"],
-      });
+      const s3 = rows.apply(input3, 3);
       expect(s3.rows[0]).not.toBe(s2.rows[0]);
       expect(s3.changes).toHaveLength(2);
     } finally {

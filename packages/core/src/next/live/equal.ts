@@ -65,7 +65,7 @@ function equal(left: unknown, right: unknown): boolean {
 const isValid = (validity: Validity | null, row: number): boolean =>
   validity === null || (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0;
 
-/** Reads the cells of one result in row order. */
+/** Reads the cells of one result, fastest for rows near the last one read. */
 class CellReader {
   /** The chunks of each stream dictionary in order; codes count over all of them. */
   readonly #dictionaries = new Map<number, WireFlat[]>();
@@ -82,11 +82,9 @@ class CellReader {
         else chunks.push(values);
       }
   }
-  rewind(): void {
-    this.#frame = this.#start = 0;
-  }
-  /** `row` counts over all frames and never goes back between two `rewind`s. */
+  /** `row` counts over all frames. */
   seek(column: number, row: number): void {
+    while (row < this.#start) this.#start -= this.frames[--this.#frame]?.rowCount ?? 0;
     let frame = this.frames[this.#frame];
     while (frame !== undefined && row - this.#start >= frame.rowCount) {
       this.#start += frame.rowCount;
@@ -195,23 +193,37 @@ function sameCell(left: CellReader, right: CellReader): boolean {
   }
 }
 
+/** Compares single rows of two results that have the same columns (`sameLiveColumns`). */
+export class LiveRowComparer {
+  readonly #left: CellReader;
+  readonly #right: CellReader;
+  constructor(left: EncodedLiveResult, right: EncodedLiveResult) {
+    this.#left = new CellReader(left.frames);
+    this.#right = new CellReader(right.frames);
+  }
+  sameCell(column: number, left: number, right: number): boolean {
+    this.#left.seek(column, left);
+    this.#right.seek(column, right);
+    return sameCell(this.#left, this.#right);
+  }
+  sameRow(columns: readonly number[], left: number, right: number): boolean {
+    for (const column of columns) if (!this.sameCell(column, left, right)) return false;
+    return true;
+  }
+}
+
+export const sameLiveColumns = (left: EncodedLiveResult, right: EncodedLiveResult): boolean =>
+  equal(left.columns, right.columns);
+
 export function sameLiveResult(left: EncodedLiveResult, right: EncodedLiveResult): boolean {
-  if (!equal(left.columns, right.columns)) return false;
+  if (!sameLiveColumns(left, right)) return false;
   if (equal(left.frames, right.frames)) return true;
   const count = (frames: readonly FramePayload[]) =>
     frames.reduce((rows, frame) => rows + frame.rowCount, 0);
   const rows = count(left.frames);
   if (rows !== count(right.frames)) return false;
-  const a = new CellReader(left.frames),
-    b = new CellReader(right.frames);
-  for (let column = 0; column < left.columns.length; column++) {
-    a.rewind();
-    b.rewind();
-    for (let row = 0; row < rows; row++) {
-      a.seek(column, row);
-      b.seek(column, row);
-      if (!sameCell(a, b)) return false;
-    }
-  }
+  const cells = new LiveRowComparer(left, right);
+  for (let column = 0; column < left.columns.length; column++)
+    for (let row = 0; row < rows; row++) if (!cells.sameCell(column, row, row)) return false;
   return true;
 }

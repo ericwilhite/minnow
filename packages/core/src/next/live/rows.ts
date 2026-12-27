@@ -211,105 +211,155 @@ export function cloneLiveValue<T>(value: T): T {
 
 export { bytesOf as liveValueBytes };
 
-/** A charged retained key index and snapshot; no delivery queue. On refusal, the old baseline
- * remains intact. The caller owns any snapshots it retains after replacement or close(). */
-function sameRowByKeys(
-  left: Record<string, unknown>,
-  right: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  for (const k of keys) {
-    const lv = left[k];
-    const rv = right[k];
-    if (!Object.is(lv, rv) && !sameLiveValue(lv, rv)) return false;
-  }
-  return true;
+/** The budget of one live query. */
+export interface LiveBudget extends ByteBudget {
+  /** The error for `bytes` it just refused: it knows whether waiting can help. */
+  refusal?(label: string, bytes: number): Error;
+}
+export const liveRefusal = (budget: LiveBudget, label: string, bytes: number): Error =>
+  budget.refusal?.(label, bytes) ?? new MemoryAdmissionError(label, bytes, 0);
+
+/** What the new rows of one delivery hold, apart from the row objects. */
+export interface DeliveredValues {
+  /** No row and no value of an earlier delivery is kept beside them. */
+  readonly replaces: boolean;
+  /** Characters of the text that they share: any one row keeps all of it. */
+  readonly sharedText: number;
+  /** Everything else, each value once. */
+  readonly values: number;
 }
 
-function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
+/** The rows of one delivery. The store keeps what `row` returns as it is and freezes it. */
+export interface LiveRowSource<R> {
+  readonly length: number;
+  /** Heap of one row object, without its values. */
+  readonly rowBytes: number;
+  key(index: number): unknown;
+  /**
+   * Row `index`: `last` itself when that has the same values. `last` is row `lastIndex` of the
+   * rows before this delivery. A new row takes over from it every value that stayed the same.
+   */
+  row(index: number, last: R | undefined, lastIndex: number): R;
+  /** Heap of the values of `row`, as if it shared none of them. */
+  measure(row: R): number;
+  /** After the last `row`. */
+  finish(): DeliveredValues;
+}
+/** Charges bytes to the delivery, or throws the refusal. */
+export type Charge = (bytes: number) => void;
+
+/** Rows of a source outside the engine: checked, and copied when they changed. */
+export function clonedLiveRows<R extends object>(
+  input: readonly R[],
+  key: PropertyKey | null,
+  charge: Charge,
+): LiveRowSource<R> {
+  measureLiveRows(input);
+  let values = 0,
+    kept = false;
+  const at = (index: number): R => {
+    const value = input[index];
+    if (value === undefined) throw new TypeError("Sparse live result");
+    return value;
+  };
+  return {
+    length: input.length,
+    // `bytesOf` counts a row whole.
+    rowBytes: 0,
+    key: (index) => (at(index) as Record<PropertyKey, unknown>)[key ?? ""],
+    row(index, last) {
+      const value = at(index);
+      if (last !== undefined && sameLiveValue(last, value)) {
+        kept = true;
+        return last;
+      }
+      const bytes = bytesOf(value);
+      charge(bytes);
+      values += bytes;
+      return cloneLiveValue(value);
+    },
+    measure: (row) => bytesOf(row, true),
+    finish: () => ({ replaces: !kept, sharedText: 0, values }),
+  };
 }
 
 /**
- * Rows the caller decoded for this delivery alone, with their count. They are kept as they are,
- * not copied: `own` detaches from the delivery what a kept row must not share.
+ * Heap of the values that a store's rows hold, kept up to date without a walk over every row.
+ * Values are added when a delivery decodes them; those no row holds any more are only found by a
+ * recount, which comes when there may be many of them.
  */
-export interface OwnedLiveRows<R> {
-  /** Row objects and values, without their characters. */
-  readonly rowBytes: number;
-  /** Characters of the text, whose storage the rows of one decode may share. */
-  readonly textBytes: number;
-  own(row: R, index: number): R;
-  /** Text `own` copied out of the shared storage so far. */
-  copiedTextBytes(): number;
+export class HeldValues {
+  #sharedText = 0;
+  #values = 0;
+  #recountAbove = 0;
+  #rows = 0;
+  get bytes(): number {
+    return this.#sharedText + this.#values;
+  }
+  /** `previous`: rows that stay beside `rows` until the next delivery. */
+  install<R>(
+    delivered: DeliveredValues,
+    rows: readonly R[],
+    previous: readonly R[],
+    measure: (row: R) => number,
+  ): void {
+    if (delivered.replaces) {
+      this.#sharedText = delivered.sharedText;
+      this.#values = delivered.values;
+      this.#recountAt(this.#values + 2 * this.#sharedText, rows.length);
+      return;
+    }
+    this.#values += delivered.values;
+    if (this.#values <= this.#recountAbove && rows.length * 2 >= this.#rows) return;
+    let apart = 0;
+    for (const row of rows) apart += measure(row);
+    for (const row of previous) apart += measure(row);
+    this.#values = Math.min(this.#values, apart);
+    this.#recountAt(apart, rows.length);
+  }
+  #recountAt(values: number, rows: number): void {
+    this.#recountAbove = 4096 + values * 1.25;
+    this.#rows = rows;
+  }
 }
 
-interface OwnedDelivery<R> {
+interface RowsDelivery {
   readonly reset?: boolean;
   readonly keyChanges?: readonly KeyChange[];
-  readonly owned?: OwnedLiveRows<R>;
-  readonly columns?: readonly string[];
 }
-type FastApply = (
-  input: readonly object[],
+type OpenSource = (charge: Charge) => LiveRowSource<object>;
+type ApplySource = (
+  open: OpenSource,
   version: number,
-  delivery: OwnedDelivery<object>,
+  delivery: RowsDelivery,
 ) => RowsSnapshot<object>;
+const applySource = new WeakMap<object, ApplySource>();
 
-const fastApplyHandlers = new WeakMap<object, FastApply>();
-
-/** Package-internal: rows the caller owns, with their count and canonical column names. */
-export function applyOwnedLiveRows<R extends object>(
+/** Package-internal: rows of a source that charges what it decodes as it goes. */
+export function applyLiveRowSource<R extends object>(
   target: LiveRows<R>,
-  input: readonly R[],
+  open: (charge: Charge) => LiveRowSource<R>,
   version: number,
-  delivery: OwnedDelivery<R>,
+  delivery: RowsDelivery,
 ): RowsSnapshot<R> {
-  const fn = fastApplyHandlers.get(target);
-  if (fn === undefined) return target.apply(input, version, delivery);
-  return fn(input, version, delivery) as RowsSnapshot<R>;
+  const apply = applySource.get(target);
+  if (apply === undefined) throw new TypeError("Expected live rows");
+  return apply(open, version, delivery) as RowsSnapshot<R>;
 }
 
-/**
- * Text that kept rows hold. Rows of one decode may share one long string for a whole column, and
- * any row of it keeps that string: it counts whole until no row of that decode is left. Rows that
- * change later copy their text out of it (`OwnedLiveRows.own`), so shared storage never piles up.
- */
-export class SharedText {
-  /** Storage that rows of the last decode installed whole may share. */
-  shared = 0;
-  #copied = 0;
-  get bytes(): number {
-    return this.shared + this.#copied;
-  }
-  /** `replaced`: no row of an earlier delivery is kept. */
-  install(
-    rows: Pick<OwnedLiveRows<never>, "textBytes" | "copiedTextBytes"> | undefined,
-    replaced: boolean,
-  ): void {
-    if (replaced) this.shared = this.#copied = 0;
-    if (rows === undefined) return;
-    const copied = rows.copiedTextBytes();
-    if (replaced && copied === 0) this.shared = rows.textBytes;
-    this.#copied = Math.min(rows.textBytes, this.#copied + copied);
-  }
-}
-
+/** A charged retained key index and snapshot; no delivery queue. On refusal, the old baseline
+ * remains intact. The caller owns any snapshots it retains after replacement or close(). */
 export class LiveRows<R extends object> {
   #snapshot: RowsSnapshot<R> | null = null;
   #index = new Map<KeyToken, number>();
   #dateKeys: Map<number, symbol> | null = null;
-  #columns: readonly string[] | null = null;
-  /** The rows of the snapshot, without what its changes keep. */
-  #rowsBytes = 0;
-  readonly #text = new SharedText();
+  readonly #values = new HeldValues();
+  /** `LiveRowSource.rowBytes` of the snapshot's rows. */
+  #rowBytes = 0;
   #bytes = 0;
   #closed = false;
   constructor(
-    readonly budget: ByteBudget,
+    readonly budget: LiveBudget,
     readonly key: LiveKeyOf<R>,
     readonly options: { readonly table?: string; readonly maxRows?: number } = {},
   ) {
@@ -318,10 +368,10 @@ export class LiveRows<R extends object> {
       (!Number.isSafeInteger(options.maxRows) || options.maxRows < 1)
     )
       throw new RangeError("A live window needs a positive integer limit");
-    if (!budget.allocate(512)) throw new MemoryAdmissionError("live row metadata", 512, 0);
+    if (!budget.allocate(512)) throw liveRefusal(budget, "live row metadata", 512);
     this.#bytes = 512;
-    fastApplyHandlers.set(this, (input, version, delivery) =>
-      this.#apply(input as readonly R[], version, delivery as OwnedDelivery<R>),
+    applySource.set(this, (open, version, delivery) =>
+      this.#apply(open as unknown as (charge: Charge) => LiveRowSource<R>, version, delivery),
     );
   }
   getSnapshot(): RowsSnapshot<R> | null {
@@ -344,38 +394,40 @@ export class LiveRows<R extends object> {
     version: number,
     delivery: { readonly reset?: boolean; readonly keyChanges?: readonly KeyChange[] } = {},
   ): RowsSnapshot<R> {
-    return this.#apply(input, version, delivery);
+    return this.#apply((charge) => clonedLiveRows(input, this.key, charge), version, delivery);
   }
-  #apply(input: readonly R[], version: number, delivery: OwnedDelivery<R>): RowsSnapshot<R> {
+  #apply(
+    open: (charge: Charge) => LiveRowSource<R>,
+    version: number,
+    delivery: RowsDelivery,
+  ): RowsSnapshot<R> {
     if (this.#closed) throw new Error("Live rows are closed");
-    if (this.options.maxRows !== undefined && input.length > this.options.maxRows)
-      throw new RangeError("Live query exceeded its window limit");
     const keyChanges = delivery.keyChanges ?? [];
-    const owned = delivery.owned;
     const keyChangesBytes = keyChanges.length === 0 ? 0 : bytesOf(keyChanges);
-    // Key changes stay in the snapshot as a filtered list of the same notices.
-    const fixed = 1024 + 2 * keyChangesBytes + input.length * (INDEX_BYTES + 2 * FIELD_BYTES);
-    const rowBytes = owned === undefined ? measureLiveRows(input) : owned.rowBytes;
-    // The old rows stay counted until the new ones are installed. A changed or deleted row stays
-    // for the snapshot's `previous`, out of what the old rows were counted for.
-    const bytes =
-      fixed +
-      rowBytes +
-      (owned === undefined ? 0 : 2 * owned.textBytes) +
-      // A row that changed and moved has two changes and one patch entry.
-      input.length * (2 * CHANGE_BYTES + CHANGED_ROW_BYTES) +
-      this.#index.size * CHANGE_BYTES;
-    if (!this.budget.allocate(bytes))
-      throw new MemoryAdmissionError("live row reconciliation", bytes, 0);
+    // The old rows stay charged until the new ones are installed: what a delivery charges is only
+    // what it adds.
+    let bytes = 0;
+    const charge: Charge = (more) => {
+      if (!this.budget.allocate(more))
+        throw liveRefusal(this.budget, "live row reconciliation", more);
+      bytes += more;
+    };
     try {
+      const source = open(charge);
+      const count = source.length;
+      if (this.options.maxRows !== undefined && count > this.options.maxRows)
+        throw new RangeError("Live query exceeded its window limit");
+      // Key changes stay in the snapshot as a filtered list of the same notices.
+      const fixed = 1024 + 2 * keyChangesBytes + count * (INDEX_BYTES + 2 * FIELD_BYTES);
+      charge(fixed);
       const prevSnapshot = this.#snapshot;
       const reset = prevSnapshot === null || delivery.reset === true;
       const prevRows = prevSnapshot?.rows ?? [];
       const prevIndex = this.#index;
       const index = new Map<KeyToken, number>();
-      const rows = new Array<R>(input.length);
+      const rows = new Array<R>(count);
       const changes: Array<RowChange<R>> = [];
-      const retained = new Int32Array(input.length).fill(-1);
+      const retained = new Int32Array(count).fill(-1);
       const changedRows: Array<{ index: number; row: R }> = [];
       let nextDateKeys: Map<number, symbol> | null =
         this.#dateKeys !== null ? new Map<number, symbol>() : null;
@@ -464,18 +516,9 @@ export class LiveRows<R extends object> {
       const hasMovesOrRetires =
         (movedKeys !== null && movedKeys.size > 0) ||
         (retiredOrigins !== null && retiredOrigins.size > 0);
-      const fastKeys =
-        !reset &&
-        delivery.columns !== undefined &&
-        this.#columns !== null &&
-        sameStringArray(this.#columns, delivery.columns)
-          ? delivery.columns
-          : null;
       let matchedCount = 0;
-      for (let at = 0; at < input.length; at++) {
-        const value = input[at];
-        if (value === undefined) throw new TypeError("Sparse live result");
-        const id = resolveToken(value[keyProp]);
+      for (let at = 0; at < count; at++) {
+        const id = resolveToken(source.key(at));
         if (index.has(id)) throw new TypeError("Duplicate live result key");
         const origin = origins !== null ? origins.get(id) : undefined;
         let oldIndex: number | undefined;
@@ -493,22 +536,16 @@ export class LiveRows<R extends object> {
           }
         }
         const oldRow = oldIndex !== undefined ? prevRows[oldIndex] : undefined;
-        const same =
-          oldRow !== undefined &&
-          (fastKeys !== null
-            ? sameRowByKeys(
-                oldRow as Record<string, unknown>,
-                value as Record<string, unknown>,
-                fastKeys,
-              )
-            : sameLiveValue(oldRow, value));
-        const row = same
-          ? oldRow
-          : Object.freeze(owned === undefined ? cloneLiveValue(value) : owned.own(value, at));
+        const row = source.row(at, oldRow, oldIndex ?? -1);
+        const same = row === oldRow;
         rows[at] = row;
-        index.set(id, at);
+        // The row's own text: the source's may be another copy of it.
+        index.set(typeof id === "string" ? (row[keyProp] as string) : id, at);
         if (same && oldIndex !== undefined) retained[at] = oldIndex;
-        else changedRows.push({ index: at, row });
+        else {
+          charge(CHANGED_ROW_BYTES + CHANGE_BYTES);
+          changedRows.push({ index: at, row });
+        }
         if (reset) continue;
         if (oldRow === undefined || oldIndex === undefined)
           changes.push({ type: "insert", row, index: at });
@@ -524,7 +561,8 @@ export class LiveRows<R extends object> {
           });
         else {
           if (!same) changes.push({ type: "update", row, previous: oldRow, index: at });
-          if (oldIndex !== at)
+          if (oldIndex !== at) {
+            charge(CHANGE_BYTES);
             changes.push({
               type: "move",
               key: row[keyProp] as LiveKey,
@@ -532,10 +570,14 @@ export class LiveRows<R extends object> {
               from: oldIndex,
               to: at,
             });
+          }
         }
       }
+      const delivered = source.finish();
+      for (const { row } of changedRows) Object.freeze(row);
       const deletions: Array<RowChange<R>> = [];
       if (!reset && matched !== null && matchedCount < prevRows.length) {
+        charge((prevRows.length - matchedCount) * CHANGE_BYTES);
         for (let i = 0; i < prevRows.length; i++) {
           if (matched[i] === 0) {
             const oldRow = prevRows[i];
@@ -578,24 +620,20 @@ export class LiveRows<R extends object> {
       this.#snapshot = snapshot;
       this.#index = index;
       this.#dateKeys = nextDateKeys;
-      this.#columns = delivery.columns ?? null;
-      let previousRows = 0;
-      for (const change of allChanges)
-        if ("previous" in change) previousRows += bytesOf(change.previous, true);
-      const text = this.#text;
-      const replaced = reset || changedRows.length === input.length;
-      const shared = replaced ? 0 : text.shared;
-      text.install(owned, replaced);
+      const previous: R[] = [];
+      for (const change of allChanges) if ("previous" in change) previous.push(change.previous);
+      // Values that only the previous rows hold leave the count with the next delivery.
+      const replaced = delivered.replaces && !reset ? this.#values.bytes : 0;
+      this.#values.install(delivered, rows, previous, (row) => source.measure(row));
       const held =
         fixed +
-        rowBytes +
-        text.bytes -
-        shared +
+        source.rowBytes * count +
+        this.#rowBytes * previous.length +
+        this.#values.bytes +
+        replaced +
         allChanges.length * CHANGE_BYTES +
-        changedRows.length * CHANGED_ROW_BYTES +
-        // Old rows and text storage: never more than what they were counted for together.
-        Math.min(previousRows + shared, this.#rowsBytes);
-      this.#rowsBytes = rowBytes + text.bytes;
+        changedRows.length * CHANGED_ROW_BYTES;
+      this.#rowBytes = source.rowBytes;
       const release = this.#bytes + bytes - held;
       this.#bytes = held;
       this.budget.free(release);
@@ -611,8 +649,6 @@ export class LiveRows<R extends object> {
     this.#snapshot = null;
     this.#index.clear();
     this.#dateKeys = null;
-    this.#columns = null;
-    this.#rowsBytes = 0;
     this.budget.free(this.#bytes);
     this.#bytes = 0;
   }

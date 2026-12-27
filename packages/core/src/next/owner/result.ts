@@ -51,7 +51,7 @@ const NULL_SLOT: Slot = {
 };
 /** An own, enumerable data property, as an object literal would make it. Plain assignment is that
  * for every name but `__proto__`, whose assignment would set the prototype instead. */
-function setField(row: Record<string, Value>, name: string, value: Value): void {
+export function setField(row: Record<string, Value>, name: string, value: Value): void {
   if (name === "__proto__")
     Object.defineProperty(row, name, {
       value,
@@ -70,6 +70,12 @@ const WIDE_ROW = 16;
  */
 function rowTemplate(names: readonly string[]): Record<string, Value> {
   return Object.fromEntries(names.map((name) => [name, null]));
+}
+/** Makes empty rows for `names`, to fill with `setField` in that order. */
+export function rowMaker(names: readonly string[]): () => Record<string, Value> {
+  if (names.length <= WIDE_ROW) return () => ({});
+  const template = rowTemplate(names);
+  return () => ({ ...template });
 }
 /** A duplicate label cannot select a unique positional column. Constructed locally, never owner-sent. */
 export class AmbiguousResultColumnError extends TypeError implements MinnowError {
@@ -531,9 +537,10 @@ class NativeResult<TRow> implements Result<TRow> {
       }
       /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else {
+      const newRow = rowMaker(names);
       for (let i = 0; i < rowCount; i++) {
         if (Object.hasOwn(rows, i)) continue;
-        const row = {} as Record<string, Value>;
+        const row = newRow();
         for (let k = 0; k < width; k++) setField(row, names[k] ?? "", columns[k]?.[i] ?? null);
         rows[i] = row as TRow;
       }

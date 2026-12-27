@@ -73,6 +73,9 @@ const reach = createReach("live memory", [
   "bytes",
   "patched",
   "patched by resets",
+  "text of a joined row",
+  "columns named by integers",
+  "a column named __proto__",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -85,6 +88,29 @@ class ReplayClient extends ProtocolClient {
     this.options = args[2];
     return { refresh: () => undefined, close: () => undefined };
   }
+}
+
+/** What the owner sends for `sql`: its first result, then one for each patch. */
+async function delivered(
+  owner: Awaited<ReturnType<typeof publicOwner>>,
+  sql: string,
+  patches: number,
+  patch: (patch: number) => Promise<void>,
+): Promise<Delivered[]> {
+  const deliveries: Delivered[] = [];
+  const handle = owner.client.subscribeLive(sql, [], {
+    onResult: (...delivery) => void deliveries.push(delivery),
+    onError: (error) => {
+      throw error;
+    },
+  });
+  await until(() => deliveries.length === 1);
+  for (let at = 1; at <= patches; at++) {
+    await patch(at);
+    await until(() => deliveries.length === at + 1);
+  }
+  handle.close();
+  return deliveries;
 }
 
 /** Heap and buffers in use. Each turn between collections lets V8 finish freeing the last one's. */
@@ -205,12 +231,53 @@ for (const seed of seedsFor("next-live-memory", [0x31e01, 0x31e02]))
         await compareWithHeap(deliveries);
       });
 
+/** Shapes whose memory does not follow from the types of their columns. */
+const SHAPES = {
+  // Every row of a parent shares its text, and one-row updates must not give each row a copy.
+  "text of a joined row": {
+    sql: `SELECT t.id, t.n, p.s FROM t JOIN p ON p.id = t.id % 4 ORDER BY t.id`,
+    patches: 60,
+  },
+  // V8 keeps such fields in an array as long as the largest name, or in a hash table.
+  "columns named by integers": {
+    sql: `SELECT id, n AS "10", n AS "300", n AS "1200", n AS "2020", n AS "2021" FROM t ORDER BY id`,
+    patches: 6,
+  },
+  "a column named __proto__": {
+    sql: `SELECT id, n AS "__proto__", ${Array.from({ length: 28 }, (_, at) => `n AS c${String(at)}`).join(", ")}
+      FROM t ORDER BY id`,
+    patches: 6,
+  },
+} as const;
+for (const [name, { sql, patches }] of Object.entries(SHAPES))
+  it(`counts at least the heap and less than five times it: ${name}`, async () => {
+    reach.beginHistory();
+    reach.reach(name as keyof typeof SHAPES);
+    const owner = await publicOwner();
+    let deliveries: Delivered[];
+    try {
+      for (const statement of [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO p SELECT i, i || repeat(' a long text', 340) FROM generate_series(0, 3) i",
+        "INSERT INTO t SELECT i, i FROM generate_series(1, 300) i",
+      ])
+        await owner.client.query(statement);
+      deliveries = await delivered(owner, sql, patches, async (patch) => {
+        await owner.client.query(`UPDATE t SET n = n + 1000 WHERE id = ${String(patch * 5)}`);
+      });
+    } finally {
+      await owner.close();
+    }
+    await compareWithHeap(deliveries);
+  });
+
 it("counts at least the heap and less than five times it: binary values", async () => {
   reach.beginHistory();
   reach.reach("bytes");
   const owner = await publicOwner();
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-  const deliveries: Delivered[] = [];
+  let deliveries: Delivered[];
   try {
     // SQL has no BYTEA columns yet; the storage and the batch API do.
     await owner.core.write((session) =>
@@ -227,18 +294,9 @@ it("counts at least the heap and less than five times it: binary values", async 
         bin: at % 7 === 0 ? null : new Uint8Array((at % 4) * 20).fill(fill + at),
       }));
     await db.insert("t", rows(0, 300, 0));
-    const handle = owner.client.subscribeLive("SELECT * FROM t ORDER BY id", [], {
-      onResult: (...delivered) => void deliveries.push(delivered),
-      onError: (error) => {
-        throw error;
-      },
-    });
-    await until(() => deliveries.length === 1);
-    for (let patch = 1; patch <= 6; patch++) {
+    deliveries = await delivered(owner, "SELECT * FROM t ORDER BY id", 6, async (patch) => {
       await db.update("t", rows(patch * 50 - 50, patch * 50, patch));
-      await until(() => deliveries.length === patch + 1);
-    }
-    handle.close();
+    });
   } finally {
     await owner.close();
   }

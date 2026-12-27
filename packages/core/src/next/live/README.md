@@ -51,10 +51,13 @@ follows are recorded by `write/live-rekeys.ts`.
   the last good rows and retries on a 1 s poll, reporting an error only after a 5 s grace window.
 - **Client side:** Receiving stores (`owner/live-store.ts`) share a budget of `memoryLimitBytes` per
   client (`ProtocolClient.liveMemoryBytes`, by default the owner's default for the device), further
-  bounded by `memoryBytes`. A delivery is counted from its encoded frames before it is decoded
-  (`owner/live-bytes.ts`), an upper bound of the heap that `testing/live-memory.test.ts` measures.
-  Rows of a custom `decode` are walked instead: `SharedArrayBuffer` views and accessor/host objects
-  are refused, and an `ArrayBuffer` counts with its whole capacity.
+  bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its
+  encoded form and decodes only the rows that changed. Memory is charged before it is used and
+  counted by `owner/live-bytes.ts`, an upper bound of the heap that `testing/live-memory.test.ts`
+  measures. A delivery refused for what other live queries keep stays unacknowledged and waits in
+  `owner/live-account.ts` for room, updates before first results. Rows of a custom
+  `decode` are walked instead: `SharedArrayBuffer` views and accessor/host objects are refused, and
+  an `ArrayBuffer` counts with its whole capacity.
 - **Snapshot replacement:** `databaseReplaced` runs `onReset("databaseReplaced")` synchronously,
   aborts active decoders, clears rows and rekey baselines immediately, and rejects further calls
   with `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`).

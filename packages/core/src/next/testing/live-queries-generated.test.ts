@@ -37,6 +37,9 @@ const SHAPES: Readonly<Record<string, string>> = {
   having: "SELECT cust, sum(total) AS s FROM o GROUP BY cust HAVING sum(total) > 20 ORDER BY cust",
   join: "SELECT o.id, c.name, o.total FROM o JOIN c ON c.id = o.cust ORDER BY o.id",
   "left join": "SELECT o.id, c.name FROM o LEFT JOIN c ON c.id = o.cust ORDER BY o.id",
+  // The later of two columns with one name gives the value of the row's field.
+  "two columns of one name": `SELECT o.id, o.status AS label, c.name || ' of the customers' AS label
+    FROM o LEFT JOIN c ON c.id = o.cust ORDER BY o.id`,
   "grouped join":
     "SELECT c.name, count(*) AS n FROM o JOIN c ON c.id = o.cust GROUP BY c.name ORDER BY c.name",
   distinct: "SELECT DISTINCT status FROM o ORDER BY status",
@@ -89,6 +92,7 @@ const reach = createReach("live queries generated", [
   "row moved by a patch",
   "commit from the other tab",
   "own decoder",
+  "patched row with two columns of one name",
   "result kept by a commit to its table",
   "result kept by a refresh",
 ]);
@@ -178,6 +182,8 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
               }
             }
             for (const { index, row } of patch.changedRows) next[index] = row;
+            if (name === "two columns of one name" && patch.changedRows.length > 0 && !decodes)
+              reach.reach("patched row with two columns of one name");
             one.replica = next;
           }
           // The same objects, not only equal rows: a kept row is the row a list already shows.
@@ -191,13 +197,15 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
       }
       const current = async (after: string) => {
         for (const one of watched) {
-          const fresh = (await db.query<LiveRow>(one.sql, one.params)).rows();
+          const read = await db.query<LiveRow>(one.sql, one.params);
+          const fresh = read.rows();
           await settled(() => {
             expect(one.store.getSnapshot(), `${one.name} after ${after}`).toMatchObject({
               status: "ready",
               rows: fresh,
             });
             expect(one.store.getSnapshot().rows).toHaveLength(fresh.length);
+            expect(one.store.getSnapshot().result?.tuples()).toEqual(read.tuples());
           });
         }
       };
@@ -321,7 +329,11 @@ for (const seed of seedsFor("next-live-queries-generated", [0x11fe01, 0x11fe02, 
           for (const [at, one] of watched.entries()) {
             const then = before[at];
             const now = one.store.getSnapshot();
-            const kept = sameLiveValue(now.rows, then?.snapshot.rows);
+            // The whole result: `snapshot.result` also has the value that a later
+            // column of the same name hides from the row.
+            const kept =
+              sameLiveValue(now.rows, then?.snapshot.rows) &&
+              sameLiveValue(now.result?.tuples(), then?.snapshot.result?.tuples());
             if (all) expect(kept, `${one.name} after ${after}`).toBe(true);
             if (!kept) continue;
             expect(now, `${one.name} after ${after}`).toBe(then?.snapshot);

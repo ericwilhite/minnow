@@ -34,7 +34,7 @@ Once a query completes and transfers its `Result` to your app, those result buff
 
 ### Memory of live queries
 
-Your page keeps the rows of its live queries itself, outside the worker's cap. That memory has a limit of its own: the `memoryLimitBytes` you pass to `MinnowDatabase.connect()`, or else the same default by device memory as above. Minnow counts a live query's rows and their text before it decodes them, and counts slightly high, so the page does not go past the limit.
+Your page keeps the rows of its live queries itself, outside the worker's cap. That memory has a limit of its own: the `memoryLimitBytes` you pass to `MinnowDatabase.connect()`, or else the same default by device memory as above. Minnow counts a live query's rows and their text before it decodes them, and counts slightly high, so the page does not go past the limit. When a result changes, it decodes only the rows that changed.
 
 So one tab can use both: the worker's cap and the page's limit. With the defaults that is at most 512 MiB, or 256 MiB and 128 MiB on phones with little memory. Every tab has a page limit of its own; the worker's cap is shared by all tabs. If several tabs show large live queries on a small device, pass a lower `memoryLimitBytes`.
 
