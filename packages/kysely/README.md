@@ -23,15 +23,15 @@ await minnowDb.migrate(appSchema);
 const db = createKysely({
   driver: minnowDb,
   schema: appSchema,
-  resultDecoding: { numeric: "number", json: "parse" },
+  resultDecoding: { numeric: "number", json: "parse", timestamp: "Date" },
 });
 ```
 
 - **Types from your schema:** `createKysely` and `InferKyselyDatabase` derive full table, view,
   insert, and aggregate types directly from your Minnow schema.
 - **Exact 1.0 value types:** `BIGINT` → `bigint`, `NUMERIC` → exact `string` (or `number` with
-  `resultDecoding`), `TIMESTAMP`/`TIMESTAMPTZ` → ISO 8601 microsecond `string`, `BYTEA` →
-  `Uint8Array`, arrays → JS arrays.
+  `resultDecoding`), `TIMESTAMP`/`TIMESTAMPTZ` → ISO 8601 microsecond `string` (or `Date`), `BYTEA`
+  → `Uint8Array`, arrays → JS arrays.
 - **Helpers included:** `jsonBuildObject`, `jsonArrayFrom`, `jsonObjectFrom`, `search.match()`,
   `search.rank()`, cursor `.stream()`, transactions/savepoints, and `createKyselyLiveQueries()`.
   Kysely's own `fn.jsonAgg()`, `fn.toJson()`, and `kysely/helpers/postgres` JSON helpers work too.

@@ -366,7 +366,8 @@ written by 0.x or a beta are refused and left unchanged.
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
-  `createView().temporary()`, and `thenDoNothing()` in a merge now run.
+  `createView().temporary()`, and `thenDoNothing()` in a merge now run. `resultDecoding: { timestamp:
+"Date" }` returns a `Date` for every timestamp.
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 - **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new
