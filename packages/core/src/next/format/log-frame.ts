@@ -38,7 +38,7 @@
  *   body loses at most the newest acknowledged group silently (older loss is detected); an
  *   in-order write-back loss may drop a suffix of groups, never reorder or invent one.
  */
-import { MinnowError } from "../../minnow-error.js";
+import { LogCorruptionError } from "../errors.js";
 import { validLogHeaderEnvelope } from "../storage/durable-header.js";
 import {
   DURABLE_CODECS,
@@ -49,11 +49,8 @@ import {
 import { xxHash32 } from "../hash/xxhash32.js";
 import { reportProgress } from "../task.js";
 
-// The frame and header magics ("MNLF", "MNLH"), the log format version and the frame kinds are
-// read from the registry where they are written, never copied into module-level constants: a
-// bundler keeps a top-level property read of an import, and with it all of durable-format.ts and
-// its module-initialization profile check, in every bundle that names anything here (the client
-// and live entries name only `LogCorruptionError`, through owner/errors.ts).
+export { LogCorruptionError };
+
 export const FRAME_HEADER_BYTES = 28;
 export const LOG_HEADER_BYTES = 52;
 /** Largest frame, envelope included; bigger transactions split into parts. */
@@ -70,14 +67,6 @@ export const RECOVERY_SCAN_BYTES = MAX_FRAME_BYTES + FRAME_HEADER_BYTES;
 export const MAX_FRAME_PARTS = 0xffff;
 
 export type FrameKind = (typeof DURABLE_CODECS.frame)[keyof typeof DURABLE_CODECS.frame];
-
-export class LogCorruptionError extends MinnowError {
-  readonly code = "MINNOW_LOG_CORRUPT";
-  constructor(message: string) {
-    super(message);
-    this.name = "LogCorruptionError";
-  }
-}
 
 const SAFE_HIGH_WORD = 0x1f_ffff;
 

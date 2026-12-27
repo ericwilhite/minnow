@@ -1,6 +1,7 @@
 /** Input shape conversion only. SQL types are bound and validated by the owner. */
 import { ParameterBindError } from "../exec/errors.js";
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
+import { decodeUtf8 } from "../vector/varlen.js";
 import type { WriteInput, ColumnarInput, Param, ValidityBytes } from "./api.js";
 import type { WireInputColumn } from "./frame.js";
 import { refuseSharedView } from "./local-clone.js";
@@ -8,21 +9,7 @@ import { refuseSharedView } from "./local-clone.js";
 /** Row count at or above which plain row-object and plain columnar batches pack homogeneous columns into typed buffers. */
 export const COLUMNAR_PACK_THRESHOLD = 64;
 
-const INT64_MIN = -9223372036854775808n;
-const INT64_MAX = 9223372036854775807n;
 const INT32_MAX_BYTES = 0x7fffffff;
-
-// eslint-disable-next-line @typescript-eslint/unbound-method -- Intrinsic, called with its receiver.
-const intrinsicGetTime = Date.prototype.getTime;
-
-function plainDateMs(val: unknown): number {
-  if (!(val instanceof Date) || Object.getPrototypeOf(val) !== Date.prototype) return Number.NaN;
-  try {
-    return intrinsicGetTime.call(val);
-  } catch {
-    return Number.NaN;
-  }
-}
 
 /** The rows or columns of a batch write do not have a shape the write can take (08P01). */
 const inputError = (message: string) => new ParameterBindError(message, null);
@@ -34,8 +21,6 @@ const missingRow = () => inputError("A batch row must be an object of column val
 const undefinedCell = () =>
   inputError("An input cell cannot be undefined; use null or omit its column");
 
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-
 export interface PreparedWriteColumns {
   readonly names: string[];
   readonly columns: WireInputColumn[];
@@ -45,937 +30,353 @@ export interface PreparedWriteColumns {
    * NEVER contains caller-supplied typed-array buffers.
    */
   readonly transfer: ArrayBuffer[];
-  /**
-   * True when every column in `columns` contains only freshly allocated typed buffers or
-   * primitive-only arrays (zero caller-owned objects or buffers), so callers need not run
-   * `localClone` over the packed columns.
-   */
-  readonly owned?: boolean;
 }
 
-function addTransfer(transfer: Set<ArrayBuffer>, buffer: ArrayBufferLike): void {
-  if (buffer instanceof ArrayBuffer) transfer.add(buffer);
-}
+type Row = Readonly<Record<string, Param>>;
 
-function isInt32NoNegZero(value: number): boolean {
-  return (value | 0) === value && (value !== 0 || 1 / value > 0);
-}
-
-function allocateValidityPrefix(rowCount: number, validPrefixCount: number) {
-  const validity = new Uint32Array(Math.ceil(rowCount / 32));
-  const fullWords = validPrefixCount >>> 5;
-  for (let w = 0; w < fullWords; w++) validity[w] = 0xffffffff;
-  const rem = validPrefixCount & 31;
-  if (rem !== 0) validity[fullWords] = 0xffffffff >>> (32 - rem);
-  return validity;
-}
-
-function isBitValid(validity: Uint32Array | null, index: number): boolean {
-  if (validity === null) return true;
-  return (((validity[index >>> 5] ?? 0) >>> (index & 31)) & 1) !== 0;
-}
-
-function growUtf8Buffer(
-  bytes: Uint8Array<ArrayBuffer>,
-  pos: number,
-  needed: number,
-): Uint8Array<ArrayBuffer> | null {
-  if (needed > INT32_MAX_BYTES) return null;
-  let nextCap = bytes.length;
-  while (nextCap < needed) {
-    nextCap = nextCap > INT32_MAX_BYTES >>> 1 ? INT32_MAX_BYTES : nextCap * 2;
-  }
-  const grown = new Uint8Array(nextCap);
-  grown.set(bytes.subarray(0, pos));
-  return grown;
-}
-
-function hasEnumerableObjectProtoProps(): boolean {
+/** Whether a page added an enumerable property to `Object.prototype`: `for…in` then lists it. */
+function objectPrototypeEnumerates(): boolean {
   for (const _ in Object.prototype) return true;
   return false;
 }
 
-function validateRowShape(
-  rawRow: unknown,
-  names: readonly string[],
-  colCount: number,
-  objProtoHasEnum: boolean,
-): Readonly<Record<string, Param>> {
-  if (rawRow === null || rawRow === undefined) {
-    throw missingRow();
-  }
-  const row = rawRow as Readonly<Record<string, Param>>;
-  const proto: unknown = Object.getPrototypeOf(row);
-  if (proto === Object.prototype) {
-    let idx = 0;
-    let inOrder = true;
-    if (!objProtoHasEnum) {
-      for (const key in row) {
-        if (idx >= colCount) throw mismatchedColumns();
-        if (inOrder && key !== names[idx]) inOrder = false;
-        idx++;
-      }
-    } else {
-      for (const key in row) {
-        if (!Object.hasOwn(row, key)) continue;
-        if (inOrder && (idx >= colCount || key !== names[idx])) inOrder = false;
-        idx++;
-      }
-    }
-    if (idx !== colCount) throw mismatchedColumns();
-    if (!inOrder) {
-      for (let i = 0; i < colCount; i++) {
-        if (!Object.prototype.propertyIsEnumerable.call(row, names[i] ?? "")) {
-          throw mismatchedColumns();
-        }
-      }
-    }
-    return row;
-  }
-  if (proto === null) {
-    let idx = 0;
-    let inOrder = true;
-    for (const key in row) {
-      if (idx >= colCount) throw mismatchedColumns();
-      if (inOrder && key !== names[idx]) inOrder = false;
-      idx++;
-    }
-    if (idx !== colCount) throw mismatchedColumns();
-    if (!inOrder) {
-      for (let i = 0; i < colCount; i++) {
-        if (!Object.prototype.propertyIsEnumerable.call(row, names[i] ?? "")) {
-          throw mismatchedColumns();
-        }
-      }
-    }
-    return row;
-  }
-  const own = Object.keys(row);
-  if (own.length !== colCount) throw mismatchedColumns();
-  for (let i = 0; i < colCount; i++) {
-    if (!Object.hasOwn(row, names[i] ?? "")) throw mismatchedColumns();
-  }
-  return row;
+/** Refuses a row whose own enumerable properties are not exactly `names`, in any order. */
+function checkRowShape(row: Row, names: readonly string[]): void {
+  if (
+    Object.keys(row).length !== names.length ||
+    !names.every((name) => Object.prototype.propertyIsEnumerable.call(row, name))
+  )
+    throw mismatchedColumns();
 }
 
-function validateRowShapesFrom(
-  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
-  startIndex: number,
+/** `(value | 0) === value` is also true of -0, which an Int32Array would store as 0. */
+const isInt32 = (value: number): boolean => (value | 0) === value && (value !== 0 || 1 / value > 0);
+const isInt64 = (value: bigint): boolean => BigInt.asIntN(64, value) === value;
+/** The time of a plain, valid Date; NaN for anything else. */
+const plainTime = (value: Param): number =>
+  value instanceof Date && Object.getPrototypeOf(value) === Date.prototype ? value.getTime() : NaN;
+
+/** The buffer a column that starts with `cell` packs into; "values" when it packs into none. */
+function kindOf(cell: Param): WireInputColumn["kind"] {
+  switch (typeof cell) {
+    case "number":
+      return isInt32(cell) ? "i32" : "f64";
+    case "string":
+      return "utf8";
+    case "boolean":
+      return "bool";
+    case "bigint":
+      return isInt64(cell) ? "i64" : "values";
+    default:
+      return Number.isFinite(plainTime(cell)) ? "date_ms" : "values";
+  }
+}
+
+/** Validity of `rowCount` cells of which those before `row` are set. */
+function firstValid(rowCount: number, row: number): Uint32Array<ArrayBuffer> {
+  const validity = new Uint32Array(Math.ceil(rowCount / 32));
+  validity.fill(0xffffffff, 0, row >>> 5);
+  if ((row & 31) !== 0) validity[row >>> 5] = (1 << (row & 31)) - 1;
+  return validity;
+}
+
+/** Rows read, then packed, at a time: a tight loop per column over memory that stays cached. */
+const BLOCK_ROWS = 1024;
+
+/**
+ * One column of cells, written in row order. While every cell that is not NULL has the type of the
+ * first one, the cells go into one typed buffer; the first that differs turns the column back into
+ * plain values. A column of NULLs alone stays plain, so every SQL type accepts it.
+ */
+class ColumnWriter {
+  /** null until the first cell that is not NULL. */
+  kind: WireInputColumn["kind"] | null = null;
+  /** The cells of a "values" column, the offsets of a "utf8" one, else the typed cells. */
+  #cells: Param[] | Int32Array | Float64Array | Uint8Array | BigInt64Array = [];
+  /** Set bits are the cells that are not NULL; null while there is no NULL. */
+  #validity: Uint32Array<ArrayBuffer> | null = null;
+  #bytes = new Uint8Array(0);
+  #end = 0;
+  readonly #rowCount: number;
+
+  constructor(rowCount: number) {
+    this.#rowCount = rowCount;
+  }
+
+  /** Writes the rows `from … to`; `source` holds row `r` at `r - shift`. */
+  write(source: readonly Param[], shift: number, from: number, to: number): void {
+    if (this.kind !== "values") this.#mark(source, shift, from, to);
+    for (let row = from; ;) {
+      row = this.#fill(source, shift, row, to);
+      if (row === to) return;
+      this.#retype(row, source[row - shift] as Param);
+    }
+  }
+
+  #mark(source: readonly Param[], shift: number, from: number, to: number): void {
+    let row = from;
+    if (this.#validity === null) {
+      while (row < to && source[row - shift] !== null) row++;
+      if (row === to) return;
+      this.#validity = firstValid(this.#rowCount, row);
+    }
+    const validity = this.#validity;
+    for (; row < to; row++)
+      if (source[row - shift] !== null)
+        validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+  }
+
+  /** Writes rows while their cells have the column's kind; the first row it did not write. */
+  #fill(source: readonly Param[], shift: number, from: number, to: number): number {
+    let row = from;
+    switch (this.kind) {
+      case null:
+        while (row < to && source[row - shift] === null) row++;
+        return row;
+      case "i32": {
+        const cells = this.#cells as Int32Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift];
+          if (cell === null) continue;
+          if (typeof cell !== "number" || !isInt32(cell)) return row;
+          cells[row] = cell;
+        }
+        return row;
+      }
+      case "f64": {
+        const cells = this.#cells as Float64Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift];
+          if (cell === null) continue;
+          if (typeof cell !== "number") return row;
+          cells[row] = cell;
+        }
+        return row;
+      }
+      case "bool": {
+        const cells = this.#cells as Uint8Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift];
+          if (cell === null) continue;
+          if (typeof cell !== "boolean") return row;
+          cells[row] = cell ? 1 : 0;
+        }
+        return row;
+      }
+      case "i64": {
+        const cells = this.#cells as BigInt64Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift];
+          if (cell === null) continue;
+          if (typeof cell !== "bigint" || !isInt64(cell)) return row;
+          cells[row] = cell;
+        }
+        return row;
+      }
+      case "date_ms": {
+        const cells = this.#cells as Float64Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift] as Param;
+          if (cell === null) continue;
+          const time = plainTime(cell);
+          if (!Number.isFinite(time)) return row;
+          cells[row] = time;
+        }
+        return row;
+      }
+      case "utf8": {
+        const offsets = this.#cells as Int32Array;
+        for (; row < to; row++) {
+          const cell = source[row - shift];
+          if (cell !== null && (typeof cell !== "string" || !this.#append(cell))) return row;
+          offsets[row + 1] = this.#end;
+        }
+        return row;
+      }
+      case "values": {
+        const cells = this.#cells as Param[];
+        for (; row < to; row++) cells[row] = source[row - shift] as Param;
+        return row;
+      }
+    }
+  }
+
+  /** Appends UTF-8, ASCII without a measuring pass; false when 32-bit offsets cannot reach it. */
+  #append(text: string): boolean {
+    const start = this.#end;
+    const length = text.length;
+    if (start + length > this.#bytes.length && !this.#grow(start + length)) return false;
+    const bytes = this.#bytes;
+    let at = 0;
+    for (; at < length; at++) {
+      const code = text.charCodeAt(at);
+      if (code >= 0x80) break;
+      bytes[start + at] = code;
+    }
+    if (at < length) {
+      at = utf8Length(text);
+      if (start + at > bytes.length && !this.#grow(start + at)) return false;
+      at = encodeUtf8Into(text, this.#bytes.subarray(start), at);
+    }
+    this.#end = start + at;
+    return true;
+  }
+
+  #grow(needed: number): boolean {
+    if (needed > INT32_MAX_BYTES) return false;
+    const old = this.#bytes;
+    this.#bytes = new Uint8Array(Math.min(INT32_MAX_BYTES, Math.max(needed, old.length * 2)));
+    this.#bytes.set(old);
+    return true;
+  }
+
+  /** `cell` of `row` does not fit the column so far: gives the column a kind that takes it. */
+  #retype(row: number, cell: Param): void {
+    const rowCount = this.#rowCount;
+    const from = this.kind;
+    const kind =
+      from === null ? kindOf(cell) : from === "i32" && typeof cell === "number" ? "f64" : "values";
+    if (kind === "values") {
+      const values = new Array<Param>(rowCount);
+      for (let r = 0; r < row; r++) values[r] = this.#read(r);
+      this.#cells = values;
+    } else if (kind === "utf8") {
+      this.#cells = new Int32Array(rowCount + 1);
+      this.#bytes = new Uint8Array(Math.min(1 << 20, Math.max(256, rowCount * 16)));
+    } else if (kind === "i32") this.#cells = new Int32Array(rowCount);
+    else if (kind === "bool") this.#cells = new Uint8Array(rowCount);
+    else if (kind === "i64") this.#cells = new BigInt64Array(rowCount);
+    else {
+      const wide = new Float64Array(rowCount);
+      if (from !== null) wide.set((this.#cells as Int32Array).subarray(0, row));
+      this.#cells = wide;
+    }
+    this.kind = kind;
+  }
+
+  /** A cell written before, as the value it was. */
+  #read(row: number): Param {
+    const kind = this.kind;
+    const validity = this.#validity;
+    if (
+      kind === null ||
+      (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0)
+    )
+      return null;
+    if (kind === "utf8")
+      return decodeUtf8(
+        { layout: "varlen", bytes: this.#bytes, offsets: this.#cells as Int32Array },
+        row,
+      );
+    const cell = this.#cells[row] ?? null;
+    return kind === "bool" ? cell === 1 : kind === "date_ms" ? new Date(cell as number) : cell;
+  }
+
+  finish(transfer: ArrayBuffer[]): WireInputColumn {
+    const kind = this.kind;
+    if (kind === null)
+      return { kind: "values", values: new Array<Param>(this.#rowCount).fill(null) };
+    if (kind === "values") return { kind, values: this.#cells as Param[] };
+    const validity = this.#validity;
+    if (validity !== null) transfer.push(validity.buffer);
+    const values = this.#cells as Float64Array<ArrayBuffer>;
+    transfer.push(values.buffer);
+    if (kind !== "utf8") return { kind, values, validity } as WireInputColumn;
+    const bytes = this.#end === this.#bytes.length ? this.#bytes : this.#bytes.slice(0, this.#end);
+    transfer.push(bytes.buffer);
+    return { kind, bytes, offsets: this.#cells as Int32Array, validity };
+  }
+}
+
+/**
+ * Reads the rows `from … to` into one array per name, and whether a cell was undefined. Every cell
+ * is read once: a getter cannot show one value to the checks and another to the encoder.
+ */
+function readRows(
+  rows: readonly Row[],
   names: readonly string[],
-  objProtoHasEnum: boolean,
-): void {
+  from: number,
+  to: number,
+  columns: readonly Param[][],
+): boolean {
   const colCount = names.length;
-  for (let r = startIndex; r < rows.length; r++) {
-    validateRowShape((rows as readonly unknown[])[r], names, colCount, objProtoHasEnum);
-  }
-}
-
-function readRowCell(row: Readonly<Record<string, Param>> | undefined, name: string): Param {
-  const value = row?.[name];
-  if (value === undefined) throw undefinedCell();
-  return value;
-}
-
-const COL_NULL = 0;
-const COL_I32 = 1;
-const COL_F64 = 2;
-const COL_BOOL = 3;
-const COL_I64 = 4;
-const COL_DATE = 5;
-const COL_UTF8 = 6;
-const COL_VALUES = 7;
-
-interface RowColWriter {
-  kind: number;
-  validity: Uint32Array | null;
-  i32: Int32Array | null;
-  f64: Float64Array | null;
-  u8: Uint8Array | null;
-  i64: BigInt64Array | null;
-  bytes: Uint8Array<ArrayBuffer> | null;
-  offsets: Int32Array | null;
-  pos: number;
-  values: Param[] | null;
-}
-
-function createRowColWriter(): RowColWriter {
-  return {
-    kind: COL_NULL,
-    validity: null,
-    i32: null,
-    f64: null,
-    u8: null,
-    i64: null,
-    bytes: null,
-    offsets: null,
-    pos: 0,
-    values: null,
-  };
-}
-
-function demoteRowColToValues(col: RowColWriter, r: number, val: Param, rowCount: number): void {
-  const values = new Array<Param>(rowCount);
-  const validity = col.validity;
-  const k = col.kind;
-  if (k === COL_I32) {
-    const src = col.i32;
-    if (src !== null) {
-      for (let i = 0; i < r; i++) values[i] = isBitValid(validity, i) ? (src[i] ?? 0) : null;
-    }
-    col.i32 = null;
-  } else if (k === COL_F64) {
-    const src = col.f64;
-    if (src !== null) {
-      for (let i = 0; i < r; i++) values[i] = isBitValid(validity, i) ? (src[i] ?? 0) : null;
-    }
-    col.f64 = null;
-  } else if (k === COL_BOOL) {
-    const src = col.u8;
-    if (src !== null) {
-      for (let i = 0; i < r; i++) values[i] = isBitValid(validity, i) ? src[i] !== 0 : null;
-    }
-    col.u8 = null;
-  } else if (k === COL_I64) {
-    const src = col.i64;
-    if (src !== null) {
-      for (let i = 0; i < r; i++) values[i] = isBitValid(validity, i) ? (src[i] ?? 0n) : null;
-    }
-    col.i64 = null;
-  } else if (k === COL_DATE) {
-    const src = col.f64;
-    if (src !== null) {
-      for (let i = 0; i < r; i++)
-        values[i] = isBitValid(validity, i) ? new Date(src[i] ?? 0) : null;
-    }
-    col.f64 = null;
-  } else if (k === COL_UTF8) {
-    const srcBytes = col.bytes;
-    const srcOffsets = col.offsets;
-    if (srcBytes !== null && srcOffsets !== null) {
-      for (let i = 0; i < r; i++) {
-        values[i] = isBitValid(validity, i)
-          ? utf8Decoder.decode(srcBytes.subarray(srcOffsets[i], srcOffsets[i + 1]))
-          : null;
-      }
-    }
-    col.bytes = null;
-    col.offsets = null;
-    col.pos = 0;
-  } else {
-    for (let i = 0; i < r; i++) values[i] = null;
-  }
-  values[r] = val;
-  col.validity = null;
-  col.values = values;
-  col.kind = COL_VALUES;
-}
-
-function appendUtf8Cell(col: RowColWriter, r: number, str: string, rowCount: number): void {
-  let bytes = col.bytes;
-  const offsets = col.offsets;
-  if (bytes === null || offsets === null) return;
-  let pos = col.pos;
-  const len = str.length;
-  if (len > 0) {
-    if (pos + len > bytes.length) {
-      const grown = growUtf8Buffer(bytes, pos, pos + len);
-      if (grown === null) {
-        demoteRowColToValues(col, r, str, rowCount);
-        return;
-      }
-      bytes = grown;
-      col.bytes = bytes;
-    }
-    const startPos = pos;
-    let nonAscii = false;
-    for (let j = 0; j < len; j++) {
-      const code = str.charCodeAt(j);
-      if (code >= 0x80) {
-        nonAscii = true;
-        break;
-      }
-      bytes[pos++] = code;
-    }
-    if (nonAscii) {
-      pos = startPos;
-      const measured = utf8Length(str);
-      if (pos + measured > bytes.length) {
-        const grown = growUtf8Buffer(bytes, pos, pos + measured);
-        if (grown === null) {
-          demoteRowColToValues(col, r, str, rowCount);
-          return;
-        }
-        bytes = grown;
-        col.bytes = bytes;
-      }
-      pos += encodeUtf8Into(str, bytes.subarray(pos), measured);
-    }
-  }
-  col.pos = pos;
-  offsets[r + 1] = pos;
-  const validity = col.validity;
-  if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-}
-
-function initRowColFromFirstValue(
-  col: RowColWriter,
-  r: number,
-  val: Param,
-  rowCount: number,
-): void {
-  if (typeof val === "number") {
-    const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-    if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-    col.validity = validity;
-    if (isInt32NoNegZero(val)) {
-      const i32 = new Int32Array(rowCount);
-      i32[r] = val;
-      col.i32 = i32;
-      col.kind = COL_I32;
-    } else {
-      const f64 = new Float64Array(rowCount);
-      f64[r] = val;
-      col.f64 = f64;
-      col.kind = COL_F64;
-    }
-    return;
-  }
-  if (typeof val === "string") {
-    const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-    const offsets = new Int32Array(rowCount + 1);
-    const estBytes = Math.max(8, Math.min(64, val.length + 4));
-    const initialCap = Math.min(1 << 20, Math.max(256, rowCount * estBytes));
-    col.validity = validity;
-    col.offsets = offsets;
-    col.bytes = new Uint8Array(initialCap);
-    col.pos = 0;
-    col.kind = COL_UTF8;
-    appendUtf8Cell(col, r, val, rowCount);
-    return;
-  }
-  if (typeof val === "boolean") {
-    const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-    if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-    const u8 = new Uint8Array(rowCount);
-    u8[r] = val ? 1 : 0;
-    col.validity = validity;
-    col.u8 = u8;
-    col.kind = COL_BOOL;
-    return;
-  }
-  if (typeof val === "bigint") {
-    if (val >= INT64_MIN && val <= INT64_MAX) {
-      const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      const i64 = new BigInt64Array(rowCount);
-      i64[r] = val;
-      col.validity = validity;
-      col.i64 = i64;
-      col.kind = COL_I64;
-      return;
-    }
-    demoteRowColToValues(col, r, val, rowCount);
-    return;
-  }
-  const ms = plainDateMs(val);
-  if (Number.isFinite(ms)) {
-    const validity = r > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-    if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-    const f64 = new Float64Array(rowCount);
-    f64[r] = ms;
-    col.validity = validity;
-    col.f64 = f64;
-    col.kind = COL_DATE;
-    return;
-  }
-  demoteRowColToValues(col, r, val, rowCount);
-}
-
-function writeRowColNull(col: RowColWriter, r: number, rowCount: number): void {
-  const k = col.kind;
-  if (k === COL_NULL) return;
-  if (k === COL_VALUES) {
-    if (col.values !== null) col.values[r] = null;
-    return;
-  }
-  col.validity ??= allocateValidityPrefix(rowCount, r);
-  if (k === COL_UTF8 && col.offsets !== null) {
-    col.offsets[r + 1] = col.pos;
-  }
-}
-
-function promoteOrDemoteI32Col(col: RowColWriter, r: number, val: Param, rowCount: number): void {
-  if (typeof val === "number") {
-    const i32 = col.i32;
-    if (i32 !== null) {
-      const f64 = new Float64Array(rowCount);
-      f64.set(i32.subarray(0, r));
-      f64[r] = val;
-      col.i32 = null;
-      col.f64 = f64;
-      col.kind = COL_F64;
-      const validity = col.validity;
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      return;
-    }
-  }
-  demoteRowColToValues(col, r, val, rowCount);
-}
-
-function writeRowColCell(col: RowColWriter, r: number, val: Param, rowCount: number): void {
-  if (val === null) {
-    writeRowColNull(col, r, rowCount);
-    return;
-  }
-  switch (col.kind) {
-    case COL_I32: {
-      if (typeof val === "number" && (val | 0) === val && (val !== 0 || 1 / val > 0)) {
-        if (col.i32 !== null) col.i32[r] = val;
-        const validity = col.validity;
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        return;
-      }
-      promoteOrDemoteI32Col(col, r, val, rowCount);
-      return;
-    }
-    case COL_F64: {
-      if (typeof val === "number") {
-        if (col.f64 !== null) col.f64[r] = val;
-        const validity = col.validity;
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        return;
-      }
-      demoteRowColToValues(col, r, val, rowCount);
-      return;
-    }
-    case COL_UTF8: {
-      if (typeof val === "string") {
-        appendUtf8Cell(col, r, val, rowCount);
-        return;
-      }
-      demoteRowColToValues(col, r, val, rowCount);
-      return;
-    }
-    case COL_DATE: {
-      if (col.f64 !== null) {
-        const ms = plainDateMs(val);
-        if (Number.isFinite(ms)) {
-          col.f64[r] = ms;
-          const validity = col.validity;
-          if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-          return;
-        }
-      }
-      demoteRowColToValues(col, r, val, rowCount);
-      return;
-    }
-    case COL_BOOL: {
-      if (typeof val === "boolean" && col.u8 !== null) {
-        col.u8[r] = val ? 1 : 0;
-        const validity = col.validity;
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        return;
-      }
-      demoteRowColToValues(col, r, val, rowCount);
-      return;
-    }
-    case COL_I64: {
-      if (typeof val === "bigint" && val >= INT64_MIN && val <= INT64_MAX && col.i64 !== null) {
-        col.i64[r] = val;
-        const validity = col.validity;
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        return;
-      }
-      demoteRowColToValues(col, r, val, rowCount);
-      return;
-    }
-    case COL_VALUES: {
-      if (col.values !== null) col.values[r] = val;
-      return;
-    }
-    default: {
-      initRowColFromFirstValue(col, r, val, rowCount);
-      return;
-    }
-  }
-}
-
-function finalizeRowCol(
-  col: RowColWriter,
-  rowCount: number,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const k = col.kind;
-  const validity = col.validity;
-  if (k === COL_I32 && col.i32 !== null) {
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, col.i32.buffer);
-    return { kind: "i32", values: col.i32, validity };
-  }
-  if (k === COL_F64 && col.f64 !== null) {
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, col.f64.buffer);
-    return { kind: "f64", values: col.f64, validity };
-  }
-  if (k === COL_UTF8 && col.bytes !== null && col.offsets !== null) {
-    const outBytes = col.pos === col.bytes.length ? col.bytes : col.bytes.slice(0, col.pos);
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, outBytes.buffer);
-    addTransfer(transfer, col.offsets.buffer);
-    return { kind: "utf8", bytes: outBytes, offsets: col.offsets, validity };
-  }
-  if (k === COL_BOOL && col.u8 !== null) {
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, col.u8.buffer);
-    return { kind: "bool", values: col.u8, validity };
-  }
-  if (k === COL_I64 && col.i64 !== null) {
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, col.i64.buffer);
-    return { kind: "i64", values: col.i64, validity };
-  }
-  if (k === COL_DATE && col.f64 !== null) {
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    addTransfer(transfer, col.f64.buffer);
-    return { kind: "date_ms", values: col.f64, validity };
-  }
-  if (k === COL_VALUES && col.values !== null) {
-    return { kind: "values", values: col.values };
-  }
-  return { kind: "values", values: new Array<Param>(rowCount).fill(null) };
-}
-
-function initSinglePassCols(
-  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
-  first: Readonly<Record<string, Param>>,
-  names: readonly string[],
-  colCount: number,
-  objProtoHasEnum: boolean,
-): RowColWriter[] {
-  const rowCount = rows.length;
-  const cols = new Array<RowColWriter>(colCount);
-  for (let c = 0; c < colCount; c++) {
-    const col = createRowColWriter();
-    cols[c] = col;
-    const val = first[names[c] ?? ""];
-    if (val === undefined) {
-      validateRowShapesFrom(rows, 1, names, objProtoHasEnum);
-      throw undefinedCell();
-    }
-    if (val !== null) {
-      initRowColFromFirstValue(col, 0, val, rowCount);
-    }
-  }
-  return cols;
-}
-
-function packSinglePassRow(
-  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
-  r: number,
-  cols: readonly RowColWriter[],
-  names: readonly string[],
-  colCount: number,
-  rowCount: number,
-  objProtoHasEnum: boolean,
-): void {
-  const rawRow = (rows as readonly unknown[])[r];
-  if (rawRow === null || rawRow === undefined) {
-    throw missingRow();
-  }
-  const row = rawRow as Readonly<Record<string, Param>>;
-  const proto: unknown = Object.getPrototypeOf(row);
-  if (!objProtoHasEnum && (proto === Object.prototype || proto === null)) {
-    let idx = 0;
-    let inOrder = true;
-    let hasUndefined = false;
-    for (const key in row) {
-      if (idx >= colCount) throw mismatchedColumns();
-      if (key !== names[idx]) {
-        inOrder = false;
-        break;
-      }
-      const val = row[key];
-      if (val === undefined) {
-        hasUndefined = true;
-      } else {
-        const col = cols[idx];
-        if (col !== undefined) writeRowColCell(col, r, val, rowCount);
-      }
-      idx++;
-    }
-    if (!inOrder) {
-      validateRowShape(rawRow, names, colCount, objProtoHasEnum);
-      for (let c = idx; c < colCount; c++) {
-        const val = row[names[c] ?? ""];
-        if (val === undefined) {
-          hasUndefined = true;
-        } else {
-          const col = cols[c];
-          if (col !== undefined) writeRowColCell(col, r, val, rowCount);
-        }
-      }
-    } else if (idx !== colCount) {
-      throw mismatchedColumns();
-    }
-    if (hasUndefined) {
-      validateRowShapesFrom(rows, r + 1, names, objProtoHasEnum);
-      throw undefinedCell();
-    }
-    return;
-  }
-
-  validateRowShape(rawRow, names, colCount, objProtoHasEnum);
-  let hasUndefined = false;
-  for (let c = 0; c < colCount; c++) {
-    const val = row[names[c] ?? ""];
-    if (val === undefined) {
-      hasUndefined = true;
-    } else {
-      const col = cols[c];
-      if (col !== undefined) writeRowColCell(col, r, val, rowCount);
-    }
-  }
-  if (hasUndefined) {
-    validateRowShapesFrom(rows, r + 1, names, objProtoHasEnum);
-    throw undefinedCell();
-  }
-}
-
-function finalizeSinglePass(
-  cols: readonly RowColWriter[],
-  names: string[],
-  rowCount: number,
-  colCount: number,
-  transfer: Set<ArrayBuffer>,
-): PreparedWriteColumns {
-  const columns = new Array<WireInputColumn>(colCount);
-  let owned = true;
-  for (let c = 0; c < colCount; c++) {
-    const col = cols[c] ?? createRowColWriter();
-    if (col.kind === COL_VALUES) owned = false;
-    columns[c] = finalizeRowCol(col, rowCount, transfer);
-  }
-  return { names, rowCount, columns, transfer: [...transfer], owned };
-}
-
-function packRowsSinglePass(
-  rows: ReadonlyArray<Readonly<Record<string, Param>>>,
-  first: Readonly<Record<string, Param>>,
-  names: string[],
-  colCount: number,
-  objProtoHasEnum: boolean,
-  transfer: Set<ArrayBuffer>,
-): PreparedWriteColumns {
-  const rowCount = rows.length;
-  const cols = initSinglePassCols(rows, first, names, colCount, objProtoHasEnum);
-  for (let r = 1; r < rowCount; r++) {
-    packSinglePassRow(rows, r, cols, names, colCount, rowCount, objProtoHasEnum);
-  }
-  return finalizeSinglePass(cols, names, rowCount, colCount, transfer);
-}
-
-function packArrayNumericColumn(
-  column: readonly Param[],
-  firstIndex: number,
-  firstValue: number,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const rowCount = column.length;
-  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-
-  if (isInt32NoNegZero(firstValue)) {
-    const i32 = new Int32Array(rowCount);
-    i32[firstIndex] = firstValue;
-    if (validity !== null) {
-      validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
-    }
-    let f64: Float64Array | null = null;
-
-    for (let r = firstIndex + 1; r < rowCount; r++) {
-      const val = column[r];
-      if (val === null) {
-        validity ??= allocateValidityPrefix(rowCount, r);
-        continue;
-      }
-      if (typeof val === "number") {
-        if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-        if (f64 === null) {
-          if (isInt32NoNegZero(val)) {
-            i32[r] = val;
-          } else {
-            f64 = new Float64Array(rowCount);
-            f64.set(i32.subarray(0, r));
-            f64[r] = val;
-          }
-        } else {
-          f64[r] = val;
-        }
-        continue;
-      }
-      // Heterogeneous, undefined, or sparse slot: demote immediately to the original array.
-      return { kind: "values", values: column };
-    }
-
-    if (validity !== null) addTransfer(transfer, validity.buffer);
-    if (f64 === null) {
-      addTransfer(transfer, i32.buffer);
-      return { kind: "i32", values: i32, validity };
-    }
-    addTransfer(transfer, f64.buffer);
-    return { kind: "f64", values: f64, validity };
-  }
-
-  const f64 = new Float64Array(rowCount);
-  f64[firstIndex] = firstValue;
-  if (validity !== null) {
-    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
-  }
-  for (let r = firstIndex + 1; r < rowCount; r++) {
-    const val = column[r];
-    if (val === null) {
-      validity ??= allocateValidityPrefix(rowCount, r);
-      continue;
-    }
-    if (typeof val === "number") {
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      f64[r] = val;
-      continue;
-    }
-    return { kind: "values", values: column };
-  }
-  if (validity !== null) addTransfer(transfer, validity.buffer);
-  addTransfer(transfer, f64.buffer);
-  return { kind: "f64", values: f64, validity };
-}
-
-function packArrayBoolColumn(
-  column: readonly Param[],
-  firstIndex: number,
-  firstValue: boolean,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const rowCount = column.length;
-  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-  const u8 = new Uint8Array(rowCount);
-  u8[firstIndex] = firstValue ? 1 : 0;
-  if (validity !== null) {
-    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
-  }
-  for (let r = firstIndex + 1; r < rowCount; r++) {
-    const val = column[r];
-    if (val === null) {
-      validity ??= allocateValidityPrefix(rowCount, r);
-      continue;
-    }
-    if (typeof val === "boolean") {
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      u8[r] = val ? 1 : 0;
-      continue;
-    }
-    return { kind: "values", values: column };
-  }
-  if (validity !== null) addTransfer(transfer, validity.buffer);
-  addTransfer(transfer, u8.buffer);
-  return { kind: "bool", values: u8, validity };
-}
-
-function packArrayBigIntColumn(
-  column: readonly Param[],
-  firstIndex: number,
-  firstValue: bigint,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const rowCount = column.length;
-  if (firstValue < INT64_MIN || firstValue > INT64_MAX) {
-    return { kind: "values", values: column };
-  }
-  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-  const i64 = new BigInt64Array(rowCount);
-  i64[firstIndex] = firstValue;
-  if (validity !== null) {
-    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
-  }
-  for (let r = firstIndex + 1; r < rowCount; r++) {
-    const val = column[r];
-    if (val === null) {
-      validity ??= allocateValidityPrefix(rowCount, r);
-      continue;
-    }
-    if (typeof val === "bigint" && val >= INT64_MIN && val <= INT64_MAX) {
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      i64[r] = val;
-      continue;
-    }
-    return { kind: "values", values: column };
-  }
-  if (validity !== null) addTransfer(transfer, validity.buffer);
-  addTransfer(transfer, i64.buffer);
-  return { kind: "i64", values: i64, validity };
-}
-
-function packArrayStringColumn(
-  column: readonly Param[],
-  firstIndex: number,
-  firstValue: string,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const rowCount = column.length;
-  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-  const offsets = new Int32Array(rowCount + 1);
-  const initialCap = Math.min(1 << 20, Math.max(256, rowCount * 16));
-  let bytes = new Uint8Array(initialCap);
-  let pos = 0;
-
-  let str = firstValue;
-  let r = firstIndex;
-  for (;;) {
-    const len = str.length;
-    if (len > 0) {
-      if (pos + len > bytes.length) {
-        const grown = growUtf8Buffer(bytes, pos, pos + len);
-        if (grown === null) return { kind: "values", values: column };
-        bytes = grown;
-      }
-      const startPos = pos;
-      let nonAscii = false;
-      for (let j = 0; j < len; j++) {
-        const code = str.charCodeAt(j);
-        if (code >= 0x80) {
-          nonAscii = true;
+  const plainPrototype = objectPrototypeEnumerates() ? null : Object.prototype;
+  let missingCell = false;
+  for (let r = from; r < to; r++) {
+    const row = rows[r] as Row | null | undefined;
+    if (row === null || row === undefined) throw missingRow();
+    const prototype: unknown = Object.getPrototypeOf(row);
+    let at = 0;
+    let inOrder = prototype === null || prototype === plainPrototype;
+    if (inOrder)
+      for (const key in row) {
+        if (key !== names[at]) {
+          inOrder = false;
           break;
         }
-        bytes[pos++] = code;
+        const cell = row[key];
+        if (cell === undefined) missingCell = true;
+        (columns[at++] as Array<Param | undefined>)[r - from] = cell;
       }
-      if (nonAscii) {
-        pos = startPos;
-        const measured = utf8Length(str);
-        if (pos + measured > bytes.length) {
-          const grown = growUtf8Buffer(bytes, pos, pos + measured);
-          if (grown === null) return { kind: "values", values: column };
-          bytes = grown;
-        }
-        pos += encodeUtf8Into(str, bytes.subarray(pos), measured);
-      }
-    }
-    offsets[r + 1] = pos;
-    if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-
-    for (;;) {
-      r++;
-      if (r >= rowCount) {
-        const outBytes = pos === bytes.length ? bytes : bytes.slice(0, pos);
-        if (validity !== null) addTransfer(transfer, validity.buffer);
-        addTransfer(transfer, outBytes.buffer);
-        addTransfer(transfer, offsets.buffer);
-        return { kind: "utf8", bytes: outBytes, offsets, validity };
-      }
-      const val = column[r];
-      if (typeof val === "string") {
-        str = val;
-        break;
-      }
-      if (val === null) {
-        validity ??= allocateValidityPrefix(rowCount, r);
-        offsets[r + 1] = pos;
-        continue;
-      }
-      return { kind: "values", values: column };
+    if (inOrder && at === colCount) continue;
+    checkRowShape(row, names);
+    for (; at < colCount; at++) {
+      const cell = row[names[at] ?? ""];
+      if (cell === undefined) missingCell = true;
+      (columns[at] as Array<Param | undefined>)[r - from] = cell;
     }
   }
+  return missingCell;
 }
 
-function packArrayDateColumn(
-  column: readonly Param[],
-  firstIndex: number,
-  firstValue: Date,
-  transfer: Set<ArrayBuffer>,
-): WireInputColumn {
-  const firstMs = plainDateMs(firstValue);
-  if (!Number.isFinite(firstMs)) return { kind: "values", values: column };
-  const rowCount = column.length;
-  let validity = firstIndex > 0 ? new Uint32Array(Math.ceil(rowCount / 32)) : null;
-  const f64 = new Float64Array(rowCount);
-  f64[firstIndex] = firstMs;
-  if (validity !== null) {
-    validity[firstIndex >>> 5] = (validity[firstIndex >>> 5] ?? 0) | (1 << (firstIndex & 31));
+/** Row objects as columns: packed from `COLUMNAR_PACK_THRESHOLD` rows on, else plain values. */
+function writeRows(
+  rows: readonly Row[],
+  names: readonly string[],
+  transfer: ArrayBuffer[],
+): WireInputColumn[] {
+  const rowCount = rows.length;
+  const block = names.map(() => new Array<Param>(Math.min(rowCount, BLOCK_ROWS)));
+  const writers =
+    rowCount < COLUMNAR_PACK_THRESHOLD ? null : names.map(() => new ColumnWriter(rowCount));
+  let missingCell = false;
+  for (let from = 0; from < rowCount; from += BLOCK_ROWS) {
+    const to = Math.min(rowCount, from + BLOCK_ROWS);
+    if (readRows(rows, names, from, to, block)) missingCell = true;
+    if (!missingCell)
+      writers?.forEach((writer, at) => writer.write(block[at] as readonly Param[], from, from, to));
   }
-  for (let r = firstIndex + 1; r < rowCount; r++) {
-    const val = column[r];
-    if (val === null) {
-      validity ??= allocateValidityPrefix(rowCount, r);
-      continue;
-    }
-    const ms = plainDateMs(val);
-    if (Number.isFinite(ms)) {
-      if (validity !== null) validity[r >>> 5] = (validity[r >>> 5] ?? 0) | (1 << (r & 31));
-      f64[r] = ms;
-      continue;
-    }
-    return { kind: "values", values: column };
-  }
-  if (validity !== null) addTransfer(transfer, validity.buffer);
-  addTransfer(transfer, f64.buffer);
-  return { kind: "date_ms", values: f64, validity };
+  // A row of the wrong shape is refused before an undefined cell of any row.
+  if (missingCell) throw undefinedCell();
+  return writers === null
+    ? block.map((values) => ({ kind: "values", values }))
+    : writers.map((writer) => writer.finish(transfer));
 }
 
-function packArrayColumn(column: readonly Param[], transfer: Set<ArrayBuffer>): WireInputColumn {
-  const rowCount = column.length;
-  for (let r = 0; r < rowCount; r++) {
-    const val = column[r];
-    if (val === null) continue;
-    if (typeof val === "number") return packArrayNumericColumn(column, r, val, transfer);
-    if (typeof val === "string") return packArrayStringColumn(column, r, val, transfer);
-    if (typeof val === "boolean") return packArrayBoolColumn(column, r, val, transfer);
-    if (typeof val === "bigint") return packArrayBigIntColumn(column, r, val, transfer);
-    if (val instanceof Date && Object.getPrototypeOf(val) === Date.prototype) {
-      return packArrayDateColumn(column, r, val, transfer);
-    }
-    // Complex value (Uint8Array, Array, undefined, etc.): keep plain values array.
-    return { kind: "values", values: column };
+/** A plain array of cells: packed from `COLUMNAR_PACK_THRESHOLD` rows on, else as it is. */
+function writeArray(cells: readonly Param[], transfer: ArrayBuffer[]): WireInputColumn {
+  const rowCount = cells.length;
+  const plain: WireInputColumn = { kind: "values", values: cells };
+  if (rowCount < COLUMNAR_PACK_THRESHOLD) return plain;
+  const writer = new ColumnWriter(rowCount);
+  for (let from = 0; from < rowCount; from += BLOCK_ROWS) {
+    writer.write(cells, 0, from, Math.min(rowCount, from + BLOCK_ROWS));
+    if (writer.kind === "values") return plain;
   }
-  // All cells are null: stay in `values` form so BYTEA / ARRAY / BOOL targets accept NULLs.
-  return { kind: "values", values: column };
+  return writer.finish(transfer);
 }
 
 export function writeColumns(input: WriteInput): PreparedWriteColumns {
-  const transferSet = new Set<ArrayBuffer>();
+  const transfer: ArrayBuffer[] = [];
   if (Array.isArray(input)) {
-    const rows = input as ReadonlyArray<Readonly<Record<string, Param>>>;
+    const rows = input as readonly Row[];
     const rowCount = rows.length;
     if (rowCount === 0) return { names: [], columns: [], rowCount: 0, transfer: [] };
     const first: unknown = rows[0];
-    if (first === null || first === undefined) {
-      throw missingRow();
-    }
+    if (first === null || first === undefined) throw missingRow();
     const names = Object.keys(first);
-    const colCount = names.length;
-    const objProtoHasEnum = hasEnumerableObjectProtoProps();
-
-    if (colCount === 0) {
-      validateRowShapesFrom(rows, 1, names, objProtoHasEnum);
-      return { names, columns: [], rowCount, transfer: [] };
-    }
-
-    if (rowCount >= COLUMNAR_PACK_THRESHOLD) {
-      return packRowsSinglePass(
-        rows,
-        first as Readonly<Record<string, Param>>,
-        names,
-        colCount,
-        objProtoHasEnum,
-        transferSet,
-      );
-    }
-
-    validateRowShapesFrom(rows, 1, names, objProtoHasEnum);
-    const columns = names.map<WireInputColumn>((name) => {
-      const values = new Array<Param>(rowCount);
-      for (let r = 0; r < rowCount; r++) {
-        values[r] = readRowCell(rows[r], name);
-      }
-      return { kind: "values", values };
-    });
-    return { names, rowCount, columns, transfer: [] };
+    const columns = writeRows(rows, names, transfer);
+    return { names, rowCount, columns, transfer };
   }
 
   // Every property of the caller's columnar input is read exactly once, here, and only the values
@@ -1030,15 +431,11 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
   const encoded: WireInputColumn[] = [];
   for (const column of read) {
     if (column.array !== null) {
-      encoded.push(
-        resolvedRowCount >= COLUMNAR_PACK_THRESHOLD
-          ? packArrayColumn(column.array, transferSet)
-          : { kind: "values", values: column.array },
-      );
+      encoded.push(writeArray(column.array, transfer));
       continue;
     }
     const { values, mask } = column;
-    let validity: Uint32Array | null = null;
+    let validity: Uint32Array<ArrayBuffer> | null = null;
     if (mask !== null) {
       validity = new Uint32Array(Math.ceil(values.length / 32));
       for (let i = 0; i < values.length; i++) {
@@ -1047,11 +444,11 @@ export function writeColumns(input: WriteInput): PreparedWriteColumns {
         }
       }
       // Only the freshly converted Uint32Array validity buffer is transferable; NEVER the caller's values or mask.
-      addTransfer(transferSet, validity.buffer);
+      transfer.push(validity.buffer);
     }
     if (values instanceof Float64Array) encoded.push({ kind: "f64", values, validity });
     else if (values instanceof Int32Array) encoded.push({ kind: "i32", values, validity });
     else encoded.push({ kind: "i64", values, validity });
   }
-  return { names, columns: encoded, rowCount: resolvedRowCount, transfer: [...transferSet] };
+  return { names, columns: encoded, rowCount: resolvedRowCount, transfer };
 }

@@ -15,7 +15,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { Param } from "../owner/api.js";
 import { ProtocolClient } from "../owner/client.js";
-import { createLocalChannel } from "../owner/local-port.js";
+import { createLocalChannel } from "../owner/local-channel.js";
 
 /** What an input that is no batch of rows is refused with. */
 const MISSHAPEN = expect.objectContaining({
@@ -1575,7 +1575,6 @@ describe("writeColumns client-side columnar packing", () => {
     expect(syncOut.rowCount).toBe(rowCount);
     expect(syncOut.columns[0]?.kind).toBe("i32");
     expect(syncOut.columns[1]?.kind).toBe("utf8");
-    expect(syncOut.owned).toBe(true);
 
     // Session ordering: inside a transaction, a query issued immediately after a wide insert
     // (without awaiting) must see all rows.

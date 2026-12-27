@@ -10,14 +10,13 @@
  * character the misread comparison matched.
  *
  * So the native result is kept whenever it cannot be wrong: the text has no escape in any key, or
- * no key in the result contains a backslash. Otherwise the text is parsed again by a portable
- * parser with JSON.parse's exact semantics (own `__proto__` keys, last duplicate wins in the
- * first one's position). Valid JSON only: the native parse runs first and reports any error.
+ * no key in the result contains a backslash. Otherwise `parseWithPlainKeys` parses it again.
+ * Valid JSON only: the native parse runs first and reports any error.
  */
 export function parseJson(text: string): unknown {
   const value: unknown = JSON.parse(text);
   if (!text.includes("\\") || !hasEscapedKey(text) || !hasBackslashKey(value)) return value;
-  return parsePortableJson(text);
+  return parseWithPlainKeys(text);
 }
 
 const BACKSLASH = 0x5c;
@@ -69,186 +68,54 @@ function hasBackslashKey(root: unknown): boolean {
   return false;
 }
 
-type Container =
-  { readonly array: unknown[] } | { readonly record: Record<string, unknown>; key: string };
-
 /**
- * A JSON parser written in JavaScript, for the rare text the native result cannot be trusted
- * for. Iterative, so nesting depth is bounded by memory rather than the call stack.
+ * `JSON.parse` of valid `text` without an escape in any key: each key is parsed as `k` and a
+ * number, one per name, and takes its name back afterwards. A key is decoded as a string value,
+ * which V8 never misreads. The semantics are JSON.parse's own: the stand-ins keep the last of two
+ * equal keys in the first one's position, and `Object.fromEntries` defines own `__proto__` keys
+ * and puts integer keys first.
  */
-export function parsePortableJson(text: string): unknown {
-  let at = 0;
-  const fail = (): never => {
-    throw new SyntaxError(`Unexpected token in JSON at position ${String(at)}`);
-  };
-  const space = (): void => {
-    for (;;) {
-      const code = text.charCodeAt(at);
-      if (code !== 0x20 && code !== 0x0a && code !== 0x0d && code !== 0x09) return;
-      at += 1;
+export function parseWithPlainKeys(text: string): unknown {
+  const names: string[] = [];
+  const standIns = new Map<string, string>();
+  let plain = "";
+  let copied = 0;
+  let open = -1;
+  // Every quote outside an escape opens or closes a string, and only a key has a colon after it.
+  for (const { 0: token, 1: colon, index } of text.matchAll(/\\.|"\s*(:?)/gu)) {
+    if (token.startsWith("\\")) continue;
+    if (open === -1) {
+      open = index;
+      continue;
     }
-  };
-  const string = (): string => {
-    // `at` is on the opening quote.
-    at += 1;
-    let out = "";
-    let runStart = at;
-    for (;;) {
-      const code = text.charCodeAt(at);
-      if (code === QUOTE) {
-        out += text.slice(runStart, at);
-        at += 1;
-        return out;
+    if (colon === ":") {
+      const name = JSON.parse(text.slice(open, index + 1)) as string;
+      let standIn = standIns.get(name);
+      if (standIn === undefined) {
+        standIn = `"k${String(names.length)}"`;
+        standIns.set(name, standIn);
+        names.push(name);
       }
-      if (Number.isNaN(code) || code < 0x20) fail();
-      if (code !== BACKSLASH) {
-        at += 1;
-        continue;
-      }
-      out += text.slice(runStart, at);
-      const escape = text.charCodeAt(at + 1);
-      at += 2;
-      switch (escape) {
-        case QUOTE:
-          out += '"';
-          break;
-        case BACKSLASH:
-          out += "\\";
-          break;
-        case 0x2f:
-          out += "/";
-          break;
-        case 0x62:
-          out += "\b";
-          break;
-        case 0x66:
-          out += "\f";
-          break;
-        case 0x6e:
-          out += "\n";
-          break;
-        case 0x72:
-          out += "\r";
-          break;
-        case 0x74:
-          out += "\t";
-          break;
-        case 0x75: {
-          const hex = text.slice(at, at + 4);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail();
-          out += String.fromCharCode(Number.parseInt(hex, 16));
-          at += 4;
-          break;
-        }
-        default:
-          fail();
-      }
-      runStart = at;
+      plain += text.slice(copied, open) + standIn;
+      copied = index + 1;
     }
-  };
-  const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-  const scalar = (): unknown => {
-    const code = text.charCodeAt(at);
-    if (code === QUOTE) return string();
-    if (text.startsWith("true", at)) {
-      at += 4;
-      return true;
-    }
-    if (text.startsWith("false", at)) {
-      at += 5;
-      return false;
-    }
-    if (text.startsWith("null", at)) {
-      at += 4;
-      return null;
-    }
-    NUMBER.lastIndex = at;
-    const match = NUMBER.exec(text);
-    if (match === null) return fail();
-    at += match[0].length;
-    return Number(match[0]);
-  };
-  const assign = (record: Record<string, unknown>, key: string, value: unknown): void => {
-    // JSON.parse creates own data properties: `__proto__` is an ordinary key, not the prototype.
-    if (key === "__proto__") {
-      Object.defineProperty(record, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } else {
-      record[key] = value;
-    }
-  };
-  const stack: Container[] = [];
-  let result: unknown;
-  let value: unknown;
-  space();
-  for (;;) {
-    // Parse one value; containers push a frame and continue with their first member.
-    const code = text.charCodeAt(at);
-    if (code === 0x5b) {
-      at += 1;
-      space();
-      const array: unknown[] = [];
-      if (text.charCodeAt(at) === 0x5d) {
-        at += 1;
-        value = array;
-      } else {
-        stack.push({ array });
-        continue;
-      }
-    } else if (code === 0x7b) {
-      at += 1;
-      space();
-      const record: Record<string, unknown> = {};
-      if (text.charCodeAt(at) === 0x7d) {
-        at += 1;
-        value = record;
-      } else {
-        if (text.charCodeAt(at) !== QUOTE) fail();
-        const key = string();
-        space();
-        if (text.charCodeAt(at) !== 0x3a) fail();
-        at += 1;
-        space();
-        stack.push({ record, key });
-        continue;
-      }
-    } else {
-      value = scalar();
-    }
-    // Hand the finished value to its container, closing every container it completes.
-    for (;;) {
-      const frame = stack.at(-1);
-      if (frame === undefined) {
-        result = value;
-        space();
-        if (at !== text.length) fail();
-        return result;
-      }
-      if ("array" in frame) frame.array.push(value);
-      else assign(frame.record, frame.key, value);
-      space();
-      const next = text.charCodeAt(at);
-      if (next === 0x2c) {
-        at += 1;
-        space();
-        if (!("array" in frame)) {
-          if (text.charCodeAt(at) !== QUOTE) fail();
-          frame.key = string();
-          space();
-          if (text.charCodeAt(at) !== 0x3a) fail();
-          at += 1;
-          space();
-        }
-        break;
-      }
-      if (next !== ("array" in frame ? 0x5d : 0x7d)) fail();
-      at += 1;
-      stack.pop();
-      value = "array" in frame ? frame.array : frame.record;
-    }
+    open = -1;
   }
+  const root: Record<string, unknown> = { value: JSON.parse(plain + text.slice(copied)) };
+  // Iterative: a document may nest deeper than the call stack.
+  const pending = [root];
+  for (let holder = pending.pop(); holder !== undefined; holder = pending.pop())
+    for (const key of Object.keys(holder)) {
+      let value = holder[key];
+      if (typeof value !== "object" || value === null) continue;
+      if (!Array.isArray(value))
+        holder[key] = value = Object.fromEntries(
+          Object.entries(value).map(([standIn, member]) => [
+            names[Number(standIn.slice(1))] ?? "",
+            member as unknown,
+          ]),
+        );
+      pending.push(value as Record<string, unknown>);
+    }
+  return root.value;
 }

@@ -10,7 +10,7 @@ import {
   type Statement,
 } from "../access/modify.js";
 import type { TableSnapshot } from "../access/snapshot.js";
-import { ParseBudgetError } from "../format/manifest-codec.js";
+import { ParseBudgetError } from "../page/group-aggregate.js";
 import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { StatementRules } from "./statement-rules.js";
