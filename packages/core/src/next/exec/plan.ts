@@ -6249,10 +6249,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           runtime.compactJoins.add(id);
         }
       };
-      if (runtime.minimumBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
+      if (runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
       const room = Math.min(unusedRoom(), servableCap());
       compact((id) => runtime.readsStoredValues(id));
-      if (runtime.minimumBytes(entries) > room) compact(() => true);
+      if (runtime.requiredBytes(entries) > room) compact(() => true);
+    };
+    /** Gives the aggregates in `list` that may spill the least buffers to do it with. */
+    const leastSpillBuffers = (list: typeof entries): void => {
+      const choices = aggregateChoices.get(runtime);
+      for (const entry of list) {
+        const { id } = entry.rel,
+          choice = choices?.get(id),
+          planner = aggregatePlanners.get(id);
+        if (choice?.kind !== "hybrid" || planner === undefined) continue;
+        const saved = choice.minimum - planner.hashMinimum - LEAST_HYBRID_IO_BYTES;
+        if (saved <= 0) continue;
+        entry.minimum -= saved;
+        choices?.set(id, { ...choice, minimum: choice.minimum - saved });
+      }
     };
     let choicesReady = false;
     const chooseAggregates = () => runSliced(choose(), new Slice(Infinity), () => undefined);
@@ -6369,9 +6383,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       fitJoins();
       // A certified hash workspace is optional. Prefer external spilling when it has a smaller
       // complete minimum and is what makes this execution admissible. No credit is held yet.
-      while (runtime.minimumBytes(entries) > runtime.sizingBytes) {
+      while (runtime.requiredBytes(entries) > runtime.sizingBytes) {
         let best: (typeof entries)[number] | undefined,
-          total = runtime.minimumBytes(entries);
+          total = runtime.requiredBytes(entries);
         for (const entry of entries) {
           const planner = aggregatePlanners.get(entry.rel.id),
             prior = choices.get(entry.rel.id);
@@ -6381,7 +6395,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           entry.minimum = fallback.minimum;
           entry.loanSlots = fallback.loans;
           configureChoice(entry.rel.id, fallback);
-          const candidate = runtime.minimumBytes(entries);
+          const candidate = runtime.requiredBytes(entries);
           Object.assign(entry, saved);
           configureChoice(entry.rel.id, prior);
           if (candidate < total) {
@@ -6398,13 +6412,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         best.minimum = external.minimum;
         best.loanSlots = external.loans;
       }
-      if (runtime.minimumBytes(entries) > Math.min(unusedRoom(), servableCap()))
-        for (const entry of entries) {
-          const prior = choices.get(entry.rel.id);
-          if (prior?.kind !== "hybrid") continue;
-          entry.minimum = prior.minimum - HYBRID_IO_BYTES + LEAST_HYBRID_IO_BYTES;
-          choices.set(entry.rel.id, { ...prior, minimum: entry.minimum });
-        }
+      if (runtime.requiredBytes(entries) > Math.min(unusedRoom(), servableCap()))
+        leastSpillBuffers(entries);
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
         for (const planner of starPlanners.values()) {
@@ -6716,17 +6725,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               }
               const binding = cut.phase.parameters.phaseBinding(runtime.signal);
               const logicalInputs = binding.logicalBytes ?? binding.bytes;
-              if (
-                cut.kind === "json" &&
-                !cut.phase.emit &&
+              const required = (): number =>
                 runtime.minimumBytes(next, logicalInputs, binding.largestSlot, binding.slotBytes) +
-                  binding.bytes -
-                  logicalInputs >
-                  runtime.sizingBytes
-              ) {
+                binding.bytes -
+                logicalInputs;
+              if (cut.kind === "json" && !cut.phase.emit && required() > runtime.sizingBytes) {
                 // Geometric slack is optional. Only the exact complete minimum can refuse.
                 jsonCapacities.get(runtime)?.set(cut.rel, cut.phase.capacity);
                 configureJson(next, cut);
+              }
+              if (required() > servableCap()) {
+                // The operators above the cut have not started: what the plan had room for at
+                // first, they can do without beside the restored one.
+                for (const { rel } of next)
+                  if (compactSavings.has(rel.id) && !state.savedJoins.has(rel.id))
+                    runtime.compactJoins.add(rel.id);
+                configureRetained(next);
+                leastSpillBuffers(next);
               }
               await runtime.restorePhase(next, binding, idle.pool);
               sink.resumeBudget();
@@ -7347,7 +7362,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // happens once on the ordinary path; only a sizing retry repeats it.
         if (needsChoices) yield* readValue(chooseAggregates());
         else fitJoins();
-        const minimum = runtime.minimumBytes(entries);
+        const minimum = runtime.requiredBytes(entries);
         const servable =
           runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
         const room = Math.min(unusedRoom(), servable);
@@ -7489,7 +7504,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const smaller = smallerProgram(
         () =>
           options.spooled === undefined
-            ? runtime.minimumBytes(entries)
+            ? runtime.requiredBytes(entries)
             : expansionMinimumBytes(runtime, entries),
         aggregatePlanners.size === 0 ? fallback : null,
       );

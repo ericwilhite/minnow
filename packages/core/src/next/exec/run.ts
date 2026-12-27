@@ -68,6 +68,7 @@ import type {
 import {
   integerParameter,
   nullParameter,
+  parameterFootprint,
   prepareParameters,
   needsParameterSizing,
   PARAMETER_SIZING_BYTES,
@@ -1036,6 +1037,8 @@ export class QueryRuntime {
   fullBatches = false;
   /** Scans take batches this many times smaller than usual: the plan has no room for those. */
   smallerBatches = 1;
+  /** What the parameters will take (`requiredBytes`). */
+  #inputs: Omit<ParameterBinding, "bind"> | null = null;
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
@@ -1801,6 +1804,15 @@ export class QueryRuntime {
   ): number {
     const widths = this.#effectiveWidths(binding);
     return this.minimumBytes(entries, widths.logical, widths.largest, widths.slotBytes);
+  }
+
+  /** What a reservation of `entries` will ask for, with the statement's parameters. */
+  requiredBytes(entries: Parameters<QueryRuntime["minimumBytes"]>[0]): number {
+    const inputs = (this.#inputs ??=
+      this.nativeParameters ?? parameterFootprint(this.plan, this.request.parameters));
+    return (
+      this.boundMinimumBytes(entries, inputs) + inputs.bytes - (inputs.logicalBytes ?? inputs.bytes)
+    );
   }
 
   #reserveBound(
