@@ -150,6 +150,11 @@ export interface OwnerServerOptions {
   readonly minProtocol?: number;
   /** This owner's build (default `ENGINE_VERSION`; other values are for skew tests). */
   readonly engineVersion?: number;
+  /** The app version of the page that hosts this owner, and the oldest one it works beside. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /** A client came whose app the host page, or a connected tab, is too old for: `handOver`. */
+  readonly makeWay?: (successor: Successor) => void;
   /** The optional features this owner supports (default `PROTOCOL_CAPABILITIES`). */
   readonly capabilities?: readonly string[];
   readonly now?: () => number;
@@ -314,6 +319,8 @@ export class OwnerServer {
   readonly #inFlight = new Map<string, Promise<void>>();
   #steppingDown: StepDown["reason"] | null = null;
   #successor: Successor | null = null;
+  /** The highest `minAppVersion` heard. Not stored: every owner learns it from its clients. */
+  #minAppVersion: number;
   #fatalReported = false;
   #restorer: Connection | null = null;
   synchronous = 0;
@@ -323,10 +330,16 @@ export class OwnerServer {
     this.#engine = engine;
     this.#options = options;
     this.#now = options.now ?? Date.now;
+    this.#minAppVersion = appVersionOf(options.minAppVersion);
   }
 
   get engine(): OwnerEngine {
     return this.#engine;
+  }
+
+  get protocolRange(): { readonly min: number; readonly max: number } {
+    const { protocol: max = PROTOCOL_VERSION, minProtocol, protocol } = this.#options;
+    return { min: minProtocol ?? (protocol === undefined ? MIN_PROTOCOL_VERSION : max), max };
   }
 
   get options(): OwnerServerOptions {
@@ -494,6 +507,34 @@ export class OwnerServer {
   /** When `claimGeneration` last swept the generations and pruned the ledger. */
   #lastHelloSweepAtMs = Number.NEGATIVE_INFINITY;
 
+  /**
+   * What a client of these app versions must make way for, or null if it may connect. If this
+   * page, or a tab that is connected, is too old for it, the owner hands the database over: every
+   * tab then ends what it does and learns whether it may connect again.
+   */
+  tooOldFor(client: { appVersion: number; minAppVersion: number }): Successor | null {
+    const least = client.minAppVersion;
+    if (least > this.#minAppVersion) {
+      this.#minAppVersion = least;
+      if (
+        appVersionOf(this.#options.appVersion) < least ||
+        [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least)
+      )
+        this.#options.makeWay?.(this.#ownBuild());
+    }
+    return this.#successor ?? (client.appVersion < this.#minAppVersion ? this.#ownBuild() : null);
+  }
+
+  #ownBuild(): Successor {
+    const { min, max } = this.protocolRange;
+    return {
+      protocol: max,
+      minProtocol: min,
+      engine: this.#options.engineVersion ?? ENGINE_VERSION,
+      minAppVersion: this.#minAppVersion,
+    };
+  }
+
   /** A newer generation of `clientId` connected: older connections of it end. */
   supersede(clientId: string, generation: number, except: Connection): void {
     for (const connection of this.#connections)
@@ -624,7 +665,13 @@ export class OwnerServer {
   }
 }
 
+/** An app version from outside: a whole number, or 0 for anything else. */
+const appVersionOf = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0;
+
 class Connection {
+  /** The client's (its hello's). */
+  appVersion = 0;
   #databaseId = 0n;
   #drainingForRestore = false;
   #snapshots: SnapshotConnection | undefined;
@@ -965,12 +1012,22 @@ class Connection {
       });
   }
 
+  #refuseSuperseded(successor: Successor): void {
+    const { min, max } = this.#server.protocolRange;
+    this.post({
+      t: "refused",
+      reason: "superseded",
+      ownerProtocol: max,
+      ownerMinProtocol: min,
+      ownerBuild: this.#server.options.build,
+      successor,
+    });
+    this.end("refused");
+  }
+
   #hello(hello: Hello): void {
     const server = this.#server;
-    const protocol = server.options.protocol ?? PROTOCOL_VERSION;
-    const minProtocol =
-      server.options.minProtocol ??
-      (server.options.protocol === undefined ? MIN_PROTOCOL_VERSION : protocol);
+    const { min: minProtocol, max: protocol } = server.protocolRange;
     let negotiated: number | null;
     let capabilities: readonly string[];
     try {
@@ -989,15 +1046,7 @@ class Connection {
     // A refusal is terminal: the connection ends here, whether or not the client says `bye`
     // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
     if (server.successor !== null) {
-      this.post({
-        t: "refused",
-        reason: "superseded",
-        ownerProtocol: protocol,
-        ownerMinProtocol: minProtocol,
-        ownerBuild: server.options.build,
-        successor: server.successor,
-      });
-      this.end("refused");
+      this.#refuseSuperseded(server.successor);
       return;
     }
     // Only disjoint ranges refuse: an overlap is served at the highest version both speak.
@@ -1049,6 +1098,16 @@ class Connection {
       this.end("refused");
       return;
     }
+    const app = {
+      appVersion: appVersionOf(hello.appVersion),
+      minAppVersion: appVersionOf(hello.minAppVersion),
+    };
+    const successor = server.tooOldFor(app);
+    if (successor !== null) {
+      this.#refuseSuperseded(successor);
+      return;
+    }
+    this.appVersion = app.appVersion;
     this.#databaseId = server.engine.databaseId;
     if (!server.claimGeneration(hello.clientId, hello.generation)) {
       // A newer connection of this client exists (or existed): this one is stale.

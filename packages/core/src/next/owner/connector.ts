@@ -524,6 +524,7 @@ export class OwnerConnector {
           this.#options.onUnreachable?.(failure);
           throw failure;
         }
+        if (this.#status === "superseded") return;
         throw error;
       })
       .finally(() => {
@@ -1141,6 +1142,8 @@ export class OwnerConnector {
           ...this.#options.settings,
           protocol: this.#client.protocol,
           minProtocol: this.#client.minProtocol,
+          appVersion: this.#client.appVersion,
+          minAppVersion: this.#client.minAppVersion,
           progressBoundMs: this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS,
           serveForMs: this.#pace.leastMs,
         },
@@ -1591,9 +1594,9 @@ export class OwnerConnector {
   }
 
   /**
-   * The owner makes way for a newer build. True if this client is superseded with it: it shares
-   * no protocol with the successor. Else it waits for the next owner, and leaves the election to
-   * whoever asked.
+   * The owner makes way for a newer build. True if this client is superseded with it: it shares no
+   * protocol with the successor, or is of a version of the app that is too old for it. Else it
+   * waits for the next owner, and leaves the election to whoever asked.
    */
   #supersededBySuccessor(): boolean {
     const { successor, protocol, minProtocol } = this.#client;
@@ -1607,6 +1610,12 @@ export class OwnerConnector {
       this.#superseded(new SupersededError("protocol"));
       return true;
     }
+    const leastApp = successor?.minAppVersion ?? 0;
+    if (this.#client.appVersion < leastApp) {
+      this.#superseded(new SupersededError("appVersion"));
+      return true;
+    }
+    if (leastApp > 0 && leastApp === this.#client.minAppVersion) this.#asked = true;
     this.#ownerMakesWay = true;
     this.#renewAttemptClock();
     return false;
@@ -1680,6 +1689,8 @@ export class OwnerConnector {
   #superseded(error: SupersededError): void {
     if (this.#status === "superseded") return;
     this.#status = "superseded";
+    // Word of the next owner can come before the old one's: the attempt it began would connect.
+    this.#attempt?.abort(error);
     this.#stopWatch();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
     this.#silenceTimer = null;

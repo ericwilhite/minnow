@@ -374,7 +374,9 @@ export const OWNER_BUILD_STATES = [
   "one engine",
   "rising engines",
   "a new protocol",
+  "a new app version",
   "an older protocol is superseded",
+  "an older app version is superseded",
 ] as const;
 
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */

@@ -359,15 +359,20 @@ export interface Hello {
   readonly capabilities?: readonly string[];
   /** The client's `ENGINE_VERSION`; absent means 0. */
   readonly engine?: number;
+  /** The app's own version, and the oldest one it still works beside; absent means 0. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
 }
 
-/** The newer build an owner makes way for, as that build described itself. */
+/** The newer build an owner makes way for or, where that is the app's, that a client is too old for. */
 export interface Successor {
   /** The newest and the oldest protocol it speaks. */
   readonly protocol: number;
   readonly minProtocol: number;
   /** Its `ENGINE_VERSION`. */
   readonly engine: number;
+  /** The oldest version of the app that may still use the database; absent means any. */
+  readonly minAppVersion?: number;
 }
 
 export interface RequestHeader {

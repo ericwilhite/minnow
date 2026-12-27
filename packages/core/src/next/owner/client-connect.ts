@@ -17,6 +17,17 @@ export interface ClientConnectionOptions extends Omit<
   "client" | "onSuperseded" | "reloads"
 > {
   /**
+   * The version of your app: a whole number that every deploy raises (a build number, or the time
+   * of the build). Without it, 0.
+   */
+  readonly appVersion?: number;
+  /**
+   * The oldest `appVersion` whose tabs may use the database beside this one. Raise it with a change
+   * that older code cannot work with, such as a renamed column: a tab below it is superseded
+   * before this one connects (`whenSuperseded`).
+   */
+  readonly minAppVersion?: number;
+  /**
    * What to do once a newer build of the app has the database and this one cannot use it any more.
    * `"reload"` (default) reloads the page, at most once a minute. `"prompt"` leaves that to you.
    * Outside a page (a worker) nothing reloads.
@@ -45,6 +56,8 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
     onOwnerError,
     onStatusChange,
     lifecycleTarget,
+    appVersion,
+    minAppVersion,
     whenSuperseded = "reload",
     onSuperseded,
     ...input
@@ -60,6 +73,8 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
   const protocol = new ProtocolClient({
     ...protocolOptions,
+    ...(appVersion === undefined ? {} : { appVersion }),
+    ...(minAppVersion === undefined ? {} : { minAppVersion }),
     ...(input.build === undefined ? {} : { build: input.build }),
   });
   if (onOwnerError !== undefined) protocol.onOwnerError = onOwnerError;

@@ -165,6 +165,9 @@ export interface ProtocolClientOptions {
   readonly build?: string;
   /** This client's build (default `ENGINE_VERSION`; other values are for skew tests). */
   readonly engine?: number;
+  /** See `ClientConnectionOptions`. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
   readonly livenessLock?: string;
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
@@ -546,6 +549,9 @@ export class ProtocolClient {
   readonly protocol: number;
   /** This client's build (its hello's `engine`). */
   readonly engine: number;
+  /** The app's version, and the oldest one it works beside (its hello's; 0 if not given). */
+  readonly appVersion: number;
+  readonly minAppVersion: number;
   /** The oldest protocol this client speaks (its hello's `minProtocol`). */
   readonly minProtocol: number;
   /** The optional features this client offers in its hello. */
@@ -686,6 +692,16 @@ export class ProtocolClient {
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
     this.engine = options.engine ?? ENGINE_VERSION;
+    const { appVersion = 0, minAppVersion = 0 } = options;
+    if (
+      !Number.isSafeInteger(appVersion) ||
+      !Number.isSafeInteger(minAppVersion) ||
+      minAppVersion < 0 ||
+      minAppVersion > appVersion
+    )
+      throw new RangeError("appVersion must be a whole number of at least minAppVersion");
+    this.appVersion = appVersion;
+    this.minAppVersion = minAppVersion;
     this.livenessLock = options.livenessLock ?? `client:${this.clientId}`;
     this.#now = options.now ?? Date.now;
     this.protocol = options.protocol ?? PROTOCOL_VERSION;
@@ -1179,6 +1195,8 @@ export class ProtocolClient {
         capabilities: this.capabilities,
         build: this.#build,
         engine: this.engine,
+        appVersion: this.appVersion,
+        minAppVersion: this.minAppVersion,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
         previousOwnerId: this.#ownerId,

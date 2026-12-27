@@ -382,11 +382,12 @@ export class SupersededError extends MinnowError {
   /**
    * - `protocol`: the newer build runs the database, and the two share no wire protocol version.
    * - `storedFormat`: the newer build stored the database in a format this one cannot read.
+   * - `appVersion`: the newer build does not work beside this version of the app (`minAppVersion`).
    */
-  readonly reason: "protocol" | "storedFormat";
-  constructor(reason: "protocol" | "storedFormat", options?: ErrorOptions) {
+  readonly reason: "protocol" | "storedFormat" | "appVersion";
+  constructor(reason: SupersededError["reason"], options?: ErrorOptions) {
     super(
-      `A newer build of this app ${reason === "protocol" ? "runs" : "has stored"} the database; reload the page`,
+      `A newer build of this app ${reason === "storedFormat" ? "has stored" : "runs"} the database; reload the page`,
       options,
     );
     this.reason = reason;

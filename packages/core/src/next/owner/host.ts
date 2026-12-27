@@ -86,6 +86,7 @@ import {
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   type StepDown,
+  type Successor,
 } from "./protocol.js";
 import { OwnerServer } from "./server.js";
 import { watchLock } from "./web-locks.js";
@@ -278,6 +279,7 @@ async function startHost<F>(
         : MIN_PROTOCOL_VERSION;
   const engineVersion =
     typeof init.settings.engine === "number" ? init.settings.engine : ENGINE_VERSION;
+  const { appVersion, minAppVersion } = init.settings;
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
   deps.progress?.("acquiring storage");
@@ -398,6 +400,11 @@ async function startHost<F>(
     protocol,
     minProtocol,
     engineVersion,
+    ...(typeof appVersion === "number" ? { appVersion } : {}),
+    ...(typeof minAppVersion === "number" ? { minAppVersion } : {}),
+    makeWay: (successor) => {
+      makeWay(successor);
+    },
     ...(typeof idle === "number" ? { transactionIdleTimeoutMs: idle } : {}),
     ...(typeof init.settings.aliveIntervalMs === "number"
       ? { aliveIntervalMs: init.settings.aliveIntervalMs }
@@ -717,6 +724,9 @@ async function startHost<F>(
     })();
     return stopped;
   };
+  const makeWay = (successor: Successor): void => {
+    void server.handOver(successor).then(() => stop("superseded", true));
+  };
 
   /** Serves a client that shares no broker with this owner, on the channel it named. */
   const serveLink = ({ v, link }: Extract<SkewSignal, { t: "connect" }>) => {
@@ -777,12 +787,11 @@ async function startHost<F>(
         [signal.protocol, signal.minProtocol, signal.engine].every(Number.isSafeInteger) &&
         (signal.engine > engineVersion || signal.minProtocol > protocol)
       ) {
-        const successor = {
+        makeWay({
           protocol: signal.protocol,
           minProtocol: signal.minProtocol,
           engine: signal.engine,
-        };
-        void server.handOver(successor).then(() => stop("superseded", true));
+        });
       }
     };
 

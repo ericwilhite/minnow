@@ -104,6 +104,11 @@
  *   shares a protocol with the successor connects again, and leaves the election to the client
  *   that asked for `HANDOVER_YIELD_MS`. One that does not is superseded and never hosts again in that page.
  * - When the newest build's last tab closes, an older one hosts again.
+ * - The app's own versions work the same way (server.ts `tooOldFor`): a `hello` whose
+ *   `minAppVersion` the host page or a connected tab does not meet makes the owner hand over, and
+ *   the tabs below it are superseded. Nothing an old version of the app started is left running
+ *   when the new one's first statement runs. The number is not stored: once every tab that sends
+ *   it has closed, an old one can use the database again.
  * - A newer client whose broker cannot see a live owner (the older build uses another broker
  *   script) finds it by asking on the BroadcastChannel (`whoOwns`), then sends `supersede`.
  */
