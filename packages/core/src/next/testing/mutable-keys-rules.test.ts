@@ -321,6 +321,34 @@ describe("the old key keeps working", () => {
     expect(await rows("SELECT order_id FROM orders")).toEqual([[7]]);
   });
 
+  describe.each(["DO NOTHING", "DO UPDATE SET v = excluded.v"])(
+    "ON CONFLICT on another unique column, %s",
+    (action) => {
+      const insert = (u: number): string =>
+        `INSERT INTO t VALUES (1, ${String(u)}, 2) ON CONFLICT (u) ${action}`;
+      beforeEach(() =>
+        run(
+          "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+          "INSERT INTO t VALUES (1, 1, 1), (7, 7, 7)",
+          "UPDATE t SET id = 5 WHERE id = 1",
+        ),
+      );
+      it("without a conflict is an INSERT, which refuses an old key", async () => {
+        expect(await refusal(db.execute(insert(2)))).toBe("23505");
+        await run("DELETE FROM t WHERE id = 5");
+        expect(await refusal(db.execute(insert(2)))).toBe("23505");
+        expect(await rows("SELECT * FROM t")).toEqual([[7, 7, 7]]);
+      });
+      it("with a conflict takes the row that has the value, whatever the key", async () => {
+        await run(insert(7));
+        expect(await rows("SELECT * FROM t ORDER BY id")).toEqual([
+          [5, 1, 1],
+          [7, 7, action === "DO NOTHING" ? 7 : 2],
+        ]);
+      });
+    },
+  );
+
   it("an upsert by the old key of a deleted row inserts it under the current key", async () => {
     await run("DELETE FROM orders WHERE order_id = -1");
     await db.upsert("orders", [{ order_id: -1, status: "back", total: null }]);

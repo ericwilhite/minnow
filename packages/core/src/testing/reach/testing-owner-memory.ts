@@ -3122,6 +3122,8 @@ export const MUTABLE_KEYS_REACH = [
   "skip by a retired key",
   "replace by a retired key",
   "guarded upsert by a retired key",
+  "skip by a retired key, on another column",
+  "replace by a retired key, on another column",
   "update by a retired key",
   "delete by a retired key",
   "batch update by a retired key",

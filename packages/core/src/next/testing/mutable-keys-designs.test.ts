@@ -13,7 +13,11 @@ import {
   type Action,
   type Forward,
   type Key,
+  type Outcome,
+  type Row,
+  keyOf,
   sure,
+  withKey,
 } from "./mutable-keys-model.test-support.js";
 import { DAY, type Shaped } from "./mutable-keys-world.test-support.js";
 import { ModelPeer, play, type Peer } from "./mutable-keys-play.test-support.js";
@@ -129,6 +133,39 @@ class DeleteDropsForwards extends KeyModel {
     return forward !== null && this.has(name, forward.to) ? forward : null;
   }
 }
+/** ON CONFLICT on another unique column, where a row with a retired key conflicts with none there. */
+abstract class OtherConflict extends KeyModel {
+  protected abstract instead(name: string, row: Row, conflict: string): Row | null;
+  override insert(
+    name: string,
+    given: readonly Row[],
+    conflict: "refuse" | "skip" | "replace" = "refuse",
+    guard: (row: Row) => boolean = () => true,
+    on: string | null = null,
+  ): Outcome {
+    if (on === null) return super.insert(name, given, conflict, guard);
+    const rows = given.flatMap((row) => {
+      const free = !this.all(name).some((one) => one[on] !== null && one[on] === row[on]);
+      const old = this.retired(name, sure(keyOf(row, this.table(name).key))) !== null;
+      const next = free && old ? this.instead(name, row, conflict) : row;
+      return next === null ? [] : [next];
+    });
+    return super.insert(name, rows, conflict, guard, on);
+  }
+}
+/** What 0.20.1 did. */
+class StoredUnderCurrentKey extends OtherConflict {
+  protected override instead(name: string, row: Row, conflict: string): Row {
+    const { key } = this.table(name);
+    const current = this.current(name, sure(keyOf(row, key)));
+    return conflict === "replace" && !this.has(name, current) ? withKey(row, key, current) : row;
+  }
+}
+class SkippedWhateverTheTarget extends OtherConflict {
+  protected override instead(_name: string, row: Row, conflict: string): Row | null {
+    return conflict === "skip" ? null : row;
+  }
+}
 class RetentionReadAgain extends KeyModel {
   protected override active(forward: Forward): boolean {
     return this.now < forward.until - RETENTION + this.retention;
@@ -145,6 +182,8 @@ it.each([
   ["a key that contains its reference is not followed through it", ReferenceKeepsOldKey],
   ["a forward ends with its row", DeleteDropsForwards],
   ["a changed retention changes stored forwards", RetentionReadAgain],
+  ["DO UPDATE on another column stores a row under its current key", StoredUnderCurrentKey],
+  ["DO NOTHING on another column skips a retired key", SkippedWhateverTheTarget],
 ] as const)("rejects a design where %s", async (_, Design) => {
   const found = await rejected(asPeer(Design));
   why = `${String(found?.histories)}: ${found?.why.slice(0, 200) ?? "not rejected"}`;
