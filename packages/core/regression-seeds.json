@@ -32,7 +32,8 @@
     "next-regex seed 699002079 divides a match between parts without a group side by side: a group after them took text that belongs to them. next-catalog-expression-types 699002079/1648900830 name a CHECK's column with a dot. next-row-count 992986501 is a NULL count WITH TIES after an OFFSET past BIGINT.",
     "Seeds where a test was wrong and the engine right: executor-late-sort 699002079 a winner that is still in memory; live-queries-generated 699002079 one id for two parents; native-credit 1640936306 a buffer of no bytes; follow-nested-after 1648900830 a repeated key before the failing body; next-subquery-forms-live 1255409770 a watched statement with an ambiguous name; next-regex-bytes 1255409770 more patterns too long for automata than a hundredth of its answers.",
     "Referential-batches seeds 880295239 and 1131398110 named a missing parent (23503) where PostgreSQL first meets a unique key (23505), 1923732134 and 788203557 where it first meets RESTRICT (23001).",
-    "Trigger-body-rows seed 1950199742 is a test that was wrong: a division by zero with no row to update, which PostgreSQL raised or not by which plan its cache picked."
+    "Trigger-body-rows seed 1950199742 is a test that was wrong: a division by zero with no row to update, which PostgreSQL raised or not by which plan its cache picked.",
+    "Referential-first-rule seed 1772069989 stored references without a parent: a row that moved with its parent and set its other reference in one statement had neither of its versions checked."
   ],
   "suites": {
     "next-execution-retirement": [8850, 8851],
@@ -106,7 +107,7 @@
     "next-referential-batches": [
       770109, 747366766, 788203557, 880295239, 992986501, 1072130429, 1131398110, 1923732134
     ],
-    "next-referential-first-rule": [1189641421],
+    "next-referential-first-rule": [1189641421, 1772069989],
     "next-referential-order": [],
     "next-shared-rows": [770109, 770110],
     "next-to-char": [6, 770106],

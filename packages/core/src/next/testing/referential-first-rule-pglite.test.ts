@@ -13,7 +13,10 @@
  * reference or two whose parent is not there, a default without a parent); what the statement's own
  * rows break, of two unique keys a different row each; a trigger of the parent; UPDATE of one or both
  * keys, or DELETE. And rows that an INSERT or an UPDATE gives several references, of which some have
- * no parent. Every way of running the statement must name the same rule.
+ * no parent. Every way of running the statement must name the same rule. And rows that one statement
+ * writes twice: a table that references itself, whose rows move with their parents and set another
+ * reference; a trigger body that writes the children after or before an action does, with a generated
+ * reference or one it sets. No way may leave a reference without its parent.
  *
  * Limits: Minnow checks the unique keys of one write after it wrote all its rows, so a CHECK of a
  * later row is named before a repeated key of an earlier one, among the statement's own rows and,
@@ -21,7 +24,9 @@
  * ON UPDATE follows its parent, which PostgreSQL does not have; it is compared with ON UPDATE CASCADE
  * where no trigger makes the native commands run, which move the children of all rows together. A
  * statement that PostgreSQL refuses because two rows hold a key for a moment is
- * key-shift-pglite.test.ts's; the order of thousands of rows is referential-order.test.ts's.
+ * key-shift-pglite.test.ts's; the order of thousands of rows is referential-order.test.ts's. Where a
+ * body writes children before the action does, and a generated reference has no parent then, Minnow
+ * names the key of the action and PostgreSQL the other one: only the SQLSTATE is compared there.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -384,6 +389,146 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
       }
       if (broken.some((row, k) => row > 0 && broken.some((other, j) => j < k && other > row)))
         reach.reach("a later key without its parent in an earlier row");
+    }
+  });
+
+for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc03, 0xfc04]))
+  it(`leaves no reference without its parent where rows are written twice (seed ${String(seed)})`, async () => {
+    const random = mulberry32(seed ^ 0x7a1c);
+    const pick = (n: number): number => Math.floor(random() * n);
+    const chance = (p: number): boolean => random() < p;
+    const one = <T>(values: readonly T[]): T => values[pick(values.length)] as T;
+
+    // Rows in the order they were written, as here: the first one that breaks a rule names it.
+    for (const scan of ["indexscan", "indexonlyscan", "bitmapscan"])
+      await pg.exec(`SET enable_${scan} = off`);
+    for (let history = 0; history < 20; history++) {
+      reach.beginHistory();
+      /** Rows that move with their parents and set their other reference. */
+      const chosen = history % 8 === 0;
+      const self = chosen || chance(0.4);
+      const parent = self ? "a" : "p";
+      const deletes = !chosen && chance(0.5);
+      const generated = !chosen && chance(0.5);
+      // A trigger cannot write to its own table.
+      const fired = !self && chance(0.85);
+      // Without ON UPDATE a key follows its parent, as in the test above.
+      const plain = chance(chosen ? 0.5 : 0.3);
+      const mode: Mode = one([...MODES, "CASCADE", "SET NULL", "SET NULL"]);
+      const fallback = one(["", " DEFAULT 0", " DEFAULT 77"]);
+      /** A parent that is there, or none. */
+      const some = (): string => one(["5", "77"]);
+      const x = generated
+        ? `x INT GENERATED ALWAYS AS (CASE WHEN up IS NULL OR up >= 1000 THEN ${some()} WHEN up = 0 THEN ${some()} END) STORED`
+        : "x INT";
+      const up = `CONSTRAINT k0 FOREIGN KEY (up) REFERENCES ${parent} (id) ON DELETE ${mode}`;
+      const swapped = chance(0.5);
+      const keys = (first: string): string => {
+        const both = [first, "CONSTRAINT k1 FOREIGN KEY (x) REFERENCES r (id)"];
+        return (swapped ? both.reverse() : both).join(", ");
+      };
+      const table = (first: string): string =>
+        `CREATE TABLE a (id INT PRIMARY KEY, up INT${fallback}, ${x}, v INT, ${keys(first)})`;
+      // Parents that every statement may take: a row that is written once has its reference checked,
+      // so a statement shows a check that is missing only where it writes each bad row again.
+      const rows = Array.from({ length: 9 }, (_, n) =>
+        [n, 1 + pick(self ? Math.max(n, 1) : 5), pick(10), pick(4)].map(String),
+      ).map(([id, home, r, v]) => `(${[id, home, ...(generated ? [] : [r]), v].join(", ")})`);
+      const setup = [
+        "CREATE TABLE r (id INT PRIMARY KEY)",
+        "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO r SELECT n FROM generate_series(0, 9) s(n)",
+        "INSERT INTO p SELECT n, n % 4 FROM generate_series(0, 5) s(n)",
+      ];
+      const fill = `INSERT INTO a (id, up, ${generated ? "" : "x, "}v) VALUES ${rows.join(", ")}`;
+
+      // A body that writes the children, most often after the action did ("RI_…" is the name of its
+      // trigger).
+      const name = one(["z", "z", "A"]);
+      const event = deletes ? "DELETE" : "UPDATE";
+      const trigger = `CREATE TRIGGER "${name}" AFTER ${event} ON ${parent} FOR EACH ROW`;
+      const bodySets = ["v = v + 100", ...(!generated && chance(0.6) ? [`x = ${some()}`] : [])];
+      const all = chance(0.7);
+      const body = `UPDATE a SET ${bodySets.join(", ")}${all ? "" : " WHERE id > OLD.id"}`;
+
+      const onUpdate =
+        plain || chosen ? "CASCADE" : one([...MODES, "CASCADE", "CASCADE", "SET NULL"]);
+      const ran = [...setup, table(plain ? up : `${up} ON UPDATE ${onUpdate}`), fill];
+      await pg.exec("DROP TABLE IF EXISTS a, p, r CASCADE");
+      for (const sql of [...setup, table(`${up} ON UPDATE ${onUpdate}`), fill]) await pg.exec(sql);
+      if (fired) {
+        await pg.exec(
+          `CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$; ${trigger} EXECUTE FUNCTION f()`,
+        );
+        ran.push(`${trigger} BEGIN ${body}; END`);
+      }
+      /** The other key where PostgreSQL names one: see the limits above. */
+      const early = fired && generated && name === "A";
+      const told = (end: Outcome): Outcome =>
+        "state" in end && early ? { ...end, rule: "" } : end;
+      const databases: Array<readonly [Way, MinnowDatabase]> = [];
+      for (const way of plain && fired ? WAYS.slice(0, 2) : WAYS) {
+        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        for (const sql of ran) await db.execute(sql);
+        databases.push([way, db]);
+      }
+
+      for (let step = 0; step < 3; step++) {
+        const where = one([
+          "id > 0",
+          "id > 0",
+          `id > 0 AND v <> ${String(pick(4))}`,
+          "id IN (1, 2)",
+        ]);
+        const sets = [
+          ...(chance(0.85) ? ["id = id + 1000"] : ["v = v + 0"]),
+          ...(self && !generated && chance(0.7)
+            ? [
+                `x = ${one([some(), some(), "x", `CASE WHEN v = ${String(pick(4))} THEN 99 ELSE x END`])}`,
+              ]
+            : []),
+        ];
+        const sql = deletes
+          ? `DELETE FROM ${parent} WHERE ${where}`
+          : `UPDATE ${parent} SET ${sets.join(", ")} WHERE ${where}`;
+        ran.push(sql);
+        const label = `seed ${String(seed)} history ${String(history)}\n${ran.join(";\n")}`;
+        const taken = `(SELECT id FROM ${parent} WHERE ${where})`;
+        /** Rows that the action writes; of a table that references itself, those the statement takes too. */
+        const { rows: children } = await pg.query(
+          `SELECT id FROM a WHERE up IN ${taken}${self ? ` AND id IN ${taken}` : ""}`,
+        );
+        const postgres = await outcome(pg.query(sql));
+        const after = ["a", "p"].map((name) => `SELECT * FROM ${name} ORDER BY id`);
+        const want: unknown[][][] = [];
+        for (const read of after)
+          want.push((await pg.query<unknown[]>(read, [], { rowMode: "array" })).rows);
+        const orphans = `SELECT a.id, a.up, a.x FROM a LEFT JOIN ${parent} b ON b.id = a.up LEFT JOIN r ON r.id = a.x WHERE a.up IS NOT NULL AND b.id IS NULL OR a.x IS NOT NULL AND r.id IS NULL`;
+        for (const [way, db] of databases) {
+          const minnow = await by(way, () => outcome(db.execute(sql)));
+          expect((await db.query(orphans)).tuples(), `${way}: no parent: ${label}`).toEqual([]);
+          expect(told(minnow), `${way}: ${label}`).toEqual(told(postgres));
+          for (const [n, read] of after.entries())
+            expect((await db.query(read)).tuples(), `${way}: ${read}: ${label}`).toEqual(want[n]);
+        }
+
+        const written = ["CASCADE", "SET NULL", "SET DEFAULT"].slice(deletes ? 1 : 0);
+        if (children.length === 0 || !written.includes(deletes ? mode : onUpdate)) continue;
+        const end =
+          "rows" in postgres
+            ? "accepted"
+            : postgres.rule === "k1"
+              ? "refused for the other key"
+              : null;
+        if (end === null) continue;
+        if (self && !deletes && sets.length > 1 && onUpdate === "CASCADE")
+          reach.reach(`a row that moves with its parent and sets its other reference: ${end}`);
+        if (fired && all && name === "z")
+          reach.reach(
+            `a body writes what an action wrote${generated ? ", with a generated reference" : ""}: ${end}`,
+          );
+      }
+      for (const [, db] of databases) await db.close();
     }
   });
 
