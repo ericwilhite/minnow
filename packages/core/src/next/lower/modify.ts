@@ -134,6 +134,16 @@ function insertExpression(value: InsertValue): Expression {
   return { kind: "literal", value: value as Exclude<InsertValue, object> | Date | null };
 }
 
+/** A value of a VALUES row. Its subqueries are prepared as those of a select list are. */
+function insertedValue(value: InsertValue, builder: PlanBuilder): Expression {
+  const expression = insertExpression(value);
+  if (!containsSubquery(expression)) return expression;
+  const row = parseQuery("SELECT 1");
+  row.select = [{ expression, alias: "value" }];
+  const prepared = prepareQuery(row, builder.catalog, { nested: true, ctes: builder.ctes });
+  return prepared.joins.length > 0 ? expression : (prepared.select[0]?.expression ?? expression);
+}
+
 /**
  * The RETURNING list over the affected table row: `*`, column names, or expression items.
  */
@@ -372,7 +382,7 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
             "428C9",
           );
         return coerce(
-          lowerExpression(insertExpression(value), noColumns, state),
+          lowerExpression(insertedValue(value, builder), noColumns, state),
           def.type,
           "assignment",
           builder.parameters,

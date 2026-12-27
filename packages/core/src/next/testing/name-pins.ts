@@ -108,6 +108,14 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT p.* FROM (SELECT * FROM p) p GROUP BY p.id",
     "SELECT p.*, count(*) AS n FROM p, q GROUP BY ROLLUP (p.id)",
   ],
+  "a correlated subquery inside a value of an INSERT": [
+    "INSERT INTO q VALUES (10, (SELECT max(e.v) FROM e WHERE EXISTS (SELECT 1 FROM p WHERE p.id = e.k))) RETURNING id, k",
+    "INSERT INTO q VALUES (11, 1 + (SELECT count(*) FROM e WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.id = e.k))), (12, (SELECT max(id) FROM p)) RETURNING id, k",
+    "INSERT INTO q VALUES (13, (SELECT (SELECT p.k FROM p WHERE p.id = e.k) FROM e WHERE e.id = 3)) RETURNING id, k",
+    "INSERT INTO q VALUES (14, CASE WHEN EXISTS (SELECT 1 FROM e WHERE EXISTS (SELECT 1 FROM p WHERE p.id = e.k)) THEN 1 ELSE 2 END) RETURNING id, k",
+    // The table of the INSERT is no table of its values.
+    "INSERT INTO q VALUES (15, (SELECT q.k FROM e)) RETURNING id, k",
+  ],
   "an alias of two queries below the row that is read": [
     "SELECT x.id FROM q x WHERE EXISTS (SELECT count(*) FROM (SELECT x.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT x.id AS a FROM p) r) GROUP BY p.a)",
     "SELECT id FROM q WHERE EXISTS (SELECT count(*) FROM (SELECT q.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT q.id AS a FROM p) r) GROUP BY p.a)",
