@@ -16,11 +16,11 @@
  * PostgreSQL itself: a statement it accepts gives the same rows. Only what it refuses for its order
  * of the unique checks (23505) is compared with the two steps.
  *
- * Limits: parent by parent, a child whose own unique key is the reference may meet the key of a
- * child that has not moved yet: PostgreSQL's 23505. What triggers write is not compared where
- * PostgreSQL refuses the statement, as they fire twice in its two steps; those cases are pinned, as
- * are two composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the
- * default after each of the two steps.
+ * Limits: a child with a unique key that two foreign keys or a trigger write is not generated: named
+ * actions refuse it as PostgreSQL does (23505). What triggers write is not compared where PostgreSQL
+ * refuses the statement, as they fire twice in its two steps; those cases are pinned, as are two
+ * composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the default after
+ * each of the two steps.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -195,10 +195,6 @@ it.each(seedsFor("key-shift-pglite", [4401, 4402, 4403, 4404]))(
         }
         const fallbacks = triggerBatchWork.fallbacks;
         const actual = await stateOf(db.execute(sql));
-        if (actual === "23505" && expected === null && !together && grandchild) {
-          reach.reach("refused by the child's own key, parent by parent");
-          break;
-        }
         expect(actual, label()).toBe(expected);
         for (const table of tables) {
           const query = `SELECT * FROM ${table} ORDER BY id`;

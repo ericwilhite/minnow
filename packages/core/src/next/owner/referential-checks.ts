@@ -114,7 +114,7 @@ export class NativeReferentialChecks {
         signal,
       );
       check();
-      await scope.following.settle(entry.id, signal);
+      await scope.following.settle(entry, signal);
       check();
     } finally {
       this.#active--;

@@ -160,8 +160,10 @@ export class NativeReferentialMutations {
       if (
         parent.event === "update" &&
         !(await scope.checks.parentKeyChanged(parent, parentIndex.id, signal))
-      )
+      ) {
+        await scope.following.settle(entry, signal);
         return;
+      }
       check();
       const targets =
         entry.kind === "follow"
@@ -253,7 +255,7 @@ export class NativeReferentialMutations {
           );
           check();
         }
-        await scope.following.settle(entry.id, signal);
+        await scope.following.settle(entry, signal);
         check();
       } finally {
         if (!signal.aborted && !scope.signal.aborted) await scope.inputs.retire(input, signal);

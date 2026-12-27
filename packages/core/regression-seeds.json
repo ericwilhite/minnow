@@ -84,12 +84,15 @@
     "next-escape-strings": [770102],
     "next-except-spill": [770102, 770107],
     "next-index-build": [],
+    "next-merge-children": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
     "next-operator-sqlstate": [770107, 770108],
     "next-plain-input": [],
-    "next-referential-batches": [770109, 788203557, 880295239, 1131398110, 1923732134],
-    "next-referential-first-rule": [],
+    "next-referential-batches": [
+      770109, 747366766, 788203557, 880295239, 992986501, 1072130429, 1131398110, 1923732134
+    ],
+    "next-referential-first-rule": [1189641421],
     "next-referential-order": [],
     "next-shared-rows": [770109, 770110],
     "next-to-char": [6, 770106],

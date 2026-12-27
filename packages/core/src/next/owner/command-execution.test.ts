@@ -144,6 +144,7 @@ async function fixture(frames = 3) {
       prepare: async (command, signal) => {
         await following?.(command, signal);
       },
+      movesPending: () => false,
       close: async () => undefined,
     },
     runReferential: async (...args) => await action(...args),

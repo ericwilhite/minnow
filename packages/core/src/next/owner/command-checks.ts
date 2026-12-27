@@ -705,14 +705,23 @@ export class NativeCommandChecks {
       throw new ForeignKeyViolationError(table.id, foreignKeyId, "referenced", key.slice(), names);
     });
   }
+  /**
+   * Refuses the row if an earlier one holds its key. PostgreSQL names the row that repeats a key, so
+   * a later holder is refused in its own turn. Row IDs ascend in the order of the writes.
+   */
   verifyUnique(row: AcceptedCommandRow, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (!(await this.#live(row, stop))) return;
+      const isEarlier = (rowId: number): boolean => rowId < (row.newRowId ?? invalid());
       const table = tableOf(this.scope.statement.catalog, row.tableId);
       for (const index of table.indexes) {
         if (!index.unique || index.invalid === true) continue;
         const key = await this.#key(row, index, index.columnIds, stop);
-        if (key && (await this.#matches(table.id, index, key, 2, stop)) > 1)
+        if (
+          key &&
+          (await this.#matches(table.id, index, key, 2, stop)) > 1 &&
+          (this.#out ?? invalid()).subarray(0, 2).some(isEarlier)
+        )
           throw new UniqueViolationError(
             table.id,
             index.id,

@@ -376,7 +376,6 @@ export const KEY_SHIFT_REACH = [
   "two foreign keys over two columns",
   "a grandchild",
   "a trigger",
-  "refused by the child's own key, parent by parent",
   "two keys over one column",
   "two keys that share a column",
   "a row that two keys change",
