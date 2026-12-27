@@ -32,6 +32,7 @@ import {
   type NativeDefaultSource,
 } from "./native-defaults.js";
 import { NativeCommandChecks, commandCheckMinimumBytes } from "./command-checks.js";
+import { NativeKeyMoves } from "./native-key-moves.js";
 import { NativeRows, nativeRowMinimumBytes, type NativeRowScope } from "./native-rows.js";
 import { NativeReferentialChecks, NATIVE_REFERENTIAL_CHECK_BYTES } from "./referential-checks.js";
 import {
@@ -387,7 +388,9 @@ export class NativeCommandRoot {
       finishRoot: async () => {
         if (this.#running) invalid("unfinished root input");
         try {
-          await (this.#controller ?? invalid("missing controller")).finishRoot();
+          const controller = this.#controller ?? invalid("missing controller");
+          await controller.finishRoot();
+          await keyMoves.finish(controller.root);
         } finally {
           this.scope.funding.releaseIdleStep();
         }
@@ -407,9 +410,16 @@ export class NativeCommandRoot {
       closeRoot: () => this.#shutdownCommands(),
     });
     this.#primary = this.#own(primary, (v) => v.close());
+    const keyMoves = new NativeKeyMoves({
+      statement: scope.statement,
+      primary,
+      images,
+      releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
+    });
     const rows = this.#own(
         new NativeRows({
           statement: scope.statement,
+          keyMoves,
           primary,
           commands,
           images,

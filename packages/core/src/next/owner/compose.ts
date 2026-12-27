@@ -1215,7 +1215,7 @@ class ComposedSession implements EngineSession {
   #tx: WriteTransaction | null = null;
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
-  readonly #statementTimes = new WeakMap<RunContext, bigint>();
+  readonly #runTimes = new WeakMap<RunContext, number>();
   #lastCommitLsn: number | null = null;
   /**
    * Savepoints, oldest first. Names may repeat: the newest shadows older ones, and RELEASE or
@@ -1322,15 +1322,19 @@ class ComposedSession implements EngineSession {
     return this.#engine.writePath;
   }
 
-  /** The time of a run's statement: one for all its attempts and the trigger bodies it fires. */
-  #statementTime(context: RunContext): bigint {
-    if (this.#startedAtMs !== null) return statementTimeOf(this.#startedAtMs);
-    let time = this.#statementTimes.get(context);
+  /** When a run began (epoch ms): one for all its attempts and the trigger bodies it fires. */
+  #runTime(context: RunContext): number {
+    let time = this.#runTimes.get(context);
     if (time === undefined) {
-      time = statementTimeOf(this.#engine.now());
-      this.#statementTimes.set(context, time);
+      time = this.#engine.now();
+      this.#runTimes.set(context, time);
     }
     return time;
+  }
+
+  /** The time of a run's statement; a transaction's statements have the time it began. */
+  #statementTime(context: RunContext): bigint {
+    return statementTimeOf(this.#startedAtMs ?? this.#runTime(context));
   }
 
   /**
@@ -1738,6 +1742,7 @@ class ComposedSession implements EngineSession {
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
       const statement = tx.statement({
+        forwardingTime: this.#runTime(context),
         readOnly: true,
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1927,6 +1932,7 @@ class ComposedSession implements EngineSession {
           openRoot,
         );
         const statement = tx.statement({
+          forwardingTime: this.#runTime(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
@@ -2073,6 +2079,7 @@ class ComposedSession implements EngineSession {
           activeRoot,
         );
         const statement = tx.statement({
+          forwardingTime: this.#runTime(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
@@ -2323,6 +2330,7 @@ class ComposedSession implements EngineSession {
       },
       governor: options.governor,
       signal: context.signal,
+      forwardingTime: this.#runTime(context),
       rowLimit,
       execution: {
         reads: options.reads,
@@ -2448,6 +2456,7 @@ class ComposedSession implements EngineSession {
         root,
       );
       const statement = tx.statement({
+        forwardingTime: this.#runTime(context),
         rules: (id) => rowRules.table(id),
         targets: rowRules.targets,
         signal: context.signal,
@@ -2539,6 +2548,7 @@ class ComposedSession implements EngineSession {
       root,
     );
     const statement = tx.statement({
+      forwardingTime: this.#runTime(context),
       rules: (id) => rowRules.table(id),
       targets: rowRules.targets,
       signal: context.signal,
@@ -2806,6 +2816,7 @@ class ComposedSession implements EngineSession {
         lowered = fresh;
       }
       const statement = tx.statement({
+        forwardingTime: this.#runTime(context),
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
       });
@@ -2840,6 +2851,7 @@ class ComposedSession implements EngineSession {
           followUp.plan.root,
         );
         const next = tx.statement({
+          forwardingTime: this.#runTime(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,

@@ -1,0 +1,574 @@
+/**
+ * Stored key forwards against a model of the documented rules (docs: guides/changing-keys): an old
+ * key leads to the row that held it, through later rekeys, swaps and shifts; a retired key is
+ * refused; nothing undone is left; and all of it survives a flush, a crash and a reopen.
+ */
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import type { TableInput } from "../access/catalog.js";
+import {
+  ForeignKeyViolationError,
+  UniqueViolationError,
+  type Statement,
+} from "../access/modify.js";
+import type { WriteTransaction } from "../access/write-path.js";
+import { decodeColumn } from "./columns.js";
+import { exportSnapshot } from "./snapshot-capture.js";
+import { loadSnapshot } from "./snapshot-load.js";
+import { snapshotTestTarget } from "./snapshot-test-support.js";
+import { createReach, WRITE_KEY_MOVES_STATES } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import type { PhysicalType } from "../types.js";
+import type { FlatVector } from "../vector/vector.js";
+import type { WritePathImpl } from "./engine.js";
+import { eachKey, forwardsAt, keyRef } from "./key-forwards.js";
+import {
+  autocommit,
+  batch,
+  column,
+  Harness,
+  INT,
+  ints,
+  locatedRowsOf,
+  locators,
+  rowsOf,
+  rules,
+  stored,
+  tableInput,
+  TEXT,
+  texts,
+} from "./test-support.js";
+
+const DAY = 86_400_000;
+
+/** How a model key is stored. */
+interface KeyKind {
+  readonly type: PhysicalType;
+  vector(keys: ReadonlyArray<number | null>): FlatVector;
+  read(value: unknown): number | null;
+}
+const INTEGERS: KeyKind = {
+  type: INT,
+  vector: (keys) => ints(keys),
+  read: (value) => value as number | null,
+};
+/** Long enough for a digest, and alike up to the end. */
+const LONG_TEXTS: KeyKind = {
+  type: TEXT,
+  vector: (keys) => texts(keys.map((key) => (key === null ? null : "k".repeat(300) + String(key)))),
+  read: (value) => (value === null ? null : Number((value as string).slice(300))),
+};
+
+async function create(path: WritePathImpl, input: TableInput): Promise<number> {
+  let id = 0;
+  await autocommit(path, async (statement) => {
+    id = (await statement.changeCatalog({ kind: "createTable", table: input })).id ?? 0;
+  });
+  return id;
+}
+
+/** The current key of `key`, or `key` itself. */
+async function resolved(
+  path: WritePathImpl,
+  kind: KeyKind,
+  table: number,
+  keys: readonly number[],
+  now: number,
+): Promise<number[]> {
+  const view = path.pin();
+  try {
+    const found = await path
+      .keyForwards(view)
+      ?.resolve({ id: table }, [kind.vector(keys)], null, keys.length, now);
+    return keys.map((key, row) => {
+      const current = found?.get(row)?.[0];
+      if (current === undefined) return key;
+      if (current.form !== "flat") throw new Error("one flat row");
+      return kind.read(plain(current));
+    }) as number[];
+  } finally {
+    view.release();
+  }
+}
+
+function plain(vector: FlatVector): unknown {
+  if (vector.data.layout === "i32") return vector.data.values[0];
+  if (vector.data.layout === "varlen")
+    return new TextDecoder().decode(
+      vector.data.bytes.subarray(vector.data.offsets[0], vector.data.offsets[1]),
+    );
+  throw new Error(vector.data.layout);
+}
+
+async function rekey(
+  statement: Statement,
+  kind: KeyKind,
+  table: number,
+  moves: ReadonlyArray<readonly [number, number]>,
+): Promise<void> {
+  const rows = await locatedRowsOf(statement.view, table);
+  const at = new Map(rows.map((row) => [kind.read(row.values[0]), row.locator]));
+  const id = statement.catalog.table(table)?.columns[0]?.id ?? 0;
+  await statement.table(table, { assigned: [id] }).update(
+    batch(
+      locators(
+        moves.map(([from]) => at.get(from) ?? NaN),
+        table,
+      ),
+      kind.vector(moves.map(([, to]) => to)),
+    ),
+    null,
+  );
+}
+
+const reach = createReach("key moves", WRITE_KEY_MOVES_STATES);
+
+interface Forward {
+  readonly from: number;
+  to: number;
+  readonly expires: number;
+}
+interface Notice {
+  readonly from: number;
+  readonly to: number;
+}
+class Model {
+  /** Key by row (`n` of the row). */
+  rows = new Map<number, number>();
+  forwards: Forward[] = [];
+  /** References by child row. */
+  children = new Map<number, number | null>();
+  notices: Notice[] = [];
+  copy(): Model {
+    const copy = new Model();
+    copy.rows = new Map(this.rows);
+    copy.forwards = this.forwards.map((forward) => ({ ...forward }));
+    copy.children = new Map(this.children);
+    copy.notices = [...this.notices];
+    return copy;
+  }
+  keys(): Set<number> {
+    return new Set(this.rows.values());
+  }
+  resolve(key: number, now: number): number {
+    return this.forwards.find((f) => f.from === key && f.expires > now)?.to ?? key;
+  }
+  /** False when the statement is refused. */
+  insert(rows: ReadonlyArray<readonly [number, number]>, now: number, follows: boolean): boolean {
+    const keys = this.keys();
+    for (const [, key] of rows) {
+      if (keys.has(key) || (follows && this.resolve(key, now) !== key)) return false;
+      keys.add(key);
+    }
+    for (const [n, key] of rows) this.rows.set(n, key);
+    this.free();
+    return true;
+  }
+  rekey(
+    moves: ReadonlyArray<readonly [number, number]>,
+    now: number,
+    retentionMs: number,
+  ): boolean {
+    const to = new Map(moves);
+    const rows = new Map([...this.rows].map(([n, key]) => [n, to.get(key) ?? key]));
+    if (new Set(rows.values()).size < rows.size) return false;
+    const changed = moves.filter(([from, next]) => from !== next);
+    if (retentionMs > 0 && changed.some(([, key]) => this.resolve(key, now) !== key)) return false;
+    const names = new Map(changed);
+    for (const forward of this.forwards) forward.to = names.get(forward.to) ?? forward.to;
+    for (const [child, ref] of this.children)
+      if (ref !== null) this.children.set(child, names.get(ref) ?? ref);
+    this.rows = rows;
+    const live = this.keys();
+    this.free();
+    if (retentionMs > 0)
+      for (const [from, next] of changed)
+        if (!live.has(from)) {
+          this.forwards = this.forwards.filter((forward) => forward.from !== from);
+          this.forwards.push({ from, to: next, expires: now + retentionMs });
+          this.notices.push({ from, to: next });
+        }
+    return true;
+  }
+  /** No forward leads away from a key a row holds. */
+  free(): void {
+    const live = this.keys();
+    this.forwards = this.forwards.filter(({ from }) => !live.has(from));
+  }
+}
+
+type Step =
+  | { readonly kind: "insert"; readonly keys: readonly number[] }
+  | { readonly kind: "delete"; readonly key: number }
+  | { readonly kind: "rekey"; readonly moves: ReadonlyArray<readonly [number, number]> }
+  | { readonly kind: "shuffle"; readonly by: number }
+  | { readonly kind: "child"; readonly refs: ReadonlyArray<number | null> }
+  | { readonly kind: "savepoint" }
+  | { readonly kind: "rollbackTo" };
+type Op =
+  | { readonly kind: "transaction"; readonly steps: readonly Step[]; readonly commit: boolean }
+  | { readonly kind: "wait"; readonly ms: number }
+  | { readonly kind: "reopen"; readonly retentionMs: number; readonly crash: boolean }
+  | { readonly kind: "compact" }
+  | { readonly kind: "copy" };
+
+const KEYS = 9;
+const key = fc.integer({ min: 1, max: KEYS });
+const step: fc.Arbitrary<Step> = fc.oneof(
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      kind: fc.constant("insert" as const),
+      keys: fc.uniqueArray(key, { minLength: 1, maxLength: 4 }),
+    }),
+  },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("delete" as const), key }) },
+  {
+    weight: 5,
+    arbitrary: fc.record({
+      kind: fc.constant("rekey" as const),
+      moves: fc.uniqueArray(fc.tuple(key, key), {
+        minLength: 1,
+        maxLength: 4,
+        selector: ([from]) => from,
+      }),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant("shuffle" as const),
+      by: fc.integer({ min: 1, max: 3 }),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant("child" as const),
+      refs: fc.array(fc.option(key), { minLength: 1, maxLength: 3 }),
+    }),
+  },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("savepoint" as const) }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("rollbackTo" as const) }) },
+);
+const op: fc.Arbitrary<Op> = fc.oneof(
+  {
+    weight: 10,
+    arbitrary: fc.record({
+      kind: fc.constant("transaction" as const),
+      steps: fc.array(step, { minLength: 1, maxLength: 6 }),
+      commit: fc.integer({ min: 0, max: 5 }).map((n) => n > 0),
+    }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant("wait" as const),
+      ms: fc.constantFrom(DAY / 2, DAY, 2 * DAY),
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      kind: fc.constant("reopen" as const),
+      retentionMs: fc.constantFrom(DAY, DAY, 2 * DAY, 0),
+      crash: fc.boolean(),
+    }),
+  },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("compact" as const) }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("copy" as const) }) },
+);
+
+class World {
+  harness = new Harness("strict", "sim", 8);
+  path!: WritePathImpl;
+  parent = 0;
+  child = 0;
+  model = new Model();
+  now = 1_700_000_000_000;
+  retentionMs = DAY;
+  #next = 1;
+
+  constructor(readonly kind: KeyKind) {}
+
+  async open(): Promise<void> {
+    this.#forwarding();
+    this.path = await this.harness.open();
+    this.parent = await create(
+      this.path,
+      tableInput("p", [column("id", this.kind.type, false), column("n", INT)]),
+    );
+    this.child = await create(
+      this.path,
+      tableInput("c", [column("id", INT, false), column("p", this.kind.type)], {
+        foreignKeys: [
+          {
+            name: "fk",
+            columns: [1],
+            parentTableId: this.parent,
+            parentIndexId: "primary",
+            onDelete: "setNull",
+            enforced: true,
+          },
+        ],
+      }),
+    );
+  }
+
+  #forwarding(): void {
+    this.harness.keyForwarding = { now: () => this.now, retentionMs: this.retentionMs };
+  }
+
+  async run(op: Op): Promise<void> {
+    if (op.kind === "wait") this.now += op.ms;
+    else if (op.kind === "compact") await this.path.compact();
+    else if (op.kind === "copy") await this.#copy();
+    else if (op.kind === "reopen") {
+      this.retentionMs = op.retentionMs;
+      this.#forwarding();
+      this.path = op.crash ? await this.harness.crash() : await this.harness.reopen();
+      reach.reach(op.crash ? "crash" : "reopen");
+    } else await this.#transaction(op.steps, op.commit);
+  }
+
+  /** Goes on in another database, loaded from an export of this one. */
+  async #copy(): Promise<void> {
+    const parts: Uint8Array[] = [];
+    const budget = { allocate: () => true, free: () => undefined };
+    const sink = { write: (bytes: Uint8Array) => void parts.push(bytes.slice()) };
+    await exportSnapshot(this.path, new Uint8Array(16), sink, budget);
+    await this.harness.close();
+    this.harness = new Harness("strict", "sim", 8);
+    this.#forwarding();
+    const bytes = Uint8Array.from(parts.flatMap((part) => [...part]));
+    await loadSnapshot(
+      {
+        byteLength: bytes.length,
+        readInto: (offset, into) => {
+          into.set(bytes.subarray(offset, offset + into.length));
+          return Promise.resolve();
+        },
+      },
+      () => snapshotTestTarget(this.harness),
+      this.harness.governor,
+    );
+    this.path = await this.harness.open();
+    reach.reach("export and import");
+  }
+
+  async #transaction(steps: readonly Step[], commit: boolean): Promise<void> {
+    const before = this.model.copy();
+    const tx = await this.path.begin();
+    let savepoint: { readonly at: ReturnType<WriteTransaction["savepoint"]>; model: Model } | null =
+      null;
+    for (const step of steps) {
+      if (step.kind === "savepoint") savepoint = { at: tx.savepoint(), model: this.model.copy() };
+      else if (step.kind === "rollbackTo") {
+        if (savepoint === null) continue;
+        tx.rollbackTo(savepoint.at);
+        this.model = savepoint.model.copy();
+        reach.reach("savepoint rollback");
+      } else await this.#step(tx, step);
+    }
+    if (commit) await stored(this.path, await tx.commit(null));
+    else {
+      tx.rollback();
+      this.model = before;
+    }
+  }
+
+  async #step(tx: WriteTransaction, step: Step): Promise<void> {
+    const model = this.model.copy();
+    const statement = tx.statement({ rules });
+    const taken = await this.#apply(statement, step, model).then(
+      async (accepted) => {
+        if (accepted) await statement.end();
+        else {
+          await expect(statement.end()).rejects.toThrow(
+            step.kind === "child" ? ForeignKeyViolationError : UniqueViolationError,
+          );
+          statement.rollback();
+        }
+        return accepted;
+      },
+      (error: unknown) => {
+        statement.rollback();
+        if (!(error instanceof UniqueViolationError)) throw error;
+        reach.reach("retired key refused");
+        return null;
+      },
+    );
+    // A refusal in the call is of a retired key; one the model does not know is a defect.
+    if (taken === null) expect(this.#accepts(step)).toBe(false);
+    if (taken === true) this.model = model;
+  }
+
+  #accepts(step: Step): boolean {
+    const model = this.model.copy();
+    if (step.kind === "insert")
+      return model.insert(
+        step.keys.map((k, n) => [-1 - n, k]),
+        this.now,
+        this.retentionMs > 0,
+      );
+    const moves = this.#moves(step);
+    return moves === null || model.rekey(moves, this.now, this.retentionMs);
+  }
+
+  #moves(step: Step): ReadonlyArray<readonly [number, number]> | null {
+    const live = this.model.keys();
+    if (step.kind === "rekey") return step.moves.filter(([from]) => live.has(from));
+    if (step.kind !== "shuffle") return null;
+    // Every row takes another row's key.
+    const keys = [...live].sort((a, b) => a - b);
+    return keys.map((from, k) => [from, keys[(k + step.by) % keys.length] ?? 0]);
+  }
+
+  /** Runs the step in the statement, and in the model; false when `end` must refuse it. */
+  async #apply(statement: Statement, step: Step, model: Model): Promise<boolean> {
+    const { kind, parent, child } = this;
+    if (step.kind === "insert") {
+      const rows = step.keys.map((k) => [this.#next++, k] as const);
+      const accepted = model.insert(rows, this.now, this.retentionMs > 0);
+      await statement
+        .table(parent)
+        .insert(batch(kind.vector(rows.map(([, k]) => k)), ints(rows.map(([n]) => n))), null);
+      return accepted;
+    }
+    if (step.kind === "child") {
+      const rows = step.refs.map((ref) => [this.#next++, ref] as const);
+      let accepted = true;
+      await statement
+        .table(child)
+        .insert(batch(ints(rows.map(([n]) => n)), kind.vector(rows.map(([, ref]) => ref))), null);
+      for (const [n, ref] of rows) {
+        const current = ref === null || this.retentionMs === 0 ? ref : model.resolve(ref, this.now);
+        if (current !== ref) reach.reach("reference followed");
+        model.children.set(n, current);
+        accepted &&= current === null || model.keys().has(current);
+      }
+      return accepted;
+    }
+    if (step.kind === "delete") {
+      const row = [...model.rows].find(([, k]) => k === step.key);
+      if (row === undefined) return true;
+      const rows = await locatedRowsOf(statement.view, parent);
+      const at = rows.find(({ values }) => kind.read(values[0]) === step.key);
+      await statement.table(parent).delete(batch(locators([at?.locator ?? NaN], parent)), null);
+      if (model.forwards.some(({ to }) => to === step.key)) reach.reach("row of a forward deleted");
+      model.rows.delete(row[0]);
+      for (const [n, ref] of model.children) if (ref === step.key) model.children.set(n, null);
+      return true;
+    }
+    const moves = this.#moves(step) ?? [];
+    if (moves.length === 0) return true;
+    if (step.kind === "shuffle" && moves.length > 1) reach.reach("swap");
+    if (moves.some(([from]) => model.forwards.some(({ to }) => to === from))) reach.reach("chain");
+    const accepted = model.rekey(moves, this.now, this.retentionMs);
+    await rekey(statement, kind, parent, moves);
+    return accepted;
+  }
+
+  async check(): Promise<void> {
+    const { model, path, kind } = this;
+    const view = path.pin();
+    try {
+      const rows = await rowsOf(view, this.parent);
+      expect(new Map(rows.map(([k, n]) => [n, kind.read(k)]))).toEqual(model.rows);
+      const children = await rowsOf(view, this.child);
+      expect(new Map(children.map(([n, ref]) => [n, kind.read(ref)]))).toEqual(model.children);
+      const forwards = forwardsAt(view);
+      if (forwards.any) {
+        const held: Uint8Array[] = [];
+        const keys = [...model.keys()];
+        eachKey([kind.vector(keys)], null, keys.length, (_, k) => held.push(k.slice()));
+        // A stored forward away from a live key would name two rows once it is read.
+        expect((await forwards.from(this.parent, held)).filter((f) => f !== null)).toEqual([]);
+      }
+    } finally {
+      view.release();
+    }
+    const all = Array.from({ length: KEYS }, (_, k) => k + 1);
+    expect(await resolved(path, kind, this.parent, all, this.now)).toEqual(
+      all.map((k) => model.resolve(k, this.now)),
+    );
+    if (all.some((k) => model.resolve(k, this.now) !== k)) reach.reach("old key resolved");
+    if (model.forwards.some(({ expires }) => expires <= this.now)) reach.reach("expired");
+    await this.#checkNotices();
+    const report = await path.checkIntegrity();
+    expect(report.issues).toEqual([]);
+    expect(report.checkedTables).toBe(2);
+  }
+
+  /** The changes after each ordinal: all of them, or a gap that says it lost some. */
+  async #checkNotices(): Promise<void> {
+    const { model, path, kind } = this;
+    const view = path.pin();
+    try {
+      const last = await path.keyChanges.last(view);
+      expect(last).toBeGreaterThanOrEqual(model.notices.length > 0 ? 1 : 0);
+      const seen: Notice[] = [];
+      let ordinal = 0;
+      let gap = false;
+      for (;;) {
+        const page = await path.keyChanges.after(view, ordinal, { maxBytes: 1 });
+        gap ||= page.gap;
+        for (const change of page.changes) {
+          expect(change.ordinal).toBeGreaterThan(ordinal);
+          expect(change.table).toBe("p");
+          const value = (images: readonly Uint8Array[]) =>
+            kind.read(plain(decodeColumn(images[0] ?? new Uint8Array(0), kind.type)));
+          seen.push({ from: value(change.from), to: value(change.to) } as Notice);
+        }
+        ordinal = page.through;
+        if (!page.more) break;
+      }
+      expect(ordinal).toBe(last);
+      if (!gap) expect(seen).toEqual(model.notices);
+      else {
+        expect(seen).toEqual([]);
+        reach.reach("changes lost");
+      }
+    } finally {
+      view.release();
+    }
+  }
+}
+
+describe("key forwards", () => {
+  for (const [name, kind] of [
+    ["integers", INTEGERS],
+    ["digested texts", LONG_TEXTS],
+  ] as const)
+    for (const seed of seedsFor("next-write-key-moves", [0x5e1, 0x5e2, 0x5e3]))
+      it(`match the model (${name}, seed ${String(seed)})`, async () => {
+        await fc.assert(
+          fc.asyncProperty(fc.array(op, { minLength: 4, maxLength: 24 }), async (ops) => {
+            reach.beginHistory();
+            const world = new World(kind);
+            await world.open();
+            try {
+              for (const each of ops) {
+                await world.run(each);
+                await world.check();
+              }
+            } finally {
+              await world.harness.close();
+            }
+          }),
+          { seed, numRuns: 12, endOnFailure: false },
+        );
+      }, 60_000);
+
+  it("reaches every declared state", () => {
+    reach.assertReached();
+  });
+
+  it("names a key by its table, its form and its bytes", () => {
+    const short = keyRef(7, new Uint8Array(200));
+    const long = keyRef(7, new Uint8Array(201));
+    expect([...short.subarray(0, 5)]).toEqual([0, 0, 0, 7, 0]);
+    expect([...long.subarray(0, 5)]).toEqual([0, 0, 0, 7, 1]);
+    expect([short.length, long.length]).toEqual([205, 37]);
+  });
+});

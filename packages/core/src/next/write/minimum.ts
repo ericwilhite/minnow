@@ -68,6 +68,7 @@ export function writeStepMinimum(
         yield;
       }
       const definition = catalog.table(view.tableId);
+      largest = Math.max(largest, 512 + (definition?.columns.length ?? 0) * 512);
       for (const index of definition?.indexes ?? []) {
         if (definition !== undefined)
           keyBytes = Math.max(keyBytes, indexMaximumKeyBytes(index, definition));

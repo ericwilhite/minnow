@@ -22,6 +22,7 @@
  * tests using this synthetic write path must explicitly inject its matching synthetic executor.
  * `storage-core.ts` exercises the real executor over the real write path and extent storage.
  */
+import type { KeyChanges } from "../access/key-changes.js";
 import {
   CatalogChangeError,
   type CatalogChange,
@@ -322,6 +323,14 @@ export interface StandinWritePathOptions {
 
 export class StandinWritePath implements WritePath {
   readonly databaseId = 1n;
+  /** The stand-in keeps no key forwards. */
+  keyForwards(): null {
+    return null;
+  }
+  readonly keyChanges: KeyChanges = {
+    last: () => 0,
+    after: () => Promise.resolve({ through: 0, more: false, gap: false, changes: [] }),
+  };
   /** The stand-in admits no write growth, so owner holdings change nothing. */
   retainOwnerHoldings(): () => void {
     return () => undefined;

@@ -53,6 +53,8 @@ import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
 
 export interface NativeCommandRequest {
+  /** `StatementOptions.forwardingTime`. */
+  readonly forwardingTime?: number;
   readonly transaction: WriteTransaction;
   readonly rootId: number;
   readonly plan: PhysicalPlan;
@@ -279,6 +281,7 @@ async function executeNativeCommandAttempt(
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,
+    ...(request.forwardingTime === undefined ? {} : { forwardingTime: request.forwardingTime }),
     rules: (id) => {
       const binding = bindings.find((binding) => binding.table.id === id);
       if (!binding?.rules) throw new TypeError("Unbound native command rules");

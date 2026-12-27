@@ -670,7 +670,10 @@ async function openResources(
       session,
       space,
       governor,
-      options: { durability: options.durability ?? "strict" },
+      options: {
+        durability: options.durability ?? "strict",
+        keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
+      },
       ...(control === null ? {} : { ownerHoldings: () => control.held }),
       ...(kept.length === 0 ? {} : { ownerKept: () => kept }),
       ...(signal === undefined ? {} : { waitSignal: signal }),
@@ -708,7 +711,10 @@ async function openResources(
       session,
       space,
       governor,
-      options: { durability: options.durability ?? "strict" },
+      options: {
+        durability: options.durability ?? "strict",
+        keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
+      },
       // The open's signal cancels recovery where it waits (log replay); it is not the write
       // path's lifetime signal.
       ...(options.signal === undefined ? {} : { openSignal: options.signal }),

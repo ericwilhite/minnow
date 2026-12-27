@@ -67,6 +67,7 @@ import {
   type TriggerDef,
 } from "../access/trigger-def.js";
 import { validateFtsDef, type FtsDef } from "../access/fts-def.js";
+import { KEY_FORWARDS_TABLE, KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
 import { DurableFormatError } from "../durable-format.js";
 import {
   requireWritableCatalog,
@@ -215,7 +216,7 @@ export class Catalog implements CatalogView {
   }
 
   table(tableId: number): TableDef | undefined {
-    return this.#tables.get(tableId);
+    return tableId === KEY_FORWARDS_TABLE_ID ? KEY_FORWARDS_TABLE : this.#tables.get(tableId);
   }
 
   tableByName(name: string): TableDef | undefined {
@@ -235,6 +236,8 @@ export class Catalog implements CatalogView {
   }
 
   index(indexId: number): IndexDef | undefined {
+    if (indexId >= KEY_FORWARDS_TABLE_ID)
+      return KEY_FORWARDS_TABLE.indexes.find((index) => index.id === indexId);
     for (const table of this.tables) {
       const found = table.indexes.find((index) => index.id === indexId);
       if (found !== undefined) return found;
