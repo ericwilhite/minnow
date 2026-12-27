@@ -44,6 +44,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/name-scopes-pglite.test.ts",
   },
   {
+    name: "next-repeated-names",
+    file: "packages/core/src/next/testing/repeated-names-pglite.test.ts",
+  },
+  {
     name: "next-operator-sqlstate",
     file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
   },

@@ -90,6 +90,7 @@
     "next-merge-children": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
+    "next-repeated-names": [],
     "next-operator-sqlstate": [770107, 770108],
     "next-plain-input": [],
     "next-catalog-expression-types": [699002079, 1648900830],
