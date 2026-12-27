@@ -43,6 +43,39 @@ written by 0.x or a beta are refused and left unchanged.
   | `COALESCE(int_column, text_column)`, and `CASE` with such branches    | `42804`                | cast one side               |
   | An `INTEGER` times or divided by a decimal, such as `quantity * 1.5`  | `NUMERIC`, as a string | `(...)::DOUBLE PRECISION`   |
   | A very large or small `DOUBLE PRECISION` as text                      | `1e+15`, `1e-07`       | `TO_CHAR(...)`              |
+  | `STRING_AGG(DISTINCT a, ',' ORDER BY b)`                              | `42P10`                | order by `a`                |
+  | `GROUP BY` a `JSON` column                                            | `42883`                | `GROUP BY x::JSONB`         |
+
+- **Same SQL, other result.** These expressions gave a different result in 0.x. They now do what
+  PostgreSQL does.
+
+  | SQL                                                       | 0.x               | Now                                                                          |
+  | --------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------- |
+  | `x / 0` and `x % 0`                                       | `NULL`            | fails with `22012`; write `x / NULLIF(y, 0)` to keep `NULL`                  |
+  | `ROUND` of the `DOUBLE PRECISION` values `2.5` and `-0.5` | `3`, `-1`         | `2`, `0`: a half rounds to the even number                                   |
+  | `NUMERIC(8, 2)` as text                                   | `2.5`             | `2.50`                                                                       |
+  | `JSONB` as text                                           | `{"a":2,"b":1}`   | `{"a": 2, "b": 1}`                                                           |
+  | `'a_b' LIKE 'a\_b'`                                       | `false`           | `true`: a backslash makes the next `%` or `_` an ordinary character          |
+  | `EXTRACT(YEAR FROM ts)`                                   | the number `2026` | `NUMERIC`, the string `"2026"`; `DATE_PART('year', ts)` still gives a number |
+
+- **New names.** The engine is new, so most entry points have new names. See
+  [installation](/docs/installation) for the two worker files.
+
+  | 0.x                                                                                                                                        | 1.0                                                                                   |
+  | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+  | `new MinnowDatabase(new MemoryBlockStore())`                                                                                               | `await MinnowDatabase.open({ backend: new MemoryBackend() })`                         |
+  | `new MinnowDatabaseClient(worker, options)`                                                                                                | `connectWorkerClient({ database, createOwnerWorker, openBroker })`                    |
+  | `@minnowdb/core/worker/auto` as the whole worker                                                                                           | a worker file that calls `installOwnerWorker()`, and one that calls `installBroker()` |
+  | `client.write(callback)`, which returned `{ result }`                                                                                      | `client.transaction(callback)`, which returns the callback's value                    |
+  | `insertBatch`, `upsertBatch`, `updateBatch`, `deleteBatch`                                                                                 | `insert`, `upsert`, `update`, `delete`                                                |
+  | `listTables()`                                                                                                                             | `describeCatalog()`                                                                   |
+  | `onWorkerError`, `onConnectionLost`                                                                                                        | `onOwnerError`, `onUnreachable`                                                       |
+  | `close({ terminateWorker: true })`                                                                                                         | `close()`                                                                             |
+  | `deleteOpfsDatabase()`, `forgetStoreChoice()`                                                                                              | `deleteDatabase()`; `deleteLegacyDatabase()` for a 0.x database                       |
+  | `UniqueConstraintError`                                                                                                                    | `UniqueViolationError`                                                                |
+  | `UnknownTableError`                                                                                                                        | `classifyError(error).sqlState === "42P01"`                                           |
+  | `StorageFormatVersionError`, `StorageUpgradeBlockedError`, `ConnectionLostError`, `OpfsCoordinationError`, `DatabaseStoreUnavailableError` | `classifyError(error).kind`; see [errors](/docs/engine/errors)                        |
+  | `QueryValue`, `QueryParameter`                                                                                                             | `Value`, `Param`                                                                      |
 
 **Stored data**
 
