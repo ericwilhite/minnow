@@ -136,7 +136,7 @@ export type Bound =
       readonly plus: number;
     };
 
-/** What tells whether a plan of some outer rows gave a whole page (`PhysicalPlan.sharedPlans`). */
+/** What tells whether a plan of some outer rows gave a whole page (`PhysicalPlan.pageAttempts`). */
 export interface PageAttempt {
   readonly limit: Bound;
   readonly outer: number;
@@ -296,15 +296,6 @@ interface RelBase {
   readonly output: readonly OutputColumn[];
 }
 
-/**
- * On an operator whose rows other parts of the statement need too: the plan that computes them
- * once (`PhysicalPlan.sharedPlans`), and its columns that are this operator's output. Only a hint.
- * The operator and its inputs are complete, and run whenever the executor does not hold the rows.
- */
-interface Shareable {
-  readonly shared?: { readonly slot: number; readonly columns: readonly number[] };
-}
-
 /** A snapshot-corpus BM25 scan pass. Input is unfiltered; appended columns are scores. */
 export interface FtsScanCall {
   readonly columns: readonly number[];
@@ -444,14 +435,15 @@ export type Rel =
       readonly calls: readonly FtsScanCall[];
     })
   | (RelBase & { readonly op: "filter"; readonly input: Rel; readonly predicate: ScalarExpr })
-  | (RelBase &
-      Shareable & {
-        readonly op: "project";
-        readonly input: Rel;
-        readonly exprs: readonly ScalarExpr[];
-        /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
-        readonly hiddenTrim?: true;
-      })
+  | (RelBase & {
+      readonly op: "project";
+      readonly input: Rel;
+      readonly exprs: readonly ScalarExpr[];
+      /** Internal: synthetic projection trimming hidden ORDER BY columns for this query block. */
+      readonly hiddenTrim?: true;
+      /** Over a page: the slot of the plan to try before it (`PhysicalPlan.pageAttempts`). */
+      readonly attempt?: number;
+    })
   | (RelBase & {
       readonly op: "join";
       readonly kind: JoinKind;
@@ -518,24 +510,22 @@ export type Rel =
        */
       readonly keySlots?: ReadonlyArray<{ readonly slot: number; readonly key: number }>;
     })
-  | (RelBase &
-      Shareable & {
-        readonly op: "aggregate";
-        readonly input: Rel;
-        /** Group keys as input column indexes (lowering projects expressions first). */
-        readonly groupBy: readonly number[];
-        /** GROUPING SETS as subsets of `groupBy` positions; null is one set of all keys. */
-        readonly groupingSets: ReadonlyArray<readonly number[]> | null;
-        readonly aggregates: readonly AggregateCall[];
-      })
-  | (RelBase &
-      Shareable & {
-        readonly op: "window";
-        readonly input: Rel;
-        readonly partitionBy: readonly number[];
-        readonly orderBy: readonly SortKey[];
-        readonly functions: readonly WindowCall[];
-      })
+  | (RelBase & {
+      readonly op: "aggregate";
+      readonly input: Rel;
+      /** Group keys as input column indexes (lowering projects expressions first). */
+      readonly groupBy: readonly number[];
+      /** GROUPING SETS as subsets of `groupBy` positions; null is one set of all keys. */
+      readonly groupingSets: ReadonlyArray<readonly number[]> | null;
+      readonly aggregates: readonly AggregateCall[];
+    })
+  | (RelBase & {
+      readonly op: "window";
+      readonly input: Rel;
+      readonly partitionBy: readonly number[];
+      readonly orderBy: readonly SortKey[];
+      readonly functions: readonly WindowCall[];
+    })
   | (RelBase & {
       readonly op: "sort";
       readonly input: Rel;
@@ -551,7 +541,7 @@ export type Rel =
       readonly limit: Bound | null;
       readonly offset: Bound | null;
     })
-  | (RelBase & Shareable & { readonly op: "distinct"; readonly input: Rel })
+  | (RelBase & { readonly op: "distinct"; readonly input: Rel })
   | (RelBase & {
       readonly op: "setOp";
       readonly kind: "union" | "intersect" | "except";
@@ -590,7 +580,7 @@ export type Rel =
       readonly step: Rel;
     })
   | (RelBase & { readonly op: "workTableScan"; readonly workTable: number })
-  /** The rows of a CTE that is computed once (`PhysicalPlan.ctePlans`), in the order it gave them. */
+  /** The rows of a plan that is computed once (`PhysicalPlan.ctePlans`), in the order it gave them. */
   | (RelBase & { readonly op: "cteScan"; readonly slot: number })
   /**
    * A correlated subquery the decorrelator left in place. For each outer row, `bindings` write
@@ -763,28 +753,24 @@ export interface PhysicalPlan {
    */
   readonly initPlans: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }>;
   /**
-   * Plans several operators of the statement would each compute (lower/shared-rows.ts). The first
-   * operator that names `slot` and runs computes `plan` once, and all of them read its rows.
-   * Absent when there are none. `slot` is no value: no expression reads it. Keeping the rows takes
-   * at least `leastBytes`, an estimate from statistics: 0 when nothing is known.
-   *
-   * With `attempt`, one operator names `slot`, a page, and `plan` computes the page from only the
-   * first rows of its outer side (lower/page-first.ts). Its rows are that page if there are as many
-   * as `limit` allows, or if operator `outer` of `plan` gave fewer rows than `outerLimit`: then
-   * there are no others. Otherwise they are not kept, and the operator runs.
+   * Plans that compute a page from only the first rows of its outer side (lower/page-first.ts).
+   * The projection over the page names `slot` (`attempt`), and has the plan computed before the
+   * page. Its rows are the page if there are as many as `limit` allows, or if operator `outer` of
+   * `plan` gave fewer rows than `outerLimit`: then there are no others. Otherwise they are not
+   * kept, and the page runs. Absent when there are none. `slot` is no value: no expression reads it.
    */
-  readonly sharedPlans?: ReadonlyArray<{
+  readonly pageAttempts?: ReadonlyArray<{
     readonly slot: number;
     readonly plan: Rel;
-    readonly leastBytes: number;
-    readonly attempt?: PageAttempt;
+    readonly attempt: PageAttempt;
   }>;
   /**
-   * CTEs that call a volatile function and are read more than once (lower/shared-ctes.ts). The
-   * first `cteScan` of `slot` that runs has `plan` computed to its end, once for the statement,
+   * Plans whose rows several operators read: CTEs that call a volatile function
+   * (lower/shared-ctes.ts) and repeated groups, distinct rows and windows (lower/shared-rows.ts).
+   * The first `cteScan` of `slot` that runs has `plan` computed to its end, once for the statement,
    * and every `cteScan` of the slot reads those rows: never computed again, whatever they take.
-   * Absent when there are none. `slot` is no value: no expression reads it. The plan of a CTE may
-   * read others, but not itself.
+   * Absent when there are none. `slot` is no value: no expression reads it. Such a plan may read
+   * others, but not itself.
    */
   readonly ctePlans?: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }>;
   /** Catalog version the plan was lowered against; a mismatch means re-lower. */

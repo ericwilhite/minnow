@@ -76,7 +76,7 @@ import {
   returnIdleOnReclaim,
 } from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
-import type { SharedRows } from "./shared-rows.js";
+import type { PageRows } from "./page-attempt.js";
 import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
@@ -175,8 +175,8 @@ export type Program = ((runtime: QueryRuntime, sink: ProgramSink) => MaybePromis
 export interface InitPlanSlot {
   readonly vector: FlatVector;
   readonly bytes: number;
-  /** The rows of a shared plan (exec/shared-rows.ts), when they are kept. */
-  readonly rows?: SharedRows;
+  /** The rows of an attempt at a page (exec/page-attempt.ts), when they are kept. */
+  readonly rows?: PageRows;
   /** The rows of a CTE computed once (exec/cte-rows.ts). */
   readonly cte?: CteRows;
 }
@@ -456,14 +456,14 @@ export class QueryRuntime {
     };
     return this.initPlanValue(slot) === undefined ? this.resolveInitPlan(slot).then(kept) : kept();
   }
-  /** A plan several operators share: `run` computes it, once one of them asks (`sharedRows`), or
-   * a CTE's (`cteRows`). */
-  registerSharedPlan(slot: number, run: () => Promise<void>): void {
+  /** An attempt at a page, or the plan of a CTE: `run` computes it once an operator asks for its
+   * rows (`pageRows`, `cteRows`). */
+  registerRowsPlan(slot: number, run: () => Promise<void>): void {
     (this.#pendingInitPlans ??= new Map()).set(slot, run);
   }
-  /** The rows of shared plan `slot`, computed on the first call; null when they are not kept. */
-  sharedRows(slot: number): MaybePromise<SharedRows | null> {
-    const kept = (): SharedRows | null => {
+  /** The rows of page attempt `slot`, computed on the first call; null when they are not kept. */
+  pageRows(slot: number): MaybePromise<PageRows | null> {
+    const kept = (): PageRows | null => {
       const rows = this.initPlanValue(slot)?.rows;
       return rows?.kept === true ? rows : null;
     };

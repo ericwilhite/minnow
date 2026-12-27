@@ -126,30 +126,57 @@ describe("checkPlan traverses init plans and checks slot wiring", () => {
   });
 });
 
-describe("checkPlan checks shared plans", () => {
-  const sql =
-    "WITH m AS (SELECT id, sum(v) AS s, count(*) AS n FROM a GROUP BY id) SELECT x.s, y.n FROM m x JOIN m y ON x.id = y.n";
-  const sharers = (plan: PhysicalPlan) =>
-    all(plan.root).filter(
-      (rel): rel is Mutable<Extract<Rel, { op: "aggregate" }>> =>
-        rel.op === "aggregate" && rel.shared !== undefined,
-    );
+describe("checkPlan checks attempts at a page", () => {
+  /** `SELECT id FROM a LIMIT 5`, which an attempt of the same shape comes before. */
+  const attempted = (plan: (sql: string) => PhysicalPlan) => {
+    const page = plan("SELECT id FROM a LIMIT 5") as Mutable<PhysicalPlan>,
+      slot = page.parameters.length;
+    const attempt = structuredClone(page.root);
+    for (const rel of all(attempt)) (rel as Mutable<Rel>).id += 100;
+    const limit = { kind: "const", value: 5 } as const;
+    page.parameters = [...page.parameters, { kind: "bool" }];
+    page.pageAttempts = [
+      { slot, plan: attempt, attempt: { limit, outer: attempt.id, outerLimit: limit } },
+    ];
+    const reader = {
+      op: "project" as const,
+      id: 99,
+      input: page.root,
+      exprs: page.root.output.map(({ type }, index) => ({ op: "column" as const, index, type })),
+      output: page.root.output,
+      attempt: slot,
+    };
+    page.root = reader;
+    return { page, slot, reader: reader as Mutable<typeof reader> };
+  };
 
-  it("rejects a mark without a plan, for another plan, and a plan of one operator", () => {
+  it("accepts one page an attempt", () => {
     const { plan, check } = setup();
-    const missing = plan(sql);
-    expect(sharers(missing)).toHaveLength(2);
-    (missing as Mutable<PhysicalPlan>).sharedPlans = [];
-    expect(check(missing)).toThrow("nothing fills it");
+    expect(check(attempted(plan).page)).not.toThrow();
+  });
 
-    const other = plan(sql);
-    const [rel] = sharers(other);
-    if (rel?.shared === undefined) throw new Error("Expected a shared aggregation");
-    // The sum in the place of the count.
-    rel.shared = { ...rel.shared, columns: [...rel.shared.columns.slice(0, -1), 0] };
-    expect(check(other)).toThrow("its shared plan is another plan");
-    delete (rel as { shared?: unknown }).shared;
-    expect(check(other)).toThrow("fewer than two operators need it");
+  it("rejects an attempt that is missing, unread, of other columns or without its outer side", () => {
+    const { plan, check } = setup();
+    const missing = attempted(plan);
+    missing.reader.attempt++;
+    expect(check(missing.page)).toThrow("no page attempt for its slot");
+
+    const unread = attempted(plan);
+    delete (unread.reader as { attempt?: unknown }).attempt;
+    expect(check(unread.page)).toThrow("0 pages name it");
+
+    const [entry] = unread.page.pageAttempts ?? [];
+    if (entry === undefined) throw new Error("Expected an attempt");
+    const other = attempted(plan),
+      text = plan("SELECT id::text FROM a").root;
+    other.page.pageAttempts = [
+      { ...entry, plan: text, attempt: { ...entry.attempt, outer: text.id } },
+    ];
+    expect(check(other.page)).toThrow("project#99");
+
+    const outer = attempted(plan);
+    outer.page.pageAttempts = [{ ...entry, attempt: { ...entry.attempt, outer: 1234 } }];
+    expect(check(outer.page)).toThrow("names no operator of it");
   });
 });
 

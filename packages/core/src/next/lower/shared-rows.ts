@@ -1,32 +1,35 @@
 /**
- * Repeated subplans that run once (ir.ts `shared`). A CTE, view or subquery named more than once
- * is lowered once per use, so its groups and windows appear several times in the plan. PostgreSQL
- * computes such a CTE a single time; here the parts worth keeping are found by what they compute,
- * after every rewrite.
+ * Repeated subplans that run once. A CTE, view or subquery named more than once is lowered once
+ * per use, and so are the rows that a decorrelated subquery looks up, so the same groups and
+ * windows appear several times in a plan. PostgreSQL computes such a CTE a single time; here the
+ * repeated parts are found by what they compute, after every rewrite, and become one plan of
+ * `PhysicalPlan.ctePlans`, which each use reads with a `cteScan`. One node with several readers is
+ * lowered, compiled, given memory and run once, however often the statement names it.
  *
  * - Uses share when their plans are equal but for operator ids and column names.
  * - A use computes only the aggregates it reads. So aggregations share when they group the same
- *   input by the same values: one plan computes the aggregates of all.
+ *   input by the same values: one plan computes the aggregates of all. An aggregate that may raise
+ *   an error is computed only where every use reads it, or a use would fail for another's.
  * - A use that a rewrite narrowed (a filter pushed below the grouping) keeps its own plan.
  *
  * Only an aggregation, a DISTINCT or a window with an order or partitions is shared: each reads its
- * whole input before it gives a row, so running it whole costs a use that stops early little. A
- * scan, a filter and a join are cheaper to run again, with that use's own filters, than to keep.
+ * whole input before it is done, so running it whole costs its uses little. A scan, a filter and a
+ * join are cheaper to run again, with that use's own filters, than to keep.
  *
- * Not shared: aggregates whose values grow with the group, such as STRING_AGG (exec/ computes them
- * in phases of the statement), and what reads them; a use of the same groups without them is.
+ * Running a plan to its end must not show. An aggregation reads its whole input before its first
+ * row. A DISTINCT, and a window whose arguments can raise, do not: a use that may stop early
+ * (`LIMIT`, `EXISTS`) keeps its own plan. A filter on a rank bounds the rows its window keeps
+ * (exec/window-topk-plan.ts), so the two are shared together or not at all.
+ *
  * Never shared: a volatile function, a slot that changes within the statement (an `apply`
  * binding, a join's keys), a work table, and the rows of a client's batch.
  */
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
-import type { AggregateCall, OutputColumn, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
-import { mapColumns, type PlanBuilder } from "./plan.js";
+import type { AggregateCall, AggregateFn, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
+import { canRaise } from "./can-raise.js";
+import { keepReadColumns, type Plans } from "./kept-columns.js";
+import { columnsIn, mapColumns, type PlanBuilder } from "./plan.js";
 import { mapInputs } from "./tree.js";
-
-/** Below this many rows read, two uses cost less than keeping rows does. */
-const WORTH_ROWS = 1_000;
-/** At this many uses or more, sharing avoids repeated aggregate/DISTINCT/window runs even on small tables. */
-const WORTH_USES = 3;
 
 const VOLATILE: ReadonlySet<string> = new Set([
   ...VOLATILE_FUNCTIONS,
@@ -37,27 +40,110 @@ const VOLATILE: ReadonlySet<string> = new Set([
   "timeofday",
 ]);
 
-/** Aggregates whose value grows with the group. */
-const GROWING: ReadonlySet<string> = new Set([
+type Aggregate = Extract<Rel, { op: "aggregate" }>;
+type Window = Extract<Rel, { op: "window" }>;
+type Shareable = Extract<Rel, { op: "aggregate" | "distinct" | "window" | "filter" }>;
+
+/** Whether the executor may bound a rank by `expr` (exec/window-topk-plan.ts). */
+const isLimit = (expr: ScalarExpr, placeholders: number): boolean =>
+  expr.op === "literal" ||
+  (expr.op === "param" && expr.slot < placeholders) ||
+  (expr.op === "cast" && isLimit(expr.input, placeholders));
+
+/** The window whose rank `filter` bounds from above. */
+function rankedWindow(filter: Rel, placeholders: number): Window | null {
+  if (filter.op !== "filter" || filter.predicate.op !== "compare") return null;
+  const { cmp, left, right } = filter.predicate;
+  const bounds = (rank: ScalarExpr, limit: ScalarExpr) =>
+    rank.op === "column" && isLimit(limit, placeholders);
+  const upper =
+    ((cmp === "<" || cmp === "<=" || cmp === "=") && bounds(left, right)) ||
+    ((cmp === ">" || cmp === ">=" || cmp === "=") && bounds(right, left));
+  if (!upper) return null;
+  let { input } = filter;
+  while (input.op === "project") input = input.input;
+  const [call, more] = input.op === "window" ? input.functions : [];
+  const ranks = call?.fn === "row_number" || call?.fn === "rank" || call?.fn === "dense_rank";
+  return input.op === "window" && ranks && more === undefined ? input : null;
+}
+
+/** Aggregates that raise for no values of their arguments. */
+const SAFE_AGGREGATES: ReadonlySet<AggregateFn> = new Set([
+  "count_star",
+  "count",
+  "min",
+  "max",
+  "bool_and",
+  "bool_or",
   "string_agg",
   "array_agg",
   "json_agg",
   "jsonb_agg",
-  "json_object_agg",
-  "jsonb_object_agg",
 ]);
 
-type Aggregate = Extract<Rel, { op: "aggregate" }>;
-type Shareable = Extract<Rel, { op: "aggregate" | "distinct" | "window" }>;
-const isShareable = (rel: Rel): rel is Shareable =>
-  rel.op === "aggregate" ||
-  rel.op === "distinct" ||
-  (rel.op === "window" && rel.partitionBy.length + rel.orderBy.length > 0);
+/** Whether `call`, over a projection that computes `exprs`, may raise for some rows. */
+function mayRaise(call: AggregateCall, exprs: readonly ScalarExpr[]): boolean {
+  const reads = [...call.args, ...call.orderBy.map(({ expr }) => expr)];
+  if (call.filter !== null) reads.push(call.filter);
+  const type = call.args[0]?.type.kind;
+  // A sum of floats raises 22003 past the range of its type.
+  const total =
+    (call.fn === "sum" || call.fn === "avg") &&
+    (call.overflow === "null" || (type !== "float32" && type !== "float64"));
+  if (!total && !SAFE_AGGREGATES.has(call.fn)) return true;
+  return reads.some(
+    (expr) =>
+      canRaise(expr) ||
+      [...columnsIn(expr)].some((column) => {
+        const from = exprs[column];
+        return from === undefined || canRaise(from);
+      }),
+  );
+}
+
+const isOrdered = ({ partitionBy, orderBy }: Window): boolean =>
+  partitionBy.length + orderBy.length > 0;
+
+/** Whether one plan may compute `rel` for several uses, one of which may `stop` early. */
+function isShareable(rel: Rel, stops: boolean, placeholders: number): rel is Shareable {
+  switch (rel.op) {
+    case "aggregate":
+      return true;
+    case "distinct":
+      return !stops;
+    case "window":
+      return isOrdered(rel) && !(stops && rel.functions.some(({ args }) => args.some(canRaise)));
+    case "filter": {
+      const window = rankedWindow(rel, placeholders);
+      return window !== null && isOrdered(window);
+    }
+    default:
+      return false;
+  }
+}
+
+/** Whether input `at` of `rel` may be left before its last row, when `rel` itself `stops`. */
+function inputStops(rel: Rel, at: number, stops: boolean): boolean {
+  switch (rel.op) {
+    case "limit":
+      return true;
+    case "apply":
+      return at === 0 ? stops : rel.mode !== "scalar";
+    case "aggregate":
+    case "window":
+    case "sort":
+      return false;
+    case "join":
+      return at === 0 && stops;
+    default:
+      return stops;
+  }
+}
 
 interface Shape {
   /** Equal for equal plans. */
   readonly id: number;
-  /** Whether every use of the plan in a statement gives the same rows, and may read kept ones. */
+  /** Whether every use of the plan in a statement gives the same rows. */
   readonly stable: boolean;
 }
 
@@ -75,6 +161,18 @@ function source({ input }: Aggregate): Source {
         exprs: input.output.map(({ type }, index) => ({ op: "column", index, type })),
         output: input.output,
       };
+}
+
+/** `call` with the expressions it reads in the place of its columns. */
+function resolved(call: AggregateCall, exprs: readonly ScalarExpr[]): unknown {
+  const resolve = (value: unknown): unknown => {
+    if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return value;
+    if (Array.isArray(value)) return value.map(resolve);
+    if ("op" in value && value.op === "column" && "index" in value)
+      return exprs[Number(value.index)];
+    return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, resolve(part)]));
+  };
+  return resolve(call);
 }
 
 /** Numbers plans and expressions by what they are, each distinct one once. */
@@ -97,8 +195,15 @@ class Shapes {
   family(rel: Shareable): Shape {
     const whole = this.of(rel);
     if (rel.op !== "aggregate") return whole;
-    const { rel: input, exprs } = source(rel),
-      groups = this.#value([rel.groupBy.map((column) => exprs[column]), rel.groupingSets]);
+    const { rel: input, exprs } = source(rel);
+    const raising = rel.aggregates
+      .filter((call) => mayRaise(call, exprs))
+      .map((call) => this.#value(resolved(call, exprs)).id);
+    const groups = this.#value([
+      rel.groupBy.map((column) => exprs[column]),
+      rel.groupingSets,
+      raising.sort((a, b) => a - b),
+    ]);
     return this.#intern(`groups:${String(this.of(input).id)},${String(groups.id)}`, whole.stable);
   }
 
@@ -168,8 +273,7 @@ class Shapes {
 
   #stable(node: Readonly<Record<string, unknown>>): boolean {
     if (typeof node.slot === "number" && !this.constantSlots.has(node.slot)) return false;
-    if (typeof node.fn === "string" && (VOLATILE.has(node.fn) || GROWING.has(node.fn)))
-      return false;
+    if (typeof node.fn === "string" && VOLATILE.has(node.fn)) return false;
     return node.op !== "workTableScan" && node.op !== "input" && node.op !== "modify";
   }
 }
@@ -177,111 +281,73 @@ class Shapes {
 const isRel = (value: unknown): value is Rel =>
   typeof value === "object" && value !== null && "op" in value && "output" in value;
 
-/** Rows `rel` reads; a series may be of any length. */
-function rowsRead(rel: Rel, builder: PlanBuilder): number {
-  let rows = rel.op === "series" ? Infinity : "tableId" in rel ? builder.rowsOf(rel.tableId) : 0;
-  mapInputs(rel, (input) => {
-    rows += rowsRead(input, builder);
-    return input;
-  });
-  return rows;
-}
-
-/**
- * Bytes the rows of `rel` take at least. Known for a window over a whole table, which gives every
- * row: its columns that are the table's.
- */
-function leastBytes(rel: Rel, builder: PlanBuilder): number {
-  if (rel.op !== "window") return 0;
-  let columns: Array<number | null> = rel.input.output.map((_, k) => k),
-    input = rel.input;
-  while (input.op === "project") {
-    const { exprs } = input;
-    columns = columns.map((column) => {
-      const expr = column === null ? undefined : exprs[column];
-      return expr?.op === "column" ? expr.index : null;
-    });
-    input = input.input;
-  }
-  if (input.op !== "scan" || input.filter !== null || input.runtimeFilters.length > 0) return 0;
-  const table = builder.statistics.table(input.tableId);
-  let bytes = 0;
-  for (const column of columns) {
-    const id = column === null ? undefined : input.columns[column],
-      statistics = id === undefined ? undefined : table?.column(id);
-    if (table && statistics)
-      bytes += Math.max(0, table.rowCount - statistics.nullCount) * statistics.averageWidth;
-  }
-  return Math.floor(bytes);
-}
-
-/** Marks the repeated subplans of a statement, and gives their plans by slot. */
+/** `plans`, where each repeated subplan is a plan of its own that its uses read. */
 export function shareRepeatedRows(
-  root: Rel,
-  initPlans: PhysicalPlan["initPlans"],
+  plans: Plans,
+  /** The slots below this are the statement's placeholders. */
+  placeholders: number,
   constantSlots: ReadonlySet<number>,
   builder: PlanBuilder,
-): Pick<PhysicalPlan, "root" | "initPlans" | "sharedPlans"> {
-  const plans = [root, ...initPlans.map((init) => init.plan)];
+): Plans {
+  const { root, initPlans, pageAttempts = [], ctePlans = [] } = plans;
+  const all = [root, ...[...initPlans, ...pageAttempts, ...ctePlans].map(({ plan }) => plan)];
   let shareable = 0;
   const count = (rel: Rel): Rel => {
-    if (isShareable(rel)) shareable++;
+    if (isShareable(rel, false, placeholders)) shareable++;
     return mapInputs(rel, count);
   };
-  plans.forEach(count);
-  if (shareable < 2) return { root, initPlans };
+  all.forEach(count);
+  if (shareable < 2) return plans;
 
   const shapes = new Shapes(constantSlots);
   const families = new Map<number, Shareable[]>();
-  const visit = (rel: Rel): Rel => {
-    if (isShareable(rel)) {
+  const uses = new Set<Rel>();
+  const visit = (rel: Rel, stops: boolean): Rel => {
+    if (isShareable(rel, stops, placeholders)) {
       const { id, stable } = shapes.family(rel);
       if (stable) {
-        const uses = families.get(id);
-        if (uses !== undefined) {
-          uses.push(rel);
+        uses.add(rel);
+        const family = families.get(id);
+        if (family !== undefined) {
+          family.push(rel);
           // What a repeated plan reads is read once, with it.
           return rel;
         }
         families.set(id, [rel]);
       }
     }
-    return mapInputs(rel, visit);
+    const ranked = rankedWindow(rel, placeholders);
+    if (ranked === null)
+      return mapInputs(rel, (input, at) => visit(input, inputStops(rel, at, stops)));
+    visit(ranked.input, false);
+    return rel;
   };
-  plans.forEach(visit);
+  for (const plan of all) visit(plan, false);
 
-  const worth = (rel: Rel, uses: readonly Shareable[]): boolean => {
-    if (uses.length >= WORTH_USES) return true;
-    builder.dependsOnStatistics();
-    return rowsRead(rel, builder) >= WORTH_ROWS;
-  };
-  const shared = new Map<number, Shared | null>();
-  const sharedPlans: Array<NonNullable<PhysicalPlan["sharedPlans"]>[number]> = [];
-  const mark = (rel: Rel): Rel => {
-    const marked = mapInputs(rel, mark);
-    if (!isShareable(rel) || !isShareable(marked)) return marked;
-    const { id } = shapes.family(rel),
-      uses = families.get(id);
-    if (uses === undefined || uses.length < 2) return marked;
+  const shared = new Map<number, Shared>();
+  const replace = (rel: Rel): Rel => {
+    const own = mapInputs(rel, replace);
+    if (!uses.has(rel)) return own;
+    const { id } = shapes.family(rel as Shareable),
+      family = families.get(id);
+    if (family === undefined || family.length < 2) return own;
     let plan = shared.get(id);
-    if (plan === undefined) {
-      plan = worth(rel, uses) ? new Shared(builder, shapes, marked, uses) : null;
-      shared.set(id, plan);
-      if (plan !== null)
-        sharedPlans.push({
-          slot: plan.slot,
-          plan: plan.plan,
-          leastBytes: leastBytes(plan.plan, builder),
-        });
-    }
-    if (plan === null) return marked;
-    return { ...marked, shared: { slot: plan.slot, columns: plan.columnsOf(rel) } };
+    if (plan === undefined)
+      shared.set(id, (plan = new Shared(builder, shapes, own as Shareable, family)));
+    return plan.read(rel as Shareable, builder);
   };
-  const marked = {
-    root: mark(root),
-    initPlans: initPlans.map((init) => ({ slot: init.slot, plan: mark(init.plan) })),
+  const placed = <T extends { readonly plan: Rel }>(entries: readonly T[]): T[] =>
+    entries.map((entry) => ({ ...entry, plan: replace(entry.plan) }));
+  const next: Plans = {
+    root: replace(root),
+    initPlans: placed(initPlans),
+    ...(pageAttempts.length === 0 ? {} : { pageAttempts: placed(pageAttempts) }),
   };
-  return sharedPlans.length === 0 ? marked : { ...marked, sharedPlans };
+  const ctes = placed(ctePlans);
+  for (const { slot, plan } of shared.values()) ctes.push({ slot, plan });
+  if (ctes.length === 0) return next;
+  const slots = new Set([...shared.values()].map(({ slot }) => slot));
+  return keepReadColumns({ ...next, ctePlans: ctes }, slots, () => builder.id());
 }
 
 /** The one plan of several operators. */
@@ -297,7 +363,7 @@ class Shared {
   constructor(
     builder: PlanBuilder,
     readonly shapes: Shapes,
-    /** One of the operators, its inputs marked. */
+    /** One of the operators, over what its inputs share. */
     first: Shareable,
     uses: readonly Shareable[],
   ) {
@@ -371,8 +437,33 @@ class Shared {
     };
   }
 
+  /** The rows of `rel`, read from the plan's. */
+  read(rel: Shareable, builder: PlanBuilder): Rel {
+    const columns = this.#columnsOf(rel),
+      whole = this.plan.output;
+    const same = columns.length === whole.length && columns.every((column, k) => column === k);
+    const scan: Rel = {
+      op: "cteScan",
+      id: builder.id(),
+      slot: this.slot,
+      output: same ? rel.output : whole,
+    };
+    if (same) return scan;
+    return {
+      op: "project",
+      id: builder.id(),
+      input: scan,
+      exprs: columns.map((index, k) => {
+        const type = rel.output[k]?.type;
+        if (type === undefined) throw new TypeError("An aggregation lacks an output column");
+        return { op: "column", index, type };
+      }),
+      output: rel.output,
+    };
+  }
+
   /** The columns of the plan that are the output of `rel`. */
-  columnsOf(rel: Shareable): readonly number[] {
+  #columnsOf(rel: Shareable): readonly number[] {
     if (rel.op !== "aggregate" || this.#calls.size === 0) return rel.output.map((_, k) => k);
     return [
       ...rel.groupBy.keys(),

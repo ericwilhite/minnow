@@ -563,6 +563,11 @@ written by 0.x or a beta are refused and left unchanged.
   Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
   operator now reserves room for the rows it reads, and a scan of a small table no longer reserves a
   whole batch.
+- **Queries that repeat a subquery (`@minnowdb/core`).** A filter with many conditions that contain the
+  same `EXISTS` or `IN` subquery made the query reserve memory for each copy, and failed with `53200`
+  even over empty tables. The groups, distinct rows, and windows that a query repeats are now one part
+  of its plan, with one reservation, and run once. Rows that do not fit a sixteenth of the memory cap go
+  to temporary storage; before, each place that used them computed them again.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`
