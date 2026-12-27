@@ -33,12 +33,7 @@ import {
 import { MemoryAdmissionError, deterministicAdmissionError } from "../memory-values.js";
 import { prepareLiveError } from "../live/errors.js";
 import { LIVE_ERROR_SCRATCH_BYTES, LIVE_REFUSAL_GRACE_MS } from "../live/constants.js";
-import {
-  ClientClosedError,
-  DatabaseReplacedError,
-  fromWireError,
-  defaultErrorRegistry,
-} from "./errors.js";
+import { ClientClosedError, DatabaseReplacedError, errorClasses, fromWireError } from "./errors.js";
 /** What one live query keeps before it has a result: itself, its state and its subscription. */
 const STORE_BYTES = 6144;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
@@ -430,7 +425,7 @@ export class LiveStore<R extends object = Row> {
       charged += bytes;
       return true;
     });
-    const owned = fromWireError(wire, defaultErrorRegistry);
+    const owned = fromWireError(wire, errorClasses(error, wire));
     this.#free(this.#diagnostic);
     this.#diagnostic = charged;
     this.#state.error(owned);

@@ -21,12 +21,8 @@ import * as clientBarrel from "../owner/entries/client.js";
 import * as liveBarrel from "../owner/entries/live.js";
 import * as snapshotsBarrel from "../owner/entries/snapshots.js";
 import { classifyError } from "../owner/classify-error.js";
-import {
-  defaultErrorRegistry,
-  fromWireError,
-  toWireError,
-  type ErrorRegistry,
-} from "../owner/errors.js";
+import { fromWireError, toWireError, type ErrorRegistry } from "../owner/errors.js";
+import { defaultErrorRegistry } from "./error-registry.js";
 
 type ErrorFactory = () => Error;
 
@@ -132,7 +128,8 @@ beforeAll(async () => {
   writeFileSync(
     entry,
     [
-      `export { fromWireError, defaultErrorRegistry } from ${JSON.stringify(new URL("../owner/errors.ts", import.meta.url).pathname)};`,
+      `export { fromWireError } from ${JSON.stringify(new URL("../owner/errors.ts", import.meta.url).pathname)};`,
+      `export { defaultErrorRegistry } from ${JSON.stringify(new URL("./error-registry.ts", import.meta.url).pathname)};`,
       `export { classifyError } from ${JSON.stringify(new URL("../owner/classify-error.ts", import.meta.url).pathname)};`,
       `import * as client from ${JSON.stringify(new URL("../owner/entries/client.ts", import.meta.url).pathname)};`,
       `export const classes = { ${names.map((name) => `${name}: client.${name}`).join(", ")} };`,
