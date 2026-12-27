@@ -114,6 +114,13 @@ export const NAME_PINS: Readonly<Record<string, readonly Pin[]>> = {
     "SELECT x.id FROM q x WHERE EXISTS (SELECT count(*) FROM (SELECT x.id AS a FROM p) p WHERE EXISTS (SELECT 1 FROM (SELECT x.k AS a FROM p) r WHERE r.a = 2) GROUP BY p.a)",
     "SELECT x.id FROM q x WHERE EXISTS (SELECT 1 FROM (SELECT p.k AS a FROM p WHERE p.k = x.k) p WHERE EXISTS (SELECT 1 FROM (SELECT x.id AS a FROM p) p WHERE p.a = 2))",
   ],
+  "a column that only a subquery without rows of its own reads": [
+    "SELECT id FROM q WHERE EXISTS (WITH w AS (SELECT q.id) SELECT 1 FROM (SELECT q.id) p WHERE EXISTS (SELECT p.id FROM w))",
+    "SELECT id FROM q WHERE EXISTS (WITH w AS (SELECT q.id) SELECT * FROM (SELECT q.id, q.k) p WHERE NOT EXISTS (SELECT p.k FROM w WHERE w.id = 2))",
+    "SELECT id FROM q WHERE EXISTS (WITH w AS (SELECT id) SELECT 1 FROM (SELECT id) p WHERE EXISTS (SELECT p.id FROM w))",
+    // A name the subquery cannot read is still refused.
+    "SELECT id FROM q WHERE EXISTS (WITH w AS (SELECT q.id) SELECT 1 FROM (SELECT q.id) p WHERE EXISTS (SELECT p.k FROM w))",
+  ],
   "LATERAL sees what is to its left": [
     "SELECT p.id, x.a FROM p LEFT JOIN LATERAL (SELECT v AS a FROM e WHERE v < a ORDER BY v LIMIT 1) x ON true",
     "SELECT p.id, x.a FROM p, LATERAL (SELECT v AS a FROM e WHERE v < a) x",

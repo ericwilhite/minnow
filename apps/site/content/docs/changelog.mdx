@@ -442,8 +442,9 @@ written by 0.x or a beta are refused and left unchanged.
   does without quotes.
 - **`*` with a grouped primary key (`@minnowdb/core`).** `SELECT p.*, count(*) FROM p ... GROUP BY p.id`
   works when `id` is the whole primary key of `p`, and so does `SELECT *`. They failed with `42803`.
-- **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** An outer column read by the subqueries in
-  `FROM` of two nested queries failed with `42703` when an alias was used twice.
+- **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** Two forms failed with `42703`: an outer
+  column read by the subqueries in `FROM` of two nested queries, when an alias was used twice, and a
+  nested `EXISTS (SELECT p.x ...)` over a `WITH`, where `p.x` came from a subquery in `FROM`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
