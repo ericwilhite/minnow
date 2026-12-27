@@ -209,6 +209,10 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   request it does not start with `held`. Each client decides for itself whether it can follow.
  * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
  *   reason means "connect again".
+ * - Tabs that share no protocol version still have to hand the database over. What they use for
+ *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, the messages and names
+ *   in election.ts, and the reload note (superseded-page.ts). `frozen-wire.test-support.ts` lists
+ *   each field as 1.0.0 sends it, and `owner-frozen-wire.test.ts` holds this build to it.
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
