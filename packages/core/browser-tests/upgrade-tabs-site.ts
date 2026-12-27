@@ -15,6 +15,7 @@ export interface Build {
   readonly id: string;
   readonly page: string;
   readonly worker: string;
+  readonly broker: string;
   readonly files: ReadonlyMap<string, Uint8Array>;
 }
 
@@ -48,6 +49,12 @@ export interface AppVersion {
   readonly minAppVersion?: number;
 }
 
+/** URLs that a build shares with another one, as files without a hash in their name do. */
+export interface SharedUrls {
+  readonly worker?: string;
+  readonly broker?: string;
+}
+
 function laterRelease(edits: readonly Later[], used: Set<Later>): Plugin {
   return {
     name: "later-release",
@@ -72,10 +79,11 @@ export async function bundle(
   id: string,
   later: readonly Later[] = [],
   app: AppVersion = {},
+  shared: SharedUrls = {},
 ): Promise<Build> {
   const files = new Map<string, Uint8Array>();
   const used = new Set<Later>();
-  const add = async (entry: string, define: Record<string, string> = {}) => {
+  const add = async (entry: string, define: Record<string, string> = {}, at?: string) => {
     const result = await build({
       entryPoints: [source(entry)],
       bundle: true,
@@ -91,12 +99,12 @@ export async function bundle(
     });
     const output = result.outputFiles[0];
     if (output === undefined) throw new Error(`esbuild wrote nothing for ${entry}`);
-    const url = `/assets/${id}/${basename(output.path)}`;
+    const url = at ?? `/assets/${id}/${basename(output.path)}`;
     files.set(url, output.contents);
     return url;
   };
-  const worker = await add("new-worker.ts");
-  const broker = await add("new-broker.ts");
+  const worker = await add("new-worker.ts", {}, shared.worker);
+  const broker = await add("new-broker.ts", {}, shared.broker);
   const page = await add("new-page.ts", {
     BUILD: JSON.stringify(id),
     WORKER_URL: JSON.stringify(worker),
@@ -104,13 +112,21 @@ export async function bundle(
     APP_VERSION: JSON.stringify(app),
   });
   if (used.size !== later.length) throw new Error(`${id}: an edit's module was never bundled`);
-  return { id, page, worker, files };
+  return { id, page, worker, broker, files };
 }
 
 export class Site {
   readonly reports: Report[] = [];
   /** Tabs a stale cache keeps on one build. */
   readonly stale = new Map<string, Build>();
+  /** Tabs whose next load, and only that, comes from a stale cache. */
+  readonly staleOnce = new Map<string, Build>();
+  /** Files that answer 404. */
+  readonly missing = new Set<string>();
+  /** Files that a cache still holds as the first build with that URL had them. */
+  readonly cached = new Set<string>();
+  /** Every request for a worker file, answered or not: how often a page tried to start one. */
+  readonly starts: string[] = [];
   /** Builds whose files a deploy removed. */
   readonly removed = new Set<Build>();
   /** The builds whose worker file was served, in order. */
@@ -134,14 +150,23 @@ export class Site {
         return;
       }
       if (url.pathname === "/") {
-        const served = this.stale.get(url.searchParams.get("tab") ?? "") ?? this.#current;
+        const tab = url.searchParams.get("tab") ?? "";
+        const served = this.staleOnce.get(tab) ?? this.stale.get(tab) ?? this.#current;
+        this.staleOnce.delete(tab);
         response
           .writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
           .end(`<!doctype html><script type="module" src="${served.page}"></script>`);
         return;
       }
-      for (const candidate of this.#builds) {
-        const file = this.removed.has(candidate) ? undefined : candidate.files.get(url.pathname);
+      // Where builds share a URL, the server has the file of the newest one.
+      const builds = [...this.#builds];
+      if (builds.some(({ worker }) => worker === url.pathname)) this.starts.push(url.pathname);
+      if (!this.cached.has(url.pathname)) builds.reverse();
+      for (const candidate of builds) {
+        const file =
+          this.removed.has(candidate) || this.missing.has(url.pathname)
+            ? undefined
+            : candidate.files.get(url.pathname);
         if (file === undefined) continue;
         if (url.pathname === candidate.worker) this.workers.push(candidate);
         response
@@ -149,7 +174,7 @@ export class Site {
           .end(file);
         return;
       }
-      response.writeHead(404).end();
+      response.writeHead(404, { "cache-control": "no-store" }).end();
     });
   }
 
