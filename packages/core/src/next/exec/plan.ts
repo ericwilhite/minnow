@@ -317,6 +317,7 @@ import {
   type WindowSegments,
 } from "./key-order.js";
 import { holdsAcrossAdmission, PreparationGovernor } from "./preparation.js";
+import { Turns } from "./turns.js";
 import {
   WindowOperator,
   windowMinimumBytes,
@@ -1850,6 +1851,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         ["text", "bytes", "json", "array", "enum", "decimal"].includes(type.kind),
       ).length,
     );
+  /** Operators that read one of their inputs to its end before the next. */
+  const inTurn = new Set<number>();
   const fixed = (
     rel: OperatorIdentity,
     minimum: number | ((cap: number, runtime: QueryRuntime) => number),
@@ -4833,6 +4836,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         const minimum = base + measured + joinCache.literalBytes;
         starCompilers.set(rel.id, measured);
         fixed(rel, minimum, rel.id, 0, arrayCacheParamExtra(joinCache));
+        // A lookup reads the build side while probe rows wait.
+        if (lookup === null) inTurn.add(rel.id);
         // `levels`: a join of a recursive step that runs once per level. The build stays for all of
         // them, and `levels` runs them.
         const run = (
@@ -4884,7 +4889,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     if (state?.savedJoins.get(rel.id) === saved) state.savedJoins.delete(rel.id);
                   }
                   if (gate !== null) await gate.open();
-                  else if (!join.buildComplete) await right(runtime, build, []);
+                  else if (!join.buildComplete)
+                    await runtime.inTurn(rel.id, rel.right.id, () => right(runtime, build, []));
                   if (runtime.handingOff) return;
                   if (slots.length > 0)
                     fillKeySlots(runtime, slots, keySetsOf(runtime, rel.id, slots.length));
@@ -5104,6 +5110,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           right = prepare(rightInput);
         const minimum = exceptMinimumBytes(input);
         fixed(rel, minimum);
+        inTurn.add(rel.id);
         return (runtime, downstream) =>
           instantiate(
             runtime,
@@ -5136,9 +5143,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     await operator.restore(saved);
                     state?.retained.delete(rel.id);
                   }
-                  if (!operator.leftComplete) await left(runtime, operator.left, []);
+                  if (!operator.leftComplete)
+                    await runtime.inTurn(rel.id, leftInput.id, () =>
+                      left(runtime, operator.left, []),
+                    );
                   if (runtime.handingOff) return;
-                  await right(runtime, operator.right, []);
+                  await runtime.inTurn(rel.id, rightInput.id, () =>
+                    right(runtime, operator.right, []),
+                  );
                   const profile = runtime.profile(rel);
                   profile.spilledBytes = operator.profile.spilledBytes;
                   profile.spillPasses = operator.profile.spillPasses;
@@ -5334,6 +5346,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (bytes > 0) planVarlenLiterals.push({ id, bytes });
     }
   }
+  let turns: Turns | null | undefined;
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
@@ -6004,6 +6017,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
       if (hasAggregateProgress) runtime.progressEnvelope(widest);
     }
+    turns = turns === undefined ? Turns.of(plan.root, inTurn, admissions) : turns;
+    runtime.readsInTurn(turns);
     const entries = admissions
       .filter(
         (entry) =>
