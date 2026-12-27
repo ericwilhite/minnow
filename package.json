@@ -90,6 +90,7 @@
     "globals": "^17.11.0",
     "happy-dom": "^20.14.0",
     "kysely": "^0.29.5",
+    "minnowdb-0-20-1": "npm:@minnowdb/core@0.20.1",
     "monaco-editor": "^0.56.0",
     "prettier": "^3.9.6",
     "typescript": "^5.9.3",

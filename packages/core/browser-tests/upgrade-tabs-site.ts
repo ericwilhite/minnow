@@ -81,8 +81,33 @@ export async function bundle(
   app: AppVersion = {},
   shared: SharedUrls = {},
 ): Promise<Build> {
-  const files = new Map<string, Uint8Array>();
   const used = new Set<Later>();
+  const { files, add } = bundler(id, [laterRelease(later, used)]);
+  const worker = await add("new-worker.ts", {}, shared.worker);
+  const broker = await add("new-broker.ts", {}, shared.broker);
+  const page = await add("new-page.ts", {
+    BUILD: JSON.stringify(id),
+    WORKER_URL: JSON.stringify(worker),
+    BROKER_URL: JSON.stringify(broker),
+    APP_VERSION: JSON.stringify(app),
+  });
+  if (used.size !== later.length) throw new Error(`${id}: an edit's module was never bundled`);
+  return { id, page, worker, broker, files };
+}
+
+/** The same app on 0.20.1, the published package under an alias (root package.json). */
+export async function bundleOld(id: string): Promise<Build> {
+  const { files, add } = bundler(id, []);
+  const worker = await add("old-worker.ts");
+  const page = await add("old-page.ts", {
+    BUILD: JSON.stringify(id),
+    WORKER_URL: JSON.stringify(worker),
+  });
+  return { id, page, worker, broker: "", files };
+}
+
+function bundler(id: string, plugins: Plugin[]) {
+  const files = new Map<string, Uint8Array>();
   const add = async (entry: string, define: Record<string, string> = {}, at?: string) => {
     const result = await build({
       entryPoints: [source(entry)],
@@ -95,7 +120,7 @@ export async function bundle(
       entryNames: "[name]-[hash]",
       banner: { js: `/* ${id} */` },
       define,
-      plugins: [laterRelease(later, used)],
+      plugins,
     });
     const output = result.outputFiles[0];
     if (output === undefined) throw new Error(`esbuild wrote nothing for ${entry}`);
@@ -103,16 +128,7 @@ export async function bundle(
     files.set(url, output.contents);
     return url;
   };
-  const worker = await add("new-worker.ts", {}, shared.worker);
-  const broker = await add("new-broker.ts", {}, shared.broker);
-  const page = await add("new-page.ts", {
-    BUILD: JSON.stringify(id),
-    WORKER_URL: JSON.stringify(worker),
-    BROKER_URL: JSON.stringify(broker),
-    APP_VERSION: JSON.stringify(app),
-  });
-  if (used.size !== later.length) throw new Error(`${id}: an edit's module was never bundled`);
-  return { id, page, worker, broker, files };
+  return { files, add };
 }
 
 export class Site {

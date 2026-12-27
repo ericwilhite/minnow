@@ -10,6 +10,8 @@ export interface TabConfig {
   readonly work?: "idle" | "write" | "transaction";
   readonly transactionMs?: number;
   readonly whenSuperseded?: "reload" | "prompt";
+  /** How a 1.0 page treats 0.x data of the same name: leave it, or delete it. */
+  readonly legacy?: "keep" | "refuse" | "ask";
   /** Sends a last request as the page goes away, as analytics do; the server never answers it. */
   readonly lastRequest?: boolean;
 }
@@ -19,7 +21,7 @@ export interface Report {
   readonly tab: string;
   readonly load: string;
   readonly build: string;
-  readonly kind: "load" | "open" | "answer" | "sent" | "ack" | "superseded" | "error";
+  readonly kind: "load" | "open" | "answer" | "sent" | "ack" | "superseded" | "deleted" | "error";
   readonly ids?: readonly string[];
   readonly reloading?: boolean;
   readonly where?: string;
@@ -28,6 +30,7 @@ export interface Report {
   /** What a failed call says of its write: `"none"` means that nothing was stored. */
   readonly effect?: string;
   readonly message?: string;
+  readonly ms?: number;
 }
 
 export type Emit = (kind: Report["kind"], detail?: Partial<Report>) => void;

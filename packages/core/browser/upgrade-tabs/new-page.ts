@@ -1,6 +1,7 @@
 /** The tab of an app on the MinnowDB built from this repository. */
 import { connectWorkerClient } from "@minnowdb/core/client";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
+import { deleteLegacyDatabase } from "@minnowdb/core/storage/auto";
 import { runTab } from "./page.js";
 
 declare const BUILD: string;
@@ -16,6 +17,11 @@ const client = () => {
 runTab({
   build: BUILD,
   async open(config, emit) {
+    if (config.legacy === "refuse" || config.legacy === "ask") {
+      const started = performance.now();
+      await deleteLegacyDatabase(config.db, { openTabs: config.legacy });
+      emit("deleted", { ms: Math.round(performance.now() - started) });
+    }
     db ??= connectWorkerClient({
       database: config.db,
       build: BUILD,
