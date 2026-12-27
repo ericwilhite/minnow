@@ -41,12 +41,11 @@ export const DATABASE_IDENTITY_CODEC = Object.freeze({
 } as const);
 
 import { DurableFormatError } from "./errors.js";
+import { CATALOG_NATIVE_GRAMMAR } from "./catalog-grammar.js";
 import {
-  CATALOG_NATIVE_GRAMMAR,
   VALUE_CODECS,
   VALUE_FORMATS,
   envelope,
-  freezeDeep,
   inherited,
   magic,
   requireBits,
@@ -940,6 +939,11 @@ export function requireHeader(
   ErrorType: FormatErrorType = DurableFormatError,
 ): void {
   requireFields(format, durableFields(format), bytes, ErrorType);
+}
+function freezeDeep(value: object): void {
+  for (const child of Object.values(value) as unknown[])
+    if (typeof child === "object" && child !== null) freezeDeep(child);
+  Object.freeze(value);
 }
 freezeDeep(DURABLE_FORMATS);
 freezeDeep(DURABLE_CODECS);

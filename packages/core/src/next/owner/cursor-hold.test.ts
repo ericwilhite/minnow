@@ -11,7 +11,7 @@
  */
 import { afterEach, expect, it } from "vitest";
 import { ProtocolClient } from "./client.js";
-import { createLocalChannel } from "./local-port.js";
+import { createLocalChannel } from "./local-channel.js";
 import { PROTOCOL_VERSION, type StatementSummary } from "./protocol.js";
 
 const clients: ProtocolClient[] = [];

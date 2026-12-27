@@ -161,17 +161,18 @@ for (const [rows, way] of [
  * body ran, the governor waited for the body and the body for the write.
  *
  * The cursor decides the outcome. Its last frames are sent and not read, and while the owner keeps
- * their memory nothing else can serve the MERGE: 53200, and no row changes. The owner takes back
- * what nobody has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
+ * their memory the MERGE is refused where it needs that room: 53200, and no row changes. From
+ * 23 MiB it may fit beside them, and then it has all its effect. The owner takes back what nobody
+ * has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
  * the room to finish. A slow machine reaches that limit, so each case here sets its own.
  *
  * This body's rows need no query (owner/body-rows.ts); the test asks for one all the same.
  */
-for (const [cap, takenBack] of [
-  [22.5, false],
-  [23, false],
-  [23.5, false],
-  [23, true],
+for (const [cap, takenBack, ends] of [
+  [22.5, false, ["53200"]],
+  [23, false, ["53200", "done"]],
+  [23.5, false, ["53200", "done"]],
+  [23, true, ["done"]],
 ] as const)
   it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
     const owner = await publicOwner({
@@ -205,7 +206,7 @@ for (const [cap, takenBack] of [
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(takenBack ? "done" : "53200");
+      expect(ends).toContain(outcome);
       // Every frame was sent before the MERGE, so the cursor loses no row either way.
       let read = first.value.rowCount;
       for (let next = await cursor.next(); next.done !== true; next = await cursor.next())
@@ -221,7 +222,7 @@ for (const [cap, takenBack] of [
             "SELECT (SELECT count(*)::int FROM t), (SELECT sum(a)::int FROM t), (SELECT count(*)::int FROM lg), (SELECT sum(n - o)::int FROM lg)",
           )
         ).tuples()[0],
-      ).toEqual(takenBack ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
+      ).toEqual(outcome === "done" ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
     } finally {
       stop.abort();
       await db.close();

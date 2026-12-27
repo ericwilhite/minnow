@@ -104,6 +104,7 @@ export function prepareOwnerExport(
     appliedLsn: 0,
     durableLsn: 0,
     catalog: catalog.view,
+    catalogFor: () => catalog.view,
     ledger: new RequestLedger(),
     sequences: { next: unsupported, set: unsupported },
     failure: null,

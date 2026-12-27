@@ -1796,6 +1796,14 @@ export class StatementImpl implements Statement {
     }
   }
 
+  readonly #withRoom = <T>(read: () => MaybePromise<T>): MaybePromise<T> =>
+    this.readWithBudget(read);
+
+  /** The index `def` of `table`: a lookup that is refused memory waits for room. */
+  keyIndex(def: IndexDef, table: TableSnapshotImpl): ViewIndex {
+    return new ViewIndex(def, table, this.#withRoom);
+  }
+
   /**
    * Reads stored rows `rowIds` of `table` for UPDATE, DELETE, or index backfill. When `unchanged`
    * is provided (UPDATE), those columns keep their old values in the staged new rows, so UPDATE
@@ -2617,7 +2625,7 @@ export class StatementImpl implements Statement {
       const table = current.internalTable(tableId);
       const def = table.def.indexes.find((index) => index.id === indexId);
       if (def === undefined) return 0;
-      return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
+      return this.keyIndex(nonUnique(def), table).countRange(key, 0, key.length);
     };
     /** Per stored segment that holds a row without its parent: which of its rows are gone. */
     const deletions = new Map<Segment, DeletionVector | null>();
@@ -2685,7 +2693,7 @@ export class StatementImpl implements Statement {
   async #secondHolder(view: SnapshotImpl, { tableId, indexId, key }: Suspect): Promise<number> {
     const table = view.internalTable(tableId);
     const def = need(table.def.indexes.find((index) => index.id === indexId));
-    const rows = await new ViewIndex(nonUnique(def), table).holders(key, false);
+    const rows = await this.keyIndex(nonUnique(def), table).holders(key, false);
     let first = Infinity;
     let second = Infinity;
     for (const row of rows)
@@ -3785,7 +3793,7 @@ export class StatementImpl implements Statement {
       if (readers?.has(indexId) === true) return readers.get(indexId) ?? null;
       const parent = current.internalTable(tableId);
       const def = parent.def.indexes.find((index) => index.id === indexId);
-      const reader = def === undefined ? null : new ViewIndex(nonUnique(def), parent);
+      const reader = def === undefined ? null : this.keyIndex(nonUnique(def), parent);
       (readers ??= new Map()).set(indexId, reader);
       return reader;
     };
@@ -3802,7 +3810,7 @@ export class StatementImpl implements Statement {
       mutation = this.#acted;
       let reader = readers.get(support.id);
       if (reader === undefined) {
-        reader = new ViewIndex(nonUnique(support), current.internalTable(child.id));
+        reader = this.keyIndex(nonUnique(support), current.internalTable(child.id));
         readers.set(support.id, reader);
       }
       return reader;
@@ -3915,7 +3923,7 @@ export class StatementImpl implements Statement {
       if (mine.length === 0) continue;
       const support = supportIndexOf(child, fk);
       const index =
-        support === null ? null : new ViewIndex(nonUnique(support), view.internalTable(child.id));
+        support === null ? null : this.keyIndex(nonUnique(support), view.internalTable(child.id));
       const scanned = support === null ? await this.#scanChildren(reference, mine) : null;
       const mode = this.runsReferentialActions ? fk.onUpdate : "follow";
       const same = this.#sameForEveryChild(child, fk, mode, mine);
@@ -4045,11 +4053,8 @@ export class StatementImpl implements Statement {
     const check = this.#keyAmong(values, checks);
     if (check === undefined) return;
     const view = this.current();
-    const { rows, release } = await this.#children(
-      key,
-      check,
-      view,
-      () => new ViewIndex(nonUnique(key.support), view.internalTable(key.child.id)),
+    const { rows, release } = await this.#children(key, check, view, () =>
+      this.keyIndex(nonUnique(key.support), view.internalTable(key.child.id)),
     );
     const held = rows.length > 0;
     release();
@@ -4208,7 +4213,7 @@ export class StatementImpl implements Statement {
     const key = parent.def.indexes.find((index) => index.id === check.indexId);
     if (key === undefined) return false;
     try {
-      const reader = new ViewIndex(nonUnique(key), parent);
+      const reader = this.keyIndex(nonUnique(key), parent);
       return (await reader.countRange(check.key, 0, check.key.length)) > 0;
     } catch (error) {
       return this.#checkRefusal(error);
@@ -5334,7 +5339,7 @@ export class TableWriterImpl implements TableWriter {
       const parentIndex = parent?.indexes.find((index) => index.id === fk.parentIndexId);
       if (parentIndex === undefined) continue;
       const parentSnapshot = current.internalTable(fk.parentTableId);
-      const parentView = new ViewIndex(nonUnique(parentIndex), parentSnapshot);
+      const parentView = this.statement.keyIndex(nonUnique(parentIndex), parentSnapshot);
       const index: IndexDef = { ...parentIndex, tableId: childTableId, columnIds: fk.columnIds };
       for (const { keys, offset, count: part } of this.#encode(index, columns, null, count)) {
         for (let k = 0; k < part; k++) {
@@ -5772,7 +5777,7 @@ export class TableWriterImpl implements TableWriter {
   /** The existing batch checker, with the single-key proof outside its hot body. */
   #suspect(index: IndexDef, delta: KeyDelta, from: number, to: number): Promise<void> | undefined {
     const current = this.statement.current();
-    const reader = new ViewIndex(nonUnique(index), current.internalTable(this.tableId));
+    const reader = this.statement.keyIndex(nonUnique(index), current.internalTable(this.tableId));
     // The batch's key range, compared in the arena (views only for the two bounds).
     const bytes = delta.keyArena();
     let low = delta.keyOf(from);
@@ -7017,7 +7022,7 @@ export class TableWriterImpl implements TableWriter {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
     const view = this.statement.view.internalTable(this.tableId);
-    const viewIndexes = indexes.map((index) => new ViewIndex(index, table));
+    const viewIndexes = indexes.map((index) => this.statement.keyIndex(index, table));
     const noNulls = indexes.map((index) =>
       index.columnIds.every((id) => {
         const vector = batch.columns[this.#columnIndex(id)];

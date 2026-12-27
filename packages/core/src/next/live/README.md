@@ -26,6 +26,14 @@ follows are recorded by `write/live-rekeys.ts`.
 - **Retirement:** Owner close and snapshot import drain every run's `cleaned` (`Execution.settled()`)
   fence before closing or admitting replacement so cancelled scans and diagnostic scratch never leak.
 
+## Results that did not change
+
+- `sameLiveResult` (`live/equal.ts`, tested by `testing/live-equal.test.ts`) compares two results by value, since a commit can move a value
+  to another place in the frames. The owner does not send a result equal to the retained one. The
+  page does not decode one equal to the last it installed: a ready store keeps its snapshot, version
+  included, and notifies nobody; after loading or an error it publishes the same rows again.
+- `LiveStore.refresh()` of a ready store shows no `"loading"`. A failover does.
+
 ## Rekey continuity
 
 - Accepted `UPDATE` OLD/NEW primary-key images and `DELETE` retirement markers flow through
@@ -41,9 +49,15 @@ follows are recorded by `write/live-rekeys.ts`.
   (capped at 64 KiB, 32 graph nodes, 64 fields, depth 8) are charged to the governor, using at most
   one quarter of ordinary owner capacity. Transient `MemoryAdmissionError` (`overCap: false`) keeps
   the last good rows and retries on a 1 s poll, reporting an error only after a 5 s grace window.
-- **Client side:** Receiving stores (`owner/live-store.ts`) share a 64 MiB per-client budget
-  (further bounded by `memoryBytes`), reject `SharedArrayBuffer` views and accessor/host objects,
-  and size intrinsic `ArrayBuffer` backing capacity.
+- **Client side:** Receiving stores (`owner/live-store.ts`) share a budget of `memoryLimitBytes` per
+  client (`ProtocolClient.liveMemoryBytes`, by default the owner's default for the device), further
+  bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its
+  encoded form and decodes only the rows that changed. Memory is charged before it is used and
+  counted by `owner/live-bytes.ts`, an upper bound of the heap that `testing/live-memory.test.ts`
+  measures. A delivery refused for what other live queries keep stays unacknowledged and waits in
+  `owner/live-account.ts` for room, updates before first results. Rows of a custom
+  `decode` are walked instead: `SharedArrayBuffer` views and accessor/host objects are refused, and
+  an `ArrayBuffer` counts with its whole capacity.
 - **Snapshot replacement:** `databaseReplaced` runs `onReset("databaseReplaced")` synchronously,
   aborts active decoders, clears rows and rekey baselines immediately, and rejects further calls
   with `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`).

@@ -23,10 +23,10 @@ const bitValid = (validity: Validity | null, row: number): boolean =>
 function readInt64(reader: ColumnReader, count: number, Corruption: FormatErrorType): Int64Values {
   const repr = reader.u8();
   requireTag(repr, VALUE_CODECS.integerRepr, "integer representation", Corruption);
-  const bytes = reader.raw(count * 8).slice();
-  if (repr === 0) return { repr: "safe", values: new Float64Array(bytes.buffer) };
-  if (repr === 1) return { repr: "int64", values: new BigInt64Array(bytes.buffer) };
-  throw new Corruption("Bad int64 representation in a log column");
+  const { buffer } = reader.raw(count * 8).slice();
+  return repr === 0
+    ? { repr: "safe", values: new Float64Array(buffer) }
+    : { repr: "int64", values: new BigInt64Array(buffer) };
 }
 
 function readFlag(reader: ColumnReader, Corruption: FormatErrorType): boolean {

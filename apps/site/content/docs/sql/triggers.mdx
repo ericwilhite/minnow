@@ -129,6 +129,10 @@ running row by row for minutes. The message says when an open cursor, a live que
 holds the memory: close it, or retry once it ends. See
 [Memory](/docs/engine/memory).
 
+A body that runs for many rows at once keeps the rows its query returns in memory until it writes them.
+At the default limit of 256 MiB that is room for about 100 MiB of values. If a body copies very large
+values, change fewer rows per statement.
+
 Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
 the child rows of many parents at once. For `SET DEFAULT`, and for `ON UPDATE` actions other than
 `CASCADE`, some schemas still take a millisecond or more per parent row: a table that references itself,

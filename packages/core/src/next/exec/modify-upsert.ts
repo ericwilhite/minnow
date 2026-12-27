@@ -7,6 +7,7 @@ import {
   type Statement,
 } from "../access/modify.js";
 import type { TableSnapshot } from "../access/snapshot.js";
+import { ParseBudgetError } from "../page/group-aggregate.js";
 import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { StatementRules } from "./statement-rules.js";
@@ -37,13 +38,17 @@ import {
 } from "./kernels/vectors.js";
 import { ReturningProjector, requireReturningRules, type ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
-import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
+import {
+  ensurePoolRoom,
+  evalPoolWithRetry,
+  offerPoolRoom,
+  type RowExpressionHost,
+} from "./row-expr-host.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
-import { PageBudgetError } from "../page/reader.js";
 import type { ChunkReads } from "./scan.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import type { Pool } from "./spill-pool.js";
-import { memoryScanBufferBytes } from "./table-scan.js";
+import { memoryScanBufferBytes, stepRefused } from "./table-scan.js";
 import { PointFetcher } from "./point-fetch.js";
 
 export function upsertTypes(rel: ModifyRel): readonly PhysicalType[] {
@@ -374,6 +379,8 @@ export class UpsertWriter implements Operator {
   #project: ReturningProjector | null;
   /** One reusable fetch of the conflicting rows for the statement (its reader memo included). */
   readonly #fetcher: PointFetcher;
+  /** Pool room the last row's fetch had to ask for, 0 when it needed none. */
+  #fetchRoom = 0;
   #table: TableSnapshot | null = null;
   readonly #columnIds: readonly number[];
   readonly #hooks: RowTriggerHooks | undefined;
@@ -495,24 +502,32 @@ export class UpsertWriter implements Operator {
   ready(): Promise<void> {
     return this.#pending;
   }
+  /**
+   * Copies the old row at `locator` to `#old`. A step of its scan that is refused memory is taken
+   * again with more room, whichever account refused it. The room grows twofold while that is free,
+   * so that a wide row is not read again for each of its pages, and the next row starts with it.
+   */
   async #fetch(locator: number): Promise<void> {
+    const { pool, grant, signal } = this;
     const snapshot = this.statement.view;
     const guard = retryGuard("upsert fetch");
+    if (this.#fetchRoom > 0) await offerPoolRoom(pool, grant, this.#fetchRoom);
     let need = 0;
     for (;;) {
-      this.signal.throwIfAborted();
+      signal.throwIfAborted();
       this.#old.reset(true);
       try {
-        const original = (this.#table ??= await snapshot.table(this.table.id, {
-          budget: this.pool,
-        }));
+        const original = (this.#table ??= await snapshot.table(this.table.id, { budget: pool }));
         await this.#fetcher.fetch(original, snapshot.pages, locator, this.#old);
+        if (need > 0) this.#fetchRoom = need;
         return;
       } catch (error) {
-        if (!(error instanceof PageBudgetError)) throw error;
-        need = Math.max(need + Math.max(65536, error.bytes), this.pool.room + error.bytes);
+        if (!stepRefused(error) && !(error instanceof ParseBudgetError)) throw error;
+        const refused = error.bytes ?? 0;
+        need = Math.max(need + Math.max(65536, refused), pool.room + refused);
         guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal, this.#rowHost?.onRefuse);
+        if (await offerPoolRoom(pool, grant, 2 * need)) need *= 2;
+        else await ensurePoolRoom(pool, grant, need, signal, this.#rowHost?.onRefuse);
       }
     }
   }
@@ -797,7 +812,7 @@ export class UpsertWriter implements Operator {
     const updated = this.scope
       ? await this.scope.withPrevalidated(this.table.id, update)
       : await update();
-    if (updated > 0) this.#hooks?.after("update", current, next);
+    if (updated > 0) await this.#hooks?.after("update", current, next);
     const affected = [...next, ...proposed.slice(n)];
     if (this.#project) await this.#project.emit({ length: 1, selection: null, columns: affected });
     this.context.arena.retireVarlen();
@@ -840,7 +855,7 @@ export class UpsertWriter implements Operator {
       const kind = this.#conflicts.kinds[0];
       if (kind === ConflictKind.none) {
         await this.#insertRun(proposed.slice(0, n), proposed, 1, null);
-        this.#hooks?.after("insert", null, proposed.slice(0, n));
+        await this.#hooks?.after("insert", null, proposed.slice(0, n));
         this.context.arena.retireVarlen();
         this.scope?.retire(this.table.id);
       } else {

@@ -167,6 +167,9 @@ export type ScalarFunctionName =
   | "TO_TIMESTAMP"
   | "MAKE_DATE"
   | "MAKE_TIMESTAMP"
+  /** `date_add(value, interval)` as written; DATE_ADD is the parser's `value ± INTERVAL '…'`. */
+  | "MINNOW_DATE_ADD"
+  | "DATE_SUBTRACT"
   | "AGE"
   | "JSON_TYPEOF"
   | "JSONB_TYPEOF"

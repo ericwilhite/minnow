@@ -616,9 +616,9 @@ test("every docs page is published as markdown, with indexes above it", async ({
   expect(changelog.ok()).toBe(true);
   const releases = await changelog.text();
   expect(releases).toContain("# Changelog");
-  expect(releases).toContain("## 1.0.0-beta.3 — December 18, 2026");
+  expect(releases).toContain("## 1.0.0 — December 27, 2026");
   expect(releases).toContain("## 0.5.0 — August 26, 2026");
-  expect(releases).toContain("`@minnowdb/core@1.0.0-beta.3`");
+  expect(releases).toContain("`@minnowdb/core@1.0.0`");
 
   const postgresProfile = await request.get("/postgres-feature-profile.json");
   expect(postgresProfile.ok()).toBe(true);
@@ -654,7 +654,7 @@ test("the docs sidebar offers the version it is showing", async ({ page }) => {
   await expect(picker).toBeVisible();
   // The unprefixed build is the current release, and the picker says so.
   await expect(picker).toHaveValue("/");
-  await expect(picker.locator("option")).toHaveText([/1\.x \(beta\)/]);
+  await expect(picker.locator("option")).toHaveText([/1\.x \(latest\)/]);
 });
 
 test("search reads the index the build wrote", async ({ page }) => {

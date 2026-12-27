@@ -400,7 +400,15 @@ export class StandinWritePath implements WritePath {
   }
 
   get catalog(): CatalogView {
-    return catalogOf(this.applied);
+    return this.catalogFor(0);
+  }
+
+  catalogFor(atLeastLsn: number): CatalogView {
+    return catalogOf(this.#readsStored(atLeastLsn) ? this.#durable : this.applied);
+  }
+
+  #readsStored(atLeastLsn: number): boolean {
+    return this.durability === "strict" && atLeastLsn <= this.durableLsn;
   }
 
   /** Whether a transaction holds the writer slot. */
@@ -431,7 +439,7 @@ export class StandinWritePath implements WritePath {
   };
 
   pin(options: PinOptions = {}): Snapshot {
-    const strict = this.durability === "strict" && (options.atLeastLsn ?? 0) <= this.durableLsn;
+    const strict = this.#readsStored(options.atLeastLsn ?? 0);
     this.pins++;
     const state = strict ? this.#durable : this.applied;
     return new StandinSnapshot(state, strict ? this.durableLsn : this.appliedLsn, "read", () => {

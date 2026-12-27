@@ -16,13 +16,8 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import {
-  integerInput,
-  MICROS_PER_DAY,
-  numericInput,
-  samePhysicalType,
-  type PhysicalType,
-} from "../types.js";
+import { integerInput, MICROS_PER_DAY, samePhysicalType, type PhysicalType } from "../types.js";
+import { numericInput } from "../numeric.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
