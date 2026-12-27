@@ -39,7 +39,8 @@ export function statementRuleReach(
   if (kind === "merge") {
     const actions = modify?.merge?.actions ?? [];
     if (actions.some((a) => a.action.kind === "insert")) enqueue(tableId, "insert", budget, null);
-    if (actions.some((a) => a.action.kind === "update")) enqueue(tableId, "update", budget, null);
+    for (const { action } of actions)
+      if (action.kind === "update") enqueue(tableId, "update", budget, action.assigned);
     if (actions.some((a) => a.action.kind === "delete")) enqueue(tableId, "delete", budget, null);
   }
   if (kind === "insert" || kind === "upsert") enqueue(tableId, "insert", budget, null);
