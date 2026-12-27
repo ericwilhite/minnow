@@ -25,6 +25,7 @@
 import { mint, NUL } from "../../engine/minted-names.js";
 import { KEEP_ERROR, KEEP_VALUE, NON_STRICT_FUNCTIONS, RAISE_KEPT } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 import { canRaise, isVolatile } from "./can-raise.js";
 import {
@@ -42,7 +43,7 @@ import {
 } from "./float-totals.js";
 import { at, column, columnsIn, mapColumns, mapOperands, substitute } from "./plan.js";
 import { boolLiteral } from "./literals.js";
-import { conditionOf, conjunctsOf, identity, mapInputs, operandsOf } from "./tree.js";
+import { conditionOf, conjunctsOf, identity, mapInputs } from "./tree.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 type JoinRel = Extract<Rel, { op: "join" }>;

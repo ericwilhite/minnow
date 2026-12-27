@@ -129,45 +129,8 @@ export class JsonRecords {
       writer.data.offsets[1] = 0;
     }
   }
-  async write(columns: readonly Vector[], row: number): Promise<void> {
-    if (columns.length !== this.types.length) throw new Error("JSON row schema mismatch");
-    const writer = this.#writer;
-    if (!writer) throw new Error("JSON records detached");
-    let payload = 0,
-      extra = 0,
-      varlen = 0;
-    for (const [column, value] of columns.entries()) {
-      if (!isValidSlot(value, row)) continue;
-      const [flat, slot] = slotOf(value, row),
-        d = flat.data;
-      payload = align(payload);
-      if (d.layout === "varlen") {
-        const length = (d.offsets[slot + 1] ?? 0) - (d.offsets[slot] ?? 0);
-        payload += length;
-        varlen += length;
-        this.#bound(column, length);
-      } else {
-        const wide =
-          d.layout === "decimal" && d.coefficients.repr === "wide"
-            ? bigintBytes(d.coefficients.values[slot] ?? 0n)
-            : 0;
-        payload += 512 + wide;
-        this.#bound(column, 512 + wide);
-        extra += wide ? wide + 8 : 0;
-      }
-    }
-    if (payload > 0x7fffffff || extra > 0x7fffffff)
-      throw new Error("JSON checkpoint row exceeds its native offset range");
-    this.#payload = Math.max(this.#payload, payload);
-    this.#extra = Math.max(this.#extra, extra);
-    if (this.#batch !== null) {
-      if (extra === 0 && (await this.#together(columns, varlen, row, columns.length))) return;
-      await this.#flushBatch();
-    }
-    await this.#record(-1, payload, extra);
-    for (let c = 0; c < columns.length; c++) await this.#field(c, columns[c], row);
-    await this.#record(-2, 0, 0);
-    this.#rows++;
+  write(columns: readonly Vector[], row: number): Promise<void> {
+    return this.writeStreamed(columns, row);
   }
   /** Adds a small row to the batch; false when it must go alone. */
   async #together(
@@ -217,7 +180,7 @@ export class JsonRecords {
     row = 0,
     keys = fields.length,
   ): Promise<void> {
-    if (fields.length !== this.types.length) throw new Error("JSON streamed schema mismatch");
+    if (fields.length !== this.types.length) throw new Error("JSON row schema mismatch");
     let payload = 0,
       extra = 0,
       varlen = 0,
@@ -258,7 +221,7 @@ export class JsonRecords {
     }
     this.#deliveryPayload = Math.max(this.#deliveryPayload, payload + extra + copies);
     if (payload > 0x7fffffff || extra > 0x7fffffff)
-      throw new Error("JSON streamed row exceeds native offsets");
+      throw new Error("JSON row exceeds its native offset range");
     this.#payload = Math.max(this.#payload, payload);
     this.#extra = Math.max(this.#extra, extra);
     if (this.#batch !== null) {
@@ -362,6 +325,7 @@ export class JsonRecords {
     target.#batches ||= this.#batches;
     target.#payload = Math.max(target.#payload, this.#payload);
     target.#extra = Math.max(target.#extra, this.#extra);
+    target.#deliveryPayload = Math.max(target.#deliveryPayload, this.#deliveryPayload);
     for (const [column, bytes] of this.#columnBytes.entries()) target.#bound(column, bytes);
   }
   async read(

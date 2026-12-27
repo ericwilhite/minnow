@@ -12,6 +12,7 @@ import { MemorySpillService } from "../../spill/memory-spill.js";
 import { ArraySource, CollectSink } from "../join-fixtures.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { drive } from "../pipeline.js";
+import { AggregateOperator } from "./aggregate.js";
 import { HybridAggregateOperator } from "./hybrid.js";
 import { HashWorkspace, HashHeadroomError } from "./hash-workspace.js";
 import { GroupValues } from "./values.js";
@@ -293,6 +294,7 @@ it.each(seedsFor("agg-dict-const-growth", [0xd1c7]))(
               selection: null,
             });
           }
+          const shrunk = vi.spyOn(AggregateOperator.prototype, "shrinkOutput");
           const operator = new HybridAggregateOperator(
             {
               op: "aggregate",
@@ -331,7 +333,10 @@ it.each(seedsFor("agg-dict-const-growth", [0xd1c7]))(
             }
             if (tight && operator.profile.spilledRows > 0) reach.reach("spilled dictionary groups");
             if (tight) reach.reach("batch split on tight state");
+            if (shrunk.mock.results.some((result) => result.value === true))
+              reach.reach("smaller output batches");
           } finally {
+            shrunk.mockRestore();
             operator.abort(new Error("cleanup"));
             await operator.closed;
             arena.close();
@@ -354,6 +359,7 @@ it.each(seedsFor("agg-dict-const-growth", [0xd1c7]))(
           ["single_value", "dictionary", 8, 260, false],
           ["single_value", "constant", 4, 260, false],
           ["max", "dictionary", 10, 300, false],
+          ["single_value", "dictionary", 4, 260, true],
         ],
       },
     );

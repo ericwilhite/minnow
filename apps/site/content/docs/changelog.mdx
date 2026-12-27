@@ -491,6 +491,21 @@ for the semver and stored-format compatibility policy.
   right after a large write, could fail with `53200` while Minnow merged data in the background and still
   kept free memory for the next write. It now gets that memory. The message of a refusal names
   background work too, not only your own queries.
+- **Grouped aggregates over large text (`@minnowdb/core`).** Some `GROUP BY` queries with `max()` or
+  `min()` over computed text asked for more memory than they need, and failed with `53200` under a small
+  `memoryLimitBytes`. They now run. When a query like this can never fit, `err.overCap` is now `true`.
+  A `GROUP BY` that has little memory left for its results returns them in smaller batches, instead of
+  sorting its groups in temporary storage first.
+- **Large writes beside open cursors (`@minnowdb/core`).** A large `INSERT` refused beside an open cursor
+  could say `overCap: false` when it would not fit after the cursor closed either. It now says `true`.
+- **The same large text in several columns (`@minnowdb/core`).** A query that returns one large computed
+  text under several names could fail with `53200` when memory was short. It now sets memory aside for
+  each copy before it starts.
+- **Long constant expressions (`@minnowdb/core`).** Long chains of constant `INTERVAL` or `TIMESTAMP`
+  arithmetic, and a `CASE` with hundreds of constant results in a `WHERE`, now take time in proportion to
+  their length to prepare. The time grew with the square of the length before.
+- **Fewer storage reads (`@minnowdb/core`).** When a scan has to estimate its memory a second time, it no
+  longer reads the same data from storage again, as long as there is memory to keep it.
 - **`checkIntegrity()` and `compact()` (`@minnowdb/core`).** The check no longer starts over beside steady
   writes, holds up other requests, or reports damage when a table is dropped or memory is short.
   `compact()` works with a hundred or more tables and with large `NUMERIC` defaults. `db.close()` ends

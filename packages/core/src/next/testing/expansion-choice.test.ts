@@ -319,6 +319,31 @@ describe.each(seedsFor("next-expansion-choice", [0xc210, 0xc211, 0xc212]))("seed
             true,
             0,
           ],
+          // Grouped max over wide text beside a computed JSON document stays within its cap.
+          [
+            700_000,
+            2,
+            64,
+            false,
+            null,
+            [
+              [
+                "HAVING",
+                text(
+                  `((('{"k":' || k || ',"a":"' || v || '"}')::jsonb)::text||a||a)`,
+                  "computed document",
+                  "concat",
+                ),
+                text(
+                  `((('{"k":' || k || ',"a":"' || v || '"}')::jsonb)::text||a)`,
+                  "computed document",
+                  "concat",
+                ),
+              ],
+            ],
+            false,
+            2,
+          ],
         ],
       },
     );
@@ -534,4 +559,36 @@ it("parses a computed document at any cap that holds it, or refuses with 53200",
     }
   }
   expect([...outcomes].sort()).toEqual(["refused", "rows"]);
+});
+
+it("answers grouped max over wide text with a computed JSON document at 64 and 256 MiB", async () => {
+  const sql = `SELECT k, max((('{"k":'||k||'}')::jsonb)::text||a)||'-' u,
+    max((('{"k":'||k||'}')::jsonb)::text||a||a) w
+    FROM docs GROUP BY k ORDER BY k`;
+  for (const [mib, width] of [
+    [64, 700_000],
+    [256, 2_800_000],
+  ] as const) {
+    const { core, governor } = await openCore(mib);
+    try {
+      await pg.exec(`DROP TABLE IF EXISTS docs; ${DDL}`);
+      await core.execute(DDL);
+      const rows = [
+        [0, "a0", null, "v0", null, null, 0],
+        [1, "a1" + "w".repeat(width), null, "v1", null, null, 1],
+      ];
+      for (const row of rows) {
+        await pg.query(INSERT, row);
+        await core.execute(INSERT, row);
+      }
+      const expected = (await pg.query(sql)).rows;
+      const actual = await core.execute(sql);
+      if (!("batches" in actual)) throw new Error("Expected rows");
+      expect(oracleRows(actual), `${String(mib)} MiB`).toEqual(expected);
+      expect(governor.usedBytes, `${String(mib)} MiB`).toBe(0);
+      expect(core.spill.bytesInUse, `${String(mib)} MiB`).toBe(0);
+    } finally {
+      await core.close();
+    }
+  }
 });

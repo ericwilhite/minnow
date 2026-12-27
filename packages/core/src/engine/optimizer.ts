@@ -3163,18 +3163,23 @@ const EXTRA_VOLATILE_OR_SEQUENCE_NAMES: ReadonlySet<string> = new Set([
   "CLOCK_TIMESTAMP",
 ]);
 
-export function expressionHasVolatileOrSequenceCall(expression: Expression): boolean {
-  if (
-    expression.kind === "call" &&
-    (volatileScalarFunctionNames.has(expression.name) ||
-      EXTRA_VOLATILE_OR_SEQUENCE_NAMES.has(expression.name))
-  ) {
-    return true;
-  }
-  if (expression.kind === "subquery" || expression.kind === "exists") {
-    return blockHasVolatileOrSequenceCall(expression.block);
-  }
-  return someChildExpression(expression, expressionHasVolatileOrSequenceCall);
+export function expressionHasVolatileOrSequenceCall(
+  expression: Expression,
+  memo?: Map<Expression, boolean>,
+): boolean {
+  const known = memo?.get(expression);
+  if (known !== undefined) return known;
+  const found =
+    expression.kind === "subquery" || expression.kind === "exists"
+      ? blockHasVolatileOrSequenceCall(expression.block)
+      : (expression.kind === "call" &&
+          (volatileScalarFunctionNames.has(expression.name) ||
+            EXTRA_VOLATILE_OR_SEQUENCE_NAMES.has(expression.name))) ||
+        someChildExpression(expression, (child) =>
+          expressionHasVolatileOrSequenceCall(child, memo),
+        );
+  memo?.set(expression, found);
+  return found;
 }
 
 export function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
@@ -7958,6 +7963,8 @@ export type AstConstResult =
       readonly key: string;
       readonly isBoolType?: boolean;
       readonly isBareNull?: boolean;
+      /** Two constants with the same `type` take part alike in finding a common type. */
+      readonly type?: unknown;
     }
   | { readonly ok: false; readonly mayError: boolean };
 
@@ -7982,6 +7989,8 @@ interface ConstEvalMemo {
   readonly foldable: Map<Expression, boolean>;
   readonly costs: Map<Expression, number>;
   readonly hasColOrParam: Map<Expression, boolean>;
+  readonly hasVolatile: Map<Expression, boolean>;
+  readonly hasNonImmutable: Map<Expression, boolean>;
   readonly simplifiedBool: Map<Expression, Array<Expression | undefined>>;
   readonly syntacticBool: Map<Expression, boolean>;
   readonly safeRewriteBool: Map<Expression, boolean | null | undefined>;
@@ -7997,6 +8006,8 @@ function createConstEvalMemo(): ConstEvalMemo {
     foldable: new Map(),
     costs: new Map(),
     hasColOrParam: new Map(),
+    hasVolatile: new Map(),
+    hasNonImmutable: new Map(),
     simplifiedBool: new Map(),
     syntacticBool: new Map(),
     safeRewriteBool: new Map(),
@@ -8129,10 +8140,16 @@ const NON_IMMUTABLE_CONST_FNS = new Set([
   "TO_TIMESTAMP",
 ]);
 
-function expressionHasNonImmutableConstCall(expression: Expression): boolean {
-  if (expression.kind === "call" && NON_IMMUTABLE_CONST_FNS.has(expression.name)) return true;
-  if (expression.kind === "subquery" || expression.kind === "exists") return false;
-  return childExpressions(expression).some(expressionHasNonImmutableConstCall);
+function expressionHasNonImmutableConstCall(expression: Expression, memo: ConstEvalMemo): boolean {
+  const known = memo.hasNonImmutable.get(expression);
+  if (known !== undefined) return known;
+  const found =
+    (expression.kind === "call" && NON_IMMUTABLE_CONST_FNS.has(expression.name)) ||
+    (expression.kind !== "subquery" &&
+      expression.kind !== "exists" &&
+      someChildExpression(expression, (child) => expressionHasNonImmutableConstCall(child, memo)));
+  memo.hasNonImmutable.set(expression, found);
+  return found;
 }
 
 function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): AstConstResult {
@@ -8142,8 +8159,8 @@ function tryEvalSafeConstant(expression: Expression, memo: ConstEvalMemo): AstCo
   let computed: AstConstResult;
   if (
     expressionHasColumnOrParam(expr, memo) ||
-    expressionHasVolatileOrSequenceCall(expr) ||
-    expressionHasNonImmutableConstCall(expr)
+    expressionHasVolatileOrSequenceCall(expr, memo.hasVolatile) ||
+    expressionHasNonImmutableConstCall(expr, memo)
   ) {
     computed = { ok: false, mayError: false };
   } else if (activeConstEval !== undefined) {
@@ -8239,6 +8256,19 @@ function hasConstantErrorCandidate(expression: Expression, memo: ConstEvalMemo):
   return computed;
 }
 
+/** The first of `constants` with each type, and every one whose type is not known. */
+function oneOfEachType(constants: readonly Expression[], memo: ConstEvalMemo): Expression[] {
+  const types = new Set<string>();
+  return constants.filter((constant) => {
+    const value = tryEvalSafeConstant(constant, memo);
+    if (!value.ok || value.type === undefined) return true;
+    const type = JSON.stringify(value.type);
+    if (types.has(type)) return false;
+    types.add(type);
+    return true;
+  });
+}
+
 function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEvalMemo): boolean {
   const expr = unwrapGuardedExpression(expression);
   if (expr.kind === "subquery" || expr.kind === "exists") return false;
@@ -8277,6 +8307,10 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
     if (expr.otherwise !== undefined && !expressionHasColumnOrParam(expr.otherwise, memo)) {
       constOutputs.push(expr.otherwise);
     }
+    // The first probe reads every output as the type they have together. When all can be read, only
+    // the value of `out` can still raise, and one output of each type is enough to find that type.
+    let others: readonly Expression[] = constOutputs;
+    let probedAll = false;
     const outputCoercionErrors = (out: Expression): boolean => {
       if (constOutputs.length < 2 || expressionHasColumnOrParam(out, memo)) return false;
       const ev = tryEvalSafeConstant(out, memo);
@@ -8284,9 +8318,13 @@ function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEv
       const probe: Expression = {
         kind: "call",
         name: "COALESCE",
-        arguments: [out, ...constOutputs.filter((other) => other !== out)],
+        arguments: [out, ...others.filter((other) => other !== out)],
       };
       const probed = tryEvalSafeConstant(probe, memo);
+      if (!probedAll) {
+        probedAll = true;
+        others = oneOfEachType(constOutputs, memo);
+      }
       return !probed.ok && probed.mayError;
     };
     for (const branch of expr.branches) {
@@ -8329,7 +8367,7 @@ function isFoldableConstant(expression: Expression, memo: ConstEvalMemo): boolea
     computed = true;
   } else if (
     !expressionHasColumnOrParam(expr, memo) &&
-    !expressionHasVolatileOrSequenceCall(expr)
+    !expressionHasVolatileOrSequenceCall(expr, memo.hasVolatile)
   ) {
     const ev = tryEvalSafeConstant(expr, memo);
     computed = ev.ok;
@@ -9121,7 +9159,7 @@ export function outerProbeBlockWithMeta(
   if (
     sourceHasVolatileOrSequence(block.base) ||
     retainedJoins.some(joinHasVolatileOrSequence) ||
-    outerExpressions.some(expressionHasVolatileOrSequenceCall)
+    outerExpressions.some((outer) => expressionHasVolatileOrSequenceCall(outer))
   ) {
     throw new TypeError(
       "Correlated subqueries over volatile or sequence FROM sources are not supported",

@@ -52,6 +52,8 @@ import {
   expansionProgressBytes,
   expansionQuickBytes,
   expansionStepBytes,
+  expansionTightens,
+  tightenExpansion,
   makesValues,
   expansionSites,
   sitesUnderAggregates,
@@ -160,8 +162,10 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  runsInFrame,
   slicedJsonInspect,
 } from "../ir/json-expression.js";
+import { operandsOf } from "../ir/operands.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
 import {
@@ -317,28 +321,12 @@ import { windowSuppliesOrder } from "./window-order.js";
 
 /** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
 function variableWidthExpr(expr: ScalarExpr): boolean {
-  if (jsonExpression(expr)) return true;
-  if (
-    expr.op !== "column" &&
-    expr.op !== "literal" &&
-    expr.op !== "param" &&
-    layoutOf(expr.type) === "varlen"
-  )
-    return true;
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) continue;
-    for (const item of Array.isArray(value) ? value : [value]) {
-      if (item === null || typeof item !== "object") continue;
-      if ("op" in item && variableWidthExpr(item as ScalarExpr)) return true;
-      if (
-        "then" in item &&
-        (variableWidthExpr((item as { then: ScalarExpr }).then) ||
-          variableWidthExpr((item as { when: ScalarExpr }).when))
-      )
-        return true;
-    }
-  }
-  return false;
+  const computed = expr.op !== "column" && expr.op !== "literal" && expr.op !== "param";
+  return (
+    runsInFrame(expr) ||
+    (computed && layoutOf(expr.type) === "varlen") ||
+    operandsOf(expr).some(variableWidthExpr)
+  );
 }
 
 /**
@@ -2922,18 +2910,27 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
-                onRefuse: (bytes, ownNeed, borrowBytes, singleRowPayloadBytes) => {
-                  // For a single-row INSERT/UPSERT/UPDATE batch, the write path unavoidably holds
-                  // both the batch vector (1x) and the memtable + step growth (2x) simultaneously
-                  // (`write/step-charge.ts`). Including that 3x single-row floor prevents an
-                  // impossible insert (e.g. 32 MiB @ 64 MiB) from reporting `overCap: false` while
-                  // a cursor is parked.
-                  const writeRowFloor =
-                    singleRowPayloadBytes > 0 &&
-                    runtime.plan.root.op === "modify" &&
-                    runtime.plan.root.kind !== "delete"
-                      ? singleRowPayloadBytes * 3
-                      : 0;
+                onRefuse: (bytes, ownNeed, borrowBytes, row) => {
+                  // A write of one row holds the statement's other grants, the row's batch and
+                  // the memtable step at once (`write/step-charge.ts`). Where they never fit
+                  // together, closing a cursor cannot help.
+                  let writeRowFloor = 0;
+                  const { root } = runtime.plan;
+                  if (row !== null && root.op === "modify" && root.kind !== "delete") {
+                    const step =
+                      (root.kind === "update"
+                        ? null
+                        : runtime.request.statement?.singleRowWriteFloor?.(
+                            root.tableId,
+                            row.payloads,
+                          )) ?? 2 * row.payloads.reduce((sum, bytes) => sum + bytes, 0);
+                    if (step > 0)
+                      writeRowFloor =
+                        runtime.ownGrantHeldBytes -
+                        grant.held +
+                        Math.max(minimum, row.batchBytes) +
+                        step;
+                  }
                   return throwExpressionAdmissionError(
                     runtime,
                     grant,
@@ -2943,6 +2940,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     borrowBytes,
                     false,
                     writeRowFloor,
+                    false,
                   );
                 },
                 signal: runtime.signal,
@@ -5470,6 +5468,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             }
             return resultColumnBytes.get(source)?.get(column) ?? null;
           },
+          saved(id, column) {
+            const cut = phases.get(runtime)?.resume;
+            if (cut?.kind !== "aggregate" || cut.rel !== id) return undefined;
+            const planner = aggregatePlanners.get(id);
+            const columns = cut.phase.columnBytes;
+            if (!planner || !columns) return undefined;
+            const key = planner.rel.groupBy[column];
+            if (key !== undefined) {
+              const bytes = columns[key];
+              return bytes !== undefined && bytes >= 0 ? bytes : undefined;
+            }
+            const callIndex = column - planner.rel.groupBy.length;
+            const call = planner.rel.aggregates[callIndex];
+            if (call && (call.fn === "min" || call.fn === "max") && call.args[0]?.op === "column") {
+              const bytes = columns[call.args[0].index];
+              const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
+              return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;
+            }
+            return undefined;
+          },
         });
         if (width === null) return null;
         widths.push(width);
@@ -6448,7 +6466,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 aggregateChoices.get(runtime)?.set(cut.rel, restore);
                 const planner = aggregatePlanners.get(cut.rel);
                 if (planner)
-                  runtime.aggregateProgress(cut.rel, restore.kind, aggregateLayout(planner.rel));
+                  runtime.aggregateProgress(
+                    cut.rel,
+                    restore.kind,
+                    aggregateProgressLayout(
+                      planner.rel,
+                      (source, column) =>
+                        boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
+                      cut.phase.columnBytes === undefined
+                        ? undefined
+                        : {
+                            columns: cut.phase.columnBytes,
+                            ...(cut.phase.callBytes === undefined
+                              ? {}
+                              : { calls: cut.phase.callBytes }),
+                          },
+                    ),
+                  );
               }
               semanticActive = remaining;
               configureJson(next, cut);
@@ -6559,12 +6593,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         runtime.sizingBytes,
         runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
       );
+    /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
+    const smallerProgram = (least: () => number, other: Program | null): Program | null => {
+      const smaller = options.spooled ?? other;
+      // Most statements have neither, and `servableCap` is not cheap.
+      if (smaller === null && !expansionTightens(runtime)) return null;
+      if (least() <= servableCap()) return null;
+      if (smaller === null) tightenExpansion(runtime);
+      return smaller ?? genericProgram;
+    };
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
-      if (options.spooled !== undefined && expansionMinimumBytes(runtime, entries) > servableCap())
-        return options.spooled(runtime, sink);
+      const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
+      if (smaller !== null) return smaller(runtime, sink);
       if (!hasJson) return execute();
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
@@ -7221,12 +7264,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // The optional recipe must fit what admission can ever grant this statement
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.
-      const smaller = options.spooled ?? (aggregatePlanners.size === 0 ? fallback : null);
-      const least =
-        options.spooled === undefined
-          ? runtime.minimumBytes(entries)
-          : expansionMinimumBytes(runtime, entries);
-      if (smaller !== null && least > servableCap()) {
+      const smaller = smallerProgram(
+        () =>
+          options.spooled === undefined
+            ? runtime.minimumBytes(entries)
+            : expansionMinimumBytes(runtime, entries),
+        aggregatePlanners.size === 0 ? fallback : null,
+      );
+      if (smaller !== null) {
         runtime.sourceBounds(new Map());
         runtime.readMinimum(0, 0);
         return yield* readValue(smaller(runtime, sink));

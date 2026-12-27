@@ -122,7 +122,34 @@ for (const seed of seedsFor("next-refusal-label", [16_016, 16_017]))
           }
         },
       ),
-      { seed, numRuns: 40 },
+      {
+        seed,
+        numRuns: 40,
+        examples: [
+          [
+            {
+              cap: 96,
+              last: 1,
+              stored: 8,
+              reopen: false,
+              cursors: 2,
+              frameRows: 2,
+              part: 0.2728417217731476,
+            },
+          ],
+          [
+            {
+              cap: 96,
+              last: 1,
+              stored: 8,
+              reopen: false,
+              cursors: 2,
+              frameRows: 2,
+              part: 27_465_146 / (96 * MIB),
+            },
+          ],
+        ],
+      },
     );
     reach.assertReached();
   });

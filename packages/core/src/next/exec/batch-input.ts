@@ -1061,6 +1061,37 @@ function columnValueAt(col: BatchInputColumn, row: number): ParameterValue {
   }
 }
 
+/** One input row on its own: each column's payload, and the bytes its one-row batch holds. */
+export interface InputRowBytes {
+  readonly payloads: readonly number[];
+  readonly batchBytes: number;
+}
+
+/** Bytes of a one-row vector of `type`. */
+function oneRowVectorBytes(type: PhysicalType, valid: boolean, payload: number): number {
+  const validity = valid ? 0 : 4;
+  switch (type.kind) {
+    case "bool":
+      return validity + 1;
+    case "int32":
+    case "float32":
+    case "date":
+    case "locator":
+      return validity + 4;
+    case "int64":
+    case "float64":
+    case "time":
+    case "timestamp":
+      return validity + 8;
+    case "uuid":
+    case "interval":
+    case "decimal":
+      return validity + 16;
+    default:
+      return validity + 8 + payload;
+  }
+}
+
 export interface BatchInputSourceOptions {
   readonly types: readonly PhysicalType[];
   readonly input: BatchInput;
@@ -1073,7 +1104,8 @@ export interface BatchInputSourceOptions {
     bytes: number,
     ownNeed: number,
     borrowBytes: number,
-    singleRowPayloadBytes: number,
+    /** The row, when it was refused as a batch of its own. */
+    row: InputRowBytes | null,
   ) => never;
   readonly signal: AbortSignal;
   readonly stopped: () => boolean;
@@ -1087,20 +1119,14 @@ export class BatchInputSource implements BatchSource {
   readonly #sizingBytes: number;
   readonly #capBytes: number;
   readonly #usedBytes: () => number;
-  readonly #onRefuse:
-    | ((
-        bytes: number,
-        ownNeed: number,
-        borrowBytes: number,
-        singleRowPayloadBytes: number,
-      ) => never)
-    | undefined;
+  readonly #onRefuse: BatchInputSourceOptions["onRefuse"];
   readonly #signal: AbortSignal;
   readonly #stopped: () => boolean;
   #offset = 0;
   #heldBytes = 0;
   #aborted = false;
-  #currentSingleRowPayload = 0;
+  /** The batch being built is the one row at `#offset`. */
+  #oneRow = false;
 
   constructor(options: BatchInputSourceOptions) {
     this.#types = options.types;
@@ -1167,14 +1193,28 @@ export class BatchInputSource implements BatchSource {
     return false;
   }
 
-  #throwAdmissionError(
-    bytes: number,
-    singleRowPayloadBytes = this.#currentSingleRowPayload,
-  ): never {
+  #rowBytes(row: number): InputRowBytes {
+    const payloads: number[] = [];
+    let batchBytes = 0;
+    for (const [c, type] of this.#types.entries()) {
+      const col = this.#input.columns[c];
+      if (col === undefined) throw new TypeError("Missing batch input column");
+      const payload = exactCellPayloadBytes(type, col, row);
+      payloads.push(payload);
+      batchBytes += oneRowVectorBytes(type, isColumnValidAt(col, row), payload);
+    }
+    return { payloads, batchBytes };
+  }
+
+  #throwAdmissionError(bytes: number): never {
     const ownNeed = this.#grant.allocated + bytes;
     const borrowBytes = Math.max(0, bytes - allocatableFree(this.#grant));
-    if (this.#onRefuse !== undefined)
-      this.#onRefuse(bytes, ownNeed, borrowBytes, singleRowPayloadBytes);
+    this.#onRefuse?.(
+      bytes,
+      ownNeed,
+      borrowBytes,
+      this.#oneRow ? this.#rowBytes(this.#offset) : null,
+    );
     if (ownNeed > this.#sizingBytes) {
       throw deterministicAdmissionError("batch input", ownNeed, this.#sizingBytes);
     }
@@ -1282,7 +1322,6 @@ export class BatchInputSource implements BatchSource {
 
     // Reserve memory for the chosen batch; under tight caps shrink to 1 row with exact sizing before refusing 53200.
     let reserved = await this.#tryCharge(estimated);
-    let singleRowPayload = 0;
     if (!reserved) {
       count = 1;
       estimated = 16;
@@ -1291,24 +1330,12 @@ export class BatchInputSource implements BatchSource {
         const col = this.#input.columns[c];
         if (type === undefined || col === undefined)
           throw new TypeError("Missing batch input column");
-        const payload = exactCellPayloadBytes(type, col, start);
-        estimated += estimateCellBytes(type, col, start, payload);
-        singleRowPayload += payload;
+        estimated += estimateCellBytes(type, col, start, exactCellPayloadBytes(type, col, start));
       }
       reserved = await this.#tryCharge(estimated, true);
-    } else if (count === 1) {
-      for (let c = 0; c < width; c++) {
-        const type = this.#types[c];
-        const col = this.#input.columns[c];
-        if (type === undefined || col === undefined)
-          throw new TypeError("Missing batch input column");
-        singleRowPayload += exactCellPayloadBytes(type, col, start);
-      }
     }
-    this.#currentSingleRowPayload = singleRowPayload;
-    if (!reserved) {
-      this.#throwAdmissionError(estimated, singleRowPayload);
-    }
+    this.#oneRow = count === 1;
+    if (!reserved) this.#throwAdmissionError(estimated);
 
     // Release the conservative estimate as we replace it with exact per-column buffer charges.
     this.release();
