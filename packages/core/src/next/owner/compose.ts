@@ -35,10 +35,10 @@ import {
 } from "./merge-keys.js";
 import { followBatchKeys, followKeys, followKeysBytes, keyLiteral } from "./follow-keys.js";
 import { batchInputMinimumBytes } from "../exec/batch-input.js";
-import { keyTypes } from "../write/key-forwards.js";
+import { keyTypes, tablesInKeys } from "../write/key-forwards.js";
 import { need } from "../write/bytes.js";
 import { keyUses, rewritten, withViews, type KeyUses } from "../lower/key-uses.js";
-import { KEY_FORWARDS_TABLE_ID, type KeyForwards } from "../access/key-forwards.js";
+import { forwardsOf, type KeyForwards } from "../access/key-forwards.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { KeyChangeView } from "../live/key-stream.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
@@ -109,6 +109,7 @@ import {
   RepeatedTargetError,
   type ReferentialActions,
   type Statement,
+  type StatementForwarding,
   type TableRules,
 } from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
@@ -974,11 +975,16 @@ class ComposedEngine implements CatalogOwnerEngine {
     const lowered = statement.lowered;
     if (lowered.kind !== "query" && lowered.kind !== "modify") return [];
     const { catalog, followsKeys } = this.#options.writePath;
+    // (A statement of an older catalog runs again anyway.)
+    if (!followsKeys || catalog.version !== statement.catalogVersion) return lowered.reads;
+    const uses = this.keyUses(statement, catalog)?.uses ?? [];
+    if (uses.length === 0) return lowered.reads;
     // Also before there is a forward: the first one may concern it.
-    const follows =
-      followsKeys &&
-      (catalog.version !== statement.catalogVersion || this.keyUses(statement, catalog) !== null);
-    return follows ? [...lowered.reads, KEY_FORWARDS_TABLE_ID] : lowered.reads;
+    const named = tablesInKeys(
+      catalog,
+      uses.map(({ tableId }) => tableId),
+    );
+    return [...lowered.reads, ...[...named].map(forwardsOf)];
   }
 
   #live: LiveRuntime | null = null;
@@ -1379,6 +1385,8 @@ class ComposedSession implements EngineSession {
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
   readonly #runTimes = new WeakMap<RunContext, number>();
+  /** Runs of `mergeKey`, whose references get their keys from its target. */
+  readonly #merging = new WeakSet<RunContext>();
   /**
    * The last LSN an answer of this session rested on: its own commits, and what its writes saw of
    * others, which strict durability may not have stored yet. No later read sees less.
@@ -1501,6 +1509,10 @@ class ComposedSession implements EngineSession {
       this.#runTimes.set(context, time);
     }
     return time;
+  }
+
+  #forwarding(context: RunContext): StatementForwarding {
+    return { now: this.#runTime(context), takesBack: this.#merging.has(context) };
   }
 
   /** The time of a run's statement; a transaction's statements have the time it began. */
@@ -2059,7 +2071,7 @@ class ComposedSession implements EngineSession {
   ): Promise<T> | null {
     if (!this.#writePath().hasKeyForwards) return null;
     const statement = tx.statement({
-      forwardingTime: this.#runTime(context),
+      forwarding: this.#forwarding(context),
       readOnly: true,
       rules: this.#rules(() => statement.catalog),
       signal: context.signal,
@@ -2105,7 +2117,7 @@ class ComposedSession implements EngineSession {
           );
       }
       const statement = tx.statement({
-        forwardingTime: this.#runTime(context),
+        forwarding: this.#forwarding(context),
         readOnly: true,
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -2333,7 +2345,7 @@ class ComposedSession implements EngineSession {
           openRoot,
         );
         const statement = tx.statement({
-          forwardingTime: this.#runTime(context),
+          forwarding: this.#forwarding(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
@@ -2515,7 +2527,7 @@ class ComposedSession implements EngineSession {
       activeRoot,
     );
     const statement = tx.statement({
-      forwardingTime: this.#runTime(context),
+      forwarding: this.#forwarding(context),
       rules: (id) => rowRules.table(id),
       targets: rowRules.targets,
       signal: context.signal,
@@ -2764,7 +2776,7 @@ class ComposedSession implements EngineSession {
       },
       governor: options.governor,
       signal: context.signal,
-      forwardingTime: this.#runTime(context),
+      forwarding: this.#forwarding(context),
       rowLimit,
       execution: {
         reads: options.reads,
@@ -2890,7 +2902,7 @@ class ComposedSession implements EngineSession {
         root,
       );
       const statement = tx.statement({
-        forwardingTime: this.#runTime(context),
+        forwarding: this.#forwarding(context),
         rules: (id) => rowRules.table(id),
         targets: rowRules.targets,
         signal: context.signal,
@@ -2982,7 +2994,7 @@ class ComposedSession implements EngineSession {
       root,
     );
     const statement = tx.statement({
-      forwardingTime: this.#runTime(context),
+      forwarding: this.#forwarding(context),
       rules: (id) => rowRules.table(id),
       targets: rowRules.targets,
       signal: context.signal,
@@ -3225,7 +3237,7 @@ class ComposedSession implements EngineSession {
         lowered = fresh;
       }
       const statement = tx.statement({
-        forwardingTime: this.#runTime(context),
+        forwarding: this.#forwarding(context),
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
       });
@@ -3248,8 +3260,13 @@ class ComposedSession implements EngineSession {
         throw error;
       }
       if (lowered.followUp !== null) {
-        const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog);
-        const followUp = plannedFollowUp.lowered;
+        const written = this.#engine.lower(lowered.followUp, tx.catalog);
+        const { statement: planned, params } = (await this.#atTransaction(
+          tx,
+          context,
+          (view, writer) => this.#followed(written, [], view, writer, context),
+        )) ?? { statement: written, params: [] };
+        const followUp = planned.lowered;
         if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
         if (followUp.plan.root.op !== "modify")
           throw new TypeError("Missing follow-up modification");
@@ -3260,14 +3277,14 @@ class ComposedSession implements EngineSession {
           followUp.plan.root,
         );
         const next = tx.statement({
-          forwardingTime: this.#runTime(context),
+          forwarding: this.#forwarding(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
         });
         const execution = this.#execute(
           followUp.plan,
-          boundParameters(plannedFollowUp, []),
+          boundParameters(planned, params),
           context,
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
@@ -3586,6 +3603,7 @@ class ComposedSession implements EngineSession {
 
   /** `mergeKey` (merge-keys.ts). */
   #merge(input: BatchWrite, context: RunContext): Run {
+    this.#merging.add(context);
     const start = (tx: WriteTransaction): StartedWrite => {
       let running: StartedWrite | null = null;
       let usedSequence = false;
@@ -3663,7 +3681,7 @@ class ComposedSession implements EngineSession {
     work: (statement: StatementImpl) => Promise<T>,
   ): Promise<T> {
     const statement = tx.statement({
-      forwardingTime: this.#runTime(context),
+      forwarding: this.#forwarding(context),
       rules: this.#rules(() => statement.catalog),
       signal: context.signal,
     });
@@ -3749,7 +3767,7 @@ class ComposedSession implements EngineSession {
     };
     if (this.#state === "open" && this.#tx !== null) {
       const statement = this.#tx.statement({
-        forwardingTime: now,
+        forwarding: { now },
         readOnly: true,
         rules: this.#rules(() => statement.catalog),
         signal,

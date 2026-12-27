@@ -74,6 +74,7 @@ import {
   ForwardView,
   forwardColumns,
   primaryIndex,
+  sameBytes,
   withRows,
   type KeyRow,
 } from "./key-forwards.js";
@@ -1916,7 +1917,8 @@ export class StatementImpl implements Statement {
     this.readOnly = options.readOnly === true;
     this.triggers = options.triggers;
     this.actions = options.actions ?? null;
-    this.#forwardingTime = options.forwardingTime;
+    this.#forwardingTime = options.forwarding?.now;
+    this.takesKeys = options.forwarding?.takesBack === true;
     this.#skipsTriggers = options.skipsTriggers === true;
     this.#start = tx.undo.length;
     this.#startCatalog = tx.catalog;
@@ -1950,6 +1952,8 @@ export class StatementImpl implements Statement {
   }
 
   readonly #forwardingTime: number | undefined;
+  /** `StatementForwarding.takesBack`. */
+  readonly takesKeys: boolean;
   #moves: KeyMoves | null | undefined;
 
   /** What it does with key forwards; null where the write path keeps none. */
@@ -1981,9 +1985,12 @@ export class StatementImpl implements Statement {
         return statement.view;
       },
       current: () => statement.current(),
-      forwardView: (view) =>
-        new ForwardView(view, statement.catalog, (table, rowIds, columnIds) =>
-          statement.readRowColumns(table, rowIds, columnIds),
+      forwardView: (view, settle) =>
+        new ForwardView(
+          view,
+          statement.catalog,
+          (table, rowIds, columnIds) => statement.readRowColumns(table, rowIds, columnIds),
+          settle,
         ),
       lastRowBefore: (tableId) =>
         statement.view.state.tables.has(tableId) ? lastRowId(statement.view, tableId) : -1,
@@ -3983,7 +3990,7 @@ export class StatementImpl implements Statement {
   ): Promise<void> {
     const { child, fk } = key;
     this.#acted++;
-    const writer = new TableWriterImpl(this, child, { onRepeat: "first" });
+    const writer = new TableWriterImpl(this, child, { onRepeat: "first" }, true);
     if (fk.onDelete === "cascade") {
       await writer.applyDelete(rows);
       return;
@@ -4114,7 +4121,7 @@ export class StatementImpl implements Statement {
     }
     for (const [childId, rows] of plans) {
       const def = need(this.tx.catalog.table(childId));
-      const writer = new TableWriterImpl(this, def, { onRepeat: "first" });
+      const writer = new TableWriterImpl(this, def, { onRepeat: "first" }, true);
       // Group rows that update the same set of columns so we batch updates per chunk instead of
       // running one TableWriterImpl + readRows + admitStep per child row.
       const groups = new Map<
@@ -4605,6 +4612,8 @@ export class TableWriterImpl implements TableWriter {
   readonly #onRepeat: "error" | "first";
   readonly #inputView: SnapshotImpl | null;
   readonly #uniqueTargets: boolean;
+  /** What becomes of a retired primary key that a row is written with. */
+  readonly #retired: "refuse" | "take";
   // One scalar cursor per existing writer: repeated one-row upserts must not leave
   // a row effect per input for the bounded commit encoder's repeated passes.
   #lastRowsUndo = -1;
@@ -4621,8 +4630,11 @@ export class TableWriterImpl implements TableWriter {
     readonly statement: StatementImpl,
     readonly def: TableDef,
     options: TableWriteOptions,
+    /** The rows get their keys from others (their parents): retired ones too. */
+    takesKeys = statement.takesKeys,
   ) {
     this.tableId = def.id;
+    this.#retired = takesKeys ? "take" : "refuse";
     this.#meta = tableDefMeta(def);
     this.#keys = statement.tx.hooks.keys;
     this.#assigned = options.assigned ?? [];
@@ -4985,7 +4997,7 @@ export class TableWriterImpl implements TableWriter {
   async #replaced(
     rows: Batch,
     update: FollowedOptions["update"] | null,
-    retired: "refuse" | "follow" | "keep",
+    retired: "refuse" | "take" | "follow" | "keep",
   ): Promise<Batch> {
     const { length, selection } = rows;
     const replaced = await need(this.statement.moves).follow(
@@ -5039,7 +5051,13 @@ export class TableWriterImpl implements TableWriter {
       update: (rows) =>
         this.statement.guard(() => {
           const columns = forwardColumns(rows.map(({ next }) => next));
-          const moved = [ForwardColumn.toRef, ForwardColumn.toValues, ForwardColumn.noticedTo];
+          const moved: number[] = [
+            ForwardColumn.toRef,
+            ForwardColumn.toValues,
+            ForwardColumn.noticedTo,
+          ];
+          if (rows.some(({ old, next }) => !sameBytes(old.fromRef, next.fromRef)))
+            moved.push(ForwardColumn.fromRef);
           const at = Uint16Array.from(rows, (_, k) => k);
           return this.#update(
             rows.map(({ old }) => old.rowId),
@@ -6348,7 +6366,7 @@ export class TableWriterImpl implements TableWriter {
   /**
    * An update's new rows with current keys for the old ones that the foreign keys it assigns name;
    * null when there are none. A foreign key it assigns in part names a key with its other columns,
-   * so more columns than assigned may change. Refuses a primary key that is retired.
+   * so more columns than assigned may change. Claims the primary keys (`KeyMoves.claim`).
    */
   async #followedUpdate(
     columnIds: readonly number[],
@@ -6358,7 +6376,7 @@ export class TableWriterImpl implements TableWriter {
   ): Promise<{ columns: FlatVector[]; columnIds: readonly number[] } | null> {
     const moves = need(this.statement.moves);
     const batch: Batch = { length, columns, selection: null };
-    const next = await this.#replaced(batch, { old, assigned: columnIds }, "refuse");
+    const next = await this.#replaced(batch, { old, assigned: columnIds }, this.#retired);
     const changed =
       next === batch
         ? columnIds
@@ -6368,7 +6386,7 @@ export class TableWriterImpl implements TableWriter {
               : [],
           );
     if (primaryIndex(this.def)?.columnIds.some((id) => changed.includes(id)) === true)
-      await moves.claim(this.def, next.columns, null, length, old);
+      await moves.claim(this.def, next.columns, null, length, old, this.#retired === "take");
     return next === batch ? null : { columns: next.columns as FlatVector[], columnIds: changed };
   }
 

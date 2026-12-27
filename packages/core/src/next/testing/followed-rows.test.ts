@@ -93,3 +93,38 @@ it("a computed NUMERIC key is followed whatever its digits are held in", async (
     await db.close();
   }
 });
+
+it("CREATE TABLE AS reads the row that an old key names", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  await db.execute("CREATE TABLE p (id INT PRIMARY KEY, v TEXT)");
+  await db.execute("INSERT INTO p VALUES (-1, 'a'), (2, 'b')");
+  await db.execute("UPDATE p SET id = 9 WHERE id = -1");
+  await db.execute("CREATE TABLE one AS SELECT * FROM p WHERE id = -1");
+  await db.transaction(async (tx) => {
+    await tx.execute("UPDATE p SET id = 20 WHERE id = 2");
+    await tx.execute("CREATE TABLE two AS SELECT * FROM p WHERE id IN (-1, 2)");
+  });
+  expect((await db.query("SELECT * FROM one")).tuples()).toEqual([[9, "a"]]);
+  expect((await db.query("SELECT * FROM two ORDER BY id")).tuples()).toEqual([
+    [9, "a"],
+    [20, "b"],
+  ]);
+  await db.close();
+});
+
+it("a NUMERIC key that contains its reference is found by the parent's old key", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  for (const sql of [
+    "CREATE TABLE p (id NUMERIC(12, 2) PRIMARY KEY)",
+    "CREATE TABLE c (id NUMERIC(12, 2) REFERENCES p (id), line INT, v INT, PRIMARY KEY (id, line))",
+    "INSERT INTO p VALUES (1.25)",
+    "UPDATE p SET id = 6.00 WHERE id = 1.25",
+    "INSERT INTO c VALUES (6.00, 1, 1)",
+  ])
+    await db.execute(sql);
+  for (const where of ["id = 1.25 AND line = 1", "(id, line) IN ((1.25, 1), (8, 8))"])
+    expect((await db.query(`SELECT v FROM c WHERE ${where}`)).tuples()).toEqual([[1]]);
+  await db.execute("UPDATE c SET v = 2 WHERE id = $1 AND line = $2", ["1.25", 1]);
+  expect((await db.query("SELECT * FROM c")).tuples()).toEqual([["6.00", 1, 2]]);
+  await db.close();
+});

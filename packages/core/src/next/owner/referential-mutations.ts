@@ -232,7 +232,7 @@ export class NativeReferentialMutations {
               }
             }
           }
-          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal);
+          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal, "row");
           check();
         }
         // PG's SET DEFAULT action also checks the OLD parent key after its child

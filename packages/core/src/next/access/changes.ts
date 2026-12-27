@@ -35,6 +35,8 @@ export interface CommittedChange {
   readonly catalog: boolean;
   /** Key forwards were written (key-changes.ts); also true when `unknown`. */
   readonly keyChanges: boolean;
+  /** Rows were updated or deleted, not only inserted; also true when `unknown`. */
+  readonly rewrites: boolean;
   readonly replacement: boolean;
   /** Globally dirty, never an empty set of effects. */
   readonly unknown: boolean;
@@ -111,6 +113,7 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
+    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -123,6 +126,7 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
+    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -133,6 +137,7 @@ export class ChangeFeed {
     tableCount: 0,
     catalog: false,
     keyChanges: false,
+    rewrites: false,
     replacement: false,
     unknown: false,
   };
@@ -235,7 +240,7 @@ export class ChangeFeed {
     this.#prepared = owner;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
-    this.#event.keyChanges = false;
+    this.#event.keyChanges = this.#event.rewrites = false;
     const rekeys: StatementRekeys[] = [];
     for (const entry of undo) {
       if (entry.tableId === KEY_FORWARDS_TABLE_ID) {
@@ -250,14 +255,14 @@ export class ChangeFeed {
       switch (entry.kind) {
         case "rows":
         case "deletes":
-          if (entry.tableId === undefined) this.#event.unknown = this.#event.keyChanges = true;
+          if (entry.kind === "deletes") this.#event.rewrites = true;
+          if (entry.tableId === undefined) this.#widen();
           else {
             let found = false;
             for (let i = 0; i < this.#event.tableCount; i++)
               if (this.#tables[i] === entry.tableId) found = true;
             if (!found) {
-              if (this.#event.tableCount === CHANGE_TABLE_LIMIT)
-                this.#event.unknown = this.#event.keyChanges = true;
+              if (this.#event.tableCount === CHANGE_TABLE_LIMIT) this.#widen();
               else this.#tables[this.#event.tableCount++] = entry.tableId;
             }
           }
@@ -273,18 +278,21 @@ export class ChangeFeed {
         case "indexDelta":
           break;
         default:
-          this.#event.unknown = this.#event.keyChanges = true;
+          this.#widen();
           this.#rekeyReset = true;
       }
     }
     this.#prepareRekeys(rekeys);
   }
+  #widen(): void {
+    this.#event.unknown = this.#event.keyChanges = this.#event.rewrites = true;
+  }
   /** Only field writes: no allocation, IO, observer callout or validation after publication. */
   install(owner: unknown, lsn: number): void {
     if (this.#prepared !== owner) {
       this.#event.tableCount = 0;
-      this.#event.unknown = true;
-      this.#event.catalog = this.#event.keyChanges = true;
+      this.#widen();
+      this.#event.catalog = true;
       this.#rekeyReset = true;
     }
     if (this.#rekeyReset) {
@@ -380,6 +388,7 @@ export class ChangeFeed {
       tableCount: number;
       catalog: boolean;
       keyChanges: boolean;
+      rewrites: boolean;
       replacement: boolean;
       unknown: boolean;
     },
@@ -389,6 +398,7 @@ export class ChangeFeed {
     into.tableCount = from.tableCount;
     into.catalog = from.catalog;
     into.keyChanges = from.keyChanges;
+    into.rewrites = from.rewrites;
     into.replacement = from.replacement;
     into.unknown = from.unknown;
     for (let i = 0; i < from.tableCount; i++) into.tables[i] = from.tables[i] ?? 0;
@@ -413,6 +423,7 @@ export class ChangeFeed {
       into.lsn = from.lsn;
       into.catalog ||= from.catalog;
       into.keyChanges ||= from.keyChanges;
+      into.rewrites ||= from.rewrites;
       into.replacement ||= from.replacement;
       into.unknown ||= from.unknown;
       for (let i = 0; i < from.tableCount; i++) {
@@ -435,8 +446,8 @@ export class ChangeFeed {
     this.#dropHistory();
     this.#floor = lsn;
     this.#event.tableCount = 0;
-    this.#event.catalog = this.#event.replacement = this.#event.unknown = true;
-    this.#event.keyChanges = true;
+    this.#widen();
+    this.#event.catalog = this.#event.replacement = true;
     this.#event.previousLsn = this.#event.lsn;
     this.#event.lsn = lsn;
     this.#prepared = null;

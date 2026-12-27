@@ -5,7 +5,7 @@
 import { ownedController } from "../signals.js";
 import { CHANGE_LISTENER_BYTES, type ChangeFeed, type CommittedChange } from "../access/changes.js";
 import { keyChangeBytes, type KeyChangeRun } from "../access/key-changes.js";
-import { KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
+import { forwardsOf } from "../access/key-forwards.js";
 import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
 import {
@@ -92,6 +92,8 @@ class Entry {
   refusalReported = false;
   sentAt = 0;
   acknowledgedLsn: number | null = null;
+  /** The last commit heard of that updated or deleted rows of its tables. */
+  rewrittenLsn = -1;
   retained: LiveDelivery | null = null;
   fingerprint: ResultFingerprint | null = null;
   stage: LiveDelivery | null = null;
@@ -565,6 +567,7 @@ export class LiveRuntime {
         for (const stream of this.#keyStreams) stream.poke();
         for (const entry of this.#entries) {
           entry.dirty = true;
+          entry.rewrittenLsn = this.#seen;
           entry.dependenciesKnown = false;
           entry.planError = false;
         }
@@ -788,22 +791,29 @@ export class LiveRuntime {
     if (event.lsn === this.#seen) return;
     const missed = event.previousLsn !== this.#seen;
     this.#seen = event.lsn;
-    if (missed || event.keyChanges) {
-      for (const stream of this.#keyStreams) stream.poke();
-      // A query that names a key depends on what that key leads to.
-      for (const entry of this.#byTable.get(KEY_FORWARDS_TABLE_ID) ?? []) entry.dirty = true;
-    }
+    if (missed || event.keyChanges) for (const stream of this.#keyStreams) stream.poke();
     if (missed || event.catalog || event.replacement || event.unknown) {
       for (const entry of this.#entries) {
         entry.dirty = true;
+        entry.rewrittenLsn = event.lsn;
         entry.dependenciesKnown = false;
         entry.planError = false;
       }
     } else {
-      for (const entry of this.#totals.unknown) if (!entry.planError) entry.dirty = true;
+      for (const entry of this.#totals.unknown) {
+        if (event.rewrites) entry.rewrittenLsn = event.lsn;
+        if (!entry.planError) entry.dirty = true;
+      }
       for (let i = 0; i < event.tableCount; i++) {
-        for (const entry of this.#byTable.get(event.tables[i] ?? -1) ?? [])
+        const table = event.tables[i] ?? 0;
+        for (const entry of this.#byTable.get(table) ?? []) {
+          if (event.rewrites) entry.rewrittenLsn = event.lsn;
           if (!entry.planError) entry.dirty = true;
+        }
+        // A query that names a key depends on what that key leads to. What clean-up deletes led
+        // nowhere before: it writes no other table.
+        if (event.keyChanges)
+          for (const entry of this.#byTable.get(forwardsOf(table)) ?? []) entry.dirty = true;
       }
     }
     this.#schedule(true);
@@ -1132,9 +1142,11 @@ export class LiveRuntime {
         }
         const result = entry.stage;
         if (result === null) continue;
+        // An update that the result does not show still gives it a new version.
         const unchanged =
           !entry.errored &&
           !result.reset &&
+          entry.rewrittenLsn <= (entry.acknowledgedLsn ?? -1) &&
           (entry.retained !== null
             ? equal(entry.retained.columns, result.columns) &&
               equal(entry.retained.frames, result.frames)

@@ -12,6 +12,8 @@
  * ## Rows
  * - `fromRef` (unique): the retired key. `fromValues`: the same key, lossless.
  * - `toRef`, `toValues`: the key its row has now, or had when it was deleted. A rekey moves it.
+ *   Where a row was given the retired key back, neither names a key any more, and the row only keeps
+ *   the change for access/key-changes.ts.
  * - `noticedTo`: the key the recording statement gave the row, once `toValues` has moved on.
  * - `expiresAt`: followed while the clock is below it (milliseconds since the epoch).
  * - `ordinal`: access/key-changes.ts.
@@ -93,6 +95,9 @@ export const KEY_FORWARDS_TABLE: TableDef = Object.freeze({
   foreignKeys: [],
   checks: [],
 });
+
+/** Stands for the forwards of one table's keys among the tables a live query depends on. */
+export const forwardsOf = (tableId: number): number => -tableId;
 
 /** What forwarding a statement does: `now` is its one reading of the owner's clock. */
 export interface ForwardingClock {

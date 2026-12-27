@@ -6,7 +6,8 @@
  * A ref is the table's id (4 bytes, big-endian), a form byte, and the key's equality bytes, or past
  * `INLINE_KEY_BYTES` their SHA-256. A digested ref is compared by the stored values too, so two keys
  * with one digest are never taken for each other. Equal refs mean equal keys: `1.0` and `1.00` are
- * one NUMERIC key. The values apart keep each key as it was written.
+ * one NUMERIC key. The values apart keep each key as it was written. A spent forward's refs hold
+ * its ordinal in the place of a key: it only tells of the change.
  *
  * ## A key that holds a reference
  * Where a primary key's columns hold a foreign key (`(order_id, line)`), a parent's rekey changes
@@ -86,6 +87,11 @@ export interface ForwardLedger {
 }
 export const NO_LEDGER: ForwardLedger = { last: 0, cleaned: 0, lost: 0 };
 
+/** The same number of forwards; null for one that leads nowhere now. */
+export type SettleForwards = (
+  found: ReadonlyArray<StoredForward | null>,
+) => MaybePromise<ReadonlyArray<StoredForward | null>>;
+
 /** Reads rows of a table of the view under the caller's memory. */
 export type ReadForwardRows = (
   table: TableSnapshotImpl,
@@ -108,6 +114,18 @@ export function keyRef(tableId: number, key: Uint8Array): Uint8Array {
   ref.set(name, 5);
   return ref;
 }
+
+/** Both refs of a forward that leads nowhere: a row was given its key back. */
+export function spentRef(tableId: number, ordinal: number): Uint8Array {
+  const ref = new Uint8Array(13);
+  const view = new DataView(ref.buffer);
+  view.setUint32(0, tableId);
+  ref[4] = SPENT;
+  view.setBigUint64(5, BigInt(ordinal));
+  return ref;
+}
+const SPENT = 2;
+export const isSpent = (ref: Uint8Array): boolean => ref[4] === SPENT;
 
 export const refTable = (ref: Uint8Array): number =>
   new DataView(ref.buffer, ref.byteOffset, ref.byteLength).getUint32(0);
@@ -396,6 +414,8 @@ export class ForwardView implements KeyForwards {
     readonly view: SnapshotImpl,
     readonly catalog: CatalogView,
     readonly read: ReadForwardRows,
+    /** What a statement that has written since makes of the forwards it finds. */
+    readonly settle: SettleForwards | null = null,
   ) {
     this.any = hasForwards(view);
   }
@@ -449,7 +469,10 @@ export class ForwardView implements KeyForwards {
   }
 
   /** The forward from each of `keys` (equality bytes) of a table, whatever its expiry. */
-  async from(tableId: number, keys: readonly Uint8Array[]): Promise<Array<StoredForward | null>> {
+  async from(
+    tableId: number,
+    keys: readonly Uint8Array[],
+  ): Promise<ReadonlyArray<StoredForward | null>> {
     const found = new Array<StoredForward | null>(keys.length).fill(null);
     const index = this.#index(ForwardIndex.from);
     const rowIds: number[] = [];
@@ -473,7 +496,7 @@ export class ForwardView implements KeyForwards {
       const forward = need(forwards.get(rowId));
       if (this.#names(tableId, forward.fromRef, forward.from, need(keys[k]))) found[k] = forward;
     }
-    return found;
+    return this.settle === null || distinct.length === 0 ? found : this.settle(found);
   }
 
   /** The rows of the forwards that may end at each of `keys` (`endsAt` tells). */
@@ -745,6 +768,20 @@ function referencesInKey(catalog: CatalogView, table: TableDef): readonly HeldRe
   const held = followedReferences(catalog, table, need(primaryIndex(table)).columnIds);
   heldInKey.set(table, { catalog, held });
   return held;
+}
+
+/** The tables whose forwards decide what keys of `tableIds` are called now. */
+export function tablesInKeys(
+  catalog: CatalogView,
+  tableIds: Iterable<number>,
+): ReadonlySet<number> {
+  const found = new Set(tableIds);
+  for (const id of found) {
+    const table = catalog.table(id);
+    if (table === undefined || primaryIndex(table) === undefined) continue;
+    for (const { parent } of referencesInKey(catalog, table)) found.add(parent.id);
+  }
+  return found;
 }
 
 /** The foreign keys of `table` that name a primary key and lie within `columnIds`. */

@@ -10,7 +10,8 @@
  * 2 to 3) only the first.
  *
  * "Stored" below means visible at the statement's start. A key that was in use then has no stored
- * forward from it: whoever puts a row on a key takes the forward from it away.
+ * forward from it: whoever puts a row on a key takes the forward from it away. Only a key that a
+ * statement sets itself is refused when it is retired. A child gets back what its parent gives it.
  */
 import type { TableDef } from "../access/catalog.js";
 import { KEY_FORWARDS_TABLE_ID, type ForwardingClock } from "../access/key-forwards.js";
@@ -27,6 +28,7 @@ import {
   encodeKeyValues,
   followedReferences,
   ForwardView,
+  isSpent,
   keyColumns,
   keyRef,
   ledgerRow,
@@ -34,10 +36,12 @@ import {
   primaryIndex,
   refTable,
   sameBytes,
+  spentRef,
   withRows,
   type ForwardLedger,
   type KeyRow,
   type NewForward,
+  type SettleForwards,
   type StoredForward,
 } from "./key-forwards.js";
 import type { SnapshotImpl } from "./view.js";
@@ -57,7 +61,7 @@ export interface MovingStatement {
   readonly view: SnapshotImpl;
   /** With everything it wrote; made anew for every call. */
   current(): SnapshotImpl;
-  forwardView(view: SnapshotImpl): ForwardView;
+  forwardView(view: SnapshotImpl, settle?: SettleForwards): ForwardView;
   /** The last row of a table when the statement began; -1 for none. */
   lastRowBefore(tableId: number): number;
   /** How many live rows hold a primary key. */
@@ -113,6 +117,8 @@ export class KeyMoves {
   #given = 0;
   /** The last ordinal of a forward it took from a key that is free again. */
   #lost = 0;
+  /** Whether it took a retired key for a row. */
+  #spent = false;
   #written = false;
   /** With a retention of 0, by the ref of the key a row has now; undefined before the first. */
   #watched: (WatchedKeys & { readonly keys: Map<string, WatchedKey> }) | null | undefined;
@@ -122,9 +128,37 @@ export class KeyMoves {
     this.clock = clock;
   }
 
-  /** The forwards stored when the statement began. */
+  /**
+   * The forwards stored when the statement began, without those from keys that it gave back to rows
+   * since.
+   */
   get stored(): ForwardView {
-    return (this.#before ??= this.#statement.forwardView(this.#statement.view));
+    return (this.#before ??= this.#statement.forwardView(this.#statement.view, async (found) => {
+      if (!this.#spent) return found;
+      const now = await this.#again(found.filter((forward) => forward !== null));
+      const left = new Map(now.map((forward) => [forward.ordinal, forward]));
+      return found.map((forward) => {
+        const current = forward === null ? undefined : left.get(forward.ordinal);
+        return current === undefined || isSpent(current.fromRef) ? null : current;
+      });
+    }));
+  }
+
+  /** The forwards as they are now; one that this statement added only while no row holds its key. */
+  #latest(): ForwardView {
+    return this.#statement.forwardView(this.#statement.current(), async (found) => {
+      const { last } = await this.#start();
+      const held = new Map<StoredForward, boolean>();
+      for (const forward of found) {
+        if (forward === null || forward.ordinal <= last || held.has(forward)) continue;
+        const table = need(this.stored.catalog.table(refTable(forward.fromRef)));
+        const holders = await this.#statement.holders(table, this.#keyFrom(table, forward));
+        held.set(forward, holders > 0);
+      }
+      return found.map((forward) =>
+        forward !== null && held.get(forward) === true ? null : forward,
+      );
+    });
   }
 
   /** Whether `finish` has work. */
@@ -146,7 +180,9 @@ export class KeyMoves {
    * The columns of written rows (`columns`: complete rows in catalog order) whose foreign keys name
    * a retired primary key, with the current keys in place; null when there is none. `rows` are the
    * active ones of `length` (null: all). `assigned` limits it to the foreign keys that have one of
-   * these columns. An update's rows were `old`. `retired`: `FollowedOptions`.
+   * these columns. An update's rows were `old`. `retired`: `FollowedOptions`, or "take" for rows
+   * that `claim` takes keys for. A trigger body's rows are written `after` those of its statement,
+   * and may name a key that it has just retired.
    */
   async follow(
     table: TableDef,
@@ -155,16 +191,18 @@ export class KeyMoves {
     rows: Uint16Array | null,
     assigned: ReadonlySet<number> | null,
     old: KeyRow | null,
-    retired: "refuse" | "follow" | "keep" = "refuse",
+    retired: "refuse" | "take" | "follow" | "keep" = "refuse",
+    after = false,
   ): Promise<Map<number, FlatVector> | null> {
-    if (!this.#follows || !this.stored.any) return null;
+    if (!this.#follows || !(this.stored.any || (after && this.#written))) return null;
+    const forwards = after && this.#written ? this.#latest() : this.stored;
     const ids = table.columns.map(({ id }) => id);
     const count = rows?.length ?? length;
     const values = new Map<number, Map<number, Vector>>();
-    for (const { parent, positions } of followedReferences(this.stored.catalog, table, ids)) {
+    for (const { parent, positions } of followedReferences(forwards.catalog, table, ids)) {
       if (assigned !== null && !positions.some((c) => assigned.has(need(ids[c])))) continue;
       const key = positions.map((c) => need(columns[c]));
-      const current = await this.stored.resolve(parent, key, rows, count, this.clock.now);
+      const current = await forwards.resolve(parent, key, rows, count, this.clock.now);
       for (const [row, found] of current) {
         // The first foreign key that follows a column's value decides it.
         if (positions.some((c) => values.get(c)?.has(row) === true)) continue;
@@ -182,7 +220,7 @@ export class KeyMoves {
     if (retired === "refuse") {
       // Nothing shows a key that is retired as given once a reference in it is replaced.
       if (primary.some((c) => values.has(c))) await this.claim(table, columns, rows, count, old);
-    } else if (primary.length > 0) {
+    } else if (retired !== "take" && primary.length > 0) {
       const key = primary.map((c) => need(columns[c]));
       const current =
         retired === "follow"
@@ -235,7 +273,8 @@ export class KeyMoves {
   /**
    * Refuses rows whose primary key is retired, and drops an old forward from a key that is free
    * again (expired, or forwarding is off). Of an update's rows, only those with another key than in
-   * `old`.
+   * `old`. With `take`, another row gave them their keys (a parent, or `mergeKey`): none is refused,
+   * and a retired one names its new row from now on.
    */
   async claim(
     table: TableDef,
@@ -243,6 +282,7 @@ export class KeyMoves {
     active: Uint16Array | null,
     length: number,
     old: KeyRow | null,
+    take = false,
   ): Promise<void> {
     const index = primaryIndex(table);
     if (index === undefined || !this.stored.any) return;
@@ -261,8 +301,13 @@ export class KeyMoves {
     const found = await this.stored.retired(table.id, keys, rows, count);
     if (found.size === 0) return;
     const free: StoredForward[] = [];
+    const taken: StoredForward[] = [];
     for (const forward of found.values()) {
       if (this.#follows && forward.expiresAt > this.clock.now) {
+        if (take) {
+          taken.push(forward);
+          continue;
+        }
         const key = this.stored.keyOf(table.id, forward.from);
         throw new UniqueViolationError(
           table.id,
@@ -273,11 +318,55 @@ export class KeyMoves {
       }
       free.push(forward);
     }
-    // Read again: the statement may have moved or deleted them since.
-    const ordinals = [...new Set(free.map(({ ordinal }) => ordinal))];
-    const left = await this.#now().byOrdinal(ordinals);
+    const left = await this.#again(free);
     for (const { ordinal } of left) this.#lost = Math.max(this.#lost, ordinal);
     await this.#steps(left, sizeOf, (part) => this.#writer().delete(part));
+    if (taken.length > 0) await this.#spend(taken);
+  }
+
+  /** Forwards as they are now: the statement may have moved or deleted them since. */
+  #again(forwards: readonly StoredForward[]): Promise<StoredForward[]> {
+    return this.#now().byOrdinal([...new Set(forwards.map(({ ordinal }) => ordinal))]);
+  }
+
+  /** The keys lead nowhere any more; the changes they record stay in the history. */
+  async #spend(forwards: readonly StoredForward[]): Promise<void> {
+    this.#spent = true;
+    await this.#change(
+      (await this.#again(forwards)).filter(({ fromRef }) => !isSpent(fromRef)),
+      (old) => {
+        const ref = spentRef(refTable(old.fromRef), old.ordinal);
+        return { ...old, fromRef: ref, toRef: ref, to: old.noticedTo ?? old.to, noticedTo: null };
+      },
+    );
+  }
+
+  /** Rows that left a key again which they took in this statement: it leads to them once more. */
+  async #restore(table: TableDef, left: ChangedKeys): Promise<void> {
+    const stored = await this.#statement.forwardView(this.#statement.view).from(
+      table.id,
+      left.map(({ fromKey }) => fromKey),
+    );
+    for (const [k, forward] of stored.entries()) {
+      if (forward === null || forward.expiresAt <= this.clock.now) continue;
+      const { fromKey, fromRef, toRef, to } = need(left[k]);
+      if ((await this.#statement.holders(table, fromKey)) > 0) continue;
+      await this.#change(
+        (await this.#again([forward])).filter((now) => isSpent(now.fromRef)),
+        (old) => ({ ...old, fromRef, toRef, to, noticedTo: old.to }),
+      );
+    }
+  }
+
+  #change(
+    forwards: readonly StoredForward[],
+    next: (old: StoredForward) => NewForward,
+  ): Promise<void> {
+    return this.#steps(
+      forwards.map((old) => ({ old, next: next(old) })),
+      (change) => sizeOf(change.next),
+      (part) => this.#writer().update(part),
+    );
   }
 
   // ── Changed primary keys ─────────────────────────────────────────────────────────────────────
@@ -320,6 +409,7 @@ export class KeyMoves {
     // A row this statement wrote already left the key it began with when it was first written.
     const repeated = ({ rowId }: ChangedKey) => rowId > lastRow;
     if (this.stored.any || this.#written) await this.#moveEnds(table, changes, repeated);
+    if (this.#spent) await this.#restore(table, changes.filter(repeated));
     if (!this.#follows) {
       this.#watch(table, changes, repeated);
       return;

@@ -95,8 +95,16 @@ export interface StatementOptions {
   readonly skipsTriggers?: boolean;
   /** Runs the foreign-key actions that name a mode too. */
   readonly actions?: ReferentialActions | null;
-  /** When it runs, for key forwards (`ForwardingClock.now`); absent, it reads the clock itself. */
-  readonly forwardingTime?: number;
+  /** Absent, it reads the clock itself, and refuses every retired key. */
+  readonly forwarding?: StatementForwarding;
+}
+
+/** What a statement does with key forwards. */
+export interface StatementForwarding {
+  /** When it runs (`ForwardingClock.now`). */
+  readonly now: number;
+  /** The keys it sets come from other rows (`mergeKey`): a retired one is taken back. */
+  readonly takesBack?: boolean;
 }
 
 /**

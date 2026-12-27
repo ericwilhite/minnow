@@ -19,7 +19,7 @@ import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { RegistryCommands, AcceptedCommandRow } from "./registry-commands.js";
 import type { RegistryImages } from "./registry-images.js";
 import type { NativeCommandChecks } from "./command-checks.js";
-import type { NativeKeyMoves } from "./native-key-moves.js";
+import type { NativeKeyMoves, RowOrigin } from "./native-key-moves.js";
 import type { ChangedKeys } from "../write/key-moves.js";
 import type { RegistryTargets } from "./registry-targets.js";
 
@@ -136,6 +136,7 @@ export class NativeRows {
     oldRowId: number | null,
     hooks: NativeRowHooks,
     signal: AbortSignal,
+    origin: RowOrigin = "statement",
   ): Promise<AcceptedCommandRow> {
     const scope = this.scope,
       binding = scope.tables.find((binding) => binding.table.id === tableId),
@@ -184,7 +185,7 @@ export class NativeRows {
         }
         const follow = async (): Promise<void> => {
           if (event === "delete") return;
-          images = await scope.keyMoves.follow(command, binding.table, images, signal);
+          images = await scope.keyMoves.follow(command, binding.table, images, origin, signal);
           check();
         };
         // BEFORE triggers read current keys, and may write old ones.
@@ -293,7 +294,7 @@ export class NativeRows {
           }
         }
         if (event !== "delete") {
-          await scope.keyMoves.claim(command, binding.table, images, signal);
+          await scope.keyMoves.claim(command, binding.table, images, origin, signal);
           check();
         }
         const prepared = await scope.primary.prepare(

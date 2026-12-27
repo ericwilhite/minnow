@@ -5,12 +5,14 @@ import { taskClock, yieldTask } from "../task.js";
 import {
   decodeKeyValues,
   forwardsAt,
+  isSpent,
   keyRef,
   keyTypes,
   primaryIndex,
   refTable,
   rowKey,
   sameBytes,
+  spentRef,
   type ForwardView,
   type StoredForward,
 } from "./key-forwards.js";
@@ -62,6 +64,11 @@ async function problemOf(
   try {
     const refOf = (values: Uint8Array) => keyRef(tableId, forwards.keyOf(tableId, values));
     key = rowKey(decodeKeyValues(forward.from, keyTypes(table)), 0);
+    if (isSpent(forward.fromRef)) {
+      const ref = spentRef(tableId, forward.ordinal);
+      refOf(forward.to);
+      return sameBytes(ref, forward.fromRef) && sameBytes(ref, forward.toRef) ? null : "unreadable";
+    }
     if (
       !sameBytes(refOf(forward.from), forward.fromRef) ||
       !sameBytes(refOf(forward.to), forward.toRef) ||

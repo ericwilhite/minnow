@@ -24,6 +24,9 @@ import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { StatementImpl } from "../write/transaction.js";
 import type { RegistryImages } from "./registry-images.js";
 
+/** Who writes a row: its statement, another row's change (a parent's, or `mergeKey`), a body. */
+export type RowOrigin = "statement" | "row" | "body";
+
 export interface NativeKeyMovesScope {
   readonly statement: StatementImpl;
   readonly primary: NativePrimaryAdapter;
@@ -48,9 +51,10 @@ export class NativeKeyMoves {
 
   /** Whether a stored forward can concern this table's rows. */
   #concerned(table: TableDef): boolean {
+    const { statement } = this.scope;
     return (
       (table.primaryKey !== null || table.foreignKeys.length > 0) &&
-      this.scope.statement.forwardsStored
+      (statement.forwardsStored || statement.moves?.wrote === true)
     );
   }
 
@@ -76,6 +80,7 @@ export class NativeKeyMoves {
     command: CommandToken,
     table: TableDef,
     images: RowImageRef,
+    origin: RowOrigin,
     signal: AbortSignal,
   ): Promise<RowImageRef> {
     if (table.foreignKeys.length === 0 || !this.#concerned(table)) return images;
@@ -84,7 +89,16 @@ export class NativeKeyMoves {
     const assigned = old === null ? null : new Set(changedColumns(table, old, next));
     if (assigned?.size === 0) return images;
     const replaced = await this.#as(command, () =>
-      moves.follow(table, next, 1, null, assigned, old),
+      moves.follow(
+        table,
+        next,
+        1,
+        null,
+        assigned,
+        old,
+        origin === "row" ? "take" : "refuse",
+        origin === "body",
+      ),
     );
     if (replaced === null) return images;
     const patches = [...replaced].map(([c, value]) => ({
@@ -94,17 +108,18 @@ export class NativeKeyMoves {
     return this.scope.images.derive(images, "new", patches, signal);
   }
 
-  /** Refuses a retired primary key, just before the row is written. */
+  /** `KeyMoves.claim`, just before the row is written. */
   async claim(
     command: CommandToken,
     table: TableDef,
     images: RowImageRef,
+    origin: RowOrigin,
     signal: AbortSignal,
   ): Promise<void> {
     if (table.primaryKey === null || !this.#concerned(table)) return;
     const { old, next } = await this.#keys(images, table, signal);
     const moves = need(this.scope.statement.moves);
-    await this.#as(command, () => moves.claim(table, next, null, 1, old));
+    await this.#as(command, () => moves.claim(table, next, null, 1, old, origin === "row"));
   }
 
   /** What an update makes of a primary key; the images are borrowed only for this call. */

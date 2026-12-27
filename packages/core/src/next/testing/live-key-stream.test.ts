@@ -272,6 +272,31 @@ describe("the stream of key changes", () => {
     );
   });
 
+  it("tells a later page of keys that a parent gave back since", async () => {
+    await withOwner(async ({ server }, sql) => {
+      await sql(
+        "CREATE TABLE p (r INTEGER PRIMARY KEY)",
+        "CREATE TABLE c (r INTEGER REFERENCES p (r) ON UPDATE CASCADE, line INTEGER, PRIMARY KEY (r, line))",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c VALUES (1, 1)",
+      );
+      const page = new Page(server).open();
+      for (let k = 0; k < 3; k++) await sql("UPDATE p SET r = 3 - r");
+      const told = [
+        { table: "c", from: [1, 1], to: [2, 1] },
+        { table: "c", from: [2, 1], to: [1, 1] },
+        { table: "c", from: [1, 1], to: [2, 1] },
+      ];
+      await until(() => page.changes.length === told.length);
+      const later = new Page(server).open(0);
+      await until(() => later.changes.length === told.length);
+      expect([page.changes, later.changes]).toEqual([told, told]);
+      expect([page.gaps, later.gaps]).toEqual([0, 0]);
+      page.close();
+      later.close();
+    });
+  });
+
   it("ends when its page closes it or opens it again", async () => {
     await withOwner(async ({ engine, server }, sql) => {
       await sql("CREATE TABLE p (id INTEGER PRIMARY KEY)", "INSERT INTO p VALUES (1)");
@@ -436,12 +461,14 @@ describe("live queries by an old key", () => {
   it("follow a later rekey, merge or moved end, and stay when the key expires", async () => {
     let now = 1_000;
     await withOwner(
-      async ({ client, engine }, sql) => {
+      async ({ client, engine, h }, sql) => {
         await sql(
           "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT)",
           "CREATE TABLE c (n INTEGER PRIMARY KEY, p INTEGER REFERENCES p (id))",
           "INSERT INTO p VALUES (-1, 'a'), (5, 'b'), (6, 'c')",
           "INSERT INTO c VALUES (1, -1), (2, 5)",
+          "CREATE TABLE q (id INTEGER PRIMARY KEY)",
+          "INSERT INTO q VALUES (1)",
         );
         const shown = new Map<string, unknown[][]>();
         for (const query of [
@@ -469,9 +496,19 @@ describe("live queries by an old key", () => {
         await sql("UPDATE p SET id = CASE id WHEN 3 THEN 6 ELSE 3 END WHERE id IN (3, 6)");
         await expected([[6, "a"]], [[1]], [["a"]]);
         now += 5_000;
-        await publicationTurn();
-        expect(engine.live?.stats.dirty).toBe(0);
-        await expected([[6, "a"]], [[1]], [["a"]]);
+        const stays = async () => {
+          await publicationTurn();
+          expect(engine.live?.stats.dirty).toBe(0);
+          await expected([[6, "a"]], [[1]], [["a"]]);
+        };
+        await stays();
+        // Neither a change of another table's keys nor clean-up is one of theirs.
+        await sql("UPDATE q SET id = 2");
+        await stays();
+        await h.path.compact();
+        await stays();
+        await sql("UPDATE p SET v = 'z' WHERE id = 5");
+        await expected([], [[1]], [["a"]]);
       },
       { now: () => now, retentionMs: 1_000 },
     );

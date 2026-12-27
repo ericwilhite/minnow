@@ -3,7 +3,7 @@
  * Internal owner dispatch only; the public package/default engine is unchanged. */
 import { retryGuard } from "../memory/retry-guard.js";
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { TableRules } from "../access/modify.js";
+import type { StatementForwarding, TableRules } from "../access/modify.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { ParameterValue } from "../exec/executor.js";
@@ -54,8 +54,7 @@ import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
 
 export interface NativeCommandRequest {
-  /** `StatementOptions.forwardingTime`. */
-  readonly forwardingTime?: number;
+  readonly forwarding?: StatementForwarding;
   readonly transaction: WriteTransaction;
   readonly rootId: number;
   readonly plan: PhysicalPlan;
@@ -262,7 +261,7 @@ async function executeNativeCommandAttempt(
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,
-    ...(request.forwardingTime === undefined ? {} : { forwardingTime: request.forwardingTime }),
+    ...(request.forwarding === undefined ? {} : { forwarding: request.forwarding }),
     rules: (id) => {
       const binding = bindings.find((binding) => binding.table.id === id);
       if (!binding?.rules) throw new TypeError("Unbound native command rules");
