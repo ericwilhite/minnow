@@ -471,21 +471,28 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           () => outerGrants(),
         );
         running = exec;
-        for (;;) {
-          const frame = await exec.results.next();
-          if (frame === null) break;
-          // The query goes on only once its frames are given back, and the body writes only once
-          // the query has ended: the rows are kept here until then.
-          const bytes = frameByteLength(frame.payload);
-          try {
-            await take(bytes);
-            kept += bytes;
-            frames.push(structuredClone(frame.payload, { transfer: [...frame.transfer] }));
-          } finally {
-            frame.release();
+        try {
+          for (;;) {
+            const frame = await exec.results.next();
+            if (frame === null) break;
+            // The query goes on only once its frames are given back, and the body writes only once
+            // the query has ended: the rows are kept here until then.
+            const bytes = frameByteLength(frame.payload);
+            try {
+              await take(bytes);
+              kept += bytes;
+              frames.push(structuredClone(frame.payload, { transfer: [...frame.transfer] }));
+            } finally {
+              frame.release();
+            }
           }
+          await exec.executed;
+        } catch (error) {
+          // It would wait for its rows to be taken, and keep what it holds.
+          exec.cancel(error);
+          await exec.settled?.();
+          throw error;
         }
-        await exec.executed;
       }
       const writer = statement.table(body.targetTableId, {
         inputView: ownView,

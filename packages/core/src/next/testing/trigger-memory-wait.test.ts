@@ -145,16 +145,16 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
  * body ran, the governor waited for the body and the body for the write.
  *
  * The cursor decides the outcome. Its last frames are sent and not read, and while the owner keeps
- * their memory the MERGE is refused where it needs that room: 53200, and no row changes. At the
- * largest cap it may fit beside them, and then it has all its effect. The owner takes back
- * what nobody has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
+ * their memory the MERGE is refused where it needs that room: 53200, and no row changes. From
+ * 23 MiB it may fit beside them, and then it has all its effect. The owner takes back what nobody
+ * has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
  * the room to finish. A slow machine reaches that limit, so each case here sets its own.
  *
  * This body's rows need no query (owner/body-rows.ts); the test asks for one all the same.
  */
 for (const [cap, takenBack, ends] of [
   [22.5, false, ["53200"]],
-  [23, false, ["53200"]],
+  [23, false, ["53200", "done"]],
   [23.5, false, ["53200", "done"]],
   [23, true, ["done"]],
 ] as const)
