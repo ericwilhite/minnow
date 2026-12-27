@@ -412,8 +412,8 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
    * client, in commit order and each once. A change arrives no later than the live results of its
    * commit. Several commits may arrive in one call. Await it before the first write to observe. The
    * subscription outlives a reconnect and a change of owner, and then delivers what was committed
-   * meanwhile; it ends with the returned function or `close()`. Swaps and shifts retire no key and
-   * are not reported.
+   * meanwhile; it ends with the returned function or `close()`. A key that stays in use is not
+   * reported: of a shift (1 to 2, 2 to 3) only key 1 is, and of a swap neither.
    */
   onKeyChanges(
     listener: (changes: readonly KeyChange[]) => void,
