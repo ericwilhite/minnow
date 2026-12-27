@@ -180,11 +180,23 @@ function timestampText(days: number, time: number, zoned: boolean): string {
   const [year, month, day] = civilFromDays(days);
   const fraction = time % 1_000_000;
   const seconds = Math.floor(time / 1_000_000);
-  return (
-    `${isoYear(year)}-${pad2(month)}-${pad2(day)}T` +
-    `${pad2(Math.floor(seconds / 3600))}:${pad2(Math.floor(seconds / 60) % 60)}:` +
-    `${pad2(seconds % 60)}.${pad(fraction, 6)}${zoned ? "Z" : ""}`
-  );
+  // Joined at once: V8 keeps a longer template as a tree of its pieces, three times the size.
+  return [
+    isoYear(year),
+    "-",
+    pad2(month),
+    "-",
+    pad2(day),
+    "T",
+    pad2(Math.floor(seconds / 3600)),
+    ":",
+    pad2(Math.floor(seconds / 60) % 60),
+    ":",
+    pad2(seconds % 60),
+    ".",
+    pad(fraction, 6),
+    zoned ? "Z" : "",
+  ].join("");
 }
 
 const ISO =

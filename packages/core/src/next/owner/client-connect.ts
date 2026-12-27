@@ -71,7 +71,12 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
   const page: SupersededPage | null = target;
   let reloading = false;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
+  // The owner checks its settings; the page takes a usable limit from them.
+  const limit = settings?.memoryLimitBytes;
   const protocol = new ProtocolClient({
+    ...(Number.isSafeInteger(limit) && (limit as number) > 0
+      ? { liveMemoryBytes: limit as number }
+      : {}),
     ...protocolOptions,
     ...(appVersion === undefined ? {} : { appVersion }),
     ...(minAppVersion === undefined ? {} : { minAppVersion }),

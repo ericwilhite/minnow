@@ -668,12 +668,12 @@ const NO_BYTES = new Uint8Array(0);
 
 /** A commit's receipt: its durability promise is made when first read (most callers never do). */
 class Receipt implements CommitReceipt {
-  readonly wrote = true;
   #durable: Promise<void> | null = null;
 
   constructor(
     readonly lsn: number,
     readonly appender: LogAppender,
+    readonly wrote = true,
   ) {}
 
   get durable(): Promise<void> {
@@ -3791,10 +3791,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   get catalog(): Catalog {
-    // A refused schema change stays in memory, above what was stored: never planned against.
-    if (this.#full !== null && this.durability === "strict")
-      return this.#catalogAt(this.durableLsn);
-    return this.#catalog;
+    return this.catalogFor(0);
+  }
+
+  catalogFor(atLeastLsn: number): Catalog {
+    return this.#catalogAt(this.#readBound(atLeastLsn));
+  }
+
+  /** What a new read sees: strictly, what is stored, and what its session has seen already. */
+  #readBound(atLeastLsn: number): number {
+    const applied = this.appliedLsn;
+    if (this.durability !== "strict") return applied;
+    // Once storage is full, a strict commit above the durable LSN was refused: never raised to.
+    return this.#full === null
+      ? Math.max(this.durableLsn, Math.min(atLeastLsn, applied))
+      : this.durableLsn;
   }
 
   advanceIdentity(sequenceId: number, atLeast: bigint): MaybePromise<void> {
@@ -6847,11 +6858,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   pin(options: PinOptions = {}): SnapshotImpl {
     this.#checkReadable();
-    const applied = this.appliedLsn;
-    let bound = this.durability === "strict" ? this.durableLsn : applied;
-    // Once storage is full, a strict commit above the durable LSN was refused: never raised to.
-    if (options.atLeastLsn !== undefined && (this.#full === null || this.durability !== "strict"))
-      bound = Math.max(bound, Math.min(options.atLeastLsn, applied));
+    const bound = this.#readBound(options.atLeastLsn ?? 0);
     return new SnapshotImpl({
       state: this.#state,
       bound,
@@ -8082,7 +8089,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (effects.length === 0) {
           this.release(tx);
           this.#afterAppend();
-          return Promise.resolve({ wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() });
+          return Promise.resolve(this.#noEffect(tx));
         }
         body = encodeBody({ request, effects }, this.#body);
       } catch (error) {
@@ -8258,7 +8265,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (effectCount === 0) {
         this.release(tx);
         this.#afterAppend();
-        return { wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() };
+        return this.#noEffect(tx);
       }
       this.#check();
       const lsn = await this.#appender.appendStream(
@@ -8408,6 +8415,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.release(tx);
     this.#changes?.notify();
     return receipt;
+  }
+
+  /** The receipt of a transaction that wrote nothing: what it read may still have to be stored. */
+  #noEffect(tx: TransactionImpl): CommitReceipt {
+    return new Receipt(tx.baseLsn, this.#appender, false);
   }
 
   durable(lsn: number): Promise<void> | null {

@@ -1,4 +1,5 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
+import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { RekeyEffect } from "../access/changes.js";
 import {
   SnapshotClient,
@@ -172,6 +173,8 @@ export interface ProtocolClientOptions {
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
   readonly errorRegistry?: ErrorRegistry;
+  /** What all live results of this client may keep on the page; by the device when omitted. */
+  readonly liveMemoryBytes?: number;
 }
 
 /**
@@ -688,7 +691,11 @@ export class ProtocolClient {
   onDatabaseReplaced: ((error: DatabaseReplacedError) => void) | null = null;
   onOwnerError: ((event: { kind: string; context: string; error: Error }) => void) | null = null;
 
+  /** `ProtocolClientOptions.liveMemoryBytes`, for the live stores of this client. */
+  readonly liveMemoryBytes: number;
+
   constructor(options: ProtocolClientOptions = {}) {
+    this.liveMemoryBytes = options.liveMemoryBytes ?? defaultMemoryLimitBytes();
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
     this.engine = options.engine ?? ENGINE_VERSION;

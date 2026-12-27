@@ -62,6 +62,8 @@ import type { ChangeFeed } from "./changes.js";
  * **No-effect transactions** (nothing written, or everything rolled back) write no frame:
  * `receipt.wrote` is false, `lsn` is the base LSN. The owner then settles the request without an
  * outcome (format/ledger.ts `settle`); a retry runs again, which is correct for a no-op.
+ * `receipt.durable` resolves once the base LSN is stored: under strict durability "nothing to do"
+ * is an answer about commits that may not be yet.
  *
  * Reads of published or staged chunks, including recovered lazy groups, load pages and then
  * their out-of-line values before decoding (page/large-value.ts). The fold reuses group metadata;
@@ -95,8 +97,8 @@ import type { ChangeFeed } from "./changes.js";
  *   A write transaction reads at `appliedLsn` (to serialize after the previous writer).
  * - **Relaxed:** the owner acknowledges after `commit` resolves; `pin` sees `appliedLsn`. A crash
  *   can lose the newest acknowledged commits (never reorder them).
- * - `pin({ atLeastLsn })` raises a read snapshot's bound to a client's own last commit, for
- *   read-your-writes when that commit is not yet durable (relaxed).
+ * - `pin({ atLeastLsn })` raises a read snapshot's bound to the last commit a client's answers
+ *   rested on, so a client never sees less than before: its own commits, and those its writes met.
  *
  * ## Delivery (the rule the owner and executor follow)
  * Under strict durability, nothing derived from a view (rows, RETURNING, counts, sequence values)
@@ -233,7 +235,7 @@ export type CommitRequest = NonNullable<CommitFrameBody["request"]>;
 export interface PinOptions {
   /** Diagnostic label (client and query), reported with old pins in `stats()`. */
   readonly label?: string;
-  /** Raise the bound to at least this LSN (≤ `appliedLsn`): a client's own last commit. */
+  /** Raise the bound to at least this LSN (≤ `appliedLsn`): the last commit a client saw. */
   readonly atLeastLsn?: number;
 }
 
@@ -281,8 +283,10 @@ export interface WritePath {
   flushCommittedRows?(signal: AbortSignal): Promise<void>;
   readonly appliedLsn: number;
   readonly durableLsn: number;
-  /** The latest committed catalog. */
+  /** The latest committed catalog; under strict durability, the latest stored one. */
   readonly catalog: CatalogView;
+  /** The catalog of `pin({ atLeastLsn })`: a statement is planned against what it will read. */
+  catalogFor(atLeastLsn: number): CatalogView;
   /** See "Ledger": the owner admits, records failures and settles; the write path records commits. */
   readonly ledger: RequestLedger;
   /** Sequences, for every caller (inside a transaction or not: they are not transactional). */
@@ -393,7 +397,7 @@ export interface CommitReceipt {
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;
   /**
-   * Resolves when the commit is durable (at once when nothing was written). Rejects when a close
+   * Resolves when the commit, or with nothing written the base LSN, is durable. Rejects when a close
    * lost it, also when first asked after that close.
    */
   readonly durable: Promise<void>;

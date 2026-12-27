@@ -10,9 +10,10 @@ import type {
   RowImageRef,
   WriteEvent,
 } from "../access/statement-command.js";
+import { ExpressionMemoryError } from "../exec/kernels/vectors.js";
 import type { BoundTableRules } from "../exec/row-rules.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import type { Vector } from "../vector/vector.js";
+import type { Batch, Vector } from "../vector/vector.js";
 import type { StatementImpl } from "../write/transaction.js";
 import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { RegistryCommands, AcceptedCommandRow } from "./registry-commands.js";
@@ -23,6 +24,8 @@ import type { RegistryTargets } from "./registry-targets.js";
 interface TableBinding {
   readonly table: TableDef;
   readonly rules: BoundTableRules;
+  /** A CHECK needs memory that depends on the row. Omitted: none does. */
+  readonly growingChecks?: boolean;
 }
 interface Slot {
   command: number;
@@ -51,6 +54,9 @@ export interface NativeRowScope {
     phase: "generate" | "validate",
     signal: AbortSignal,
   ): Promise<void>;
+  /** After a rule was refused memory: whether the next `prepareRules` makes more room for it.
+   * Omitted: the first room is all there is. */
+  readonly moreRuleRoom?: (() => boolean) | undefined;
   readonly checks: NativeCommandChecks;
   /** Return unused root source/image work credit before entering callbacks or waiting
    * for writer growth. Never returns metadata, live payloads, or protected writer credit. */
@@ -180,36 +186,31 @@ export class NativeRows {
           event !== "delete" &&
           binding.table.columns.some((column) => column.generatedSql !== null)
         ) {
-          binding.rules.retireGenerated();
-          await scope.prepareRules(binding.table, images, "generate", signal);
-          check();
-          const lease = await scope.images.readRowImages(images, signal);
-          try {
-            check();
-            const next = lease.new;
-            if (lease.tableId !== tableId || !next)
-              throw new TypeError("Missing proposed native NEW");
-            for (const [i, column] of binding.table.columns.entries()) {
-              const value = next.columns[i];
-              if (!value) throw new TypeError("Missing native generated input");
-              // The rule program replaces generated wrappers. Registry leases remain
-              // immutable, including when a generator fails during precise replay.
-              slot.columns.push(column.generatedSql === null ? value : { ...value });
-            }
-            binding.rules.generate(
-              { ...next, columns: slot.columns },
-              binding.table.columns.map((column) => column.id),
-            );
-            for (const [i, column] of binding.table.columns.entries())
-              if (column.generatedSql !== null) {
-                const vector = slot.columns[i];
-                if (vector?.form !== "flat") throw new TypeError("Missing native generated output");
-                slot.changes.push({ columnId: column.id, value: { ...vector } });
+          const proposed = images;
+          await this.#withRules(binding, proposed, "generate", signal, check, (next) => {
+            try {
+              for (const [i, column] of binding.table.columns.entries()) {
+                const value = next.columns[i];
+                if (!value) throw new TypeError("Missing native generated input");
+                // The rule program replaces generated wrappers. Registry leases remain
+                // immutable, including when a generator fails during precise replay.
+                slot.columns.push(column.generatedSql === null ? value : { ...value });
               }
-          } finally {
-            slot.columns.length = 0;
-            lease.release();
-          }
+              binding.rules.generate(
+                { ...next, columns: slot.columns },
+                binding.table.columns.map((column) => column.id),
+              );
+              for (const [i, column] of binding.table.columns.entries())
+                if (column.generatedSql !== null) {
+                  const vector = slot.columns[i];
+                  if (vector?.form !== "flat")
+                    throw new TypeError("Missing native generated output");
+                  slot.changes.push({ columnId: column.id, value: { ...vector } });
+                }
+            } finally {
+              slot.columns.length = 0;
+            }
+          });
           try {
             images = await scope.images.derive(images, "new", slot.changes, signal);
             check();
@@ -228,6 +229,18 @@ export class NativeRows {
         )
           throw new TypeError("Native row image sides differ from event");
         scope.releaseIdleStep();
+        // The writer checks the row while it is written: the room for that is found before.
+        if (event !== "delete" && binding.growingChecks) {
+          await this.#withRules(binding, images, "validate", signal, check, (next) => {
+            try {
+              binding.rules.validate?.(next, null);
+            } catch (error) {
+              // A broken rule is the writer's to report, after what comes before it.
+              if (error instanceof ExpressionMemoryError) throw error;
+            }
+          });
+          binding.rules.retireGenerated();
+        }
         if (event !== "delete") {
           const currentTable = scope.statement.catalog.table(tableId);
           if (
@@ -313,6 +326,38 @@ export class NativeRows {
       slot.entries.length = 0;
       slot.command = 0;
       this.#active--;
+    }
+  }
+  /**
+   * Rule work over the proposed row. Refused memory, it gives back all it holds, the borrowed row
+   * too, and starts again with more: rules are pure, and nothing it computed was used.
+   */
+  async #withRules(
+    { table, rules }: TableBinding,
+    images: RowImageRef,
+    phase: "generate" | "validate",
+    signal: AbortSignal,
+    check: () => void,
+    work: (proposed: Batch) => void,
+  ): Promise<void> {
+    const { scope } = this;
+    for (;;) {
+      rules.retireGenerated();
+      await scope.prepareRules(table, images, phase, signal);
+      check();
+      const lease = await scope.images.readRowImages(images, signal);
+      try {
+        check();
+        if (lease.tableId !== table.id || !lease.new)
+          throw new TypeError("Missing proposed native NEW");
+        work(lease.new);
+        return;
+      } catch (error) {
+        if (!(error instanceof ExpressionMemoryError) || scope.moreRuleRoom?.() !== true)
+          throw error;
+      } finally {
+        lease.release();
+      }
     }
   }
   /** Materialize only one row's bounded immutable event descriptors. All accepted

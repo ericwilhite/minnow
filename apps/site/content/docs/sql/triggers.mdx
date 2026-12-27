@@ -72,9 +72,8 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
 - `MATCH`, or a subquery that reads no column of the rows around it (such as
   `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
   trigger body fires another trigger, and so on. Run the subquery first and pass its value.
-- A `CHECK` or generated column that builds text, `NUMERIC`, or JSON values (such as
-  `UPPER(name)` or `code LIKE 'A%'`), in the same cases, on any table the statement or its triggers
-  write. A comparison of plain columns, such as `status <> 'x'`, is fine.
+- A `MERGE` in the same cases. A `MERGE` that changes a key is also refused when the foreign key names
+  an `ON UPDATE` action. Use `UPDATE ... FROM` instead.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
 
@@ -133,7 +132,7 @@ holds the memory: close it, or retry once it ends. See
 Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
 the child rows of many parents at once. For `SET DEFAULT` and `ON UPDATE` actions, some schemas still
 take a millisecond or more per parent row: a table that references itself, two foreign keys that reach
-the same child table, a `NOT ENFORCED` foreign key, or a default that is not a constant.
+the same child table, or a default that is not a constant.
 
 ## Dropping a trigger
 
