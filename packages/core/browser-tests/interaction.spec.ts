@@ -193,7 +193,6 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       // A reload wipes the errors a page recorded, so they are collected before each reload.
       const tabErrors: TabError[] = [];
       const driver: SimulationDriver = {
-        keyForwarding: false,
         dropColumnTakesOwnObjects: true,
         open: async () => {
           const page = await storageContext.newPage();
