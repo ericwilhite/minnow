@@ -1,11 +1,15 @@
 /**
- * Verifies coalesced `LiveRows` identity transitions against an independent row-identity model
- * derived from the `LiveRows` contract (`next/live/rows.ts`):
- * - Every initial identity missing from the final row set emits `delete` at its initial key.
- * - Every initial identity present in the final row set at a different key emits `rekey` from its
- *   initial key to its final key.
- * - Every newly created identity present in the final row set emits `insert` at its final key.
- * - A deleted identity whose key is reused by a new row never collapses into a `rekey`.
+ * Verifies coalesced `LiveRows` changes against an independent row-identity model.
+ *
+ * Law: docs, offline sync and rekeying ("Keyed diffs").
+ * - Applied in order to the last rows, the changes always give the new ones: none names a key that
+ *   is not there, or puts a row on a key that still is.
+ * - A row that has a new key is one `rekey`, and only when the last rows did not show that key. So a
+ *   swap has none: each key stays and gets another row.
+ * - A deleted row whose key a new row takes never becomes a `rekey`.
+ *
+ * Limit: of a chain (1 to 2, 2 to 3) the law does not say whether the row that gives up key 2 is a
+ * `rekey`, as the result still shows key 2. Both answers pass, if they can be applied in order.
  */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
@@ -26,6 +30,8 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
     "reuse destination",
     "retire chain",
     "swap",
+    "chain",
+    "shift",
     "unrelated",
   ] as const)
     for (const updateNew of [false, true]) {
@@ -36,13 +42,17 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
           b = a + 100,
           c = b + 100,
           d = c + 100;
-        const original: Row[] =
-          scenario === "swap" || scenario === "reuse destination"
-            ? [
-                { id: a, identity: "A" },
-                { id: b, identity: "B" },
-              ]
-            : [{ id: a, identity: "A" }];
+        const held: Partial<Record<typeof scenario, number>> = {
+          "reuse destination": 2,
+          swap: 2,
+          chain: 2,
+          shift: 3,
+        };
+        const original: Row[] = [
+          { id: a, identity: "A" },
+          { id: b, identity: "B" },
+          { id: c, identity: "C" },
+        ].slice(0, held[scenario] ?? 1);
         let current = original;
         let version = 1;
         const nativeNotices: KeyChange[] = [];
@@ -106,46 +116,56 @@ for (const seed of seedsFor("next-live-row-identity", [8868, 8869]))
             update("A", c, 10, 11);
             update("B", a, 20, 21);
             update("A", b, 11, 12);
+          } else if (scenario === "chain" || scenario === "shift") {
+            // The last row makes room for the one before it.
+            if (scenario === "shift") update("C", d, 30, 31);
+            update("B", c, 20, 21);
+            update("A", b, 10, 11);
           } else {
             remove("A", 10);
             publish([{ id: b, identity: "N" }]);
           }
           if (updateNew && current.some((row) => row.identity === "N")) update("N", d, 30, 31);
 
-          // Independent authority: net transition per logical row identity from `original` to `current`.
-          const currentByIdentity = new Map(current.map((row) => [row.identity, row.id]));
-          const expected: Array<{ type: string; identity: string; from?: number; to?: number }> =
-            [];
-          for (const [identity, from] of originals) {
-            const to = currentByIdentity.get(identity);
-            if (to === undefined) expected.push({ type: "delete", identity, from });
-            else if (to !== from) expected.push({ type: "rekey", identity, from, to });
-          }
-          for (const [identity, to] of currentByIdentity) {
-            if (!originals.has(identity)) expected.push({ type: "insert", identity, to });
-          }
-
           // Exercise a different final order than accepted-effect order.
           const descending = random() < 0.5;
           const final = [...current].sort((x, y) => (descending ? y.id - x.id : x.id - y.id));
           const state = native.apply(final, version, { keyChanges: nativeNotices });
-          const actual = state.changes
-            .filter((change) => change.type !== "move" && change.type !== "update")
-            .map((change) => {
-              if (change.type === "delete")
-                return { type: change.type, identity: change.previous.identity, from: change.key };
-              if (change.type === "insert")
-                return { type: change.type, identity: change.row.identity, to: change.row.id };
-              return {
-                type: change.type,
-                identity: change.previous.identity,
-                from: change.from,
-                to: change.key,
-              };
-            });
-          expect(actual.sort((x, y) => x.identity.localeCompare(y.identity))).toEqual(
-            expected.sort((x, y) => x.identity.localeCompare(y.identity)),
-          );
+          const shown = new Map(original.map((row) => [row.id, row]));
+          const take = (key: unknown, previous: Row): void => {
+            expect(shown.get(key as number)).toEqual(previous);
+            shown.delete(key as number);
+          };
+          const put = (row: Row): void => {
+            expect(shown.has(row.id), `a row on key ${String(row.id)}`).toBe(false);
+            shown.set(row.id, row);
+          };
+          const rekeyed = new Map<string, readonly [unknown, unknown]>();
+          for (const change of state.changes)
+            if (change.type === "insert") put(change.row);
+            else if (change.type === "delete") take(change.key, change.previous);
+            else if (change.type === "update") {
+              take(change.row.id, change.previous);
+              put(change.row);
+            } else if (change.type === "rekey") {
+              take(change.from, change.previous);
+              put(change.row);
+              expect(change.row.identity).toBe(change.previous.identity);
+              rekeyed.set(change.row.identity, [change.from, change.key]);
+            }
+          const byKey = (rows: Iterable<Row>): Row[] => [...rows].sort((x, y) => x.id - y.id);
+          expect(byKey(shown.values())).toEqual(byKey(final));
+
+          const keys = new Set(originals.values());
+          for (const [identity, from] of originals) {
+            const to = final.find((row) => row.identity === identity)?.id;
+            const moved = to !== undefined && to !== from && !keys.has(to);
+            const taker = final.find((row) => row.id === from)?.identity;
+            // The chain of the limit above: another of the last rows has the key now.
+            if (moved && taker !== undefined && originals.has(taker) && !rekeyed.has(identity))
+              continue;
+            expect(rekeyed.get(identity), identity).toEqual(moved ? [from, to] : undefined);
+          }
           expect(
             state.changes.filter((change) => "previous" in change).map((change) => change.previous),
           ).toHaveLength(

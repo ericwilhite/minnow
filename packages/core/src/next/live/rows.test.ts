@@ -123,7 +123,8 @@ it("uses accepted row identity across swaps, non-key updates and deleted/reused 
       { table: "t", from: 2, to: 1, fromRowId: 20, toRowId: 21 },
     ],
   });
-  expect(swapped.changes.filter((change) => change.type === "rekey")).toHaveLength(2);
+  // Both keys were shown before, so neither row is one that moved to a new key.
+  expect(swapped.changes.filter((change) => change.type === "rekey")).toEqual([]);
   const reused = rows.apply([{ id: 3 }], 3, {
     keyChanges: [
       { table: "t", kind: "delete", from: 1, to: 1, fromRowId: 21, toRowId: 21 },
