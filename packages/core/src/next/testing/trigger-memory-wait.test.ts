@@ -396,46 +396,97 @@ it("ON DELETE SET DEFAULT beside an open cursor runs in batches once idle memory
 /**
  * Row by row, the memory of a rule is reserved before it runs, and what a rule builds can be larger.
  * While other work holds the rest of the memory it cannot grow either: the rule then waits for the
- * room it asked for and is computed again.
+ * room it asked for and is computed again. The writer computes a CHECK once more while it writes the
+ * row, and cannot start again: the room of the first time is still there, whether it was asked for
+ * twice or given at once.
  */
-for (const rule of [
-  "CHECK (upper(name || CAST(k AS TEXT)) <> 'x')",
-  "label TEXT GENERATED ALWAYS AS (upper(name) || CAST(k AS TEXT)) STORED",
-])
-  it(`waits for the memory of long text beside triggers of triggers: ${rule.slice(0, 5)}`, async () => {
-    const owner = await publicOwner({ capBytes: 24 * MiB });
-    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-    const { governor } = owner.core.harness;
+for (const refused of ["always", "once the row is written"])
+  for (const rule of [
+    "CHECK (upper(name || CAST(k AS TEXT)) <> 'x')",
+    "label TEXT GENERATED ALWAYS AS (upper(name) || CAST(k AS TEXT)) STORED",
+  ])
+    it(`waits for the memory of long text beside triggers of triggers: ${rule.slice(0, 5)}, refused ${refused}`, async () => {
+      const owner = await publicOwner({ capBytes: 24 * MiB });
+      const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      const { governor } = owner.core.harness;
+      try {
+        triggerBatchTuning.enabled = false;
+        for (const sql of [
+          "CREATE TABLE log (id INT PRIMARY KEY)",
+          "CREATE TABLE again (id INT)",
+          "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+          `CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, ${rule}, FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)`,
+          "INSERT INTO p VALUES (1, 1)",
+          "INSERT INTO c (id, k, name) VALUES (1, 1, repeat('é', 30000))",
+          "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+          "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+        ])
+          await db.execute(sql);
+        const grow = governor.grow.bind(governor);
+        let refusals = 0,
+          grown = 0,
+          isWritten = false;
+        vi.spyOn(governor, "grow").mockImplementation((grant, ...rest) => {
+          if (grant.label !== "native root rules") return grow(grant, ...rest);
+          if (refused !== "always" && !isWritten) {
+            grown++;
+            return grow(grant, ...rest);
+          }
+          refusals++;
+          return false;
+        });
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own `this` below
+        const open = StatementImpl.prototype.openNativeCommands;
+        vi.spyOn(StatementImpl.prototype, "openNativeCommands").mockImplementation(function (
+          this: StatementImpl,
+          ...args
+        ) {
+          const adapter = open.apply(this, args);
+          const prepare = adapter.prepare.bind(adapter);
+          adapter.prepare = (...row) => {
+            isWritten = grown > 0;
+            return prepare(...row);
+          };
+          return adapter;
+        });
+        await db.execute("UPDATE p SET k = 2");
+        expect(refused === "always" ? refusals : grown).toBeGreaterThan(0);
+        expect((await db.query("SELECT k::int, length(name)::int FROM c")).tuples()).toEqual([
+          [2, 30_000],
+        ]);
+        expect((await db.query("SELECT id::int FROM again")).tuples()).toEqual([[1]]);
+      } finally {
+        vi.restoreAllMocks();
+        await db.close();
+        await owner.close();
+      }
+      expect(governor.usedBytes).toBe(0);
+    });
+
+for (const cap of [22, 23])
+  it(`runs a CHECK that builds long text for several rows at ${String(cap)} MiB`, async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: cap * MiB,
+    });
     try {
-      triggerBatchTuning.enabled = false;
       for (const sql of [
         "CREATE TABLE log (id INT PRIMARY KEY)",
         "CREATE TABLE again (id INT)",
         "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
-        `CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, ${rule}, FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)`,
-        "INSERT INTO p VALUES (1, 1)",
-        "INSERT INTO c (id, k, name) VALUES (1, 1, repeat('é', 30000))",
+        "CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, CHECK (upper(name || CAST(k AS TEXT)) <> 'x'), FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)",
+        "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)",
         "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
         "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+        "INSERT INTO c SELECT g, g % 3 + 1, repeat('é', 100000) FROM generate_series(1, 6) s(g)",
+        "UPDATE p SET k = k + 10",
       ])
         await db.execute(sql);
-      const grow = governor.grow.bind(governor);
-      let refusals = 0;
-      vi.spyOn(governor, "grow").mockImplementation((grant, ...rest) => {
-        if (grant.label !== "native root rules") return grow(grant, ...rest);
-        refusals++;
-        return false;
-      });
-      await db.execute("UPDATE p SET k = 2");
-      expect(refusals).toBeGreaterThan(0);
-      expect((await db.query("SELECT k::int, length(name)::int FROM c")).tuples()).toEqual([
-        [2, 30_000],
-      ]);
-      expect((await db.query("SELECT id::int FROM again")).tuples()).toEqual([[1]]);
+      expect((await db.query("SELECT id::int, k::int FROM c ORDER BY id")).tuples()).toEqual(
+        [1, 2, 3, 4, 5, 6].map((id) => [id, (id % 3) + 11]),
+      );
+      expect((await db.query("SELECT count(*)::int FROM again")).tuples()).toEqual([[6]]);
     } finally {
-      vi.restoreAllMocks();
       await db.close();
-      await owner.close();
     }
-    expect(governor.usedBytes).toBe(0);
   });

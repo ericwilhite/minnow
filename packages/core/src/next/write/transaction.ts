@@ -26,6 +26,7 @@ import { SMALL_COMMIT_BYTES, type BufferAllocator } from "./commit-buffers.js";
 import {
   CatalogChangeError,
   followsOnly,
+  supportIndexOf,
   type CatalogChange,
   type ForeignKeyDef,
   type IndexDef,
@@ -1362,24 +1363,6 @@ const childKey = ({ child, fk }: Pick<ChildKey, "child" | "fk">): ChildKey => ({
   fk,
   support: need(child.indexes.find((index) => index.id === fk.supportIndexId)),
 });
-
-/**
- * The index that finds the children of a foreign key: the one built for it, or, for one that is NOT
- * ENFORCED, any that holds every row with a reference by its first columns. Null if there is none.
- */
-function supportOf({ child, fk }: Pick<ChildKey, "child" | "fk">): IndexDef | null {
-  if (fk.enforced) return childKey({ child, fk }).support;
-  const isNotNull = (id: number): boolean =>
-    child.columns.some((column) => column.id === id && !column.nullable);
-  return (
-    child.indexes.find(
-      ({ invalid, columnIds }) =>
-        invalid !== true &&
-        fk.columnIds.every((id, k) => columnIds[k] === id) &&
-        columnIds.slice(fk.columnIds.length).every(isNotNull),
-    ) ?? null
-  );
-}
 
 /**
  * What a scan of the children looks for: a first column with a value of one of the changed keys.
@@ -3930,7 +3913,7 @@ export class StatementImpl implements Statement {
       const { child, fk } = reference;
       const mine = checks.filter((check) => check.indexId === fk.parentIndexId);
       if (mine.length === 0) continue;
-      const support = supportOf(reference);
+      const support = supportIndexOf(child, fk);
       const index =
         support === null ? null : new ViewIndex(nonUnique(support), view.internalTable(child.id));
       const scanned = support === null ? await this.#scanChildren(reference, mine) : null;

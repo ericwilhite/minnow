@@ -196,6 +196,24 @@ export interface ForeignKeyDef {
 export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): boolean =>
   !key.enforced && key.onUpdate === "follow";
 
+/**
+ * The index that finds the children of a foreign key: the one built for it, or, for one that is NOT
+ * ENFORCED, any that holds every row with a reference by its first columns. Null if there is none.
+ */
+export function supportIndexOf(child: TableDef, fk: ForeignKeyDef): IndexDef | null {
+  const isNotNull = (id: number): boolean =>
+    child.columns.some((column) => column.id === id && !column.nullable);
+  return (
+    child.indexes.find(({ id, invalid, columnIds }) =>
+      fk.enforced
+        ? id === fk.supportIndexId
+        : invalid !== true &&
+          fk.columnIds.every((column, k) => columnIds[k] === column) &&
+          columnIds.slice(fk.columnIds.length).every(isNotNull),
+    ) ?? null
+  );
+}
+
 export interface CheckDef {
   readonly id: number;
   readonly name: string;

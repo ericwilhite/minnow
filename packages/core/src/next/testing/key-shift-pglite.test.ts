@@ -30,6 +30,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, KEY_FOLLOW_REACH, KEY_SHIFT_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { NativePrefixImages } from "../owner/prefix-images.js";
 import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
@@ -792,6 +793,38 @@ it.each([
     await db.close();
   }
 });
+
+it.each(["", "CREATE INDEX c_k ON c (k, id)", "CREATE INDEX c_k ON c (id, k)"])(
+  "finds children beside a trigger that fires another by an index that starts with the reference: %s",
+  async (index) => {
+    const scanned = vi.spyOn(NativePrefixImages.prototype, "visit");
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    for (const sql of [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, k INT REFERENCES p (k) NOT ENFORCED)",
+      "CREATE TABLE log (id INT PRIMARY KEY)",
+      "CREATE TABLE again (id INT)",
+      "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+      "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+      "INSERT INTO p SELECT g, g FROM generate_series(1, 9) s(g)",
+      "INSERT INTO c SELECT g, g % 10 FROM generate_series(1, 200) s(g)",
+      ...(index === "" ? [] : [index]),
+    ])
+      await db.execute(sql);
+    scanned.mockClear();
+    await db.execute("UPDATE p SET k = k + 100 WHERE k < 3");
+    const read = async (sql: string): Promise<unknown> => (await db.query(sql)).tuples();
+    expect(await read("SELECT count(*)::int, sum(k)::int FROM c WHERE k > 100")).toEqual([
+      [40, 20 * 101 + 20 * 102],
+    ]);
+    expect(await read("SELECT count(*)::int FROM again")).toEqual([[40]]);
+    // Each of the 200 rows is read for each key without the index, and only the 40 children with it.
+    const reads = scanned.mock.calls.length;
+    if (index.includes("(k, id)")) expect(reads).toBeLessThan(200);
+    else expect(reads).toBeGreaterThanOrEqual(400);
+    await db.close();
+  },
+);
 
 const UUIDS = [1, 2, 9].map((n) => KEYS.UUID.of(n));
 const COPY = (key: string): string => `GENERATED ALWAYS AS (${key} || ':x') STORED`;
