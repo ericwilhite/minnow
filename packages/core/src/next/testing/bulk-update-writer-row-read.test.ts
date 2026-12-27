@@ -30,7 +30,7 @@
  * reclaim request (native-boot.ts `returnIdleOnReclaim`), and the write path wait's no-progress
  * backstop (`WritePathImpl.#admitBeside`), which refuses a wait nothing running could still serve.
  * Each is run with the stall detector on (5 s) and off (production): refused 53200, deterministic
- * (`overCap`), in under 2 s, and the database reads and writes at once.
+ * (`overCap`), within `REFUSED_WITHIN_MS`, and the database reads and writes at once.
  *
  * Limits: the outcome of each bulk UPDATE (applied or refused) depends on the cap and the engine's
  * sizing; the law is that it settles quickly and leaves the database usable. The generated side of
@@ -53,6 +53,11 @@ vi.setConfig({ testTimeout: 300_000 });
 const MiB = 1 << 20;
 const ROWS = 60;
 const SETTLE_MS = 30_000;
+/**
+ * A refusal takes about 0.2 s of work, and ten times that where CI measures coverage. The waits it
+ * rules out never end, or end with the stall detector's own error.
+ */
+const REFUSED_WITHIN_MS = process.env.CI === undefined ? 2_000 : 10_000;
 const t = table(
   "t",
   { id: column.integer(), n: column.integer().nullable(), body: column.text().nullable() },
@@ -109,7 +114,7 @@ async function settled(label: string, work: Promise<unknown>): Promise<unknown> 
 
 const sequences = [
   {
-    name: "the review's sequence",
+    name: "a refused one, smaller ones and reads",
     plan: [
       "count",
       "upAll",
@@ -306,7 +311,7 @@ describe.each([
             sqlState: "53200",
             overCap: true,
           });
-          expect(ms, "the refusal took too long").toBeLessThan(2_000);
+          expect(ms, "the refusal took too long").toBeLessThan(REFUSED_WITHIN_MS);
           // Nothing of the refused statement (or its transaction) applied; a read and a one-row
           // write are served at once.
           const count = await settled(
@@ -399,7 +404,7 @@ describe.each([
           sqlState: "53200",
           overCap: true,
         });
-        expect(ms, "the UPDATE and the read took too long").toBeLessThan(2_000);
+        expect(ms, "the UPDATE and the read took too long").toBeLessThan(REFUSED_WITHIN_MS);
         if (process.env.MINNOW_TRACE_WAIT === "1")
           console.log(`bulk UPDATE seen waiting: ${String(waited)}, ${ms.toFixed(0)} ms`);
         // Nothing of the refused UPDATE applied, and the database writes at once.
@@ -436,7 +441,9 @@ describe.each([
         expect(live.rows()).toEqual([{ l: 5 * MiB }]);
         const started = performance.now();
         const error = await settled("UPDATE beside the live query", db.execute(STEPS.upAll ?? ""));
-        expect(performance.now() - started, "the refusal took too long").toBeLessThan(2_000);
+        expect(performance.now() - started, "the refusal took too long").toBeLessThan(
+          REFUSED_WITHIN_MS,
+        );
         expect(error).toMatchObject({
           name: "MemoryAdmissionError",
           sqlState: "53200",
