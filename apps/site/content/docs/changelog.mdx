@@ -355,8 +355,9 @@ for the semver and stored-format compatibility policy.
   Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several
   milliseconds. The same holds for a statement with triggers that ends in an error.
   Long writes and rollbacks run in short steps, mostly under 8 ms, so other work gets its turn.
-  A large upsert can still hold the thread for up to about 30 ms at a time, and undoing a large
-  `UPDATE` that failed or was cancelled for up to about 200 ms. See
+  A large upsert holds the worker for up to about 30 ms on narrow tables and up to about 125 ms on
+  100-column tables (page-side batch packing slices below 50 ms), and undoing a large `UPDATE` that
+  failed or was cancelled for up to about 200 ms. See
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
   functions, regular expressions, `TO_CHAR`, casts, aggregates, window functions, set operations, CSV

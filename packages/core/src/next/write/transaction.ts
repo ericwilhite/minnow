@@ -5457,6 +5457,14 @@ export class TableWriterImpl implements TableWriter {
         unchangedIds.add(column.id);
       }
     }
+    const keptIds = new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id));
+    let changesReferenced = false;
+    for (const id of this.#referenced) {
+      if (!keptIds.has(id)) {
+        changesReferenced = true;
+        break;
+      }
+    }
     return this.#readStep(
       rowIds.length,
       () => prefetched ?? this.statement.readRows(table, rowIds, unchangedIds),
@@ -5473,7 +5481,7 @@ export class TableWriterImpl implements TableWriter {
           }
           const source = need(sources[k]);
           if (
-            this.#referenced.size === 0 &&
+            !changesReferenced &&
             source.vector.form === "flat" &&
             layoutOf(column.type) !== "decimal" &&
             source.vector.length === source.rows.length &&
@@ -5499,7 +5507,7 @@ export class TableWriterImpl implements TableWriter {
               next: columns,
               plan: { rows: null, from: 0, count: rowIds.length },
               referenced: this.#referenced,
-              kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
+              kept: keptIds,
             };
             // Every old version is tombstoned before any new version is inserted (unique-key swaps,
             // trigger and change-feed order, arbiters against old versions rely on it). A delete half

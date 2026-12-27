@@ -321,12 +321,34 @@ function hasInvalidClosedSet(
 
 /** The rows an update writes, their values by assignment, and the rows it read. */
 interface Updates {
-  readonly old: PrefetchedRows;
-  readonly read: readonly FlatVector[];
+  readonly old: PrefetchedRows & { readonly values: readonly FlatVector[] };
   readonly selection: Selection;
   readonly values: readonly Vector[];
   readonly before: readonly Vector[];
   readonly codes: Int32Array | null;
+}
+
+function wrapOldColumn(
+  dictionary: FlatVector,
+  rows: Uint16Array,
+  codes: Int32Array | null,
+  length: number,
+  words: number,
+): Vector {
+  if (codes === null) return dictionary;
+  const validity = dictionary.validity === null ? null : new Uint32Array(words);
+  if (validity !== null)
+    for (const [k, row] of rows.entries())
+      if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
+  return {
+    form: "dictionary",
+    type: dictionary.type,
+    length,
+    codes,
+    validity,
+    dictionary,
+    dictionaryId: newDictionaryId(),
+  };
 }
 
 /** Bytes the values of `selection`, or all, take where they are written out one by one. */
@@ -633,10 +655,9 @@ export class UpsertWriter implements Operator {
         this.#togetherRows = rows.length >>> 1;
         return false;
       }
-      const { selection, values, old, read, before, codes } = updates;
+      const { selection, values, old, before, codes } = updates;
       if (selection.count === 0) return true;
       let writeValues: readonly Vector[] = values;
-      let prevalidated = false;
       if (generated) {
         const scope = this.scope;
         if (!scope) throw new TypeError("Generated upsert needs bound row rules");
@@ -649,25 +670,9 @@ export class UpsertWriter implements Operator {
             nextCols[at] = existing;
             continue;
           }
-          const dictionary = read[at];
+          const dictionary = old.values[at];
           if (dictionary === undefined) throw new TypeError("Missing old column");
-          if (codes === null) {
-            nextCols[at] = dictionary;
-          } else {
-            const validity = dictionary.validity === null ? null : new Uint32Array(words);
-            if (validity !== null)
-              for (const [k, row] of rows.entries())
-                if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
-            nextCols[at] = {
-              form: "dictionary",
-              type: dictionary.type,
-              length,
-              codes,
-              validity,
-              dictionary,
-              dictionaryId: newDictionaryId(),
-            };
-          }
+          nextCols[at] = wrapOldColumn(dictionary, rows, codes, length, words);
         }
         for (let j = 0; j < this.#assignmentPositions.length; j++) {
           const at = this.#assignmentPositions[j] ?? -1;
@@ -707,7 +712,6 @@ export class UpsertWriter implements Operator {
             throw new TypeError("Missing generated conflict assignment");
           return value;
         });
-        prevalidated = true;
       }
       // The writer finds a key too long only once it has checked the values of every row.
       if (this.#hasOversizedUpdatedIndexKey(writeValues, selection, length)) return false;
@@ -724,7 +728,7 @@ export class UpsertWriter implements Operator {
       releaseIdle(this.grant);
       const runUpdate = () =>
         this.#writeUpdates({ length, selection, columns: [targets, ...writeValues] }, old);
-      if (prevalidated && this.scope) await this.scope.withPrevalidated(this.table.id, runUpdate);
+      if (generated && this.scope) await this.scope.withPrevalidated(this.table.id, runUpdate);
       else await runUpdate();
       return true;
     } finally {
@@ -768,24 +772,7 @@ export class UpsertWriter implements Operator {
     for (const at of this.#oldColumns) {
       const dictionary = read[at];
       if (dictionary === undefined) throw new TypeError("Missing old column");
-      if (codes === null) {
-        before[at] = dictionary;
-        continue;
-      }
-      const validity = dictionary.validity === null ? null : new Uint32Array(words);
-      if (validity !== null)
-        for (const [k, row] of rows.entries())
-          if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
-      const dictionaryId = newDictionaryId();
-      before[at] = {
-        form: "dictionary",
-        type: dictionary.type,
-        length,
-        codes,
-        validity,
-        dictionary,
-        dictionaryId,
-      };
+      before[at] = wrapOldColumn(dictionary, rows, codes, length, words);
     }
     const { where, assignments } = this.#kernels;
     const input: Batch = {
@@ -820,7 +807,7 @@ export class UpsertWriter implements Operator {
           for (const kernel of assignments)
             values.push(await this.#evaluate(kernel, input, selection));
         const old = { locators, columnIds: this.#columnIds, values: read };
-        return tooLarge(values, selection) ? null : { selection, values, old, read, before, codes };
+        return tooLarge(values, selection) ? null : { selection, values, old, before, codes };
       },
     );
   }

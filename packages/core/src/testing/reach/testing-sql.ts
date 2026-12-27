@@ -3888,6 +3888,11 @@ export const UPDATE_PREFETCHED_ROW_REACH = [
   "23505",
   "children followed",
   "several conflicting rows",
+  "bulk computed integer key",
+  "bulk computed text key",
+  "bulk upsert",
+  "bulk merge",
+  "referenced key kept",
 ] as const;
 
 /** Prefix pin expiry can occur while the bounded target tracker awaits its own spill I/O. */

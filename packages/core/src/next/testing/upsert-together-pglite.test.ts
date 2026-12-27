@@ -1,18 +1,25 @@
 /**
  * INSERT … ON CONFLICT DO UPDATE of many rows, whose updates are computed together
- * (exec/modify-upsert.ts), against PostgreSQL.
+ * (exec/modify-upsert.ts), against PostgreSQL — both ordinary tables and tables with stored
+ * generated columns.
  *
  * Law (PostgreSQL, INSERT, "ON CONFLICT Clause"): SET and WHERE see the existing row under the
- * table's name and the proposed one as `excluded`; rows that WHERE leaves alone are locked and not
- * counted; a row is affected at most once (21000). Rows are taken in the order proposed, so where
- * several fail, the statement's error is the first one's.
+ * table's name and the proposed one as `excluded`; stored generated columns are computed after
+ * assignments and BEFORE triggers, before CHECK, NOT NULL, UNIQUE, and foreign-key checks; rows
+ * that WHERE leaves alone are locked and not counted; a row is affected at most once (21000).
+ * Rows are taken in the order proposed, so where several fail, the statement's error is the first
+ * one's.
  *
- * Generated: 60 to 260 old rows in flushed groups, in memory or in both, some with NULLs and some
- * deleted; 2 to 200 proposals in random order, from VALUES or a SELECT, some of them new, some
- * repeated; SET lists over both rows of integers, NUMERIC, TEXT, dates and constants, with WHERE
- * or without; tables with a CHECK, a second UNIQUE index, a foreign key or a generated column. In
- * a third of the statements one or two rows fail, two of them in different ways too: a division by
- * zero, a CHECK, NOT NULL or a duplicate of the second key.
+ * Generated:
+ * 1. Ordinary tables: 60 to 260 old rows in flushed groups, in memory or in both, some with NULLs
+ *    and some deleted; 2 to 200 proposals in random order, from VALUES or a SELECT, some new, some
+ *    repeated; SET lists over integers, NUMERIC, TEXT, dates and constants, with WHERE or without;
+ *    CHECK, second UNIQUE index, foreign key or generated column; failing rows including mixed
+ *    errors (22012, 23514, 23502, 23505, 21000).
+ * 2. Generated-column tables: text, numeric and jsonb inputs; generated column indexed, UNIQUE,
+ *    checked by CHECK, referenced in ON CONFLICT WHERE (both table and excluded), returned by
+ *    RETURNING, partly conflicting batches, and BEFORE/AFTER triggers, plus a work counter verifying
+ *    that non-failing multi-row batches update together rather than one row at a time.
  *
  * Limits: one PGlite session, no concurrent writers. UNIQUE is checked when the statement ends and
  * in PostgreSQL at each row, so a statement with a duplicate of the second key has no other error.
@@ -206,7 +213,7 @@ interface GeneratedShape {
   readonly triggers: boolean;
   readonly sets: readonly string[];
   readonly wheres: readonly string[];
-  readonly failSet: string;
+  readonly failSet: string | null;
 }
 
 const GENERATED_SHAPES: readonly GeneratedShape[] = [
@@ -246,8 +253,8 @@ const GENERATED_SHAPES: readonly GeneratedShape[] = [
       "a = excluded.a, b = excluded.b",
     ],
     wheres: ["", " WHERE excluded.g <> t.g", " WHERE t.v % 2 = 0"],
-    // Forces a duplicate on UNIQUE (g) by setting row 2's a so g matches row 1's g.
-    failSet: "a = CASE WHEN excluded.v = 999 THEN 'dup' ELSE excluded.a END",
+    // UNIQUE (g) collision (23505) is verified explicitly on table `ug` below.
+    failSet: null,
   },
   {
     name: "numeric-indexed-check",
@@ -394,8 +401,8 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
         if (cut < count)
           await both(`INSERT INTO t ${columns} VALUES ${seedRows.slice(cut).join(", ")}`);
 
-        // Statement 0: guaranteed non-failing, no-RETURNING, partly conflicting batch with >= 2
-        // existing updates so the work counter asserts batched execution (RED on row-by-row).
+        // Statement 0: non-failing, no-RETURNING, partly conflicting batch with >= 2 existing
+        // updates so the work counter asserts batched execution.
         for (let k = 0; k < 6; k++) {
           reach.beginHistory();
           const guaranteedBatch = k === 0 && !shape.triggers;
@@ -441,7 +448,7 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
           const firstExisting = existingIds[0];
           if (repeatKey && firstExisting !== undefined) keys.push(firstExisting);
 
-          const set = failing && !shape.unique ? shape.failSet : pick(shape.sets);
+          const set = failing && shape.failSet !== null ? shape.failSet : pick(shape.sets);
           const where = guaranteedBatch
             ? ""
             : k === 2
@@ -482,8 +489,7 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
             );
             expect(actual, sql).toEqual(expected);
             if (guaranteedBatch && !("error" in expected)) {
-              // Work counter (RED on parent commit): generated-column batch DO UPDATE must not
-              // fall back to row-by-row updates.
+              // Non-failing multi-row generated-column DO UPDATE must run in batches, not row by row.
               expect(singleRowUpdates, `row-by-row fallback on ${shape.name}: ${sql}`).toBe(0);
               expect(
                 batchedUpdateRows,
@@ -496,18 +502,20 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
             }
           }
 
-          if (reads.some((r) => r > 1) && batchedUpdateRows > 1)
+          const ranBatched = reads.some((r) => r > 1) && batchedUpdateRows > 1;
+          if (ranBatched) {
             reach.reach("computed together, generated column");
-          if (shape.inputKind === "text") reach.reach("generated text input");
-          if (shape.inputKind === "numeric") reach.reach("generated numeric input");
-          if (shape.inputKind === "jsonb") reach.reach("generated jsonb input");
-          if (shape.indexed) reach.reach("generated column indexed");
-          if (shape.unique) reach.reach("generated column unique");
-          if (shape.check) reach.reach("generated column CHECK");
-          if (where.includes(shape.genCol)) reach.reach("generated column in ON CONFLICT WHERE");
+            if (shape.inputKind === "text") reach.reach("generated text input");
+            if (shape.inputKind === "numeric") reach.reach("generated numeric input");
+            if (shape.inputKind === "jsonb") reach.reach("generated jsonb input");
+            if (shape.indexed) reach.reach("generated column indexed");
+            if (shape.unique) reach.reach("generated column unique");
+            if (shape.check) reach.reach("generated column CHECK");
+            if (where.includes(shape.genCol)) reach.reach("generated column in ON CONFLICT WHERE");
+            if (existingIds.length > 0 && freshIds.length > 0)
+              reach.reach("generated column partly conflicting");
+          }
           if (returning) reach.reach("generated column RETURNING");
-          if (existingIds.length > 0 && freshIds.length > 0)
-            reach.reach("generated column partly conflicting");
           if (shape.triggers) reach.reach("generated column triggers");
 
           const all = `SELECT id, v, a, b, n::text, j::text, ${shape.genCol}::text FROM t ORDER BY id`;
@@ -545,7 +553,7 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
     }
 
     // Explicit UNIQUE violation (23505) on a generated column updated in batch, plus arbiter on
-    // generated column (ON CONFLICT (g) DO UPDATE).
+    // generated column (ON CONFLICT (g) DO NOTHING).
     const db = await MinnowDatabase.open({
       backend: new MemoryBackend(),
       memoryLimitBytes: 32 << 20,
