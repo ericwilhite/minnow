@@ -3,7 +3,7 @@
  * statement. Each comparison knows SQL's answer for it, so NULLs and NOT are checked too.
  */
 import type { Param } from "../owner/api.js";
-import { equal, type Key, type Row } from "./mutable-keys-model.test-support.js";
+import { equal, type Key, type Row, sure } from "./mutable-keys-model.test-support.js";
 
 /** A column type whose values stand for the small numbers of the model. */
 export interface Kind {
@@ -21,12 +21,20 @@ const uuid = (n: number): string => `6f1c0000-0000-4000-8000-${pad(n + 5000, 12)
 const day = (n: number): string =>
   new Date(Date.UTC(2024, 5, 1) + n * 86_400_000).toISOString().slice(0, 10);
 const money = (n: number): string => (n * 1.25).toFixed(2);
-const big = (n: number): bigint => (n < 0 ? BigInt(n) : 9_007_199_254_740_993n + BigInt(n));
+/** No double holds one of these. */
+const BIG = 9_007_199_254_740_993n;
+const big = (n: number): bigint => BigInt(n) * BIG;
 const text = (n: number): string => (n < 0 ? `o:${String(-n)}` : `Key ${String(n)}`);
 
 export const KINDS = {
   integer: { name: "integer", sql: "INTEGER", js: (n) => n, literal: String, step: "1" },
-  bigint: { name: "bigint", sql: "BIGINT", js: big, literal: (n) => String(big(n)), step: "1" },
+  bigint: {
+    name: "bigint",
+    sql: "BIGINT",
+    js: big,
+    literal: (n) => String(big(n)),
+    step: String(BIG),
+  },
   text: { name: "text", sql: "TEXT", js: text, literal: (n) => `'${text(n)}'` },
   uuid: { name: "uuid", sql: "UUID", js: uuid, literal: (n) => `'${uuid(n)}'` },
   date: { name: "date", sql: "DATE", js: day, literal: (n) => `DATE '${day(n)}'`, step: "1" },
@@ -47,7 +55,10 @@ export function numberOf(kind: Kind, value: unknown): number | null {
     numbers.set(kind.name, all);
   }
   const n = all.get(value as Param);
-  if (n === undefined) throw new Error(`${typeof value} ${String(value)} is no ${kind.name} key`);
+  if (n === undefined)
+    throw new Error(
+      `${typeof value} ${JSON.stringify(value, (_, one: unknown) => (typeof one === "bigint" ? String(one) : one))} is no ${kind.name} key`,
+    );
   return n;
 }
 
@@ -72,8 +83,8 @@ const either = (a: boolean | null, b: boolean | null): boolean | null =>
   a === true || b === true ? true : a === null || b === null ? null : false;
 const both = (a: boolean | null, b: boolean | null): boolean | null => not(either(not(a), not(b)));
 
-const one = (columns: readonly string[]): string => columns[0] as string;
-const first = (constant: readonly string[]): string => constant[0] as string;
+const one = (columns: readonly string[]): string => sure(columns[0]);
+const first = (constant: readonly string[]): string => sure(constant[0]);
 
 export const SINGLE: readonly Form[] = [
   { name: "=", sql: (c, { a }) => `${one(c)} = ${first(a)}`, holds: (a) => a },
@@ -136,7 +147,7 @@ export const SINGLE: readonly Form[] = [
 ];
 
 const pinned = (columns: readonly string[], constant: readonly string[], operator = "="): string =>
-  columns.map((column, at) => `${column} ${operator} ${constant[at] as string}`).join(" AND ");
+  columns.map((column, at) => `${column} ${operator} ${sure(constant[at])}`).join(" AND ");
 const tuple = (parts: readonly string[]): string => `(${parts.join(", ")})`;
 
 export const COMPOSITE: readonly Form[] = [

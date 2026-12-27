@@ -3,7 +3,7 @@
  * twice: to the model, and to the engine. Keys are drawn from what the model holds, so that steps
  * meet live, retired, expired and free keys often.
  */
-import type { Param, Result, SqlExecutor } from "../owner/api.js";
+import type { KeyInput, Param, Result, SqlExecutor } from "../owner/api.js";
 import { mulberry32 } from "../../testing/seeds.js";
 import {
   FALLBACK,
@@ -16,6 +16,7 @@ import {
   type Outcome,
   type Reference,
   type Row,
+  sure,
 } from "./mutable-keys-model.test-support.js";
 import {
   formsFor,
@@ -30,18 +31,9 @@ import {
   kindOf,
   lastKey,
   Values,
-  type KeyInput,
   type Shaped,
   type Writing,
 } from "./mutable-keys-world.test-support.js";
-
-/** What a connection and an open transaction both offer. */
-export interface Target extends SqlExecutor {
-  resolveKey(table: string, key: KeyInput): Promise<KeyInput>;
-  resolveKeys(table: string, keys: readonly KeyInput[]): Promise<KeyInput[]>;
-  mergeKey(table: string, from: KeyInput, to: KeyInput): Promise<void>;
-}
-export const target = (executor: SqlExecutor): Target => executor as unknown as Target;
 
 export type Answer = { readonly affected: number } | { readonly refused: string };
 export interface Step {
@@ -49,7 +41,7 @@ export interface Step {
   /** What it adds to the campaign's reach, once it was accepted. */
   readonly reaches: readonly string[];
   readonly model: (model: KeyModel) => Outcome;
-  readonly engine: (on: Target) => Promise<Result | null>;
+  readonly engine: (on: SqlExecutor) => Promise<Result | null>;
 }
 
 /** How a statement reaches the engine. */
@@ -87,6 +79,7 @@ export function randomTables(draw: Draw): Shaped[] {
     composite ? { [`${column}_shop`]: KINDS.integer } : {};
   const pointing = (column: string): string[] =>
     composite ? [`${column}_shop`, column] : [column];
+  const enforced = draw.chance(0.4) ? 1 : 0.4;
   const reference = (
     columns: readonly string[],
     to: string,
@@ -95,11 +88,12 @@ export function randomTables(draw: Draw): Shaped[] {
   ): Reference => ({
     columns,
     to,
-    enforced: draw.chance(0.5),
-    onUpdate: draw.chance(0.6) ? "FOLLOW" : draw.one(onUpdate),
+    enforced: draw.chance(enforced),
+    onUpdate: draw.chance(0.5) ? "FOLLOW" : draw.one(onUpdate),
     onDelete: draw.one(onDelete),
   });
   const self = draw.chance(0.35);
+  const triggers = draw.chance(0.4);
   const parent: Shaped = {
     name: "p",
     key: composite ? ["shop", "id"] : ["id"],
@@ -108,9 +102,11 @@ export function randomTables(draw: Draw): Shaped[] {
       : [],
     unique: draw.chance(0.5) ? ["u"] : [],
     plain: ["n", "v"],
-    logged: !self && draw.chance(0.5),
+    logged: !self && triggers,
     kinds: { id: kind, ...(self ? { up: kind, ...shop("up") } : {}) },
     indexed: draw.chance(0.5),
+    checked: true,
+    mark: "flag",
   };
   const child: Shaped = {
     name: "c",
@@ -119,19 +115,23 @@ export function randomTables(draw: Draw): Shaped[] {
       reference(
         pointing("r"),
         "p",
-        ["CASCADE", "NO ACTION", "RESTRICT", "SET NULL", "SET DEFAULT"],
+        ["CASCADE", "NO ACTION", "RESTRICT", "RESTRICT", "SET NULL", "SET DEFAULT"],
         ["CASCADE", "NO ACTION", "SET NULL", "SET DEFAULT"],
       ),
     ],
     unique: [],
     plain: ["n", "v"],
-    logged: draw.chance(0.4),
+    logged: triggers && draw.chance(0.7),
     kinds: { r: kind, ...shop("r") },
     indexed: draw.chance(0.5),
+    checked: true,
+    mark: "flag",
   };
+  // A child's key holds its reference, or is its reference.
+  const lineKey = [...pointing("r"), ...(draw.chance(0.7) ? ["line"] : [])];
   const line: Shaped = {
     name: "d",
-    key: [...pointing("r"), "line"],
+    key: lineKey,
     references: [
       reference(
         pointing("r"),
@@ -142,22 +142,62 @@ export function randomTables(draw: Draw): Shaped[] {
     ],
     unique: [],
     plain: ["n", "v"],
-    logged: draw.chance(0.3),
+    logged: triggers && draw.chance(0.5),
     kinds: { r: kind, ...shop("r") },
     indexed: draw.chance(0.5),
+    checked: true,
+    mark: "flag",
   };
   const note: Shaped = {
     name: "e",
     key: ["id"],
-    references: [reference([...pointing("r"), "line"], "d", ["CASCADE"], ["CASCADE", "SET NULL"])],
+    references: [reference(lineKey, "d", ["CASCADE"], ["CASCADE", "SET NULL"])],
     unique: [],
     plain: ["n", "v"],
     logged: false,
     kinds: { r: kind, ...shop("r") },
     indexed: draw.chance(0.5),
+    checked: true,
+    mark: "flag",
   };
-  return [parent, child, ...(draw.chance(0.6) ? [line, ...(draw.chance(0.6) ? [note] : [])] : [])];
+  const tables = [
+    parent,
+    child,
+    ...(draw.chance(0.6) ? [line, ...(draw.chance(0.6) ? [note] : [])] : []),
+  ];
+  const text = follows(tables) && draw.chance(0.7);
+  return tables.map((table) => ({
+    ...table,
+    checked: compares(kindOf(table, sure(table.key[0]))),
+    mark:
+      text && kindOf(table, lastKey(table)).name !== "date"
+        ? "text"
+        : compares(kindOf(table, lastKey(table)))
+          ? "flag"
+          : "plain",
+  }));
 }
+
+/**
+ * Whether the engine moves every reference in the statement itself. It does not yet for a NOT
+ * ENFORCED one, nor for a table that references itself, nor for SET DEFAULT: it does those as a
+ * trigger would. It refuses that beside a MERGE, beside a generated column that builds text, beside
+ * a CHECK or generated column that compares a UUID or a NUMERIC, and beside NUMERIC arithmetic in
+ * the statement (0A000).
+ */
+const FOLLOWS_IN_THE_STATEMENT = false as boolean;
+const follows = (tables: readonly Shaped[]): boolean =>
+  FOLLOWS_IN_THE_STATEMENT ||
+  tables.every(
+    ({ name, logged, references }) =>
+      !logged &&
+      references.every(
+        ({ enforced, to, onUpdate, onDelete }) =>
+          enforced && to !== name && onUpdate !== "SET DEFAULT" && onDelete !== "SET DEFAULT",
+      ),
+  );
+const compares = ({ name }: Kind): boolean =>
+  FOLLOWS_IN_THE_STATEMENT || (name !== "uuid" && name !== "numeric");
 
 // ── Steps ───────────────────────────────────────────────────────────────────────────────────
 /** What the steps need of the world they run in. */
@@ -176,6 +216,8 @@ export class History {
     readonly world: Setting,
     readonly model: KeyModel,
     readonly draw: Draw,
+    /** Only what another database can run too: statements, no methods. */
+    private readonly plain = false,
   ) {
     for (const { name } of world.tables) this.named.set(name, new Map());
   }
@@ -188,14 +230,14 @@ export class History {
     return key;
   }
   keys(table: Shaped): Key[] {
-    return [...(this.named.get(table.name) as Map<string, Key>).values()];
+    return [...sure(this.named.get(table.name)).values()];
   }
 
   // Keys by what the model says of them.
   #live(table: Shaped, spare = true): Key[] {
     return this.model
       .all(table.name)
-      .map((row) => keyOf(row, table.key) as Key)
+      .map((row) => sure(keyOf(row, table.key)))
       .filter((key) => !spare || key.at(-1) !== FALLBACK);
   }
   #retired(table: Shaped): Key[] {
@@ -203,25 +245,24 @@ export class History {
   }
   #free(table: Shaped): Key {
     const { draw } = this;
-    for (;;) {
-      const last =
-        table.name === "p" ? draw.below(26) - 6 : 1 + draw.below(table.name === "d" ? 5 : 40);
-      const key = table.key.map((column, at) => {
-        if (at === table.key.length - 1) return last;
-        // The reference in a child's key names a parent; the shop is one of two.
-        return column === "r" ? this.#parent(true) : 1 + draw.below(2);
+    for (let tries = 0; ; tries++) {
+      const key = table.key.map((column) => {
+        if (column === "id") return table.name === "p" ? draw.below(26) - 6 : 1 + draw.below(40);
+        if (column === "line") return 1 + draw.below(5);
+        // The reference in a child's key names a parent, while one is left without a child.
+        if (column === "r") return tries < 20 ? this.#parent() : 30 + draw.below(60);
+        return 1 + draw.below(2);
       });
       if (!this.model.has(table.name, key) && this.model.retired(table.name, key) === null)
         return this.#name(table, key);
     }
   }
   /** The last part of a parent's key: often an old one. */
-  #parent(existing: boolean): number {
-    const parent = this.tables[0] as Shaped;
+  #parent(): number {
+    const parent = sure(this.tables[0]);
     const old = this.#retired(parent);
-    if (old.length > 0 && this.draw.chance(0.35)) return this.draw.one(old).at(-1) as number;
-    if (!existing && this.draw.chance(0.2)) return 30 + this.draw.below(5);
-    return this.draw.one(this.#live(parent, false)).at(-1) as number;
+    const from = old.length > 0 && this.draw.chance(0.35) ? old : this.#live(parent, false);
+    return sure(this.draw.one(from).at(-1));
   }
   /** `key`, or a retired key that leads to it. */
   #alias(table: Shaped, key: Key): Key {
@@ -241,11 +282,11 @@ export class History {
   #row(table: Shaped, key: Key): Row {
     const { draw } = this;
     const row: Record<string, Cell> = Object.fromEntries(
-      table.key.map((column, at) => [column, key[at] as number]),
+      table.key.map((column, at) => [column, sure(key[at])]),
     );
     for (const reference of table.references) {
       if (reference.columns.every((column) => table.key.includes(column))) continue;
-      const parent = this.tables.find(({ name }) => name === reference.to) as Shaped;
+      const parent = sure(this.tables.find(({ name }) => name === reference.to));
       const live = this.#live(parent, false);
       const chosen =
         draw.chance(0.15) || live.length === 0
@@ -278,13 +319,14 @@ export class History {
 
   next(inTransaction = false): Step {
     const { draw } = this;
-    const table = draw.chance(0.5) ? (this.tables[0] as Shaped) : draw.one(this.tables);
+    const table = draw.chance(0.5) ? sure(this.tables[0]) : draw.one(this.tables);
     const live = this.#live(table);
     const dice = draw.below(100);
     if (live.length < 2 || dice < 22) return this.#anyInsert(table);
     if (dice < 38) return this.#change(table, live);
     if (dice < 76) return this.#rekey(table, live);
     if (dice < 86) return this.#delete(table);
+    if (this.plain) return this.#anyInsert(table);
     if (dice < 97 || inTransaction) return this.#merge(table, live);
     return {
       text: "compact()",
@@ -298,7 +340,9 @@ export class History {
   }
 
   #way(...without: readonly Way[]): Way {
-    return this.draw.one(WAYS.filter((way) => !without.includes(way)));
+    return this.draw.one(
+      WAYS.filter((way) => !without.includes(way) && !(this.plain && way === "batch")),
+    );
   }
   /** Runs `sql(values)` in the given way. */
   #sql(way: Way, sql: (values: Values) => string): Pick<Step, "text" | "engine"> {
@@ -343,7 +387,7 @@ export class History {
             : this.#free(table);
       const at = token(this.model.current(table.name, key));
       // Two rows for one key are refused, whatever a guard would say of the second.
-      if (seen.has(at) && (guard !== null || draw.chance(0.7))) continue;
+      if (seen.has(at) && (guard !== null || draw.chance(0.4))) continue;
       seen.add(at);
       rows.push(this.#row(table, key));
     }
@@ -359,7 +403,7 @@ export class History {
     const columns = columnsOf(table);
     const others = columns.filter((column) => !table.key.includes(column));
     const retired = rows.some(
-      (row) => this.model.retired(table.name, keyOf(row, table.key) as Key) !== null,
+      (row) => this.model.retired(table.name, sure(keyOf(row, table.key))) !== null,
     );
     const reaches = [
       ...(retired && conflict !== "refuse" ? [`${conflict} by a retired key`] : []),
@@ -368,7 +412,7 @@ export class History {
       ...this.#writesOld(table, rows),
     ];
     const model = (m: KeyModel): Outcome =>
-      m.insert(table.name, rows, conflict, (row) => guard === null || (row.v as number) < guard);
+      m.insert(table.name, rows, conflict, (row) => guard === null || sure(row.v) < guard);
     if (way === "batch")
       return {
         text: `${conflict === "replace" ? "upsert" : "insert"}(${table.name}, ${show(rows)}, ${conflict}${guard === null ? "" : ` where v < ${String(guard)}`})`,
@@ -464,9 +508,7 @@ export class History {
       table.references.length > 0 && draw.chance(0.4) ? draw.one(table.references) : null;
     const columns = reference === null ? table.key : reference.columns;
     const of =
-      reference === null
-        ? table
-        : (this.tables.find(({ name }) => name === reference.to) as Shaped);
+      reference === null ? table : sure(this.tables.find(({ name }) => name === reference.to));
     return {
       columns,
       kinds: columns.map((column) => kindOf(table, column)),
@@ -507,8 +549,7 @@ export class History {
               .all(table.name)
               .filter((row) =>
                 picked.some(
-                  (key) =>
-                    token(m.current(table.name, key)) === token(keyOf(row, table.key) as Key),
+                  (key) => token(m.current(table.name, key)) === token(sure(keyOf(row, table.key))),
                 ),
               ),
             (row) => ({ ...row, ...set }),
@@ -520,7 +561,7 @@ export class History {
               this.#values(
                 table,
                 {
-                  ...Object.fromEntries(table.key.map((column, at) => [column, key[at] as number])),
+                  ...Object.fromEntries(table.key.map((column, at) => [column, sure(key[at])])),
                   ...set,
                 },
                 [...table.key, ...Object.keys(set)],
@@ -560,8 +601,7 @@ export class History {
               .all(table.name)
               .filter((row) =>
                 picked.some(
-                  (key) =>
-                    token(m.current(table.name, key)) === token(keyOf(row, table.key) as Key),
+                  (key) => token(m.current(table.name, key)) === token(sure(keyOf(row, table.key))),
                 ),
               ),
           ),
@@ -571,7 +611,7 @@ export class History {
             picked.map((key) =>
               this.#values(
                 table,
-                Object.fromEntries(table.key.map((column, at) => [column, key[at] as number])),
+                Object.fromEntries(table.key.map((column, at) => [column, sure(key[at])])),
                 table.key,
               ),
             ),
@@ -600,7 +640,10 @@ export class History {
   #merge(table: Shaped, live: readonly Key[]): Step {
     const { draw } = this;
     const [one, other] = draw.some(live, 2) as [Key, Key];
-    const from = draw.chance(0.15) ? this.any(table) : this.#alias(table, one);
+    const from = draw.chance(0.15)
+      ? this.any(table)
+      : // A key that already leads to the other row is a merge repeated.
+        this.#alias(table, draw.chance(0.25) ? other : one);
     const to = draw.chance(0.1) ? this.any(table) : this.#alias(table, other);
     // The row that SET DEFAULT names must stay.
     const spare = (key: Key): boolean => this.model.current(table.name, key).at(-1) === FALLBACK;
@@ -638,31 +681,31 @@ export class History {
       "far",
     ] as const);
 
-    if (shape === "shift" && kind.step !== undefined && group.length > 1) {
-      const from = draw.one(group).at(-1) as number;
+    if (shape === "shift" && kind.step !== undefined && compares(kind) && group.length > 1) {
+      const from = sure(draw.one(group).at(-1));
       const prefix = start.slice(0, -1);
       const step = draw.chance(0.7) ? 1 : -1;
       const moves = (row: Row): boolean =>
         table.key.slice(0, -1).every((column, at) => row[column] === prefix[at]) &&
-        (row[last] as number) >= from &&
-        (row[last] as number) < 60;
-      for (const key of group) this.#name(table, [...prefix, (key.at(-1) as number) + step]);
+        sure(row[last]) >= from &&
+        sure(row[last]) < 60;
+      for (const key of group) this.#name(table, [...prefix, sure(key.at(-1)) + step]);
       return {
         reaches: ["shift"],
         model: (m) =>
           m.update(table.name, m.all(table.name).filter(moves), (row) => ({
             ...row,
-            [last]: (row[last] as number) + step,
+            [last]: sure(row[last]) + step,
           })),
         // A range compares stored keys, and one part of a key alone follows nothing: the prefix is
         // a live row's own. A child's reference is followed, but no live row holds a retired one.
         ...this.#sql(
           this.#way("batch"),
           (values) =>
-            `UPDATE ${table.name} SET ${last} = ${last} ${step > 0 ? "+" : "-"} ${kind.step as string} WHERE ${[
+            `UPDATE ${table.name} SET ${last} = ${last} ${step > 0 ? "+" : "-"} ${sure(kind.step)} WHERE ${[
               ...prefix.map(
                 (n, at) =>
-                  `${table.key[at] as string} = ${values.put(kindOf(table, table.key[at] as string), n)}`,
+                  `${sure(table.key[at])} = ${values.put(kindOf(table, sure(table.key[at])), n)}`,
               ),
               `${last} >= ${values.put(kind, from)}`,
               `${last} < ${values.put(kind, 60)}`,
@@ -680,9 +723,9 @@ export class History {
       const old = this.#retired(table);
       if (old.length > 0 && draw.chance(0.1)) return draw.one(old);
       if (draw.chance(0.05)) return draw.one(live);
-      if (table.name === "p" && draw.chance(0.03)) return key.map(() => FORBIDDEN);
+      if (table.name === "p" && table.checked && draw.chance(0.08)) return key.map(() => FORBIDDEN);
       const free = this.#free(table);
-      const kept = [...key.slice(0, -1), free.at(-1) as number];
+      const kept = [...key.slice(0, -1), sure(free.at(-1))];
       return this.model.has(table.name, kept) || this.model.retired(table.name, kept) !== null
         ? free
         : kept;
@@ -728,23 +771,27 @@ export class History {
       "case",
       "case",
       "FROM",
-      "MERGE",
-      "batch",
+      ...(follows(this.tables) &&
+      this.tables.every(({ references }) =>
+        references.every(({ onUpdate }) => FOLLOWS_IN_THE_STATEMENT || onUpdate === "FOLLOW"),
+      ) &&
+      table.key.every((column) => compares(kindOf(table, column)))
+        ? (["MERGE", "MERGE"] as const)
+        : []),
+      ...(this.plain ? [] : (["batch"] as const)),
       ...(moves.length === 1 ? (["one", "one", "one"] as const) : []),
     ] as const);
     const model = (m: KeyModel): Outcome =>
       m.update(
         table.name,
         moves.flatMap(([from]) =>
-          m.all(table.name).filter((row) => token(keyOf(row, table.key) as Key) === token(from)),
+          m.all(table.name).filter((row) => token(sure(keyOf(row, table.key))) === token(from)),
         ),
         (row) => {
-          const to = moves.find(([from]) => token(from) === token(keyOf(row, table.key) as Key));
+          const to = moves.find(([from]) => token(from) === token(sure(keyOf(row, table.key))));
           return {
             ...row,
-            ...Object.fromEntries(
-              table.key.map((column, at) => [column, (to?.[1] as Key)[at] as number]),
-            ),
+            ...Object.fromEntries(table.key.map((column, at) => [column, sure(sure(to?.[1])[at])])),
           };
         },
       );
@@ -757,17 +804,13 @@ export class History {
         ...step,
         text: `update(${table.name}, { keys: ${show(named)}, changes: ${show(moves.map(([, to]) => to))} })`,
         engine: (on) =>
-          (
-            on as unknown as {
-              update(table: string, bulk: BulkUpdate): Promise<Result>;
-            }
-          ).update(table.name, {
+          on.update(table.name, {
             keys: named.map((key) => this.world.input(table, key)),
             changes: Object.fromEntries(
               changed.map((column) => [
                 column,
                 moves.map(([, to]) =>
-                  kindOf(table, column).js(to[table.key.indexOf(column)] as number),
+                  kindOf(table, column).js(sure(to[table.key.indexOf(column)])),
                 ),
               ]),
             ),
@@ -789,32 +832,29 @@ export class History {
             `UPDATE ${table.name} SET ${changed
               .map((column) => {
                 const at = table.key.indexOf(column);
-                return `${column} = ${values.put(kinds[at] as Kind, to[at] as number)}`;
+                return `${column} = ${values.put(sure(kinds[at]), sure(to[at]))}`;
               })
               .join(", ")} WHERE ${by.sql(table.key, values.constants(kinds, named, named))}`,
         ),
       };
     }
     // A SET expression and a comparison of two columns follow nothing: these name live keys.
-    const way = this.#way("batch", "prepared", "negated");
+    // The source of a MERGE takes no parameters.
+    const way = form === "MERGE" ? "literals" : this.#way("batch", "prepared", "negated");
     const typed = (values: Values, at: number, n: number): string =>
-      `CAST(${values.put(kinds[at] as Kind, n)} AS ${(kinds[at] as Kind).sql})`;
+      `CAST(${values.put(sure(kinds[at]), n)} AS ${sure(kinds[at]).sql})`;
     if (form === "case")
       return {
         ...step,
         ...this.#sql(way, (values) => {
           const pinned = (key: Key): string =>
             table.key
-              .map(
-                (column, at) => `${column} = ${values.put(kinds[at] as Kind, key[at] as number)}`,
-              )
+              .map((column, at) => `${column} = ${values.put(sure(kinds[at]), sure(key[at]))}`)
               .join(" AND ");
           const sets = changed.map((column) => {
             const at = table.key.indexOf(column);
             return `${column} = CASE ${moves
-              .map(
-                ([from, to]) => `WHEN ${pinned(from)} THEN ${typed(values, at, to[at] as number)}`,
-              )
+              .map(([from, to]) => `WHEN ${pinned(from)} THEN ${typed(values, at, sure(to[at]))}`)
               .join(" ")} ELSE ${column} END`;
           });
           return `UPDATE ${table.name} SET ${sets.join(", ")} WHERE ${moves
@@ -830,8 +870,8 @@ export class History {
             ([from, to]) =>
               `SELECT ${table.key
                 .flatMap((column, at) => [
-                  `${typed(values, at, from[at] as number)} AS old_${column}`,
-                  `${typed(values, at, to[at] as number)} AS new_${column}`,
+                  `${typed(values, at, sure(from[at]))} AS old_${column}`,
+                  `${typed(values, at, sure(to[at]))} AS new_${column}`,
                 ])
                 .join(", ")}`,
           )
@@ -846,12 +886,6 @@ export class History {
       }),
     };
   }
-}
-
-/** One call that sets columns of many rows, key columns included. */
-export interface BulkUpdate {
-  readonly keys: readonly KeyInput[];
-  readonly changes: Readonly<Record<string, readonly Param[]>>;
 }
 
 export const show = (value: unknown): string =>

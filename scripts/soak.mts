@@ -80,6 +80,18 @@ const SUITES: Suite[] = [
     name: "next-live-queries-generated",
     file: "packages/core/src/next/testing/live-queries-generated.test.ts",
   },
+  {
+    name: "next-mutable-keys",
+    file: "packages/core/src/next/testing/mutable-keys-generated.test.ts",
+  },
+  {
+    name: "next-mutable-keys-live",
+    file: "packages/core/src/next/testing/mutable-keys-live.test.ts",
+  },
+  {
+    name: "next-mutable-keys-off",
+    file: "packages/core/src/next/testing/mutable-keys-off-pglite.test.ts",
+  },
   { name: "next-native-credit", file: "packages/core/src/next/memory/native-credit.test.ts" },
   {
     name: "next-referential-batches",

@@ -33,6 +33,8 @@ export interface Table {
   readonly unique: readonly string[];
   /** Every other column, which nothing but a write by value changes. */
   readonly plain: readonly string[];
+  /** A CHECK refuses `FORBIDDEN` in the first column of the key. */
+  readonly checked: boolean;
   /** Triggers write each change of a row into the log. */
   readonly logged: boolean;
 }
@@ -45,6 +47,8 @@ export interface Change {
   readonly table: string;
   readonly from: Key;
   readonly to: Key;
+  /** The number of the statement that retired the key. */
+  readonly statement: number;
 }
 export interface Logged {
   readonly event: "insert" | "update" | "delete";
@@ -61,6 +65,12 @@ export interface Forward {
 /** SQLSTATEs; `P0002` is `MissingKeyError`. */
 export type Refusal = "21000" | "23001" | "23502" | "23503" | "23505" | "23514" | "P0002";
 export type Outcome = { readonly affected: number } | { readonly refused: ReadonlySet<Refusal> };
+
+/** `value`, which the caller knows to be there. */
+export function sure<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new Error("a value is missing");
+  return value;
+}
 
 export const token = (key: Key): string => key.join("/");
 export const keyOf = (row: Row, columns: readonly string[]): Key | null => {
@@ -95,7 +105,8 @@ export class KeyModel {
   log: Logged[] = [];
   now = 0;
   #refused = new Set<Refusal>();
-  #retiring: Change[] = [];
+  #statements = 0;
+  #retiring: Array<Omit<Change, "statement">> = [];
 
   /** A `retention` of 0 turns forwarding off: nothing is recorded or followed. */
   constructor(
@@ -114,10 +125,10 @@ export class KeyModel {
     return table;
   }
   #rowsOf(name: string): Map<string, Row> {
-    return this.rows.get(name) as Map<string, Row>;
+    return sure(this.rows.get(name));
   }
   protected forwardsOf(name: string): Map<string, Forward> {
-    return this.forwards.get(name) as Map<string, Forward>;
+    return sure(this.forwards.get(name));
   }
   all(name: string): Row[] {
     return [...this.#rowsOf(name).values()];
@@ -180,10 +191,11 @@ export class KeyModel {
     const saved = this.save();
     this.#refused = new Set();
     this.#retiring = [];
+    this.#statements++;
     const affected = work();
-    for (const { name, references, key } of this.tables)
+    for (const { name, references, key, checked } of this.tables)
       for (const row of this.all(name)) {
-        if (row[key[0] as string] === FORBIDDEN) this.#refused.add("23514");
+        if (checked && row[sure(key[0])] === FORBIDDEN) this.#refused.add("23514");
         for (const { enforced, columns, to } of references) {
           const parent = keyOf(row, columns);
           if (enforced && parent !== null && !this.has(to, parent)) this.#refused.add("23503");
@@ -196,8 +208,12 @@ export class KeyModel {
     for (const { table, from, to } of this.#retiring)
       if (this.retires(table, from)) this.record(table, from, to);
     for (const { name } of this.tables)
-      for (const [key] of this.#rowsOf(name)) this.forwardsOf(name).delete(key);
+      for (const [key] of this.#rowsOf(name)) this.taken(name, key);
     return { affected };
+  }
+  /** A live row holds the key: whatever forward it had is over. */
+  protected taken(name: string, key: string): void {
+    this.forwardsOf(name).delete(key);
   }
   /** Whether the statement leaves `key` without a row. */
   protected retires(name: string, key: Key): boolean {
@@ -206,7 +222,7 @@ export class KeyModel {
   protected record(name: string, from: Key, to: Key): void {
     if (this.retention === 0) return;
     this.forwardsOf(name).set(token(from), { from, to, until: this.now + this.retention });
-    this.changes.push({ table: name, from, to });
+    this.changes.push({ table: name, from, to, statement: this.#statements });
   }
 
   /** `skip` is ON CONFLICT DO NOTHING; `replace` is an upsert, for the rows `guard` accepts. */
@@ -221,9 +237,9 @@ export class KeyModel {
       const touched = new Set<string>();
       let affected = 0;
       for (const row of given) {
-        const asGiven = keyOf(row, table.key) as Key;
+        const asGiven = sure(keyOf(row, table.key));
         const stored = this.#currentReferences(table, row);
-        const key = keyOf(stored, table.key) as Key;
+        const key = sure(keyOf(stored, table.key));
         if (conflict === "replace") {
           const at = this.current(name, asGiven);
           if (touched.has(token(at))) this.#refused.add("21000");
@@ -252,7 +268,7 @@ export class KeyModel {
   }
   #insertRow(table: Table, row: Row): void {
     if (this.#repeats(table, row)) this.#refused.add("23505");
-    const key = keyOf(row, table.key) as Key;
+    const key = sure(keyOf(row, table.key));
     this.#rowsOf(table.name).set(token(key), row);
     this.#logs(table, "insert", null, row);
   }
@@ -271,10 +287,10 @@ export class KeyModel {
         table,
         picked.map((row) => {
           const given = next(row);
-          const asGiven = keyOf(given, table.key) as Key;
+          const asGiven = sure(keyOf(given, table.key));
           const stored = this.#currentReferences(table, given);
-          const key = keyOf(stored, table.key) as Key;
-          if (token(asGiven) !== token(keyOf(row, table.key) as Key))
+          const key = sure(keyOf(stored, table.key));
+          if (token(asGiven) !== token(sure(keyOf(row, table.key))))
             if (this.retired(name, asGiven) !== null || this.retired(name, key) !== null)
               this.#refused.add("23505");
           return [row, stored];
@@ -291,9 +307,9 @@ export class KeyModel {
   ): void {
     const rows = this.#rowsOf(table.name);
     const moved = new Map<string, Key>();
-    for (const [old] of pairs) rows.delete(token(keyOf(old, table.key) as Key));
+    for (const [old] of pairs) rows.delete(token(sure(keyOf(old, table.key))));
     for (const [old, next] of pairs) {
-      const from = keyOf(old, table.key) as Key;
+      const from = sure(keyOf(old, table.key));
       const to = keyOf(next, table.key);
       if (to === null) {
         this.#refused.add("23502");
@@ -346,7 +362,7 @@ export class KeyModel {
   #delete(table: Table, picked: readonly Row[]): void {
     const gone = new Set<string>();
     for (const row of picked) {
-      const key = token(keyOf(row, table.key) as Key);
+      const key = token(sure(keyOf(row, table.key)));
       if (!this.#rowsOf(table.name).delete(key)) continue;
       gone.add(key);
       this.#logs(table, "delete", row, null);
@@ -392,7 +408,7 @@ export class KeyModel {
 
   #logs(table: Table, event: Logged["event"], old: Row | null, next: Row | null): void {
     if (!table.logged) return;
-    const column = table.key.at(-1) as string;
+    const column = sure(table.key.at(-1));
     this.log.push({
       event,
       table: table.name,

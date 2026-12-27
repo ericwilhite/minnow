@@ -3,7 +3,7 @@
  * owner on a simulated disk with two connections, and a clock that the test moves.
  */
 import { vi } from "vitest";
-import type { Param, SqlExecutor } from "../owner/api.js";
+import type { KeyChange, KeyValue, Param, SqlExecutor } from "../owner/api.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { createLocalChannel, type LocalPort } from "../owner/local-port.js";
@@ -17,6 +17,7 @@ import {
   type Key,
   type Row,
   type Table,
+  sure,
 } from "./mutable-keys-model.test-support.js";
 import { KINDS, numberOf, type Constants, type Kind } from "./mutable-keys-forms.test-support.js";
 
@@ -24,6 +25,8 @@ import { KINDS, numberOf, type Constants, type Kind } from "./mutable-keys-forms
 export interface Shaped extends Table {
   readonly kinds: Readonly<Record<string, Kind>>;
   readonly indexed: boolean;
+  /** The generated column: text built from the key, a flag for one key, or none of the key. */
+  readonly mark: "text" | "flag" | "plain";
 }
 
 export const kindOf = (table: Shaped, column: string): Kind => table.kinds[column] ?? KINDS.integer;
@@ -36,22 +39,29 @@ export const columnsOf = (table: Table): string[] => [
   ]),
 ];
 /** The key column that tells the rows of a table apart: the last one. */
-export const lastKey = (table: Table): string => table.key.at(-1) as string;
+export const lastKey = (table: Table): string => sure(table.key.at(-1));
 
-const castable = (kind: Kind): boolean => kind.name !== "date";
 /** The generated column: it compares with a temporary key, and never follows one. */
-export const markOf = (table: Shaped, row: Row): string => {
-  const kind = kindOf(table, lastKey(table));
-  const n = row[lastKey(table)] as number;
-  if (n === -1) return "temporary";
-  return castable(kind) ? `#${String(kind.js(n))}` : "other";
+export const markOf = (table: Shaped, row: Row): string | number => {
+  if (table.mark === "plain") return sure(row.v) + 1;
+  const n = sure(row[lastKey(table)]);
+  if (table.mark === "flag") return n === -1 ? 1 : 0;
+  return n === -1 ? "temporary" : `#${String(kindOf(table, lastKey(table)).js(n))}`;
+};
+const marking = (table: Shaped): string => {
+  if (table.mark === "plain") return "INTEGER GENERATED ALWAYS AS (v + 1) STORED";
+  const last = lastKey(table);
+  const temporary = `${last} = ${kindOf(table, last).literal(-1)}`;
+  return table.mark === "flag"
+    ? `INTEGER GENERATED ALWAYS AS (CASE WHEN ${temporary} THEN 1 ELSE 0 END) STORED`
+    : `TEXT GENERATED ALWAYS AS (CASE WHEN ${temporary} THEN 'temporary' ELSE '#' || CAST(${last} AS TEXT) END) STORED`;
 };
 
-export function definitions(tables: readonly Shaped[]): string[] {
+/** `postgres` says ON UPDATE CASCADE where Minnow follows by itself, and has its own triggers. */
+export function definitions(tables: readonly Shaped[], postgres = false): string[] {
   const all: string[] = ["CREATE TABLE changes (event TEXT, source TEXT, old TEXT, new TEXT)"];
   for (const table of tables) {
     const last = lastKey(table);
-    const kind = kindOf(table, last);
     const defaults = new Set(
       table.references
         .filter((one) => one.onUpdate === "SET DEFAULT" || one.onDelete === "SET DEFAULT")
@@ -63,17 +73,19 @@ export function definitions(tables: readonly Shaped[]): string[] {
           const { sql, literal } = kindOf(table, column);
           return `${column} ${sql}${defaults.has(column) ? ` DEFAULT ${literal(FALLBACK)}` : ""}`;
         }),
-        `mark TEXT GENERATED ALWAYS AS (CASE WHEN ${last} = ${kind.literal(-1)} THEN 'temporary' ELSE ${
-          castable(kind) ? `'#' || CAST(${last} AS TEXT)` : "'other'"
-        } END) STORED`,
+        `mark ${marking(table)}`,
         `PRIMARY KEY (${table.key.join(", ")})`,
-        `CHECK (${table.key[0] as string} <> ${kindOf(table, table.key[0] as string).literal(FORBIDDEN)})`,
+        ...(table.checked
+          ? [
+              `CHECK (${sure(table.key[0])} <> ${kindOf(table, sure(table.key[0])).literal(FORBIDDEN)})`,
+            ]
+          : []),
         ...table.unique.map((column) => `UNIQUE (${column})`),
         ...table.references.map(
           ({ columns, to, enforced, onUpdate, onDelete }) =>
             `FOREIGN KEY (${columns.join(", ")}) REFERENCES ${to}${
               enforced
-                ? ` ON DELETE ${onDelete}${onUpdate === "FOLLOW" ? "" : ` ON UPDATE ${onUpdate}`}`
+                ? ` ON DELETE ${onDelete}${onUpdate !== "FOLLOW" ? ` ON UPDATE ${onUpdate}` : postgres ? " ON UPDATE CASCADE" : ""}`
                 : " NOT ENFORCED"
             }`,
         ),
@@ -87,17 +99,24 @@ export function definitions(tables: readonly Shaped[]): string[] {
         all.push(
           `CREATE INDEX ${table.name}_${columns.join("_")} ON ${table.name} (${columns.join(", ")})`,
         );
-    if (table.logged)
-      for (const [event, old, next] of [
-        ["insert", false, true],
-        ["update", true, true],
-        ["delete", true, false],
-      ] as const)
+    if (!table.logged) continue;
+    for (const [event, old, next] of [
+      ["insert", false, true],
+      ["update", true, true],
+      ["delete", true, false],
+    ] as const) {
+      const name = `${table.name}_${event}`;
+      const body = `BEGIN INSERT INTO changes VALUES ('${event}', '${table.name}', ${
+        old ? `CAST(OLD.${last} AS TEXT)` : "NULL"
+      }, ${next ? `CAST(NEW.${last} AS TEXT)` : "NULL"});`;
+      const head = `CREATE TRIGGER ${name} AFTER ${event.toUpperCase()} ON ${table.name} FOR EACH ROW`;
+      if (postgres)
         all.push(
-          `CREATE TRIGGER ${table.name}_${event} AFTER ${event.toUpperCase()} ON ${table.name} FOR EACH ROW BEGIN INSERT INTO changes VALUES ('${event}', '${table.name}', ${
-            old ? `CAST(OLD.${last} AS TEXT)` : "NULL"
-          }, ${next ? `CAST(NEW.${last} AS TEXT)` : "NULL"}); END`,
+          `CREATE OR REPLACE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ ${body} RETURN NULL; END $$`,
+          `${head} EXECUTE FUNCTION ${name}()`,
         );
+      else all.push(`${head} ${body} END`);
+    }
   }
   return all;
 }
@@ -116,13 +135,17 @@ export class Values {
         ? `CAST(${this.#param(kind.js(n))} AS ${kind.sql})`
         : `CAST(${kind.literal(n)} AS ${kind.sql})`;
     const plain = kind.js(n);
-    if (this.writing === "negated" && n < 0 && (typeof plain === "number" || typeof plain === "bigint"))
+    if (
+      this.writing === "negated" &&
+      n < 0 &&
+      (typeof plain === "number" || typeof plain === "bigint")
+    )
       return n % 2 === 0 ? `-(${String(-plain)})` : `-CAST(${this.#param(-plain)} AS ${kind.sql})`;
     return kind.literal(n);
   }
   list(kind: Kind, keys: readonly number[]): string {
     return this.writing === "parameters" || this.writing === "casts"
-      ? this.#param(keys.map((n) => kind.js(n)) as Param)
+      ? this.#param(keys.map((n) => kind.js(n)))
       : `ARRAY[${keys.map((n) => `CAST(${kind.literal(n)} AS ${kind.sql})`).join(", ")}]`;
   }
   constants(kinds: readonly Kind[], a: Key, b: Key): Constants {
@@ -130,11 +153,11 @@ export class Values {
     const at = (key: Key): string[] => {
       const parts = kinds.map(() => "");
       kinds.forEach((kind, k) =>
-        Object.defineProperty(parts, k, { get: () => this.put(kind, key[k] as number) }),
+        Object.defineProperty(parts, k, { get: () => this.put(kind, sure(key[k])) }),
       );
       return parts;
     };
-    const list = (): string => this.list(kinds[0] as Kind, [b[0] as number, a[0] as number]);
+    const list = (): string => this.list(sure(kinds[0]), [sure(b[0]), sure(a[0])]);
     return {
       a: at(a),
       b: at(b),
@@ -143,13 +166,6 @@ export class Values {
       },
     };
   }
-}
-
-export type KeyInput = Param | readonly Param[];
-export interface KeyNotice {
-  readonly table: string;
-  readonly from: unknown;
-  readonly to: unknown;
 }
 
 export const DAY = 86_400_000;
@@ -214,7 +230,7 @@ export class World {
   }
 
   get db(): MinnowDatabaseClient {
-    return (this.tabs[0] as Tab).db;
+    return sure(this.tabs[0]).db;
   }
   get now(): number {
     return this.#offset;
@@ -238,7 +254,11 @@ export class World {
   }
   /** Cuts a tab off; what happens now reaches it when the owner changes. */
   cutOff(tab: number): void {
-    (this.tabs[tab] as Tab).port.close();
+    sure(this.tabs[tab]).port.close();
+  }
+  /** The owner still hears a tab, but no answer reaches it until the owner changes. */
+  loseAnswers(tab: number): void {
+    sure(this.tabs[tab]).port.onmessage = () => undefined;
   }
   async close(): Promise<void> {
     try {
@@ -272,12 +292,12 @@ export class World {
       .map(({ n }) => n)
       .sort((a, b) => a - b);
   }
-  input(table: Shaped, key: Key): KeyInput {
-    const values = key.map((n, at) => kindOf(table, table.key[at] as string).js(n));
-    return values.length === 1 ? (values[0] as Param) : values;
+  input(table: Shaped, key: Key): KeyValue | readonly KeyValue[] {
+    const values = key.map((n, at) => kindOf(table, sure(table.key[at])).js(n));
+    return values.length === 1 ? (values[0] as KeyValue) : (values as KeyValue[]);
   }
-  notice({ table: name, from, to }: Change): KeyNotice {
-    const table = this.tables.find((one) => one.name === name) as Shaped;
+  notice({ table: name, from, to }: Change): KeyChange {
+    const table = sure(this.tables.find((one) => one.name === name));
     return { table: name, from: this.input(table, from), to: this.input(table, to) };
   }
   /** Every table name a user can list. */

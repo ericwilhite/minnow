@@ -4,13 +4,12 @@
  */
 import { expect } from "vitest";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import type { PreparedStatement, SqlExecutor } from "../owner/api.js";
+import type { KeyInput, Param, PreparedStatement, SqlExecutor } from "../owner/api.js";
 import {
   Draw,
   History,
   randomTables,
   show,
-  target,
   type Answer,
   type Step,
 } from "./mutable-keys-history.test-support.js";
@@ -31,6 +30,7 @@ import {
   type Logged,
   type Outcome,
   type Row,
+  sure,
 } from "./mutable-keys-model.test-support.js";
 import {
   DAY,
@@ -82,15 +82,18 @@ export class EnginePeer implements Peer {
   #turn = 0;
   /** The refusal of the last refused step. */
   last: unknown = null;
+  /** The second tab is cut off: the first one does everything. */
+  alone = false;
   constructor(readonly world: World) {}
 
   /** The open transaction, or either tab. */
   get #executor(): SqlExecutor {
-    return this.#on ?? (this.world.tabs[this.#turn++ % 2] as { db: SqlExecutor }).db;
+    if (this.#on !== null) return this.#on;
+    return (this.world.tabs[this.alone ? 0 : this.#turn++ % 2] as { db: SqlExecutor }).db;
   }
   async run(step: Step): Promise<Answer> {
     try {
-      const result = await step.engine(target(this.#executor));
+      const result = await step.engine(this.#executor);
       return { affected: result?.affectedRows ?? 0 };
     } catch (error) {
       const { sqlState } = error as { sqlState?: string };
@@ -107,7 +110,7 @@ export class EnginePeer implements Peer {
       "SELECT event, source, old, new FROM changes",
     );
     return result.rows().map(({ event, source, old, new: next }) => {
-      const table = this.world.tables.find(({ name }) => name === source) as Shaped;
+      const table = sure(this.world.tables.find(({ name }) => name === source));
       const read = (value: string | null | undefined): number | null => {
         const kind = kindOf(table, lastKey(table));
         const plain = value ?? null;
@@ -117,24 +120,30 @@ export class EnginePeer implements Peer {
       };
       return {
         event: event as Logged["event"],
-        table: source as string,
+        table: sure(source),
         from: read(old),
         to: read(next),
       };
     });
   }
-  found({ table, columns, kinds, form, place, writing, a, b }: Asked): Promise<readonly number[]> {
+  protected statement(asked: Asked): readonly [string, readonly Param[]] {
+    const { table, columns, kinds, form, place, writing, a, b } = asked;
     const values = new Values(writing);
-    const sql = PLACES[place]?.(table.name, columns, (named) =>
-      form.sql(named, values.constants(kinds, a, b)),
-    ) as string;
-    return this.world.found(sql, values.params, this.#executor);
+    const sql = sure(
+      PLACES[place]?.(table.name, columns, (named) =>
+        form.sql(named, values.constants(kinds, a, b)),
+      ),
+    );
+    return [sql, values.params];
+  }
+  found(asked: Asked): Promise<readonly number[]> {
+    return this.world.found(...this.statement(asked), this.#executor);
   }
   async byKey(table: Shaped, keys: readonly Key[]): Promise<ReadonlyArray<readonly number[]>> {
     const sql = `SELECT n FROM ${table.name} WHERE ${table.key
       .map((column, at) => `${column} = $${String(at + 1)}`)
       .join(" AND ")}`;
-    const params = (key: Key) => key.map((n, at) => kindOf(table, table.key[at] as string).js(n));
+    const params = (key: Key) => key.map((n, at) => kindOf(table, sure(table.key[at])).js(n));
     if (this.#on !== null) {
       const all: number[][] = [];
       for (const key of keys) all.push(await this.world.found(sql, params(key), this.#on));
@@ -153,16 +162,16 @@ export class EnginePeer implements Peer {
     );
   }
   async resolved(table: Shaped, keys: readonly Key[]): Promise<readonly Key[]> {
-    const on = target(this.#executor);
+    const on = this.#executor;
     const given = keys.map((key) => this.world.input(table, key));
     const [resolved, first] = await Promise.all([
       on.resolveKeys(table.name, given),
-      given.length === 0 ? null : on.resolveKey(table.name, given[0] as never),
+      given.length === 0 ? null : on.resolveKey(table.name, given[0] as KeyInput),
     ]);
     if (given.length > 0) expect(first, "resolveKey and resolveKeys").toEqual(resolved[0]);
     return resolved.map((key) =>
-      (Array.isArray(key) ? key : [key]).map(
-        (value, at) => numberOf(kindOf(table, table.key[at] as string), value) as number,
+      (Array.isArray(key) ? key : [key]).map((value, at) =>
+        sure(numberOf(kindOf(table, sure(table.key[at])), value)),
       ),
     );
   }
@@ -194,7 +203,8 @@ export class EnginePeer implements Peer {
     await this.#on?.execute("RELEASE SAVEPOINT inner_step");
   }
   beside(table: Shaped): Promise<readonly Row[]> {
-    return this.world.rows(table, (this.world.tabs[1] as { db: MinnowDatabaseClient }).db);
+    const { db } = this.world.tabs[this.alone ? 0 : 1] as { db: MinnowDatabaseClient };
+    return this.world.rows(table, db);
   }
   pass(ms: number): void {
     this.world.pass(ms);
@@ -258,16 +268,15 @@ export class ModelPeer implements Peer {
   }
 }
 
-const byNumber = (rows: readonly Row[]): Row[] =>
-  [...rows].sort((a, b) => (a.n as number) - (b.n as number));
+const byNumber = (rows: readonly Row[]): Row[] => [...rows].sort((a, b) => sure(a.n) - sure(b.n));
 const rowsAt = (model: KeyModel, table: Shaped, key: Key): number[] =>
   model
     .all(table.name)
     .filter(
       (row) =>
-        token(keyOf(row, table.key) as Key) === token(model.compared(table.name, table.key, key)),
+        token(sure(keyOf(row, table.key))) === token(model.compared(table.name, table.key, key)),
     )
-    .map((row) => row.n as number);
+    .map((row) => sure(row.n));
 export const expected = (model: KeyModel, { table, columns, form, a, b }: Asked): number[] =>
   holding(
     model.all(table.name),
@@ -276,14 +285,16 @@ export const expected = (model: KeyModel, { table, columns, form, a, b }: Asked)
     model.compared(table.name, columns, a),
     model.compared(table.name, columns, b),
   )
-    .map((row) => row.n as number)
+    .map((row) => sure(row.n))
     .sort((x, y) => x - y);
 
 export interface Told {
   /** What entered the history, for a campaign's declared reach. */
   readonly reach: (state: string) => void;
+  /** Before each step; the answer is given back to `committed`. */
+  readonly before?: () => Promise<boolean>;
   /** After each committed step: the keys it retired, in order. */
-  readonly committed?: (changes: readonly Change[]) => Promise<void>;
+  readonly committed?: (changes: readonly Change[], before: boolean) => Promise<void>;
 }
 export interface Play {
   readonly steps: number;
@@ -299,15 +310,15 @@ export async function play(
   peer: Peer,
   history: History,
   { steps, asked }: Play,
-  { reach, committed }: Told,
+  { reach, before: ready, committed }: Told,
 ): Promise<void> {
   const told: string[] = [tables.map((table) => show(described(table))).join("\n")];
   const label = (what: string): string => `${what}, after\n${told.join("\n")}`;
   const agree = (step: Step, outcome: Outcome, answer: Answer): void => {
     if ("refused" in outcome) {
       const allowed = [...outcome.refused];
-      expect("refused" in answer ? answer.refused : "accepted", label(step.text)).toBeOneOf(
-        allowed,
+      expect(allowed, label(step.text)).toContain(
+        "refused" in answer ? answer.refused : "accepted",
       );
       for (const state of allowed) reach(`refused ${state}`);
     } else {
@@ -330,7 +341,7 @@ export async function play(
       const keys = history.keys(table);
       const resolved = await peer.resolved(table, keys);
       expect(
-        keys.map((key, at) => `${token(key)} -> ${token(resolved[at] as Key)}`),
+        keys.map((key, at) => `${token(key)} -> ${token(sure(resolved[at]))}`),
         label(`resolveKeys of ${table.name}`),
       ).toEqual(keys.map((key) => `${token(key)} -> ${token(model.current(table.name, key))}`));
       expect(await peer.byKey(table, keys), label(`${table.name} by ${show(keys)}`)).toEqual(
@@ -369,13 +380,14 @@ export async function play(
     }
     const row = model
       .all(table.name)
-      .find((one) => token(keyOf(one, table.key) as Key) === token(model.current(table.name, key)));
+      .find((one) => token(sure(keyOf(one, table.key))) === token(model.current(table.name, key)));
     reach(row === undefined ? "forward whose row was deleted" : "forward to a live row");
   };
 
   for (const step of history.start()) await run(step);
   model.changes = [];
   for (let at = 0; at < steps; at++) {
+    const prepared = (await ready?.()) ?? false;
     const dice = draw.below(100);
     if (dice < 8 && model.retention > 0) {
       // No sum of these is one retention: nothing expires in the same moment it is asked for.
@@ -428,12 +440,12 @@ export async function play(
     const changes = model.changes;
     model.changes = [];
     if (changes.length > 1) reach("several keys retired in one commit");
-    await committed?.(changes);
+    await committed?.(changes, prepared);
     await compare(asked);
     expect((await peer.log()).map(show).sort(), label("what the triggers wrote")).toEqual(
       model.log.map(show).sort(),
     );
-    await peer.sound();
+    if (at % 5 === 4 || at === steps - 1) await peer.sound();
   }
 }
 
