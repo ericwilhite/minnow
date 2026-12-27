@@ -13,7 +13,7 @@
  * row by row, by name (`REFERENTIAL_TRIGGER`). What a turn's own writes call for waits behind all
  * that waits already, as in PostgreSQL's one queue of a statement's AFTER triggers.
  */
-import type { CatalogView, TableDef } from "../access/catalog.js";
+import { followsOnly, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
@@ -159,7 +159,8 @@ export function rowHookTables(
         }
         const index = table.indexes.find(({ id }) => id === reference.parentIndexId);
         if (index?.columnIds.some(moves) === false) continue;
-        if ((reference.onUpdate !== "follow" && !actions) || !reference.enforced) return null;
+        if (!reference.enforced && !followsOnly(reference)) continue;
+        if (reference.onUpdate !== "follow" && !actions) return null;
         if (reference.onUpdate !== "restrict" && reference.onUpdate !== "noAction") assigns();
       }
   }

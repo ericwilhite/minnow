@@ -145,7 +145,15 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. Generated columns are computed again, and `CHECK`s are checked again, in the parent and in every child. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+
+To find the child rows, Minnow uses an index that starts with the referencing column. An enforced foreign key always has one. A `NOT ENFORCED` key does not get one by itself: without it, each `UPDATE` of a key reads that column of the child table and skips the parts that cannot hold the old key. For a child table with hundreds of thousands of rows, create the index:
+
+```sql
+CREATE INDEX shipments_order ON shipments (order_id)
+```
+
+A `NOT ENFORCED` key does not stop another tab from adding a child row with the old key after the `UPDATE`. That row keeps the old key, and there is no error.
 
 After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
 

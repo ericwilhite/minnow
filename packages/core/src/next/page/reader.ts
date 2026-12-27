@@ -1604,27 +1604,37 @@ export class ChunkReader {
     return count;
   }
 
+  /** Whether `compiled` matches an entry of the chunk's dictionary, which must be loaded. */
+  dictionaryHolds(compiled: CompiledPredicate): boolean {
+    this.#live();
+    return this.#matchingCodes(compiled).some((word) => word !== 0);
+  }
+
+  /** The dictionary entries `compiled` matches, as bits: kept, charged, until the chunk closes. */
+  #matchingCodes(compiled: CompiledPredicate): Uint32Array {
+    const kept = this.#codes?.get(compiled);
+    if (kept !== undefined) return kept;
+    const dictionary = this.#dictionary;
+    if (dictionary === null) throw new RangeError("A dictionary page needs its dictionary loaded");
+    const bytes = ((dictionary.size + 31) >>> 5) * 4;
+    if (!this.#options.budget.allocate(bytes)) throw new PageBudgetError(bytes);
+    let codes: Uint32Array;
+    try {
+      codes = dictionaryMatches(dictionary, compiled);
+    } catch (error) {
+      this.#options.budget.free(bytes);
+      throw error;
+    }
+    (this.#codes ??= new Map()).set(compiled, codes);
+    return codes;
+  }
+
   #context(compiled: CompiledPredicate, page: number) {
     const view = this.#plainView(page);
     const entry = at_(this.directory.pages, page);
     let codes: Uint32Array | null = null;
-    if (view.kind === PageEncoding.dictionary && compiled.nulls === null) {
-      codes = this.#codes?.get(compiled) ?? null;
-      if (codes === null) {
-        const dictionary = this.#dictionary;
-        if (dictionary === null)
-          throw new RangeError("A dictionary page needs its dictionary loaded");
-        const bytes = ((dictionary.size + 31) >>> 5) * 4;
-        if (!this.#options.budget.allocate(bytes)) throw new PageBudgetError(bytes);
-        try {
-          codes = dictionaryMatches(dictionary, compiled);
-        } catch (error) {
-          this.#options.budget.free(bytes);
-          throw error;
-        }
-        (this.#codes ??= new Map()).set(compiled, codes);
-      }
-    }
+    if (view.kind === PageEncoding.dictionary && compiled.nulls === null)
+      codes = this.#matchingCodes(compiled);
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- the getter's receiver is the context, not its owning reader
     const reader = this;
     return {

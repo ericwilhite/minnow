@@ -541,6 +541,12 @@ written by 0.x or a beta are refused and left unchanged.
   `UPDATE p SET id = id + 1` no longer fails with `23505` where a unique column references `id` with
   `ON UPDATE CASCADE`. A large `UPDATE` or `DELETE` that fires no trigger, and whose foreign-key actions
   break a rule, fails several times faster.
+- **Changing a key (`@minnowdb/core`).** An `UPDATE` of a key failed with `0A000` when a child table has a
+  `NOT ENFORCED` foreign key, when the table references itself, or when a trigger fires another one, and
+  a table on the way has a `CHECK` or generated column that builds or compares text, `NUMERIC`, UUID, or
+  JSON values. It now works, and the child rows follow the new key. A `MERGE` that changes no key no
+  longer fails because of the child tables. See
+  [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.

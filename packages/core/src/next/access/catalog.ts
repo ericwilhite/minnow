@@ -189,6 +189,13 @@ export interface ForeignKeyDef {
   readonly enforced: boolean;
 }
 
+/**
+ * Whether the only thing `key` does is to follow a changed key of its parent: NOT ENFORCED, and no
+ * action named ON UPDATE. (NOT ENFORCED with a named action does nothing, as in PostgreSQL.)
+ */
+export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): boolean =>
+  !key.enforced && key.onUpdate === "follow";
+
 export interface CheckDef {
   readonly id: number;
   readonly name: string;

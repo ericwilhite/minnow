@@ -9,6 +9,7 @@ import type { MaybePromise } from "../access/key-index.js";
 import type { GroupRoot, PageEntry } from "../format/manifest.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { VALUE_PART_BYTES } from "../page/large-value.js";
+import { chunkMayMatch, compilePredicate, type ColumnPredicate } from "../page/predicate.js";
 import { ChunkReader } from "../page/reader.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
@@ -16,6 +17,7 @@ import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
 import { isValid } from "../vector/validity.js";
+import { findBytes } from "../vector/varlen.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 import { allocateOr, ReadDeniedError, type ByteBudget } from "../storage/extents.js";
 import { ColumnChunk, gatherExactColumn, MEMORY_CHUNK_ROWS, sourceSlot } from "./columns.js";
@@ -1030,11 +1032,97 @@ export function readRowRoots(
 
 const BACKFILL_CHUNK_ROWS = 4096;
 
+/** Rows a scan looks for by the value of one column. */
+export interface SoughtRows {
+  readonly columnId: number;
+  readonly predicate: Extract<ColumnPredicate, { readonly op: "in" }>;
+  /** Between two reads: yields when it is due, and refuses a caller that has ended. */
+  readonly pause: () => MaybePromise<void>;
+}
+
+/**
+ * The rows of a memtable chunk's column that hold the one value sought (a NULL's slot may be among
+ * them). Null where the caller compares every row's key instead.
+ */
+function soughtRowsOf(vector: Vector, { predicate }: SoughtRows): Uint16Array | null {
+  const [value] = predicate.values;
+  if (predicate.values.length !== 1 || vector.form !== "flat") return null;
+  const { data, length } = vector;
+  const found = new Uint16Array(length);
+  let count = 0;
+  if (data.layout === "varlen" && value instanceof Uint8Array) {
+    count = findBytes(data.bytes, data.offsets, value, 0, length, found, 0, 0);
+  } else if (data.layout === "i32" || (data.layout === "int64" && data.values.repr === "safe")) {
+    const values = data.layout === "i32" ? data.values : data.values.values;
+    const sought = Number(value);
+    for (let row = 0; row < length; row++) if (values[row] === sought) found[count++] = row;
+  } else return null;
+  return found.subarray(0, count);
+}
+
+/** Stored bytes of the sought column read at once. */
+const SOUGHT_READ_BYTES = 512 * 1024;
+
+/**
+ * The positions from `first` on, ascending, where a stored column matches. Null when its type is
+ * not compared as stored: the caller reads every row.
+ */
+async function soughtPositions(
+  reader: ChunkReader,
+  { predicate, pause }: SoughtRows,
+  first: number,
+  rowCount: number,
+  readWithBudget: <T>(read: () => MaybePromise<T>) => MaybePromise<T>,
+): Promise<Uint16Array | null> {
+  const compiled = reader.compilePredicate(predicate);
+  if (compiled === null) return null;
+  const pages = reader.pagesMatching(compiled, first, rowCount);
+  const found: Uint16Array[] = [];
+  let total = 0;
+  if (pages.length > 1 && reader.isDictionaryRange(first, rowCount)) {
+    await readWithBudget(() => reader.loadDictionary());
+    if (!(await readWithBudget(() => reader.dictionaryHolds(compiled)))) return new Uint16Array(0);
+  }
+  for (let at = 0; at < pages.length;) {
+    const batch: number[] = [];
+    let bytes = 0;
+    while (at < pages.length && (batch.length === 0 || bytes < SOUGHT_READ_BYTES)) {
+      const page = need(pages[at++]);
+      bytes += need(reader.directory.pages[page]).length;
+      batch.push(page);
+    }
+    await readWithBudget(() => reader.load(batch));
+    for (const page of batch) {
+      const { firstRow, rowCount: rows } = need(reader.directory.pages[page]);
+      const from = Math.max(first, firstRow);
+      const to = Math.min(rowCount, firstRow + rows);
+      const out = new Uint16Array(to - from);
+      const count = await readWithBudget(() => reader.select(compiled, from, to, out));
+      if (count === 0) continue;
+      found.push(out.subarray(0, count));
+      total += count;
+    }
+    reader.release(batch);
+    const paused = pause();
+    if (paused instanceof Promise) await paused;
+  }
+  const positions = new Uint16Array(total);
+  let length = 0;
+  for (const part of found) {
+    positions.set(part, length);
+    length += part.length;
+  }
+  return positions;
+}
+
 /**
  * Sequentially scans every live row of `table`, reading ONLY the columns in `wanted` (every other
  * column is a zero-copy constant placeholder). Opens durable `ChunkReader`s once per segment per
  * indexed column, borrows in-memory chunks directly without copying, and yields contiguous
  * `baseRowId` whenever a chunk has no deletions.
+ *
+ * With `sought`, rows it cannot match may be left out, and stored data without a match is not read
+ * where the statistics or the dictionary of a group say so.
  */
 export async function scanProjectedSegments(
   table: TableSnapshotImpl,
@@ -1046,6 +1134,7 @@ export async function scanProjectedSegments(
     rowIds: readonly number[] | number,
     count: number,
   ) => MaybePromise<void>,
+  sought: SoughtRows | null = null,
 ): Promise<void> {
   const columns = table.columns;
   const shared = table.snapshot.shared;
@@ -1077,15 +1166,24 @@ export async function scanProjectedSegments(
           const basePos = chunk * MEMORY_CHUNK_ROWS;
           const chunkLen = Math.min(MEMORY_CHUNK_ROWS, segment.rowCount - basePos);
           scanned = basePos + chunkLen;
-          let deletedCount = 0;
-          if (deletions !== null) {
-            for (let p = 0; p < chunkLen; p++) {
-              if (deletions.isDeleted(basePos + p)) deletedCount++;
-            }
-          }
-          if (deletedCount === chunkLen) continue;
           memtable.borrow(chunk, -1);
           try {
+            const soughtAt = wantedIndices.findIndex((c) => columns[c]?.id === sought?.columnId);
+            const held = memtable.chunks[colMap[soughtAt] ?? -1]?.[chunk]?.view(chunkLen);
+            const matching =
+              sought === null || held === undefined ? null : soughtRowsOf(held, sought);
+            const rows = matching?.length ?? chunkLen;
+            let deletedCount = 0;
+            if (deletions !== null) {
+              for (let k = 0; k < rows; k++) {
+                if (deletions.isDeleted(basePos + (matching?.[k] ?? k))) deletedCount++;
+              }
+            }
+            if (deletedCount === rows) {
+              const paused = sought?.pause();
+              if (paused instanceof Promise) await paused;
+              continue;
+            }
             const vectors: Vector[] = columns.map((column) => missingVector(column, chunkLen));
             for (let wi = 0; wi < wantedIndices.length; wi++) {
               const c = wantedIndices[wi] ?? 0;
@@ -1095,15 +1193,16 @@ export async function scanProjectedSegments(
               if (stored === undefined) throw new RangeError("A memtable row is missing");
               vectors[c] = stored.view();
             }
-            if (deletedCount === 0) {
+            if (deletedCount === 0 && matching === null) {
               const out = onChunk(vectors, null, segFirstRowId + basePos, chunkLen);
               if (out instanceof Promise) await out;
             } else {
-              const liveCount = chunkLen - deletedCount;
+              const liveCount = rows - deletedCount;
               const liveRows = new Uint16Array(liveCount);
               const liveIds = new Array<number>(liveCount);
               let outIdx = 0;
-              for (let p = 0; p < chunkLen; p++) {
+              for (let k = 0; k < rows; k++) {
+                const p = matching?.[k] ?? k;
                 if (deletions?.isDeleted(basePos + p) === true) continue;
                 liveRows[outIdx] = p;
                 liveIds[outIdx] = segFirstRowId + basePos + p;
@@ -1132,6 +1231,7 @@ export async function scanProjectedSegments(
         directories,
         readWithBudget,
         onChunk,
+        sought,
         scanned,
       );
       continue;
@@ -1147,6 +1247,7 @@ export async function scanProjectedSegments(
       directories,
       readWithBudget,
       onChunk,
+      sought,
     );
   }
 }
@@ -1166,6 +1267,7 @@ async function scanDurableGroup(
     rowIds: readonly number[] | number,
     count: number,
   ) => MaybePromise<void>,
+  sought: SoughtRows | null,
   /** The first row to read (chunk-aligned). */
   first = 0,
 ): Promise<void> {
@@ -1178,37 +1280,59 @@ async function scanDurableGroup(
     readonly stored: NonNullable<(typeof root.columns)[number]>;
     readonly reader: ChunkReader;
   }> = [];
+  const open = async (stored: (typeof root.columns)[number]): Promise<ChunkReader> =>
+    readWithBudget(() =>
+      ChunkReader.open(shared.space, stored, {
+        budget,
+        ...(directories === undefined ? {} : { directories }),
+      }),
+    );
   try {
+    /** Null: every row. */
+    let matching: Uint16Array | null = null;
+    const held = root.columns.find((chunk) => chunk.columnId === sought?.columnId);
+    if (
+      sought !== null &&
+      held !== undefined &&
+      held.type.kind === columns.find(({ id }) => id === sought.columnId)?.type.kind
+    ) {
+      const compiled = compilePredicate(held.type, null, sought.predicate);
+      if (compiled !== null && !chunkMayMatch(compiled, root.rowCount, held.statistics)) return;
+      const reader = await open(held);
+      try {
+        matching = await soughtPositions(reader, sought, first, rowCount, readWithBudget);
+      } finally {
+        reader.close();
+      }
+      if (matching?.length === 0) return;
+    }
     for (const colIdx of wantedIndices) {
       const column = need(columns[colIdx]);
       const stored = root.columns.find((chunk) => chunk.columnId === column.id);
       if (stored === undefined) continue;
-      const reader = await readWithBudget(() =>
-        ChunkReader.open(shared.space, stored, {
-          budget,
-          ...(directories === undefined ? {} : { directories }),
-        }),
-      );
-      readers.push({ colIdx, column, stored, reader });
+      readers.push({ colIdx, column, stored, reader: await open(stored) });
     }
-    for (let from = first; from < rowCount; from += BACKFILL_CHUNK_ROWS) {
-      const end = Math.min(rowCount, from + BACKFILL_CHUNK_ROWS);
+    const last = matching?.length ?? rowCount;
+    for (let from = matching === null ? first : 0; from < last; from += BACKFILL_CHUNK_ROWS) {
+      const end = Math.min(last, from + BACKFILL_CHUNK_ROWS);
       const span = end - from;
+      const at = (k: number): number => (matching === null ? k : (matching[k] ?? 0));
       let deletedCount = 0;
       if (deletions !== null) {
-        for (let p = from; p < end; p++) if (deletions.isDeleted(p)) deletedCount++;
+        for (let k = from; k < end; k++) if (deletions.isDeleted(at(k))) deletedCount++;
       }
       if (deletedCount === span) continue;
       const liveCount = span - deletedCount;
       const positions = new Int32Array(liveCount);
       let rowIds: number | number[];
-      if (deletedCount === 0) {
+      if (deletedCount === 0 && matching === null) {
         for (let k = 0; k < liveCount; k++) positions[k] = from + k;
         rowIds = segFirstRowId + from;
       } else {
         const ids = new Array<number>(liveCount);
         let k = 0;
-        for (let p = from; p < end; p++) {
+        for (let row = from; row < end; row++) {
+          const p = at(row);
           if (deletions?.isDeleted(p) === true) continue;
           positions[k] = p;
           ids[k] = segFirstRowId + p;

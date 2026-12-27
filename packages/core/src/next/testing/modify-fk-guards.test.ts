@@ -51,10 +51,12 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
               );
               if (!parentIndex) throw new Error("k index");
               const deleting = mode === "deleteDefault",
-                info = mode === "informational";
+                info = mode === "informational",
+                // Without a named action a changed key is followed, NOT ENFORCED too.
+                follows = info || mode === "follow";
               const action = deleting
                 ? "ON DELETE SET DEFAULT"
-                : info || mode === "follow"
+                : follows
                   ? ""
                   : "ON UPDATE " + mode;
               if (info)
@@ -81,7 +83,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                 );
               await pg.exec(
                 "CREATE TABLE c(cid INTEGER PRIMARY KEY,pid INTEGER DEFAULT 2 REFERENCES p(k) " +
-                  (info || mode === "follow" ? "ON UPDATE CASCADE" : action) +
+                  (follows ? "ON UPDATE CASCADE" : action) +
                   ")",
               );
               await all("INSERT INTO p VALUES(1,1,0),(2,2,0)");
@@ -96,7 +98,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                   : upsert
                     ? "INSERT INTO p VALUES(1,3,0) ON CONFLICT(id) DO UPDATE SET k=EXCLUDED.k"
                     : "UPDATE p SET k=k+2 WHERE id=1") + (returning ? " RETURNING *" : "");
-              const direct = raw && mode !== "follow";
+              const direct = raw && !follows;
               if (direct) {
                 const lowered = core.lowerer.lower(sql, core.context());
                 if (lowered.kind !== "modify") throw new Error("modify");
@@ -125,7 +127,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                 } finally {
                   tx.rollback();
                 }
-              } else if (mode === "follow") await core.execute(sql);
+              } else if (follows) await core.execute(sql);
               else await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: "0A000" });
               const actual = await core.execute("SELECT * FROM p ORDER BY id"),
                 child = await core.execute("SELECT * FROM c");
@@ -137,10 +139,10 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
               )
                 throw new Error("rows");
               expect(oracleRows(actual)).toEqual([
-                { id: 1, k: mode === "follow" ? 3 : 1, v: 1 },
+                { id: 1, k: follows ? 3 : 1, v: 1 },
                 { id: 2, k: 2, v: 0 },
               ]);
-              expect(oracleRows(child)).toEqual([{ cid: 1, pid: mode === "follow" ? 3 : 1 }]);
+              expect(oracleRows(child)).toEqual([{ cid: 1, pid: follows ? 3 : 1 }]);
               if (mode === "NO ACTION" || mode === "RESTRICT")
                 await expect(pg.exec(sql)).rejects.toMatchObject({
                   code: mode === "RESTRICT" ? "23001" : "23503",
