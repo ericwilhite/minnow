@@ -194,7 +194,10 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
           memoryLimitBytes: 256 * MiB,
         });
         try {
-          await load((sql) => ref.execute(sql), () => ref.compact());
+          await load(
+            (sql) => ref.execute(sql),
+            () => ref.compact(),
+          );
           for (const lim of [40, 300]) {
             expected.set(
               lim,
@@ -211,7 +214,10 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
         memoryLimitBytes: capMiB * MiB,
       });
       try {
-        await load((sql) => db.execute(sql), () => db.compact());
+        await load(
+          (sql) => db.execute(sql),
+          () => db.compact(),
+        );
         let firstRefusals = 0;
         for (let round = 0; round < 5; round++) {
           const cur = db.cursor("SELECT * FROM t ORDER BY id");

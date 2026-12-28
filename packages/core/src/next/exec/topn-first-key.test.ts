@@ -300,7 +300,10 @@ for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
       for (const direction of ["asc", "desc"] as const)
         for (const nulls of ["first", "last"] as const) {
           const keep = 12;
-          const gate = new FirstKeyThreshold({ column: 0, direction, nulls, collation: null }, keep);
+          const gate = new FirstKeyThreshold(
+            { column: 0, direction, nulls, collation: null },
+            keep,
+          );
           gate.observeBatch(vec, null, rows);
           expect(gate.ready, `${sqlType} ${direction} ${nulls}`).toBe(true);
           const out = new Uint16Array(rows);
@@ -329,7 +332,10 @@ for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
     const random = mulberry32(seed);
     const TEXT = { kind: "text" as const };
     const dictSize = 64;
-    const dictStrings = Array.from({ length: dictSize }, (_, i) => `k_${String(i).padStart(4, "0")}`);
+    const dictStrings = Array.from(
+      { length: dictSize },
+      (_, i) => `k_${String(i).padStart(4, "0")}`,
+    );
     const dictVec = vectorOf(TEXT, dictStrings);
     if (dictVec.form !== "flat") throw new Error("Expected flat text dictionary");
 
@@ -340,25 +346,24 @@ for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
     const ascRows: Row[] = [];
     for (let i = 0; i < 300; i++) ascRows.push([0, `row_0_${String(i).padStart(4, "0")}`]);
     for (let b = 1; b <= 6; b++) {
-      for (let i = 0; i < 300; i++) ascRows.push([b, `row_${String(b)}_${String(i).padStart(4, "0")}`]);
+      for (let i = 0; i < 300; i++)
+        ascRows.push([b, `row_${String(b)}_${String(i).padStart(4, "0")}`]);
     }
     const ascBatches = batchesOf([INT, TEXT], ascRows, { batchRows: 300 });
     const origEncode = Object.getOwnPropertyDescriptor(SortKeyEncoder.prototype, "encode")
       ?.value as typeof SortKeyEncoder.prototype.encode;
     let encodedRows = 0;
-    const encodeSpy = vi
-      .spyOn(SortKeyEncoder.prototype, "encode")
-      .mockImplementation(function (
-        this: InstanceType<typeof SortKeyEncoder>,
-        cols,
-        ids,
-        from,
-        count,
-        sub,
-      ) {
-        encodedRows += count;
-        return origEncode.call(this, cols, ids, from, count, sub);
-      });
+    const encodeSpy = vi.spyOn(SortKeyEncoder.prototype, "encode").mockImplementation(function (
+      this: InstanceType<typeof SortKeyEncoder>,
+      cols,
+      ids,
+      from,
+      count,
+      sub,
+    ) {
+      encodedRows += count;
+      return origEncode.call(this, cols, ids, from, count, sub);
+    });
     try {
       const governor = new Governor(64 << 20);
       const grant = await governor.admit({
@@ -437,19 +442,17 @@ for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
     ).rows.map((r) => r.id);
 
     encodedRows = 0;
-    const encodeSpy2 = vi
-      .spyOn(SortKeyEncoder.prototype, "encode")
-      .mockImplementation(function (
-        this: InstanceType<typeof SortKeyEncoder>,
-        cols,
-        ids,
-        from,
-        count,
-        sub,
-      ) {
-        encodedRows += count;
-        return origEncode.call(this, cols, ids, from, count, sub);
-      });
+    const encodeSpy2 = vi.spyOn(SortKeyEncoder.prototype, "encode").mockImplementation(function (
+      this: InstanceType<typeof SortKeyEncoder>,
+      cols,
+      ids,
+      from,
+      count,
+      sub,
+    ) {
+      encodedRows += count;
+      return origEncode.call(this, cols, ids, from, count, sub);
+    });
     try {
       const governor = new Governor(64 << 20);
       const grant = await governor.admit({

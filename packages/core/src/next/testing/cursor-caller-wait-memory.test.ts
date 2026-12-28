@@ -524,7 +524,8 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       fits: true,
     },
     {
-      label: "4 x 25 MiB (200 MiB working set) @ 256 MiB UPDATE SET n = n + 1 beside 3 live queries",
+      label:
+        "4 x 25 MiB (200 MiB working set) @ 256 MiB UPDATE SET n = n + 1 beside 3 live queries",
       cap: undefined,
       rowSizes: Array<number>(4).fill(25 * MiB),
       sql: "UPDATE t SET n = n + 1",
@@ -696,9 +697,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([t]));
-        await db.insert("t", [
-          { id: 1, n: 0, body: "a".repeat(Math.round((mib / 2) * MiB)) },
-        ]);
+        await db.insert("t", [{ id: 1, n: 0, body: "a".repeat(Math.round((mib / 2) * MiB)) }]);
         proto.close();
         ch.port1.close();
         ch.port2.close();
@@ -744,10 +743,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
           });
           await store.close();
           closed = true;
-          const after = await timed(
-            `1x${String(mib)} after`,
-            db.execute("UPDATE t SET n = n + 1"),
-          );
+          const after = await timed(`1x${String(mib)} after`, db.execute("UPDATE t SET n = n + 1"));
           if (fits) expect(after.error, `${String(mib)} MiB after`).toBeNull();
           else expect(after.error, `${String(mib)} MiB after`).toMatchObject(DETERMINISTIC);
         } finally {

@@ -1156,18 +1156,6 @@ export class TableScan implements BatchSource {
         yield* this.#pace();
         continue;
       }
-      if (segment.kind === "memory" && this.#topN?.gate.ready === true) {
-        const stats = segment.statistics(at(this.#defs, this.#topN.column).id);
-        if (
-          stats !== null &&
-          !this.#topN.gate.mayMatchStats(segment.rowCount, stats.nullCount, stats.min, stats.max)
-        ) {
-          this.stats.groupsPruned += 1;
-          this.#segment += 1;
-          yield* this.#pace();
-          continue;
-        }
-      }
       const item =
         segment.kind === "group"
           ? yield* this.#fromGroup(segment)
@@ -3085,11 +3073,7 @@ export class TableScan implements BatchSource {
       return {
         done: true,
         item: {
-          batch: this.#withLocators(
-            { length: span, columns, selection },
-            group,
-            (k) => from + k,
-          ),
+          batch: this.#withLocators({ length: span, columns, selection }, group, (k) => from + k),
         },
       };
     }

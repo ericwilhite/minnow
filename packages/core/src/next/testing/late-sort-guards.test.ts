@@ -96,7 +96,12 @@ function makeSink(types: readonly PhysicalType[], blockOnPush: boolean, onFirstB
         if (!type) throw new Error("missing output type");
         return { ...col, type };
       });
-      rows.push(...oracleRows({ columns, batches: [{ length: batch.length, selection: batch.selection, columns: flatCols }] }));
+      rows.push(
+        ...oracleRows({
+          columns,
+          batches: [{ length: batch.length, selection: batch.selection, columns: flatCols }],
+        }),
+      );
       transfer?.release();
       if (blockOnPush && n > 0) {
         pending = new Promise<void>((resolve) => {
@@ -190,7 +195,10 @@ describe("sparse memory-scan guards", () => {
         await db.execute("DELETE FROM t WHERE id % 500 <> 7");
         const all = (await db.query("SELECT id, c0 FROM t")).tuples();
         expect(all.map((r) => r.join()).sort()).toEqual(
-          Array.from({ length: 18 }, (_, i) => `${String(i * 500 + 7)},c0-${String(i * 500 + 7)}`).sort(),
+          Array.from(
+            { length: 18 },
+            (_, i) => `${String(i * 500 + 7)},c0-${String(i * 500 + 7)}`,
+          ).sort(),
         );
       } finally {
         await db.close();
@@ -566,7 +574,10 @@ describe("LateFetchOperator fast-store drain, refusal, and closeFastStores guard
             },
             sink,
           );
-          if (op.push({ length: singlePicks.length, selection: null, columns: [locVec] }) === "blocked")
+          if (
+            op.push({ length: singlePicks.length, selection: null, columns: [locVec] }) ===
+            "blocked"
+          )
             await op.ready();
           await op.finish();
           await op.closed;

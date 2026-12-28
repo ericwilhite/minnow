@@ -278,6 +278,8 @@ import {
   type OperatorIdentity,
 } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
+import { isPureNonVolatileExpr } from "../lower/aggregate-pushdown.js";
+import { canRaise, isVolatile } from "../lower/can-raise.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -1903,17 +1905,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   ): { readonly scanId: number; readonly column: number } | null => {
     const first = rel.keys[0];
     if (first?.expr.op !== "column") return null;
+    const mayRaiseOrSideEffect = (expr: ScalarExpr): boolean =>
+      canRaise(expr) || isVolatile(expr) || !isPureNonVolatileExpr(expr, initSlots);
+    if (rel.keys.some((key) => mayRaiseOrSideEffect(key.expr))) return null;
     let col = first.expr.index;
     let cur: Rel = rel.input;
     for (;;) {
       if (cur.op === "project") {
+        if (cur.exprs.some(mayRaiseOrSideEffect)) return null;
         const expr = cur.exprs[col];
         if (expr?.op !== "column") return null;
         col = expr.index;
         cur = cur.input;
       } else if (cur.op === "filter") {
+        if (mayRaiseOrSideEffect(cur.predicate)) return null;
         cur = cur.input;
       } else if (cur.op === "scan") {
+        if (cur.filter !== null && mayRaiseOrSideEffect(cur.filter)) return null;
         if (col < 0 || col >= cur.columns.length) return null;
         const field = cur.output[col];
         if (field === undefined || !samePhysicalType(field.type, first.expr.type)) return null;
@@ -5282,13 +5290,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                           () => child(runtime, sort, []),
                         ),
                         () => {
-                        const profile = runtime.profile(rel);
-                        profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
-                        profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
-                        runtime.profile(project).pagesRead = fetch.pagesRead;
-                        profile.rowsOut = fetch.rowsOut;
-                        profile.batchesOut = fetch.batchesOut;
-                      });
+                          const profile = runtime.profile(rel);
+                          profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
+                          profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
+                          runtime.profile(project).pagesRead = fetch.pagesRead;
+                          profile.rowsOut = fetch.rowsOut;
+                          profile.batchesOut = fetch.batchesOut;
+                        },
+                      );
                     },
                   );
                 },

@@ -24,6 +24,12 @@ const reach = createReach("next-topn-scan-pushdown", [
   "group-pruned-text",
   "lazy-second-col-random",
   "late-sort-wide",
+  "safe-cast-pruned",
+  "error-in-select",
+  "error-in-where",
+  "error-in-derived",
+  "error-in-second-key",
+  "volatile-nextval",
   "float-specials",
   "wide-bigint",
   "nulls-first",
@@ -94,7 +100,9 @@ describe("Top-N scan pushdown work counters", () => {
         const part = allRows.slice(from, from + 500);
         await pg.exec(
           `INSERT INTO items (id, d_asc, d_rand, t_asc) VALUES ${part
-            .map((r) => `('${r.id ?? ""}','${r.d_asc ?? ""}','${r.d_rand ?? ""}','${r.t_asc ?? ""}')`)
+            .map(
+              (r) => `('${r.id ?? ""}','${r.d_asc ?? ""}','${r.d_rand ?? ""}','${r.t_asc ?? ""}')`,
+            )
             .join(",")}`,
         );
       }
@@ -113,8 +121,12 @@ describe("Top-N scan pushdown work counters", () => {
       const norm = (rows: Array<Record<string, unknown>>) =>
         rows.map((r) => ({
           ...r,
-          ...("d_asc" in r && r.d_asc instanceof Date ? { d_asc: r.d_asc.toISOString().slice(0, 10) } : {}),
-          ...("d_rand" in r && r.d_rand instanceof Date ? { d_rand: r.d_rand.toISOString().slice(0, 10) } : {}),
+          ...("d_asc" in r && r.d_asc instanceof Date
+            ? { d_asc: r.d_asc.toISOString().slice(0, 10) }
+            : {}),
+          ...("d_rand" in r && r.d_rand instanceof Date
+            ? { d_rand: r.d_rand.toISOString().slice(0, 10) }
+            : {}),
         }));
 
       try {
@@ -182,11 +194,110 @@ describe("Top-N scan pushdown work counters", () => {
         expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
         reach.beginHistory();
         reach.reach("late-sort-wide");
+
+        // 6. Safe non-raising cast + safe WHERE filter keep Top-N group pruning active.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const sqlCast =
+          "SELECT id, d_asc::TEXT AS d_txt FROM items WHERE id > '' ORDER BY d_asc DESC, id LIMIT 20";
+        const resCast = await core.execute(sqlCast);
+        if (!("batches" in resCast)) throw new Error("expected SELECT");
+        const expCastIds = (
+          await pg.query<{ id: string }>(
+            "SELECT id FROM items WHERE id > '' ORDER BY d_asc DESC, id LIMIT 20",
+          )
+        ).rows.map((r) => r.id);
+        expect(oracleRows(resCast).map((r) => r.id)).toEqual(expCastIds);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        reach.beginHistory();
+        reach.reach("safe-cast-pruned");
       } finally {
         TableScan.prototype.close = origClose;
       }
     } finally {
       await core.close();
+    }
+  }, 120_000);
+
+  it("preserves errors and volatile side effects regardless of storage layout (in memory vs compacted)", async () => {
+    const load = [
+      "CREATE TABLE sales (id INT PRIMARY KEY, day DATE, units INT, price INT)",
+      "INSERT INTO sales SELECT x, DATE '2024-01-01' + x / 10, CASE WHEN x = 8000 THEN 0 ELSE x END, 100 FROM generate_series(1, 9000) s(x)",
+    ];
+    const wideExtra = Array.from({ length: 16 }, (_, i) => `c${String(i)} TEXT`).join(", ");
+    const wideVals = Array.from({ length: 16 }, (_, i) => `'v${String(i)}'`).join(", ");
+    const wideLoad = [
+      `CREATE TABLE wide_sales (id INT PRIMARY KEY, day DATE, units INT, price INT, ${wideExtra})`,
+      `INSERT INTO wide_sales SELECT x, DATE '2024-01-01' + x / 10, CASE WHEN x = 8000 THEN 0 ELSE x END, 100, ${wideVals} FROM generate_series(1, 9000) s(x)`,
+    ];
+    const errorCases: ReadonlyArray<{
+      readonly sql: string;
+      readonly mark:
+        "error-in-select" | "error-in-where" | "error-in-derived" | "error-in-second-key";
+    }> = [
+      {
+        sql: "SELECT id, price / units AS unit_price FROM sales ORDER BY day LIMIT 5",
+        mark: "error-in-select",
+      },
+      {
+        sql: "SELECT id FROM sales WHERE price / units >= 0 ORDER BY day LIMIT 5",
+        mark: "error-in-where",
+      },
+      {
+        sql: "SELECT id, unit_price FROM (SELECT id, day, price / units AS unit_price FROM sales) s ORDER BY day LIMIT 5",
+        mark: "error-in-derived",
+      },
+      {
+        sql: "SELECT id FROM sales ORDER BY day, price / units LIMIT 5",
+        mark: "error-in-second-key",
+      },
+      {
+        sql: "SELECT id, price / units AS unit_price, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 FROM wide_sales ORDER BY day LIMIT 5",
+        mark: "error-in-select",
+      },
+    ];
+
+    await pg.exec("DROP TABLE IF EXISTS sales, wide_sales; DROP SEQUENCE IF EXISTS sq");
+    for (const s of [...load, ...wideLoad]) await pg.exec(s);
+
+    const expected = new Map<string, string>();
+    for (const { sql } of errorCases) {
+      const code = await pg.query(sql).then(
+        () => "rows",
+        (error: unknown) => (error as { code?: string }).code ?? "ERR",
+      );
+      expect(code).toBe("22012");
+      expected.set(sql, code);
+    }
+
+    for (const stored of ["in memory", "compacted"] as const) {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        for (const s of [...load, ...wideLoad]) await db.execute(s);
+        if (stored === "compacted") await db.compact();
+
+        for (const { sql, mark } of errorCases) {
+          const got = await db.query(sql).then(
+            () => "rows",
+            (error: unknown) => (error as { sqlState?: string }).sqlState ?? "ERR",
+          );
+          expect(got, `${stored}: ${sql}`).toBe(expected.get(sql));
+          reach.beginHistory();
+          reach.reach(mark);
+        }
+
+        // Volatile side effect: nextval('sq') in WHERE must run for all 9,000 rows, not 2,048.
+        await db.execute("CREATE SEQUENCE sq");
+        const count = await db.transaction(async (tx) => {
+          await tx.execute("SELECT id FROM sales WHERE nextval('sq') > 0 ORDER BY day LIMIT 3");
+          return (await tx.execute("SELECT currval('sq') AS n")).rows()[0]?.n;
+        });
+        expect(Number(count), `${stored}: nextval count`).toBe(9000);
+        reach.beginHistory();
+        reach.reach("volatile-nextval");
+      } finally {
+        await db.close();
+      }
     }
   }, 120_000);
 });
@@ -227,16 +338,7 @@ describe("Top-N scan pushdown differential vs PGlite", () => {
           (1n << 53n) + 1n,
           (1n << 62n) + 1n,
         ];
-        const texts: Array<string | null> = [
-          null,
-          "",
-          "a",
-          "aa",
-          "B",
-          "m",
-          "z",
-          "z".repeat(40),
-        ];
+        const texts: Array<string | null> = [null, "", "a", "aa", "B", "m", "z", "z".repeat(40)];
 
         const total = 4500;
         const rows: Array<{
@@ -306,9 +408,10 @@ describe("Top-N scan pushdown differential vs PGlite", () => {
             : `LIMIT ${String(c.limit)} OFFSET ${String(c.offset)}`;
           const sql = `SELECT id, tag FROM mix ORDER BY ${c.col} ${c.dir} NULLS ${c.nulls}, id ASC ${tail}`;
           const got = (await db.query(sql)).rows().map((r) => [r.id, r.tag]);
-          const exp = (
-            await pg.query<{ id: number; tag: string }>(sql)
-          ).rows.map((r) => [r.id, r.tag]);
+          const exp = (await pg.query<{ id: number; tag: string }>(sql)).rows.map((r) => [
+            r.id,
+            r.tag,
+          ]);
           expect(got, sql).toEqual(exp);
           reach.beginHistory();
           if (c.col === "f") reach.reach("float-specials");

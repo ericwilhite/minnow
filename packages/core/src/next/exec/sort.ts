@@ -689,11 +689,7 @@ class TextFirstGate implements TopNScanGate {
     }
     return m;
   }
-  #dictionaryMask(
-    flat: FlatVector,
-    bytes: Uint8Array,
-    offsets: Int32Array,
-  ): Uint8Array | null {
+  #dictionaryMask(flat: FlatVector, bytes: Uint8Array, offsets: Int32Array): Uint8Array | null {
     if (this.#dict === flat && this.#dictVersion === this.#version) return this.#dictMask;
     this.#dict = null;
     this.#dictVersion = -1;
