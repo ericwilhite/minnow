@@ -500,6 +500,9 @@ written by 0.x or a beta are refused and left unchanged.
   works when an order without a customer has the quantity 0. The same holds for scalar subqueries,
   `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join. An error in a column of a view or
   subquery that the query does not use no longer counts either.
+- **Subqueries of more than one row (`@minnowdb/core`).** A scalar subquery in the `SELECT` list failed
+  with `21000` because of a row that an `EXISTS` or `IN` in the `WHERE` leaves out. As in PostgreSQL,
+  only the rows that the `WHERE` keeps count.
 - **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
   repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any

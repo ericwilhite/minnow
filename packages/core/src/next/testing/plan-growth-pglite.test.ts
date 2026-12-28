@@ -155,9 +155,11 @@ class Writer {
     if (of.conditions.length > 2) this.reached.add("three subqueries beside each other");
     if (listed) {
       const y = `y${String((this.#name += 1))}`;
+      const equal = of.materialized === 3;
+      const key = equal ? `${y}.k = ${first}.k` : `${y}.k >= ${first}.k AND ${y}.k <= ${first}.k`;
       this.guard = {
-        sql: `EXISTS (SELECT 1 FROM t ${y} WHERE ${y}.k >= ${first}.k AND ${y}.k <= ${first}.k AND ${y}.k <> 2)`,
-        state: "a range leaves out a row of 21000",
+        sql: `EXISTS (SELECT 1 FROM t ${y} WHERE ${key} AND ${y}.k <> 2)`,
+        state: equal ? "equal keys leave out a row of 21000" : "a range leaves out a row of 21000",
       };
       conditions.push(this.guard.sql);
     }

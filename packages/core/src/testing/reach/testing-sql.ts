@@ -6084,6 +6084,7 @@ export const PLAN_GROWTH_REACH = [
   "a nested EXISTS",
   "a scalar subquery",
   "a scalar subquery of one row",
+  "equal keys leave out a row of 21000",
   "a range leaves out a row of 21000",
   "EXISTS of equal keys",
   "a count",

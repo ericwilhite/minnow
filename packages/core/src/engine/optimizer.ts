@@ -9430,6 +9430,8 @@ function outerProbePrefix(
     Math.min(minLastSource, sources.length - 1),
   );
   const lastSource = Math.max(needed, lastFilteringJoin);
+  // An EXISTS or IN on equal keys became an inner join, which leaves out rows as well.
+  if (block.joins.slice(lastSource).some((join) => join.kind === "inner")) skippedFilter = true;
   const retained = new Set(sources.slice(0, lastSource + 1).map((source) => source.alias));
   // An unqualified name resolves the same way only if the probe keeps every user FROM source —
   // and only once names are resolved, since before that it might belong to an enclosing query.
