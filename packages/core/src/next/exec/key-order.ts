@@ -418,7 +418,6 @@ export async function runIndexOrder(
       targetBytes: admitted?.targetBytes ?? batchTargetFor(runtime.governor.capBytes, 4),
       signal: runtime.signal,
       onPipeline: () => runtime.pipeline(),
-      orderedShortcut: true,
     },
     sink,
   );

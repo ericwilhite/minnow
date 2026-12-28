@@ -4770,6 +4770,30 @@ export const LATE_SORT_CAP_REACH = [
   "generic recipe",
 ] as const;
 
+/**
+ * Generated late Top-N key types and parameterized LIMIT coverage (executor-late-sort.test.ts).
+ */
+export const LATE_SORT_KEY_TYPES_REACH = [
+  "text",
+  "decimal",
+  "uuid",
+  "date",
+  "bool",
+  "timestamp",
+  "interval",
+  "enum",
+  "param-late",
+  "param-zero",
+  "param-null",
+  "param-over-batch",
+  "literal-late",
+  "offset",
+  "descending",
+  "ascending",
+  "nulls-first",
+  "nulls-last",
+] as const;
+
 export const GROUP_AGGREGATE_NATIVE_REACH = [
   "OPFS",
   "IndexedDB",

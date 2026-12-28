@@ -577,11 +577,10 @@ export class UpsertWriter implements Operator {
       const col = table.columns[pos];
       if (col !== undefined) readOldColumnIds.add(col.id);
     }
+    // Every enforced FK has a supporting index in `table.indexes` (access/catalog.ts), so
+    // iterating `table.indexes` covers all indexed and enforced foreign-key columns.
     for (const index of table.indexes) {
       for (const id of index.columnIds) readOldColumnIds.add(id);
-    }
-    for (const fk of table.foreignKeys) {
-      if (fk.enforced) for (const id of fk.columnIds) readOldColumnIds.add(id);
     }
     const triggerOld = statement.triggers?.oldColumns(table.id, "update");
     if (triggerOld != null) {

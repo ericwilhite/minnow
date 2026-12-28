@@ -268,8 +268,6 @@ export interface LateFetchContext {
    */
   readonly onePass?: boolean;
   readonly pages?: SpaceReader;
-  /** Ordered index input may already be in physical order; preserve its borrowed stream. */
-  readonly orderedShortcut?: boolean;
   readonly snapshot: Snapshot;
   readonly tableId: number;
   readonly columns: readonly number[];

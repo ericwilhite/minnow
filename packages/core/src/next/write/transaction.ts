@@ -6213,8 +6213,9 @@ export class TableWriterImpl implements TableWriter {
   /**
    * Old-row columns an update actually needs: unassigned columns (carried forward into the new
    * row), every index's key columns (tombstones, parent-key checks, unique-swap checks, live
-   * rekeys), enforced foreign-key columns (old-vs-new key comparison in `insertRows`),
-   * trigger-read OLD columns, and generated targets when `generate` runs inside `#update`.
+   * rekeys, and enforced foreign keys — every enforced FK has a supporting index in `table.indexes`
+   * per access/catalog.ts), trigger-read OLD columns, and generated targets when `generate` runs
+   * inside `#update`.
    */
   #updateOldColumnIds(columnIds: readonly number[], generate: boolean): Set<number> {
     const assignedIds = new Set(columnIds);
@@ -6226,9 +6227,6 @@ export class TableWriterImpl implements TableWriter {
     }
     for (const index of this.def.indexes) {
       for (const id of index.columnIds) needed.add(id);
-    }
-    for (const fk of this.def.foreignKeys) {
-      if (fk.enforced) for (const id of fk.columnIds) needed.add(id);
     }
     const triggerOld = this.statement.triggers?.oldColumns(this.tableId, "update");
     if (triggerOld != null) {

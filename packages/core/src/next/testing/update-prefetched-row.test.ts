@@ -310,19 +310,19 @@ it.each(seedsFor("next-update-referenced-key-copy", [0x9f11, 0x9f12]))(
               "CREATE TABLE d (id INT PRIMARY KEY, rc TEXT REFERENCES q (code) ON UPDATE CASCADE)",
             );
           }
-          // Multi-batch cases cross BATCH_ROWS (1024) as well as the 256-row writer chunk boundary;
+          // Multi-batch cases cross BATCH_ROWS (2048) as well as the 256-row writer chunk boundary;
           // the plain INT upsert runs 6,000 rows to match the large multi-batch key-follow case.
           const total =
             multiBatch && keyKind === "int" && !generated
               ? 6_000
               : multiBatch
-                ? int(1_400, 1_800)
+                ? int(2_200, 2_500)
                 : int(600, 900);
           const count =
             multiBatch && keyKind === "int" && !generated
               ? 6_000
               : multiBatch
-                ? int(1_250, total)
+                ? int(2_100, total)
                 : int(320, 480);
           await both(
             `INSERT INTO q (id, n, dt, code, w) SELECT x, x, DATE '2000-01-01' + x, 'k' || x::text, x * 2 FROM generate_series(1, ${String(total)}) AS s(x)`,
