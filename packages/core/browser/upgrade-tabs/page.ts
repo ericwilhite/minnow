@@ -49,6 +49,7 @@ export interface Driver {
   openLive?(): Promise<string>;
   /** Imports a snapshot of the database over itself, which replaces it for every tab. */
   replace?(): Promise<void>;
+  close?(): Promise<void>;
 }
 
 export interface TabHandle {
@@ -56,6 +57,8 @@ export interface TabHandle {
   ids(): Promise<string[]>;
   openLive(): Promise<string>;
   replace(): Promise<void>;
+  /** Closes the client; the page stays open. */
+  close(): Promise<void>;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -134,6 +137,9 @@ export function runTab(driver: Driver): void {
     openLive: async () => (await driver.openLive?.()) ?? "not supported",
     replace: async () => {
       await driver.replace?.();
+    },
+    close: async () => {
+      await driver.close?.();
     },
   };
   (globalThis as { minnowTab?: TabHandle }).minnowTab = handle;

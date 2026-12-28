@@ -54,6 +54,7 @@ runTab({
   replace: async () => {
     await client().importSnapshot(await client().exportSnapshot());
   },
+  close: () => client().close(),
   openLive: () =>
     new Promise((resolve) => {
       const store = client().liveQuery("SELECT COUNT(*) AS c FROM log");

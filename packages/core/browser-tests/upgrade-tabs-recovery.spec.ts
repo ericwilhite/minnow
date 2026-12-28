@@ -110,6 +110,42 @@ function canLoseLocks(): void {
   });
 }
 
+/** Lets a test end the page's workers, and stop the page as it is granted the host lock. */
+function canBreak(): void {
+  const broken = { workers: [] as Worker[], endNext: false, stopAsHost: false };
+  Object.assign(window, { broken });
+  window.Worker = class extends Worker {
+    constructor(url: string | URL, options?: WorkerOptions) {
+      super(url, options);
+      broken.workers.push(this);
+      if (!broken.endNext) return;
+      broken.endNext = false;
+      // Its second word: from then on it holds a lock that tells of its end. A worker that ends
+      // before is like one whose file is still on its way, and the page waits up to 25 s for it.
+      this.addEventListener("message", ({ data }) => {
+        if ((data as { phase?: string }).phase === "acquiring storage") this.terminate();
+      });
+    }
+  };
+  const { locks } = navigator;
+  const request = locks.request.bind(locks) as (...args: unknown[]) => Promise<unknown>;
+  Object.defineProperty(locks, "request", {
+    value: (name: string, ...rest: unknown[]) => {
+      const held = rest.pop() as LockGrantedCallback<unknown>;
+      return request(name, ...rest, (lock: Lock | null) => {
+        if (broken.stopAsHost && lock !== null && name === "minnow:app:host") {
+          broken.stopAsHost = false;
+          alert("Still there?");
+        }
+        return held(lock);
+      });
+    },
+  });
+}
+type BreakableWindow = TabWindow & {
+  readonly broken: { readonly workers: Worker[]; endNext: boolean; stopAsHost: boolean };
+};
+
 /** `old` superseded by an incompatible `new`, after a reload that got the old build again. */
 async function supersedeStale(app: App, tabs: readonly string[], newer: string): Promise<void> {
   for (const tab of tabs) app.site.stale.set(tab, current);
@@ -306,6 +342,83 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.audit("next", [current]);
       });
     });
+
+  test(`${store}: a tab stopped as it gets the host lock does not hold up the others`, async ({
+    context,
+  }) => {
+    await context.addInitScript(canBreak);
+    await withApp(context, store, current, async (app) => {
+      await app.open("first", { work: "write" });
+      await app.answers("first", current);
+      const page = await app.open("stopped", { work: "write" });
+      await app.answers("stopped", current);
+      const opened = page.waitForEvent("dialog");
+      await page.evaluate(() => {
+        (window as unknown as BreakableWindow).broken.stopAsHost = true;
+      });
+      await app.close("first");
+      const dialog = await opened;
+      const stopped = Date.now();
+      await app.open("next", { work: "write" });
+      await app.answers("next", current);
+      const answered = (app.site.of("next", "answer")[0]?.t ?? 0) - stopped;
+      test.info().annotations.push({
+        type: "next tab answered",
+        description: `${String(Math.round(answered))} ms`,
+      });
+      await dialog.accept();
+      await app.answersAfter(["stopped", "next"], Date.now() + 1_000);
+      await app.audit("next", [current]);
+    });
+  });
+
+  for (const when of ["runs", "starts"] as const)
+    test(`${store}: a page whose worker ends as it ${when} has the next one at once`, async ({
+      context,
+    }) => {
+      await context.addInitScript(canBreak);
+      await withApp(context, store, current, async (app) => {
+        const page = await app.open("only", { work: "write" });
+        await app.answers("only", current);
+        const ended = Date.now();
+        await page.evaluate((next) => {
+          const { broken } = window as unknown as BreakableWindow;
+          broken.endNext = next;
+          for (const worker of broken.workers) worker.terminate();
+        }, when === "starts");
+        await app.answersAfter(["only"], ended + 3_000, 5_000);
+        const pause = longestPause(app, "only", ended);
+        test.info().annotations.push({
+          type: "pause after the worker ended",
+          description: `${String(Math.round(pause))} ms`,
+        });
+        expect(pause).toBeLessThan(3_000);
+        await app.audit("only", [current]);
+      });
+    });
+
+  test(`${store}: close() ends though the worker of the idle page is gone`, async ({ context }) => {
+    await context.addInitScript(canBreak);
+    await withApp(context, store, current, async (app) => {
+      const page = await app.open("idle", { work: "write" });
+      await app.answers("idle", current);
+      await page.evaluate(() => (window as TabWindow).minnowTab?.stop());
+      // Longer than the locks of a page without a request are kept.
+      await page.waitForTimeout(2_500);
+      const closed = await page.evaluate(() => {
+        for (const worker of (window as unknown as BreakableWindow).broken.workers)
+          worker.terminate();
+        return Promise.race([
+          (window as unknown as BreakableWindow).minnowTab?.close().then(() => "closed"),
+          new Promise((resolve) => setTimeout(resolve, 10_000, "still closing after 10 s")),
+        ]);
+      });
+      expect(closed).toBe("closed");
+      await app.open("next", { work: "write" });
+      await app.answers("next", current);
+      await app.audit("next", [current]);
+    });
+  });
 
   // No browser under Playwright keeps a page in the back/forward cache, so the events are the
   // test's own, and so is what WebKit does to the page's locks meanwhile.
