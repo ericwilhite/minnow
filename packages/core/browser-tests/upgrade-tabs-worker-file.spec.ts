@@ -8,7 +8,7 @@
  */
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.js";
-import { withApp, type App } from "./upgrade-tabs-app.js";
+import { withApp, type App, type TabWindow } from "./upgrade-tabs-app.js";
 import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs-site.js";
 
 let current: Build;
@@ -94,41 +94,49 @@ for (const store of ["opfs", "indexeddb"] as const) {
     ["speaks another protocol", () => [current, otherProtocol]],
     ["refuses the app version of the older tab", () => [app1, app3]],
   ] as const)
-    test(`${store}: an older tab in use ("prompt") goes on beside a build that ${what} and whose worker file is missing`, async ({
-      context,
-    }) => {
-      test.setTimeout(120_000);
-      const [older, next] = builds() as [Build, Build];
-      await withApp(context, store, older, async (app) => {
-        await app.open("old", { work: "write", whenSuperseded: "prompt" });
-        await app.answers("old", older);
-        app.site.deploy(next);
-        app.site.missing.add(next.worker);
-        const opened = Date.now();
-        const page = await app.open("new", { work: "write" });
-        await page.waitForTimeout(25_000);
-        note("longest pause of the older tab, ms", longestPause(app, "old", opened));
-        note("told to the older tab", told(app, "old", opened));
-        note("told to the new tab", told(app, "new", opened));
-        note("starts of the missing worker", startsOf(app, next));
-        expect.soft(longestPause(app, "old", opened), "pause of the older tab").toBeLessThan(5_000);
-        expect.soft(told(app, "old", opened), "told to the older tab").toEqual([]);
-        expect
-          .soft(app.site.of("new", "error").at(-1), "the new tab says why it does not work")
-          .toMatchObject({ name: "SupersededError", reason: "workerUnavailable" });
-        expect(startsOf(app, next), "starts of the missing worker").toBeLessThan(10);
-        await app.answersAfter(["old"], Date.now());
+    for (const fault of ["is missing", "cannot start"] as const)
+      test(`${store}: an older tab in use ("prompt") goes on beside a build that ${what} and whose worker file ${fault}`, async ({
+        context,
+      }) => {
+        test.setTimeout(120_000);
+        const [older, next] = builds() as [Build, Build];
+        await withApp(context, store, older, async (app) => {
+          await app.open("old", { work: "write", whenSuperseded: "prompt" });
+          await app.answers("old", older);
+          app.site.deploy(next);
+          if (fault === "is missing") app.site.missing.add(next.worker);
+          else app.site.replaced.set(next.worker, 'throw new Error("this worker cannot start");');
+          const opened = Date.now();
+          const page = await app.open("new", { work: "write" });
+          await page.waitForTimeout(25_000);
+          note("longest pause of the older tab, ms", longestPause(app, "old", opened));
+          note("told to the older tab", told(app, "old", opened));
+          note("told to the new tab", told(app, "new", opened));
+          note("starts of its worker", startsOf(app, next));
+          expect
+            .soft(longestPause(app, "old", opened), "pause of the older tab")
+            .toBeLessThan(5_000);
+          expect.soft(told(app, "old", opened), "told to the older tab").toEqual([]);
+          expect
+            .soft(app.site.of("new", "error").at(-1), "the new tab says why it does not work")
+            .toMatchObject({ name: "SupersededError", reason: "workerUnavailable" });
+          expect(startsOf(app, next), "starts of its worker").toBeLessThan(10);
+          await app.answersAfter(["old"], Date.now());
 
-        app.site.missing.delete(next.worker);
-        const back = Date.now();
-        await app.answers("new", next, 65_000);
-        note("the file is back: first answer of the new tab, ms", firstAnswer(app, "new", back));
-        note("the file is back: told to the older tab", told(app, "old", back));
-        expect(app.reloads("old"), "only the user reloads a tab that is in use").toBe(0);
-        expect(app.unsettled("old"), "the older tab heard of each of its writes").toEqual([]);
-        await app.audit("new", [older, next]);
+          app.site.missing.delete(next.worker);
+          app.site.replaced.delete(next.worker);
+          const back = Date.now();
+          // Its worker ran and failed: the new tab waits until the older one is closed.
+          if (fault === "cannot start") await app.close("old");
+          await app.answers("new", next, 65_000);
+          if (fault === "is missing")
+            expect(app.unsettled("old"), "the older tab heard of each of its writes").toEqual([]);
+          note("the file is good: first answer of the new tab, ms", firstAnswer(app, "new", back));
+          note("the file is good: told to the older tab", told(app, "old", back));
+          expect(app.reloads("old"), "only the user reloads a tab that is in use").toBe(0);
+          await app.audit("new", [older, next]);
+        });
       });
-    });
 
   test(`${store}: a first tab that stops as its worker starts does not hold up the next ones`, async ({
     context,
@@ -176,4 +184,75 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await app.audit("a", [current]);
     });
   });
+
+  test(`${store}: close() of an idle tab whose worker ended is quick`, async ({ context }) => {
+    await context.addInitScript(() => {
+      const workers: Worker[] = [];
+      Object.assign(window, { workers });
+      window.Worker = class extends Worker {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          workers.push(this);
+        }
+      };
+    });
+    await withApp(context, store, current, async (app) => {
+      const page = await app.open("idle", { work: "write" });
+      await app.answers("idle", current);
+      await page.evaluate(() => (window as TabWindow).minnowTab?.stop());
+      await page.waitForTimeout(2_500);
+      const ms = await page.evaluate(async () => {
+        for (const worker of (window as unknown as { workers: Worker[] }).workers)
+          worker.terminate();
+        await new Promise((next) => setTimeout(next, 500));
+        const started = performance.now();
+        await (window as TabWindow).minnowTab?.close();
+        return performance.now() - started;
+      });
+      note("close(), ms", Math.round(ms));
+      expect(ms).toBeLessThan(1_000);
+      await app.open("next", { work: "write" });
+      await app.answers("next", current);
+      await app.audit("next", [current]);
+    });
+  });
+
+  // A hidden page: the browser runs its timers once a second, and later once a minute. No page is
+  // hidden under Playwright, so the test slows the timers of the first tab itself.
+  for (const [often, seconds] of [
+    ["once a second", 1],
+    ["once a minute", 60],
+  ] as const)
+    test(`${store}: a tab whose timers run ${often} starts a slow worker while another tab waits`, async ({
+      context,
+    }) => {
+      test.setTimeout(240_000);
+      await context.addInitScript((step) => {
+        if (new URL(location.href).searchParams.get("tab") !== "hidden") return;
+        const later = window.setTimeout.bind(window);
+        const slow = (run: () => void, ms = 0) =>
+          later(run, Math.ceil((performance.now() + ms) / step) * step - performance.now());
+        Object.assign(window, { setTimeout: slow });
+      }, seconds * 1_000);
+      await withApp(context, store, current, async (app) => {
+        app.site.slow.set(current.worker, 25_000);
+        const opened = Date.now();
+        const page = await app.open("hidden", { background: true, work: "write" });
+        await page.waitForTimeout(2_000);
+        await app.open("seen", { work: "write" });
+        const tabs = ["hidden", "seen"];
+        const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
+        while (!answered() && Date.now() < opened + 180_000)
+          await new Promise((next) => setTimeout(next, 200));
+        note(
+          "first answers, ms",
+          tabs.map((tab) => firstAnswer(app, tab, opened)),
+        );
+        note("starts of the worker", startsOf(app, current));
+        for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
+        expect(answered(), "both tabs work in the end").toBe(true);
+        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
+        await app.audit("seen", [current]);
+      });
+    });
 }
