@@ -160,6 +160,27 @@ it("a tab whose worker failed once is not ready beside an older tab that came me
   await superseded(open({ appVersion: 1 }));
 });
 
+it("a tab whose worker did not start once tries again beside an older tab, and says why", async () => {
+  Object.assign(loadTiming, { olderTabsMs: 300 });
+  const next = open({ appVersion: 2, minAppVersion: 2 });
+  next.loadMs = 100;
+  const old = open({ appVersion: 1 });
+  world.wrap = (backend) => {
+    if (old.starts === 0) throw new Error("no room for it");
+    return backend;
+  };
+  void next.db.ready().catch(() => undefined);
+  await until(() => next.starts === 1);
+  await old.db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+  await expect(next.db.query("SELECT 1")).rejects.toMatchObject({
+    reason: "workerUnavailable",
+    cause: { message: expect.stringContaining("did not start (no room for it)") as string },
+  });
+  await until(() => next.db.status === "ready", 2_000);
+  await next.db.execute("ALTER TABLE t RENAME COLUMN name TO title");
+  await superseded(old);
+});
+
 it("a tab that waits works once the older tabs are gone, and asks the server ever less", async () => {
   Object.assign(loadTiming, { olderTabsMs: 20 });
   const host = open({ appVersion: 2 });

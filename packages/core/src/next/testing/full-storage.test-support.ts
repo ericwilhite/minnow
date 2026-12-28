@@ -62,6 +62,8 @@ export interface Tab {
   kill: () => void;
   /** The server has this tab's worker file no more: each start from now on fails to load it. */
   unloaded: boolean;
+  /** How long the browser loads the worker file of this tab's next starts. */
+  loadMs: number;
 }
 
 export class FullStorageWorld {
@@ -133,6 +135,7 @@ export class FullStorageWorld {
       starts: 0,
       kill: () => undefined,
       unloaded: false,
+      loadMs: 0,
     };
     const { pagePort, ...connection } = options;
     const openBroker = () => {
@@ -190,10 +193,14 @@ export class FullStorageWorld {
     }
     const locks = this.locks;
     const life = new AbortController();
+    const loadedAt = performance.now() + tab.loadMs;
     const later = (deliver: () => void) =>
-      setTimeout(() => {
-        if (!life.signal.aborted) deliver();
-      }, 0);
+      setTimeout(
+        () => {
+          if (!life.signal.aborted) deliver();
+        },
+        Math.max(0, loadedAt - performance.now()),
+      );
     const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (status) => later(() => worker.onmessage?.({ data: status })),

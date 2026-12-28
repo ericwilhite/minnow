@@ -415,7 +415,7 @@ test("graceful step-down under concurrent reads and writes recovers every time",
         await call(b, "send", `write-${String(i)}`, "UPDATE t SET n = n + 1 WHERE id = $1", [1]);
       await call(a, "waitForOwnerPhase", name, "executing");
       const report = await call(a, "stepDownAndWait", round % 2 === 0 ? "pagehide" : "freeze");
-      expect(report.reloadSuggested).toBe(false);
+      expect(report.unsettled).toBe(false);
       expect(report.stepDownMs).toBeGreaterThanOrEqual(0);
       samples.push(report.stepDownMs);
       for (let i = 0; i < 8; i++)
@@ -459,7 +459,7 @@ test("an unsettled release reports unknown before client reconnect", async ({ pa
   await call(a, "waitForOwnerPhase", name, "held");
   await call(b, "send", "write", "UPDATE t SET n = n + 1 WHERE id = $1", [1]);
   await call(a, "waitForOwnerPhase", name, "commitPending");
-  expect(await call(a, "stepDownAndWait", "pagehide")).toMatchObject({ reloadSuggested: true });
+  expect(await call(a, "stepDownAndWait", "pagehide")).toMatchObject({ unsettled: true });
   expect(await call(b, "settle", "write")).toMatchObject({
     error: "SessionLostError",
     effect: "unknown",

@@ -10,8 +10,9 @@
  * - once storage answers again the database opens, in the same place or another, sound and
  *   writable, and what it holds does not change when a transaction of the old owner ends late;
  * - storage that is only slow fails nothing;
- * - `close()` that succeeds has stored every acknowledged row. It waits for slow storage while
- *   relaxed commits are not stored yet, and for nothing else.
+ * - `close()` that succeeds has stored every acknowledged row. It waits for storage while relaxed
+ *   commits are not stored yet, and otherwise for `STEP_DOWN_BOUND_MS` at most;
+ * - an owner that closes on slow storage inside that time is not ended early.
  */
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createReach, SILENT_STORAGE_REACH } from "../../testing/reach.js";
@@ -385,18 +386,27 @@ for (const seed of SEEDS.slice(0, 16))
     await db.close();
   });
 
+/** What the console says when a page ends an owner that closes, or the owner cuts itself short. */
+const endedEarly = () =>
+  vi
+    .mocked(console.error)
+    .mock.calls.map(([message]) => String(message))
+    .filter((message) =>
+      /did not finish closing|before it released|release failed/iu.test(message),
+    );
 /** Slow storage takes about 20 steps for the most that a close below waits for. */
 const SLOW_CLOSE_BOUND_MS = 30_000;
 for (const seed of SEEDS.slice(0, 16))
   it(`closes without losing an acknowledged row in silence (seed ${String(seed)})`, async () => {
     reach.beginHistory();
-    // Slow storage answers each step of a log write far inside this, and all of them too late for
-    // a close that does not wait.
+    // Slow storage answers each step inside this.
     silenceTiming.silentMs = 1_500;
     const random = mulberry32(seed);
-    const durability = random() < 0.7 ? "relaxed" : "strict";
-    const where = random() < 0.3 ? "page" : "worker";
-    const storage = random() < 0.5 ? "slow" : "silent";
+    // 16 seeds in a row have each combination once.
+    const durability = seed & 1 ? "relaxed" : "strict";
+    const where = seed & 2 ? "page" : "worker";
+    const storage = seed & 4 ? "slow" : "silent";
+    const closesLater = (seed & 8) !== 0;
     const { idb, world, open } = silentWorld(durability);
     let db = await open(where);
     await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
@@ -405,12 +415,13 @@ for (const seed of SEEDS.slice(0, 16))
     const other = where === "worker" && random() < 0.5 ? world.tab().db : null;
     await other?.ready();
     const stall = () => {
-      // Six steps store one commit: longer than a close that does not wait may take.
-      const each = 550 + Math.floor(random() * 100);
+      // Six steps store one commit, and a relaxed close has to store it and one that is under way:
+      // longer than a close with nothing to store may take.
+      const each = 1_000 + Math.floor(random() * 100);
       idb.answer = ({ mode, stores }) =>
         storage === "silent"
           ? "never"
-          : mode === "readwrite" && stores.includes("log")
+          : mode === "readwrite" && (durability === "strict" || stores.includes("log"))
             ? each
             : "now";
     };
@@ -430,7 +441,7 @@ for (const seed of SEEDS.slice(0, 16))
       expect(performance.now() - began).toBeLessThan(500);
       reach.reach("a tab closed beside the owner");
     }
-    if (random() < 0.5) {
+    if (closesLater) {
       await pause(silenceTiming.silentMs + Math.floor(random() * 1_000));
       if (where === "worker" && durability === "relaxed" && db.status !== "ready")
         reach.reach("closed while the next owner starts");
@@ -446,7 +457,11 @@ for (const seed of SEEDS.slice(0, 16))
     if (where === "worker" && durability === "strict") {
       expect(closed.state).toBe("done");
       expect(took).toBeLessThan(STEP_DOWN_BOUND_MS + 1_000);
-      reach.reach("a strict close does not wait");
+      if (storage === "silent") reach.reach("a strict close on silent storage");
+      else {
+        expect(endedEarly()).toEqual([]);
+        if (took > 3_000) reach.reach("a strict close waited for slow storage");
+      }
     }
     if (storage === "silent") idb.recover();
     else idb.answer = () => "now";
@@ -456,7 +471,8 @@ for (const seed of SEEDS.slice(0, 16))
     else expect(acked).toEqual(expect.arrayContaining(held));
     if (durability === "relaxed")
       if (closed.state === "failed") reach.reach("close() said that rows may be lost");
-      else if (took > STEP_DOWN_BOUND_MS) reach.reach("close() waited until the rows were stored");
+      else if (storage === "slow" && took > 3_000)
+        reach.reach("close() waited until the rows were stored");
     await db.close();
     await other?.close();
   });

@@ -909,11 +909,10 @@ export interface Held {
 
 /**
  * A coordination diagnostic with this context and SessionLostError(effect unknown) means lease
- * release did not settle. Clients fail pending calls before reconnecting and suggest a reload.
+ * release did not settle. Clients fail pending calls before reconnecting.
  * This uses the existing diagnostic wire shape; it is not a successful commit acknowledgement.
  */
-export const LEASE_RELEASE_FAILURE_CONTEXT =
-  "lease.release: outcome unknown; reload this page before continuing";
+export const LEASE_RELEASE_FAILURE_CONTEXT = "lease.release: outcome unknown";
 
 /** The context of the diagnostic an owner sends its clients while storage is full. */
 export const STORAGE_FULL_CONTEXT =

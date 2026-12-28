@@ -15,6 +15,7 @@ import { onProgress, yieldTask } from "../task.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { STEP_DOWN_BOUND_MS } from "../owner/election.js";
 import type { OwnerHostCommand, OwnerHostStatus } from "../owner/host.js";
 import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
 import type { StoreSession } from "../storage/contract.js";
@@ -206,7 +207,7 @@ it("a recovery that stops part way is still torn down after one silent bound", a
     // The stuck owner was told to step down; `workerOwner` terminates a worker that does not
     // settle within STEP_DOWN_BOUND_MS, which frees its locks.
     expect(counts.stepDowns).toBe(1);
-    await until(() => counts.terminated === 1, 5_000);
+    await until(() => counts.terminated === 1, STEP_DOWN_BOUND_MS + 1_000);
   } finally {
     await close();
   }

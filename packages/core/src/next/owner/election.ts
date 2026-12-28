@@ -207,28 +207,31 @@ export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknow
 
 /**
  * How long a page waits for its owner worker to step down gracefully (drain, close its session,
- * release its lease) before it terminates the worker anyway. The storage
- * backend drains for up to 500 ms and gives aborted transactions up to 1 s to settle. Allow
- * another 500 ms for owner work/session close and scheduling margin; never cut release short.
- * `close()` counts it from when no relaxed commit is owed any more (connector.ts `OwnerHandle`).
+ * release its lease) before it terminates the worker anyway; `close()` counts from when no relaxed
+ * commit is owed any more (connector.ts `OwnerHandle`). One OPFS flush can block the worker for
+ * seconds while other work keeps the disk busy, and it cannot say so: to the page it looks like a
+ * worker that hangs. So this is as long as other contexts can wait (`BROKER_REQUEST_BOUND_MS`), and
+ * longer than an owner that does run takes: `STEP_DOWN_DRAIN_MS`, `STEP_DOWN_CLOSE_MS`, and the
+ * 1.5 s that the storage backend gives transactions to settle.
  */
-export const STEP_DOWN_BOUND_MS = 3_000;
+export const STEP_DOWN_BOUND_MS = 10_000;
 /**
  * How long a context with no broker waits while another context holds the host lock and does not
  * answer, before it fails with `OwnerUnreachableError`. A live owner answers at once, so the wait
- * helps while a holder steps down, which takes at most `STEP_DOWN_BOUND_MS` unless slow storage
- * still stores its relaxed commits, or while it starts; twice the bound leaves scheduling margin.
+ * helps while a holder steps down, or while it starts; the rest is scheduling margin.
  * It never bounds this context's own owner startup after the grant.
  */
-export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
+export const NO_BROKER_HOST_WAIT_MS = STEP_DOWN_BOUND_MS + 3_000;
 /**
  * How long a client waits for an owner that is registered with another broker instance to register
  * with the client's own (one that replaced a broker that died without a word), before it asks the
  * owner itself. With two builds, whose brokers have different URLs, that never comes.
  */
 export const OTHER_BROKER_WAIT_MS = 200;
-/** Maximum wait for owner tasks and engine close before proceeding to lease release. */
+/** How long an owner that steps down lets running tasks go on before it proceeds to lease release. */
 export const STEP_DOWN_DRAIN_MS = 500;
+/** How long its engine may then take to close, before it releases the lease all the same. */
+export const STEP_DOWN_CLOSE_MS = 6_000;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
 /**
@@ -259,6 +262,12 @@ export const hostLockName = (db: string): string => `minnow:${db}:host`;
 /** Held by one owner for as long as it lives, and asked for by those who wait for its end. */
 export const ownerAliveLockName = (db: string, ownerId: string): string =>
   `${hostLockName(db)}:${ownerId}`;
+/**
+ * Held by the page that has the host lock while its owner worker starts, which may take long on a
+ * slow network. A page that stopped as it was granted the host lock does not have it.
+ */
+export const startLockName = (db: string, ownerId: string): string =>
+  `minnow:${db}:start:${ownerId}`;
 export const clientLockName = (db: string, clientId: string): string =>
   `minnow:${db}:client:${clientId}`;
 export const skewChannelName = (db: string): string => `minnow:${db}`;

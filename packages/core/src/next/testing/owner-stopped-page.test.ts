@@ -2,8 +2,8 @@
  * A page that stops without a word: an open `alert()`, a debugger, a long task. None of its code runs,
  * and no lifecycle event comes before. Law (election.ts "Locks", owner/web-locks.ts): it keeps no
  * other tab from the database, for as long as it is stopped, and works again afterwards. So does a
- * page that WebKit kept for the back button, without the locks that it held, and one whose worker
- * the browser ended.
+ * page that WebKit kept for the back button, without the locks that it held, one whose worker the
+ * browser ended or loads slowly, and one of a newer version that left as its worker started.
  */
 import * as fc from "fast-check";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -11,8 +11,10 @@ import { createReach, STOPPED_PAGE_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { sleep, until } from "../async.test-support.js";
 import { classifyError } from "../owner/classify-error.js";
-import { stoppedHostTiming } from "../owner/connector.js";
+import { loadTiming, stoppedHostTiming } from "../owner/connector.js";
 import { hostLockName, LIVENESS_IDLE_RELEASE_MS, ownerAliveLockName } from "../owner/election.js";
+import { SupersededError } from "../owner/errors.js";
+import type { LiveStore } from "../owner/live-store.js";
 import { watchHost } from "../owner/web-locks.js";
 import type { WebLockManager } from "../web-locks.js";
 import { FakeLockRegistry, type FakeLockContext } from "./fake-locks.js";
@@ -26,13 +28,14 @@ import { Page as Window } from "./superseded-page.test-support.js";
 
 let world: FullStorageWorld;
 let tabs: Tab[];
-const production = { ...stoppedHostTiming };
+const production = [{ ...stoppedHostTiming }, { ...loadTiming }];
 beforeEach(() => {
   world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   tabs = [];
 });
 afterEach(async () => {
-  Object.assign(stoppedHostTiming, production);
+  Object.assign(stoppedHostTiming, production[0]);
+  Object.assign(loadTiming, production[1]);
   await Promise.allSettled(tabs.map(({ db }) => db.close()));
 });
 
@@ -54,14 +57,20 @@ class Page {
     this.locks = {
       request: async (name, options, callback) => {
         await this.#stopped;
-        return this.context.request(name, options, async (lock) => {
-          if (lock !== null && this.stopsAt === name) {
-            this.stopsAt = null;
-            this.stop();
-          }
+        if (options.steal === true) this.onsteal(name);
+        try {
+          return await this.context.request(name, options, async (lock) => {
+            if (lock !== null && this.stopsAt === name) {
+              this.stopsAt = null;
+              this.stop();
+            }
+            await this.#stopped;
+            return callback(lock);
+          });
+        } finally {
+          // That another page took the lock.
           await this.#stopped;
-          return callback(lock);
-        });
+        }
       },
       query: async () => {
         await this.#stopped;
@@ -76,6 +85,14 @@ class Page {
 
   /** The page stops as it is granted `name` next: the grant finds nobody. */
   stopsAt: string | null = null;
+
+  /** It takes `name` from whoever has it. */
+  onsteal: (name: string) => void = () => undefined;
+
+  /** The locks of the page itself; its worker has its own. */
+  get id(): string {
+    return this.context.id;
+  }
 
   /** WebKit, when the page goes: its locks are free, and no request of it hears so. */
   dropLocks(next: FakeLockContext): void {
@@ -197,17 +214,24 @@ it("the end of an owner reaches every page that watches, also beside a stopped o
   await until(() => first.gone.aborted);
 });
 
-it.each([
-  ["a page that hosted", true, "a broker"],
-  ["a connected page", false, "a broker"],
-  ["a page that hosted", true, "no broker"],
-  ["a connected page", false, "no broker"],
-])(
-  "%s comes back without its locks (%#): each read is answered at once",
-  async (_, hosts, broker) => {
+const has = async ({ db }: Tab, id: number) =>
+  (await db.query("SELECT id FROM t WHERE id = $1", [id])).rows().length > 0;
+
+/** What a page does in its own `pagehide` handler, and whether the answer still arrives. */
+const LEAVES = ["quietly", "with a call", "with a call that is answered"] as const;
+it.each(
+  LEAVES.flatMap((leaves) =>
+    (["a page that hosted", "a connected page"] as const).flatMap((what) =>
+      (["a broker", "no broker"] as const).map((broker) => [what, broker, leaves] as const),
+    ),
+  ),
+)(
+  "%s, with %s, comes back without its locks: each read is answered at once (it left %s)",
+  async (what, broker, leaves) => {
     const window = new Window(world);
     const page = new Page(world.registry.context());
     const other = open();
+    const hosts = what === "a page that hosted";
     if (!hosts) await other.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
     const tab = open({
       locks: page.locks,
@@ -219,15 +243,30 @@ it.each([
     live.subscribe(() => undefined);
     await until(() => live.getSnapshot().status === "ready");
     window.dispatchEvent(new Event("pagehide"));
+    let saved: Promise<boolean | null> = Promise.resolve(false);
+    if (leaves !== "quietly") {
+      saved = tab.db.execute("INSERT INTO t VALUES (9)").then(
+        () => true,
+        (error: unknown) => (classifyError(error).mayHavePublished ? null : false),
+      );
+      if (leaves === "with a call that is answered") {
+        await saved;
+        void tab.db.query("SELECT id FROM t").catch(() => undefined);
+      }
+    }
+    page.stop();
     page.dropLocks(world.registry.context());
     await other.db.execute("INSERT INTO t VALUES (1)");
     await sleep(50);
+    page.goOn();
     window.dispatchEvent(new Event("pageshow"));
+    const stored = await within(2_000, saved);
+    const ids = [1, ...((stored ?? (await has(other, 9))) ? [9] : [])];
     for (let i = 0; i < 4; i++) {
-      const read = await within(2_000, tab.db.query("SELECT id FROM t"));
-      expect(read.rows(), `read ${String(i)}`).toEqual([{ id: 1 }]);
+      const read = await within(2_000, tab.db.query("SELECT id FROM t ORDER BY id"));
+      expect(read.rows(), `read ${String(i)}`).toEqual(ids.map((id) => ({ id })));
     }
-    await until(() => live.getSnapshot().rows.length === 1);
+    await until(() => live.getSnapshot().rows.length === ids.length);
     // Its transactions hold the lock again: the owner would end them if it did not.
     await tab.db.transaction(async (tx) => {
       await tx.execute("INSERT INTO t VALUES (2)");
@@ -254,6 +293,90 @@ it.each(["a broker", "no broker"])(
     expect((await next.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
   },
 );
+
+it.each(["a broker", "no broker"])(
+  "a page stops as it is granted the host lock, beside two that wait, with %s: one wait for all, and none for itself",
+  async (broker) => {
+    const options = broker === "no broker" ? { openBroker: null } : {};
+    const first = open(options);
+    await first.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+    const connected = Array.from({ length: 3 }, () => {
+      const page = new Page(world.registry.context());
+      return { page, tab: open({ ...options, locks: page.locks }) };
+    });
+    let id = 0;
+    const write = ({ tab }: (typeof connected)[number]) =>
+      tab.db.execute("INSERT INTO t VALUES ($1)", [++id]);
+    await Promise.all(connected.map(write));
+    for (const { page } of connected) page.stopsAt = hostLockName("db");
+    await first.db.close();
+    const writes = connected.map(write);
+    await until(() => connected.some(({ page }) => page.stopped));
+    for (const { page } of connected) page.stopsAt = null;
+    await within(
+      7_000,
+      Promise.all(writes.filter((_, index) => connected[index]?.page.stopped === false)),
+    );
+    for (const { page } of connected) page.goOn();
+    await within(1_000, Promise.all(writes));
+    await within(1_000, Promise.all(connected.map(write)));
+    expect((await open(options).db.query("SELECT id FROM t")).rows()).toHaveLength(id);
+  },
+);
+
+it.each(["a broker", "no broker"])(
+  "a worker file that loads for longer than a stopped page may have the host lock starts once, with %s",
+  async (broker) => {
+    stoppedHostTiming.ms = 200;
+    const opened = Array.from({ length: 3 }, () => {
+      const tab = open(broker === "no broker" ? { openBroker: null } : {});
+      tab.loadMs = 1_500;
+      return tab;
+    });
+    await within(4_000, Promise.all(opened.map(({ db }) => db.ready())));
+    expect(opened.map(({ starts }) => starts).sort()).toEqual([0, 0, 1]);
+  },
+);
+
+it.each(["a broker", "no broker"])(
+  "a page stops while its worker file loads, which never comes, with %s: another one takes over",
+  async (broker) => {
+    stoppedHostTiming.ms = 200;
+    const options = { brokerBoundMs: 1_000, ...(broker === "no broker" && { openBroker: null }) };
+    const page = new Page(world.registry.context());
+    const tab = open({ ...options, locks: page.locks });
+    tab.loadMs = 60_000;
+    const stopped = tab.db.execute("CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)");
+    stopped.catch(() => undefined);
+    await until(() => tab.starts === 1);
+    page.stop();
+    // It asks when the one that stopped has had its time.
+    await sleep(1_000);
+    const next = open(options);
+    await within(2_000, next.db.execute("CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)"));
+    page.goOn();
+    await within(2_000, tab.db.execute("INSERT INTO t VALUES (1)"));
+    expect((await next.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
+  },
+);
+
+it("a page of a newer version leaves while its worker starts: it takes over from an older one when it is back", async () => {
+  const window = new Window(world);
+  const page = new Page(world.registry.context());
+  const newer = { appVersion: 2, minAppVersion: 2 };
+  const next = open({ ...newer, locks: page.locks, lifecycleTarget: window.target });
+  next.loadMs = 100;
+  void next.db.ready().catch(() => undefined);
+  await until(() => next.starts === 1);
+  window.document.dispatchEvent(new Event("freeze"));
+  page.stop();
+  const old = open({ appVersion: 1 });
+  await within(2_000, old.db.execute("CREATE TABLE t (id INT PRIMARY KEY)"));
+  page.goOn();
+  window.document.dispatchEvent(new Event("resume"));
+  await within(2_000, next.db.execute("ALTER TABLE t RENAME COLUMN id TO number"));
+  await expect(old.db.query("SELECT 1")).rejects.toMatchObject({ reason: "appVersion" });
+});
 
 it("a stopped page that watched the last owner does not pass for the next one", async () => {
   const first = open();
@@ -307,22 +430,34 @@ it("the worker of an idle page ends without a word: the next owner serves the pa
 
 const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ t: fc.constant("open" as const), broker: fc.nat(2) }) },
+  { weight: 4, arbitrary: fc.record({ t: fc.constant("slowStart" as const) }) },
+  { weight: 5, arbitrary: fc.record({ t: fc.constant("deploy" as const), leaves: fc.boolean() }) },
   { weight: 6, arbitrary: fc.record({ t: fc.constant("stop" as const), page: fc.nat() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant("stopAtGrant" as const) }) },
-  { weight: 2, arbitrary: fc.record({ t: fc.constant("goOn" as const), page: fc.nat() }) },
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      t: fc.constant("leave" as const),
+      page: fc.nat(),
+      calls: fc.boolean(),
+      ms: fc.nat(30),
+    }),
+  },
+  { weight: 4, arbitrary: fc.record({ t: fc.constant("goOn" as const), page: fc.nat() }) },
   { weight: 7, arbitrary: fc.record({ t: fc.constant("closeHost" as const) }) },
   { weight: 2, arbitrary: fc.record({ t: fc.constant("close" as const), page: fc.nat() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant("kill" as const), page: fc.nat() }) },
-  { weight: 3, arbitrary: fc.record({ t: fc.constant("killStart" as const), ms: fc.nat(8) }) },
+  { weight: 6, arbitrary: fc.record({ t: fc.constant("killStart" as const), ms: fc.nat(8) }) },
 );
-const history = fc.array(fc.tuple(step, fc.nat(60)), { minLength: 8, maxLength: 14 });
+const history = fc.array(fc.tuple(step, fc.nat(60)), { minLength: 9, maxLength: 15 });
 /** Within this time a page that runs has its answer, whatever the others do. */
 const RECOVERS_MS = 6_000;
 
 it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
-  "any page may stop at any moment: the others go on, and no write is lost or doubled (seed %i)",
+  "any page may stop or leave at any moment: the others go on, and no write is lost or doubled (seed %i)",
   async (seed) => {
     stoppedHostTiming.ms = 300;
+    Object.assign(loadTiming, { olderTabsMs: 300, longestMs: 1_000 });
     const reach = createReach("next-owner-stopped-pages", STOPPED_PAGE_STATES, { minimum: 2 });
     await fc.assert(
       fc.asyncProperty(history, async (steps) => {
@@ -331,39 +466,81 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
         interface Open {
           readonly page: Page;
           readonly tab: Tab;
+          readonly window: Window;
+          readonly live: LiveStore<{ n: number }>;
+          readonly version: number;
+          /** What it loaded instead, as a tab of a newer version runs the database. */
+          reloaded: Open | null;
           stops: number;
+          /** WebKit keeps it for the back button, without its locks. */
+          left: boolean;
         }
         let pages: Open[] = [];
         const closing: Array<Promise<unknown>> = [];
         const stored = new Set<number>();
         const refused = new Set<number>();
         const writes: Array<Promise<unknown>> = [];
+        /** Locks that a page took from one that runs. */
+        const stolen: string[] = [];
         let id = 0;
-        const add = (none: boolean) => {
+        let current = 1;
+        const add = (none: boolean, version = current): Open => {
           const page = new Page(world.registry.context());
+          page.onsteal = (name) => {
+            if (runs().some((other) => holds(other, name))) stolen.push(name);
+          };
+          const window = new Window(world);
           const tab = world.tab({
             announcements: true,
+            lifecycleTarget: window.target,
             locks: page.locks,
             noBrokerHostWaitMs: 500,
+            appVersion: version,
+            minAppVersion: version,
             pagePort: (port) => page.port(port),
             ...(none ? { openBroker: null } : {}),
           });
           if (none) entered.add("a page without a broker");
-          const opened = { page, tab, stops: 0 };
+          // For a live query the owner watches the page's lock, and ends a page that lost it.
+          const live = tab.db.liveQuery<{ n: number }>("SELECT count(*)::int AS n FROM t");
+          live.subscribe(() => undefined);
+          const opened: Open = {
+            ...{ page, tab, window, live, version },
+            ...{ reloaded: null, stops: 0, left: false },
+          };
+          if (pages.some((other) => other.version !== version))
+            entered.add("a page is of an older version than another");
           pages.push(opened);
           return opened;
         };
+        const reload = (opened: Open): Open => {
+          if (opened.reloaded === null) {
+            close(opened);
+            opened.reloaded = add(false);
+          }
+          return opened.reloaded;
+        };
+        const insert = async (opened: Open): Promise<void> => {
+          const row = ++id;
+          try {
+            await opened.tab.db.execute("INSERT INTO t VALUES ($1)", [row]);
+            stored.add(row);
+          } catch (error) {
+            // Only a page that was away may not learn what became of a write.
+            if (!classifyError(error).mayHavePublished) refused.add(row);
+            else if (opened.stops === 0) throw error;
+            if (opened.reloaded !== null || opened.tab.db.status === "superseded")
+              return insert(reload(opened));
+            if (!(error instanceof SupersededError)) throw error;
+            // Its worker did not start, and an older page is there: it says so until it tries again.
+            await sleep(50);
+            return insert(opened);
+          }
+        };
         /** Writes in `opened`, and expects the answer soon if it is not stopped meanwhile. */
         const write = async (opened: Open) => {
-          const row = ++id;
           const { stops, tab, page } = opened;
-          const done = tab.db.execute("INSERT INTO t VALUES ($1)", [row]).then(
-            () => stored.add(row),
-            (error: unknown) => {
-              if (!classifyError(error).mayHavePublished) refused.add(row);
-              throw error;
-            },
-          );
+          const done = insert(opened);
           writes.push(done.catch(() => undefined));
           const late = await Promise.race([
             done.then(
@@ -378,6 +555,26 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
           if (late && opened.stops === stops && !page.stopped)
             throw new Error(`no answer for ${String(RECOVERS_MS)} ms: ${tab.db.status}`);
         };
+        const goOn = (opened: Open) => {
+          opened.page.goOn();
+          if (!opened.left) return;
+          opened.left = false;
+          opened.window.dispatchEvent(new Event("pageshow"));
+        };
+        const leave = async (opened: Open, calls: boolean, ms: number) => {
+          opened.stops++;
+          opened.left = true;
+          opened.window.dispatchEvent(new Event("pagehide"));
+          if (calls) void write(opened).catch(() => undefined);
+          await sleep(ms);
+          opened.page.stop();
+          opened.page.dropLocks(world.registry.context());
+          entered.add(calls ? "a page calls as it leaves" : "a page leaves");
+        };
+        const holds = ({ page }: Open, name: string) =>
+          world.registry
+            .query()
+            .held.some((lock) => lock.name === name && lock.clientId === page.id);
         const runs = () => pages.filter(({ page }) => !page.stopped);
         const close = (opened: Open | undefined) => {
           if (opened === undefined) return;
@@ -391,6 +588,36 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
             case "open":
               if (pages.length < 5) add(next.broker === 0);
               return;
+            case "slowStart": {
+              // Whichever page hosts next, the others wait for it.
+              while (runs().length < 3) add(false);
+              await Promise.all(runs().map(write));
+              const waiting = runs().filter((opened) => opened !== hosting());
+              for (const { tab } of waiting) tab.loadMs = 2 * stoppedHostTiming.ms;
+              const starts = () => waiting.reduce((sum, { tab }) => sum + tab.starts, 0);
+              const before = starts();
+              close(hosting());
+              await Promise.all(runs().map(write));
+              if (starts() > before)
+                entered.add(
+                  "a worker file loads for longer than a stopped page may have the host lock",
+                );
+              for (const { tab } of waiting) tab.loadMs = 0;
+              return;
+            }
+            case "deploy": {
+              current++;
+              const opened = add(false);
+              opened.tab.loadMs = 50;
+              if (!next.leaves) return;
+              const starts = () => holds(opened, hostLockName("db"));
+              await until(starts, 1_000).catch(() => undefined);
+              if (starts()) entered.add("a page of a newer version leaves while its worker starts");
+              await leave(opened, false, 0);
+              await write(add(false, current - 1));
+              goOn(opened);
+              return;
+            }
             case "stop": {
               if (runs().length < 2) add(false);
               const opened = runs()[next.page % runs().length];
@@ -399,6 +626,12 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               entered.add(hosts ? "a page that hosts stops" : "a connected page stops");
               opened.stops++;
               opened.page.stop();
+              return;
+            }
+            case "leave": {
+              if (runs().length < 2) add(false);
+              const opened = runs()[next.page % runs().length];
+              if (opened !== undefined) await leave(opened, next.calls, next.ms);
               return;
             }
             case "stopAtGrant": {
@@ -421,8 +654,8 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               const stopped = pages.filter(({ page }) => page.stopped);
               const opened = stopped[next.page % stopped.length];
               if (opened === undefined) return;
-              entered.add("a stopped page goes on");
-              opened.page.goOn();
+              entered.add(opened.left ? "a page comes back" : "a stopped page goes on");
+              goOn(opened);
               return;
             }
             case "kill": {
@@ -446,7 +679,7 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               while (!(starting() !== undefined && begun()) && performance.now() < bound)
                 await sleep(0);
               const opened = starting();
-              if (opened === undefined) return;
+              if (opened === undefined || !begun()) return;
               const { hosts } = opened.tab;
               const ready = hosts.length;
               await sleep(2 + next.ms);
@@ -465,29 +698,35 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
           }
         };
         try {
-          await add(false).tab.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+          const first = world.tab();
+          await first.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+          await first.db.close();
+          add(false);
           for (const next of steps) {
             await run(next);
             const now = runs().map(write);
             await sleep(next[1]);
             await Promise.all(now);
           }
-          for (const { page } of pages) page.goOn();
-          await Promise.all([add(false), ...pages].map(write));
+          for (const opened of pages) goOn(opened);
+          // Once this one is ready, every page of an older version loads again.
+          const newest = add(false);
+          await write(newest);
+          await Promise.all(pages.map(write));
           await Promise.all(writes);
-          const last = pages[0]?.tab.db;
-          const answer = last?.query<{ id: number }>("SELECT id FROM t");
-          const rows = (
-            await within(RECOVERS_MS, answer ?? Promise.reject(new Error("no page")))
-          ).rows();
+          const answer = newest.tab.db.query<{ id: number }>("SELECT id FROM t");
+          const rows = (await within(RECOVERS_MS, answer)).rows();
           const found = rows.map((row) => row.id);
+          expect(stolen).toEqual([]);
           expect(new Set(found).size).toBe(found.length);
           expect([...stored].filter((row) => !found.includes(row))).toEqual([]);
           expect(found.filter((row) => refused.has(row))).toEqual([]);
+          const shows = () => pages.map(({ live }) => live.getSnapshot().rows[0]?.n);
+          await until(() => shows().every((n) => n === found.length), RECOVERS_MS);
         } finally {
-          for (const { page, tab } of pages) {
-            page.goOn();
-            closing.push(tab.db.close().catch(() => undefined));
+          for (const opened of pages) {
+            goOn(opened);
+            closing.push(opened.tab.db.close().catch(() => undefined));
           }
           await within(RECOVERS_MS, Promise.all(closing));
         }

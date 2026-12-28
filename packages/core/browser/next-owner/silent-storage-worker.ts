@@ -1,7 +1,7 @@
 /**
  * The resiliency owner worker on an IndexedDB the page can silence (`browser-tests/
  * next-owner-silent-storage.spec.ts`), as WebKit does now and then for a whole browser session:
- * the platform goes on, but its events do not arrive.
+ * the platform goes on, but its events do not arrive. Or on storage that is only slow, OPFS too.
  *
  * Query parameters: `channel` names the BroadcastChannel on which the page changes the mode, `mode`
  * is the mode now, and `silentMs` shortens the time the engine waits.
@@ -11,7 +11,8 @@ import { silenceTiming } from "../../dist/next/silence.js";
 
 /**
  * `all`: no event arrives. `commits`: only those that say a write of the log completed do not, so
- * the commit is stored and nobody hears of it. A number: each transaction completes so many ms late.
+ * the commit is stored and nobody hears of it. A number: each transaction completes so many ms late,
+ * and each OPFS flush takes so many ms longer.
  */
 export type Silence = "none" | "all" | "commits" | number;
 
@@ -55,3 +56,12 @@ filter(IDBTransaction.prototype, "oncomplete", true);
 filter(IDBTransaction.prototype, "onabort", true);
 filter(IDBRequest.prototype, "onsuccess", false);
 filter(IDBRequest.prototype, "onerror", false);
+
+const handle = FileSystemSyncAccessHandle.prototype;
+// eslint-disable-next-line @typescript-eslint/unbound-method -- called with its handle below.
+const flush = handle.flush;
+handle.flush = function (this: FileSystemSyncAccessHandle) {
+  const until = performance.now() + (typeof mode === "number" ? mode : 0);
+  while (performance.now() < until);
+  flush.call(this);
+};

@@ -130,7 +130,7 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
         const timers: Array<ReturnType<typeof setTimeout>> = [];
         let over = false;
         // Whether a tab of the newer build was open that could run the database.
-        let couldHost = false;
+        let couldHost = false as boolean;
         const beside: string[] = [];
         const close = (tab: Running) => {
           closing.push(tab.close().catch(() => undefined));

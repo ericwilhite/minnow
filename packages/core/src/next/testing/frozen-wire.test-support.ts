@@ -30,12 +30,14 @@ export const FROZEN_NAMES = {
  * another one needs, as it can stop (an open `alert()`) and then keeps what it is granted; the locks
  * that are waited for are of one owner or one client, and the waiting is `shared`. The host lock is
  * stolen by the owner that has the engine open, from the page that started it, and by a page from
- * one that has it for 5 s without a lock `minnow:db:host:*`: that page stopped.
+ * one that has it for 5 s without a lock `minnow:db:host:*`: that page stopped. While the worker file
+ * loads, the page has a lock `minnow:db:start:*` instead, which gives it 15 s more.
  */
 export const FROZEN_LOCKS = {
   [FROZEN_NAMES.ownerLock]: ["wait"],
   [FROZEN_NAMES.hostLock]: ["free", "steal"],
   "minnow:db:host:*": ["wait", "wait shared"],
+  "minnow:db:start:*": ["wait"],
   "minnow:db:client:*": ["wait", "wait shared"],
 } as const;
 
