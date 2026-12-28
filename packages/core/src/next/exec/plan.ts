@@ -31,6 +31,7 @@ import {
   MODIFY_ROWS,
 } from "./modify-returning.js";
 import {
+  directModifyHandoff,
   MODIFY_SPOOL_BATCH_BYTES,
   MODIFY_SPOOL_RETURN_BATCH_BYTES,
   ModifySpool,
@@ -2285,6 +2286,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               (operator) => operator.abort(undefined),
             );
           const hasReturning = rel.returning !== null;
+          const isDirectBatchInput = (node: Rel): boolean =>
+            node.op === "input" || (node.op === "project" && isDirectBatchInput(node.input));
+          const directBatchCandidate =
+            (rel.kind === "insert" || rel.kind === "upsert") &&
+            !hasReturning &&
+            rel.onRepeat !== "first" &&
+            plan.initPlans.length === 0 &&
+            isDirectBatchInput(rel.input);
+          const isDirectBatchModify = (runtime: QueryRuntime): boolean => {
+            if (!directBatchCandidate) return false;
+            const catalog = runtime.request.statement?.catalog;
+            if (catalog !== undefined) {
+              if (catalog.triggers.some((t) => t.tableId === rel.tableId)) return false;
+              const table = catalog.table(rel.tableId);
+              if (table?.foreignKeys.some((fk) => fk.parentTableId === rel.tableId)) return false;
+            }
+            return true;
+          };
           const poolBase =
             compiler +
             modifySpoolBytes(rel.input.output.length) +
@@ -2347,20 +2366,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     0,
                     false,
                   );
-                const input = new ModifySpool(
-                  types(rel.input),
-                  grant,
-                  runtime.request.spill,
-                  runtime.request.queryId,
-                  runtime.signal,
-                  pool,
-                  2 +
-                    (2 * variableColumns(types(rel))) /
-                      Math.max(1, variableColumns(types(rel.input))) +
-                    (runtime.request.rowRules?.progressCopies() ?? 0) /
-                      Math.max(1, variableColumns(types(rel.input))),
-                  classifyModifyRefusal,
-                );
+                const direct = isDirectBatchModify(runtime);
+                const input = direct
+                  ? null
+                  : new ModifySpool(
+                      types(rel.input),
+                      grant,
+                      runtime.request.spill,
+                      runtime.request.queryId,
+                      runtime.signal,
+                      pool,
+                      2 +
+                        (2 * variableColumns(types(rel))) /
+                          Math.max(1, variableColumns(types(rel.input))) +
+                        (runtime.request.rowRules?.progressCopies() ?? 0) /
+                          Math.max(1, variableColumns(types(rel.input))),
+                      classifyModifyRefusal,
+                    );
                 const returned = hasReturning
                   ? new ModifySpool(
                       types(rel),
@@ -2448,7 +2470,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 } catch (error) {
                   return (async () => {
                     try {
-                      await input.close();
+                      await input?.close();
                       await returned?.close();
                     } finally {
                       arena.close();
@@ -2463,12 +2485,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     throw error;
                   })();
                 }
+                const handoff = input === null ? directModifyHandoff(writer) : null;
+                const spool = handoff?.spool ?? input;
+                const sink = handoff?.sink ?? input;
+                if (spool === null || sink === null)
+                  throw new TypeError("Missing modification sink");
                 let retired: Promise<void> | null = null,
                   closed: Promise<void> | null = null;
                 const retireInput = () =>
                   (retired ??= (async () => {
                     await writer.close();
-                    await input.close();
+                    await input?.close();
                     arena.close();
                   })());
                 const close = () =>
@@ -2488,14 +2515,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     }
                   })());
                 runtime.modification = {
-                  spool: input,
+                  spool,
                   writer,
                   ...(returned === null ? {} : { returned }),
                   retireInput,
                   close,
                 };
                 runtime.onAbort((reason) => writer.abort(reason));
-                return child(runtime, input, stops);
+                return child(runtime, sink, stops);
               },
             );
           });
