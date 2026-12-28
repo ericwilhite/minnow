@@ -105,7 +105,7 @@ function rewrite(plan: PhysicalPlan, root: Merge, table: TableDef): NativeMerge 
         values.push(nothing(column.type));
         continue;
       }
-      taken.push(...sequenceCalls(value));
+      for (const call of sequenceCalls(value)) taken.push(call);
       const then = rebind(
         value,
         (index, type) => {
