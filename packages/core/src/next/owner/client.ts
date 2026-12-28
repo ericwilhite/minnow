@@ -228,6 +228,11 @@ export interface ProtocolTask {
 /** What comes with the rows of a live result. */
 export interface LiveDeliveryInfo {
   readonly reset: boolean;
+  /**
+   * A reset within a subscription: the owner sends one with the values of the last result only
+   * because rows may have other keys now.
+   */
+  readonly moved?: boolean;
   readonly keyChanges: readonly RekeyEffect[];
   readonly size: LiveResultBytes;
 }
@@ -2881,6 +2886,7 @@ export class ProtocolClient {
           message.version,
           {
             reset: message.reset ?? false,
+            moved: message.reset ?? false,
             keyChanges: message.keyChanges ?? [],
             size: message.size,
           },

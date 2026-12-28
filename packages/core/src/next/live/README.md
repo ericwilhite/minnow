@@ -50,6 +50,9 @@ follows are recorded by `write/live-rekeys.ts`.
 - Covered gaps emit exact ordered rekey notices so `LiveRows` preserves row identity across key
   updates. Catalog publications, uncovered gaps, owner failovers, and snapshot replacement emit an
   explicit full reset; rekeys are never inferred by pairing unrelated deletes and inserts.
+- A result that stays as it is goes out all the same when a key of its tables moved, or may have moved
+  in a commit the feed cannot tell row by row (`ChangeFeed.movedSince`): as a reset then, which a query
+  with `table` always shows.
 
 ## Memory bounds and snapshot replacement
 

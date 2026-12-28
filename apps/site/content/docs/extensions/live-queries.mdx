@@ -71,6 +71,8 @@ const ordersLive = db.liveQuery<{ order_id: number; status: string; total: strin
 );
 ```
 
+If your app also changes primary keys ([rekeying](/docs/sql/dml#rekeying-offline-records)), add `table: "orders"`. A snapshot then lists the changed keys in `keyChanges`, each with its `from` and `to`. You hear of them even when the result itself stays the same. When a transaction changes many keys, the snapshot has `reset: true` and no list: look up your rows again.
+
 ## Async iteration
 
 Outside React, you can consume snapshots with `for await`:

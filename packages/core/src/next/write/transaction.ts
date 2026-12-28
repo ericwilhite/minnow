@@ -1,6 +1,6 @@
 import { sharedSignal } from "../signals.js";
 import { captureRekey, LIVE_REKEY_TRANSACTION_BYTES, rekeyBytes } from "./live-rekeys.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { RekeyEffect, RekeyReset } from "../access/changes.js";
 import { ftsMutationScan } from "./fts-undo.js";
 import type { FtsClaimSeal } from "./fts-renderer.js";
 import { pauseIfDue, sortInSlices, taskClock, yieldTask } from "../task.js";
@@ -730,8 +730,8 @@ export class TransactionImpl implements WriteTransaction {
     else if (entry.kind === "freeze" && entry.created.built !== null)
       this.#touchedBuilds.delete(entry.created.built);
     if (entry.kind === "deletes" && Array.isArray(entry.liveRekeys))
-      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | "reset" | null>) {
-        if (effect === null || effect === "reset") continue;
+      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | RekeyReset | null>) {
+        if (effect === null || typeof effect === "string") continue;
         this.hooks.shared.budget.free(effect.bytes);
         this.liveRekeyBytes -= effect.bytes;
       }
@@ -4676,6 +4676,7 @@ export class TableWriterImpl implements TableWriter {
             [need<number>(inserted)],
             "update",
             credit,
+            changed === null || this.#movesKey(changed, true),
           );
         if (event === "delete")
           this.#captureLiveRekeys(
@@ -4703,6 +4704,8 @@ export class TableWriterImpl implements TableWriter {
     nextRowIds: readonly number[] | null,
     kind: "update" | "delete",
     credit: RekeyCredit | null,
+    /** Whether the statement may give a row another key. */
+    moves = false,
   ): void {
     const tx = this.statement.tx;
     if (!tx.hooks.liveRekeys) return;
@@ -4727,17 +4730,17 @@ export class TableWriterImpl implements TableWriter {
       const record = tx.undo[at];
       if (record?.kind !== "deletes" || record.tableId !== this.tableId) continue;
       if (nextRowIds === null || credit === null) {
-        record.liveRekeys = "reset";
+        record.liveRekeys = moves ? "moved" : "reset";
         row += record.rowIds.length;
         continue;
       }
-      const effects: Array<RekeyEffect | "reset" | null> = [];
+      const effects: Array<RekeyEffect | RekeyReset | null> = [];
       record.liveRekeys = effects;
       // One row past the bound resets the whole transaction's history (access/changes.ts), so no
       // row after it is worth its two encoded keys.
-      let last: RekeyEffect | "reset" | null = null;
+      let last: RekeyEffect | RekeyReset | null = null;
       for (let k = 0; k < record.rowIds.length; k++, row++) {
-        if (last !== "reset")
+        if (typeof last !== "string") {
           last = captureRekey(
             this.def,
             old,
@@ -4749,6 +4752,8 @@ export class TableWriterImpl implements TableWriter {
             budget,
             kind,
           );
+          if (last === "reset" && moves) last = "moved";
+        }
         effects.push(last);
       }
     }
@@ -6330,6 +6335,7 @@ export class TableWriterImpl implements TableWriter {
                           nextRowIds,
                           "update",
                           credit,
+                          this.#movesKey(columnIds, generate),
                         );
                       } finally {
                         this.#retireRekeys(credit);
@@ -6405,6 +6411,12 @@ export class TableWriterImpl implements TableWriter {
     return this.def.indexes.filter(
       (index) => !index.columnIds.some((id) => this.#assigns(columnIds, generate, id)),
     );
+  }
+
+  /** Whether an UPDATE of these columns assigns a part of the primary key. */
+  #movesKey(columnIds: readonly number[], generate: boolean): boolean {
+    const key = this.def.indexes.find((index) => index.id === this.def.primaryKey);
+    return key?.columnIds.some((id) => this.#assigns(columnIds, generate, id)) === true;
   }
 
   #assigns(columnIds: readonly number[], generate: boolean, columnId: number): boolean {

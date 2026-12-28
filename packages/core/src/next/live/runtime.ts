@@ -1203,9 +1203,11 @@ export class LiveRuntime {
       take(1024 + valueBytes(history.rekeys), "live result history");
       const fingerprint = fingerprinter.digest();
       // Nobody needs to hear of a result that stays, whatever rows were written or removed for it.
-      // A key that moved in a table it reads is told also when its row is not in the result.
+      // A key that moved in a table it reads is told also when its row is not in the result, and
+      // so is that keys may have moved which nobody can name any more.
       if (
         !entry.errored &&
+        !(history.reset && this.feed.movedSince(entry.acknowledgedLsn ?? -1)) &&
         !history.rekeys.some(
           (effect) => effect.keyChanged && entry.tables.includes(effect.tableId),
         ) &&

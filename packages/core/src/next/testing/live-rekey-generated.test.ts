@@ -4,6 +4,9 @@
  * Law: extensions/live-queries.mdx. The rows are those of the newest result, whatever its columns
  * hold; with `table`, a row that got another key is told as a `rekey` from its old key to the new
  * one; the rows of an earlier snapshot never change; `patch` rebuilds the rows from those before.
+ * live/README.md, "Rekey continuity": moves that are too many to be told one by one come as an
+ * explicit full reset. Both also when the result itself stays: rows alike in everything but the
+ * key changed places, or none of them is in the result.
  *
  * The oracle keeps the table itself, and who each row was when the transaction began.
  */
@@ -32,6 +35,7 @@ const MOVES = [
   "keys go round",
   "new keys",
   "a key left and taken by another row",
+  "many keys swapped",
 ] as const;
 const KEYS = { INTEGER: (id: number) => id, TEXT: (id: number) => `key number ${String(id)}` };
 const reach = createReach("live queries whose rows get other keys", [
@@ -43,6 +47,9 @@ const reach = createReach("live queries whose rows get other keys", [
   "with the table",
   "many rows",
   "told as rekeys",
+  "told as a reset",
+  "rows alike changed places",
+  "rows outside the result moved",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -56,6 +63,11 @@ interface Watched {
   /** The rows rebuilt from patches alone. */
   replica: readonly KeyedRow[];
   readonly rekeys: Map<unknown, unknown>;
+  /** Of the snapshots since the last transaction. */
+  calls: number;
+  resets: number;
+  /** Selects no row of the table it reads. */
+  readonly outside: boolean;
 }
 
 for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 122815, 122816]))
@@ -79,7 +91,8 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
     const values = (n: number) =>
       columns.map((column) => COLUMNS[column].replaceAll("$n", String(n)));
     // Few different values: rows that are alike in everything but the key.
-    const value = () => int(3);
+    const alike = random() < 0.5;
+    const value = () => (alike ? 1 : int(3));
     /** Key number by identity. */
     const table = new Map<number, number>();
     const size = random() < 0.3 ? 60 : 2 + int(9);
@@ -95,16 +108,26 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
       }
       let last = 1000;
       const sql = "SELECT * FROM t ORDER BY id";
-      for (const told of [false, true]) {
-        const store: LiveStore<KeyedRow> = db.liveQuery<KeyedRow>(sql, [], {
+      const none = `SELECT * FROM t WHERE id = ${literal(-1)}`;
+      for (const [told, outside] of [
+        [false, false],
+        [true, false],
+        [true, true],
+      ] as const) {
+        const store: LiveStore<KeyedRow> = db.liveQuery<KeyedRow>(outside ? none : sql, [], {
           key: "id",
           ...(told ? { table: "t" } : {}),
         });
-        const seen: Watched = { store, told, replica: [], rekeys: new Map() };
+        const seen: Watched = {
+          ...{ store, told, outside },
+          ...{ replica: [], rekeys: new Map(), calls: 0, resets: 0 },
+        };
         if (told) reach.reach("with the table");
         store.subscribe(() => {
           const now = store.getSnapshot();
           if (now.status !== "ready") return;
+          seen.calls++;
+          seen.resets += Number(now.reset);
           const { patch, changes } = now;
           if (patch === undefined || changes === undefined)
             throw new Error("A keyed snapshot has a patch");
@@ -118,19 +141,21 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
             for (const { index, row } of patch.changedRows) next[index] = row;
             seen.replica = next;
           }
-          for (const change of changes)
-            if (change.type === "rekey") seen.rekeys.set(change.from, change.key);
+          if (outside) for (const { from, to } of now.keyChanges ?? []) seen.rekeys.set(from, to);
+          else
+            for (const change of changes)
+              if (change.type === "rekey") seen.rekeys.set(change.from, change.key);
         });
         stores.push(seen);
       }
       const current = async (after: string) => {
         const fresh = (await db.query(sql)).rows();
-        for (const { store } of stores)
+        for (const { store, outside } of stores)
           await vi.waitFor(
             () => {
               const now = store.getSnapshot();
               if (now.status === "error") throw now.error;
-              expect(now, after).toMatchObject({ status: "ready", rows: fresh });
+              expect(now, after).toMatchObject({ status: "ready", rows: outside ? [] : fresh });
             },
             { timeout: 10_000, interval: 2 },
           );
@@ -169,11 +194,20 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
           case "a key left and taken by another row":
             steps.push([one, free], [other, one]);
             break;
+          case "many keys swapped":
+            for (let i = 0; i + 1 < at.length && i < 30; i += 2) {
+              const [a = 0, b = 0] = [at[i], at[i + 1]];
+              steps.push([a, free], [b, a], [free, b]);
+            }
+            break;
         }
         const before = new Map(table);
         const shown = stores.map(({ store }) => store.getSnapshot().rows);
         const copies = shown.map((rows) => structuredClone(rows));
-        for (const { rekeys } of stores) rekeys.clear();
+        for (const seen of stores) {
+          seen.rekeys.clear();
+          seen.calls = seen.resets = 0;
+        }
         const changing = random() < 0.4;
         if (changing) reach.reach("values change too");
         await db.transaction(async (tx) => {
@@ -196,12 +230,23 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
           const old = before.get(who);
           return old === undefined || old === id ? [] : [[key(old), key(id)] as const];
         });
+        const names = new Map([...moved].sort());
         // More changes than the feed names one by one come as a reset.
-        for (const { told, rekeys, store } of stores) {
-          const now = store.getSnapshot();
-          if (!told || now.status !== "ready" || now.reset) continue;
-          reach.reach("told as rekeys");
-          expect(new Map([...rekeys].sort()), move).toEqual(new Map([...moved].sort()));
+        for (const seen of stores.filter(({ told }) => told)) {
+          await vi.waitFor(() => expect(seen.calls, `${move}: told`).toBeGreaterThan(0), {
+            timeout: 10_000,
+            interval: 2,
+          });
+          if (seen.outside) reach.reach("rows outside the result moved");
+          else if (alike && !changing && move === "many keys swapped")
+            reach.reach("rows alike changed places");
+          if (seen.resets > 0) reach.reach("told as a reset");
+          else {
+            reach.reach("told as rekeys");
+            // Without rows of its own a query hears of every step: from A to B, then from B to C.
+            if (seen.outside) for (const [from] of names) expect(seen.rekeys.has(from)).toBe(true);
+            else expect(new Map([...seen.rekeys].sort()), move).toEqual(names);
+          }
         }
       }
     } finally {

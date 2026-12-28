@@ -558,6 +558,7 @@ export class LiveStore<R extends object = Row> {
     if (!this.#current(token, signal)) return;
     if (
       this.#input !== null &&
+      !(delivery.moved === true && this.#options.table !== undefined) &&
       !delivery.keyChanges.some(
         (effect) => effect.keyChanged && effect.table === this.#options.table,
       ) &&
