@@ -20,7 +20,8 @@ afterEach(() => {
 function fixture(version: string) {
   const root = mkdtempSync(join(tmpdir(), "minnow-r6-release-"));
   fixtures.push(root);
-  for (const dir of ["scripts/lib", "packages/core", "apps/site/public", "apps/site/content/docs"])
+  const owner = "packages/core/src/next/owner";
+  for (const dir of ["scripts/lib", owner, "apps/site/public", "apps/site/content/docs"])
     mkdirSync(join(root, dir), { recursive: true });
   copyFileSync(new URL("./version.mts", import.meta.url), join(root, "scripts/version.mts"));
   for (const lib of ["r6-acceptance.mts", "release.mts"]) {
@@ -40,6 +41,11 @@ function fixture(version: string) {
   writeFileSync(
     join(root, "packages/core/package.json"),
     JSON.stringify({ name: "@minnowdb/core", version }),
+  );
+  const [major = 0, minor = 0, patch = 0] = version.split(/[.-]/).map(Number);
+  writeFileSync(
+    join(root, owner, "engine-version.ts"),
+    `export const ENGINE_VERSION = ${String(major * 1_000_000 + minor * 1_000 + patch)};\n`,
   );
   writeFileSync(
     join(root, "apps/site/public/versions.json"),
