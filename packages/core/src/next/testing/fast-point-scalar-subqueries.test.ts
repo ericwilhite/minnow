@@ -10,7 +10,9 @@ import { directChunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
 import { Governor } from "../memory/governor.js";
 import { composeEngine } from "../owner/compose.js";
+import { MinnowDatabase } from "../owner/database.js";
 import type { RunContext } from "../owner/engine.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { oracleRows, type NextStatementResult } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -407,5 +409,129 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
       await core.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);
+  }, 60_000);
+
+  it("enforces LIMIT 0, lazy projection vs pre-OFFSET initPlans, borrow cleanup, value grants, and cold-index reopen", async () => {
+    const core = await new StorageCore(4096).open();
+    try {
+      await core.execute("CREATE TABLE item (id INT PRIMARY KEY, k INT, pad TEXT)");
+      await core.execute("CREATE INDEX item_k ON item (k)");
+      await core.execute("CREATE TABLE dup (id INT PRIMARY KEY, k INT, label TEXT)");
+      await core.execute("CREATE INDEX dup_k ON dup (k)");
+      await core.execute("INSERT INTO item VALUES (1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c')");
+      await core.execute("INSERT INTO dup VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'z')");
+
+      // LIMIT 0 inside scalar subquery returns NULL instead of 21000 even when >1 row matches.
+      expect(
+        rowsOf(await core.execute("SELECT (SELECT id FROM dup WHERE k = 1 LIMIT 0) AS v")),
+      ).toEqual([{ v: null }]);
+      expect(
+        rowsOf(
+          await core.execute(
+            "SELECT id, (SELECT id FROM dup WHERE k = 1 LIMIT 0) AS v FROM item WHERE id = 1",
+          ),
+        ),
+      ).toEqual([{ id: 1, v: null }]);
+
+      // Outer 0 rows never evaluates a projection initPlan.
+      expect(
+        rowsOf(
+          await core.execute(
+            "SELECT (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id = 999999",
+          ),
+        ),
+      ).toEqual([]);
+
+      // Inner-project initPlan (evaluated before OFFSET skips rows) MUST run and raise 21000.
+      await expectSqlState(
+        core.execute(
+          "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id >= 1 ORDER BY id OFFSET 10",
+        ),
+        "21000",
+      );
+      await expectSqlState(
+        core.execute(
+          "SELECT id FROM item WHERE id >= 1 ORDER BY (SELECT id FROM dup WHERE k = 1), id OFFSET 10",
+        ),
+        "21000",
+      );
+
+      // Borrow cleanup: fast-point initPlan and row reads release every memory borrow before exit.
+      expect(
+        rowsOf(
+          await core.execute(
+            "SELECT id, pad, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id = 1",
+          ),
+        ),
+      ).toEqual([{ id: 1, pad: "a", lbl: "z" }]);
+      const snap = core.harness.path.pin();
+      try {
+        for (const name of ["item", "dup"]) {
+          const tableId = core.harness.path.catalog.tableByName(name)?.id;
+          if (tableId === undefined) throw new Error(`Missing table ${name}`);
+          const tbl = snap.table(tableId, {
+            budget: { allocate: () => false, free: () => undefined },
+          });
+          if (tbl instanceof Promise) throw new Error("Expected sync table");
+          for (const seg of tbl.segments) {
+            if (seg.kind === "memory") {
+              expect((seg as { readonly borrowing?: boolean }).borrowing).toBe(false);
+            }
+          }
+        }
+      } finally {
+        snap.release();
+      }
+
+      // Live governor charge for buffered initPlan scalar value: held while cursor is open,
+      // released cleanly when cursor closes.
+      const largeRows = Array.from({ length: 400 }, (_, i) => ({
+        id: 100 + i,
+        k: i % 5,
+        pad: "p".repeat(120),
+      }));
+      await core.writeBatch("insertBatch", "item", largeRows);
+      const wideLabel = "w".repeat(4000);
+      await core.execute(`INSERT INTO dup VALUES (99, 99, '${wideLabel}')`);
+      const gov = new Governor(32 * 1024 * 1024);
+      const prepared = core.prepare(
+        "SELECT id, pad, (SELECT label FROM dup WHERE id = 99) AS big FROM item ORDER BY id",
+      );
+      const started = core.start(prepared, [], undefined, gov);
+      try {
+        const frame = await started.execution.results.next();
+        expect(frame).not.toBeNull();
+        expect(gov.usedBytes).toBeGreaterThan(0);
+        frame?.release();
+      } finally {
+        started.execution.cancel();
+        await started.execution.executed.catch(() => undefined);
+        started.release();
+      }
+      expect(gov.usedBytes).toBe(0);
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+
+    // Cold index read immediately after reopen must never poison shared directory fills with 53200.
+    const backend = new MemoryBackend();
+    let db = await MinnowDatabase.open({ backend });
+    try {
+      await db.execute("CREATE TABLE cold (id INT PRIMARY KEY, k INT, s TEXT)");
+      await db.execute("CREATE INDEX cold_s ON cold (s)");
+      await db.execute(
+        "INSERT INTO cold SELECT g, g % 50, 's' || g FROM generate_series(1, 30000) x(g)",
+      );
+      await db.close();
+      for (let attempt = 0; attempt < 6; attempt++) {
+        db = await MinnowDatabase.open({ backend });
+        const res = await db.query("SELECT (SELECT id FROM cold WHERE s = 's77') AS x");
+        expect(res.rows(), `cold reopen attempt ${String(attempt)}`).toEqual([{ x: 77 }]);
+        await db.close();
+      }
+    } finally {
+      await db.close().catch(() => undefined);
+    }
   }, 60_000);
 });

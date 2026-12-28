@@ -1410,6 +1410,8 @@ function resolveSafeFloatAvgs(
 }
 
 export interface CompileOptions {
+  /** False disables fast-point and fast-initPlan shortcuts as a differential test control. */
+  readonly fastPoint?: boolean;
   /** False retains logical aggregate key copies for admission regression controls. */
   readonly aggregateInputPacking?: boolean;
   /** False retains ordinary TEXT producers for star-join diagnostic controls. */
@@ -1609,7 +1611,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     plan = { ...plan, root: aggregateSetOperations(plan.root) };
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
-  const fastPoint = inputOnly ? null : compileFastPoint(plan);
+  const fastPoint = inputOnly || options.fastPoint === false ? null : compileFastPoint(plan);
   const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
@@ -1681,7 +1683,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
     };
-    const fastInitSpec = compileFastInitPlan(subPlan);
+    const fastInitSpec = options.fastPoint === false ? null : compileFastInitPlan(subPlan);
     return {
       slot: entry.slot,
       originalRoot: entry.plan,

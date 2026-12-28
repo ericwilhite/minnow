@@ -87,6 +87,7 @@
     "next-escape-strings": [770102],
     "next-except-spill": [770102, 770107],
     "next-index-build": [],
+    "next-fast-point-pglite": [],
     "next-merge-children": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],

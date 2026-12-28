@@ -6743,3 +6743,27 @@ export const PLAN_MINIMUM_REACH = [
   "a union",
   "a sort",
 ] as const;
+
+/** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */
+export const FAST_POINT_SUBQUERY_REACH = [
+  "same-table subquery",
+  "other-table subquery",
+  "cold index",
+  "warm index",
+  "memory rows",
+  "stored rows",
+  "rolled-back DDL",
+  "inside transaction",
+  "IN",
+  "ANY",
+  "join",
+  "LATERAL",
+  "nested subquery",
+  "CTE",
+  "UNION",
+  "write",
+  "fast path rows",
+  "fast path count",
+  "fast path initPlan",
+  "cardinality 21000",
+] as const;
