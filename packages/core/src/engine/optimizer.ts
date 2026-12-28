@@ -460,97 +460,112 @@ function runJoinScopeAndCorrelation(
     cachedOutputColumns.set(source, cols);
     return cols;
   };
-  const sourcesScope = (sources: readonly TableSource[]): ScopeInfo => {
-    const byColumn = new Map<string, string[]>();
-    const byColumnExpr = new Map<string, Expression[]>();
-    const byAlias = new Map<string, readonly string[]>();
-    let allKnown = true;
-    for (const source of sources) {
-      const cols = outputColumns(source);
-      if (cols === undefined) {
-        allKnown = false;
-        continue;
+  interface MutableScopeInfo {
+    readonly byColumn: Map<string, string[]>;
+    readonly byColumnExpr: Map<string, Expression[]>;
+    readonly byAlias: Map<string, readonly string[]>;
+    allKnown: boolean;
+  }
+  const createEmptyScope = (): MutableScopeInfo => ({
+    byColumn: new Map<string, string[]>(),
+    byColumnExpr: new Map<string, Expression[]>(),
+    byAlias: new Map<string, readonly string[]>(),
+    allKnown: true,
+  });
+  const addSourceToScope = (scope: MutableScopeInfo, source: TableSource): void => {
+    const { byColumn, byColumnExpr, byAlias } = scope;
+    const cols = outputColumns(source);
+    if (cols === undefined) {
+      scope.allKnown = false;
+      return;
+    }
+    if (!isNoFromSource(source)) byAlias.set(source.alias, cols);
+    const join = source as JoinPlan;
+    const leftAliases = joinLeftAliasesOf(join);
+    const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
+    let mergedCols: readonly string[] = [];
+    const explicitMerged = join.using ?? mergedJoinColumnsOf(join);
+    if (explicitMerged !== undefined) {
+      mergedCols = explicitMerged;
+    } else if (join.natural === true) {
+      mergedCols = cols.filter((col) => {
+        const existing = byColumn.get(col);
+        if (existing === undefined || existing.length === 0) return false;
+        return leftSet === null || existing.some((owner) => leftSet.has(owner));
+      });
+    }
+    const mergedSet = mergedCols.length === 0 ? null : new Set(mergedCols);
+    for (const column of cols) {
+      let existing = byColumn.get(column);
+      let existingExprs = byColumnExpr.get(column);
+      if (existing === undefined) {
+        existing = [];
+        byColumn.set(column, existing);
       }
-      if (!isNoFromSource(source)) byAlias.set(source.alias, cols);
-      const join = source as JoinPlan;
-      const leftAliases = joinLeftAliasesOf(join);
-      const leftSet = leftAliases === undefined ? null : new Set(leftAliases);
-      let mergedCols: readonly string[] = [];
-      const explicitMerged = join.using ?? mergedJoinColumnsOf(join);
-      if (explicitMerged !== undefined) {
-        mergedCols = explicitMerged;
-      } else if (join.natural === true) {
-        mergedCols = cols.filter((col) => {
-          const existing = byColumn.get(col);
-          if (existing === undefined || existing.length === 0) return false;
-          return leftSet === null || existing.some((owner) => leftSet.has(owner));
-        });
+      if (existingExprs === undefined) {
+        existingExprs = [];
+        byColumnExpr.set(column, existingExprs);
       }
-      const mergedSet = new Set(mergedCols);
-      for (const column of cols) {
-        const existing = byColumn.get(column) ?? [];
-        const existingExprs = byColumnExpr.get(column) ?? [];
-        const rightExpr: Expression = {
-          kind: "column",
-          reference: `${source.alias}.${column}`,
-        };
-        if (column.includes(".")) {
-          rememberIdentifierSource(rightExpr, [source.alias, column], [true, true]);
+      const rightExpr: Expression = {
+        kind: "column",
+        reference: `${source.alias}.${column}`,
+      };
+      if (column.includes(".")) {
+        rememberIdentifierSource(rightExpr, [source.alias, column], [true, true]);
+      }
+      if (mergedSet !== null && mergedSet.has(column)) {
+        const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
+        if (leftOwners.length > 1) {
+          throw new TypeError(`column reference "${column}" is ambiguous`);
         }
-        if (mergedSet.has(column)) {
-          const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
-          if (leftOwners.length > 1) {
-            throw new TypeError(`column reference "${column}" is ambiguous`);
-          }
-          const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
-          if (leftIdx >= 0) {
-            const resolved = mergedJoinExprOf(join, column);
-            const surviving = resolved?.alias ?? existing[leftIdx] ?? source.alias;
-            const leftExpr = existingExprs[leftIdx] ?? {
-              kind: "column",
-              reference: `${surviving}.${column}`,
-            };
-            const mergedExpr: Expression =
-              resolved !== undefined
-                ? clonePlanTree(resolved.expr)
-                : join.full === true
-                  ? { kind: "call", name: "COALESCE", arguments: [leftExpr, rightExpr] }
-                  : leftExpr;
-            const kept: string[] = [];
-            const keptExprs: Expression[] = [];
-            for (let idx = 0; idx < existing.length; idx++) {
-              const owner = existing[idx];
-              const expr = existingExprs[idx];
-              if (owner === undefined || expr === undefined) continue;
-              if (idx === leftIdx) {
-                kept.push(surviving);
-                keptExprs.push(mergedExpr);
-              } else if (leftSet !== null && !leftSet.has(owner)) {
-                kept.push(owner);
-                keptExprs.push(expr);
-              }
-            }
-            if (kept.length === 0) {
+        const leftIdx = existing.findIndex((owner) => leftSet === null || leftSet.has(owner));
+        if (leftIdx >= 0) {
+          const resolved = mergedJoinExprOf(join, column);
+          const surviving = resolved?.alias ?? existing[leftIdx] ?? source.alias;
+          const leftExpr = existingExprs[leftIdx] ?? {
+            kind: "column",
+            reference: `${surviving}.${column}`,
+          };
+          const mergedExpr: Expression =
+            resolved !== undefined
+              ? clonePlanTree(resolved.expr)
+              : join.full === true
+                ? { kind: "call", name: "COALESCE", arguments: [leftExpr, rightExpr] }
+                : leftExpr;
+          const kept: string[] = [];
+          const keptExprs: Expression[] = [];
+          for (let idx = 0; idx < existing.length; idx++) {
+            const owner = existing[idx];
+            const expr = existingExprs[idx];
+            if (owner === undefined || expr === undefined) continue;
+            if (idx === leftIdx) {
               kept.push(surviving);
               keptExprs.push(mergedExpr);
+            } else if (leftSet !== null && !leftSet.has(owner)) {
+              kept.push(owner);
+              keptExprs.push(expr);
             }
-            byColumn.set(column, kept);
-            byColumnExpr.set(column, keptExprs);
-          } else {
-            existing.push(source.alias);
-            existingExprs.push(rightExpr);
-            byColumn.set(column, existing);
-            byColumnExpr.set(column, existingExprs);
           }
+          if (kept.length === 0) {
+            kept.push(surviving);
+            keptExprs.push(mergedExpr);
+          }
+          byColumn.set(column, kept);
+          byColumnExpr.set(column, keptExprs);
         } else {
           existing.push(source.alias);
           existingExprs.push(rightExpr);
-          byColumn.set(column, existing);
-          byColumnExpr.set(column, existingExprs);
         }
+      } else {
+        existing.push(source.alias);
+        existingExprs.push(rightExpr);
       }
     }
-    return { byColumn, byColumnExpr, byAlias, allKnown };
+  };
+  const sourcesScope = (sources: readonly TableSource[]): ScopeInfo => {
+    const scope = createEmptyScope();
+    for (const source of sources) addSourceToScope(scope, source);
+    return scope;
   };
   const blockScope = (block: CompiledQuery): ScopeInfo => {
     const cached = cachedBlockScopes.get(block);
@@ -695,16 +710,62 @@ function runJoinScopeAndCorrelation(
     const recorded = [...recordedJoinScopesOf(block), ...recordedJoinScopesOf(block.base)];
     if (recorded.length === 0) return;
     const allSources = [block.base, ...block.joins];
+    const allAliasSet = new Set<string>();
+    let uniqueAliases = true;
+    for (const source of allSources) {
+      if (allAliasSet.has(source.alias)) {
+        uniqueAliases = false;
+        break;
+      }
+      allAliasSet.add(source.alias);
+    }
+    let prefixScope: MutableScopeInfo | null = null;
+    let prefixForbidden: Set<string> | null = null;
+    let prefixLen = 0;
     for (const entry of recorded) {
-      const visibleSet = new Set(entry.visibleAliases);
-      const visibleSources = allSources.filter((source) => visibleSet.has(source.alias));
-      const joinScope = sourcesScope(visibleSources);
-      const forbiddenAliases = new Set<string>();
-      for (const source of allSources) {
-        if (!visibleSet.has(source.alias)) forbiddenAliases.add(source.alias);
+      let joinScope: ScopeInfo;
+      let forbiddenAliases: ReadonlySet<string>;
+      let visibleCount: number;
+      let isPrefix = uniqueAliases && entry.visibleAliases.length <= allSources.length;
+      if (isPrefix) {
+        for (let k = 0; k < entry.visibleAliases.length; k++) {
+          if (entry.visibleAliases[k] !== allSources[k]?.alias) {
+            isPrefix = false;
+            break;
+          }
+        }
+      }
+      if (isPrefix) {
+        const targetLen = entry.visibleAliases.length;
+        if (prefixScope === null || prefixForbidden === null || targetLen < prefixLen) {
+          prefixScope = createEmptyScope();
+          prefixForbidden = new Set(allAliasSet);
+          prefixLen = 0;
+        }
+        while (prefixLen < targetLen) {
+          const source = allSources[prefixLen];
+          if (source !== undefined) {
+            addSourceToScope(prefixScope, source);
+            prefixForbidden.delete(source.alias);
+          }
+          prefixLen++;
+        }
+        joinScope = prefixScope;
+        forbiddenAliases = prefixForbidden;
+        visibleCount = targetLen;
+      } else {
+        const visibleSet = new Set(entry.visibleAliases);
+        const visibleSources = allSources.filter((source) => visibleSet.has(source.alias));
+        joinScope = sourcesScope(visibleSources);
+        const forbidden = new Set<string>();
+        for (const source of allSources) {
+          if (!visibleSet.has(source.alias)) forbidden.add(source.alias);
+        }
+        forbiddenAliases = forbidden;
+        visibleCount = visibleSources.length;
       }
       const qualifyBare =
-        qualifyHoisted && (entry.hoisted === true || visibleSources.length < allSources.length);
+        qualifyHoisted && (entry.hoisted === true || visibleCount < allSources.length);
       validateJoinOnScope(
         entry.expr,
         joinScope,
@@ -1124,6 +1185,13 @@ function runJoinScopeAndCorrelation(
         const join = block.joins[i];
         if (join === undefined) continue;
         if (isCommaJoinBoundary(join)) scopeCommaWindowStart = i;
+        if (
+          !expressionHasAnySubquery(join.left) &&
+          !expressionHasAnySubquery(join.right) &&
+          (join.on === undefined || !expressionHasAnySubquery(join.on))
+        ) {
+          continue;
+        }
         const visitJoin = visitWithScope(
           sourcesScope(joinStepSources(block, i, scopeCommaWindowStart, i < excludedBaseJoins)),
         );
@@ -1252,6 +1320,20 @@ function runJoinScopeAndCorrelation(
       if (!isResolvedOrderTarget(expr) && !namesOutput(expr)) order.expression = rewriteLocal(expr);
     }
     let commaWindowStart = -1;
+    let incScope: MutableScopeInfo | null = null;
+    let incForbidden: Set<string> | null = null;
+    let incJoinCount = 0;
+    let allBlockAliasesUnique = true;
+    const allBlockAliasSet = new Set<string>();
+    if (block.joins.length > 0) {
+      for (const source of allBlockSources) {
+        if (allBlockAliasSet.has(source.alias)) {
+          allBlockAliasesUnique = false;
+          break;
+        }
+        allBlockAliasSet.add(source.alias);
+      }
+    }
     for (let i = 0; i < block.joins.length; i++) {
       const join = block.joins[i];
       if (join === undefined) continue;
@@ -1259,8 +1341,35 @@ function runJoinScopeAndCorrelation(
         commaWindowStart = i;
       }
       const excludeBase = i < excludedBaseJoins;
-      const visibleSources = joinStepSources(block, i, commaWindowStart, excludeBase);
-      const joinScope = sourcesScope(visibleSources);
+      const hasRecordedAliases =
+        scopedAliasesSet(join) !== undefined ||
+        (join.on !== undefined && scopedAliasesSet(join.on) !== undefined);
+      const standardPrefix = commaWindowStart < 0 && !excludeBase && !hasRecordedAliases;
+      let joinScope: ScopeInfo;
+      let visibleSources: readonly TableSource[] | null = null;
+      if (standardPrefix) {
+        if (incScope === null) {
+          incScope = createEmptyScope();
+          addSourceToScope(incScope, block.base);
+          if (allBlockAliasesUnique) {
+            incForbidden = new Set(allBlockAliasSet);
+            incForbidden.delete(block.base.alias);
+          }
+          incJoinCount = 0;
+        }
+        while (incJoinCount <= i) {
+          const stepJoin = block.joins[incJoinCount];
+          if (stepJoin !== undefined) {
+            addSourceToScope(incScope, stepJoin);
+            incForbidden?.delete(stepJoin.alias);
+          }
+          incJoinCount++;
+        }
+        joinScope = incScope;
+      } else {
+        visibleSources = joinStepSources(block, i, commaWindowStart, excludeBase);
+        joinScope = sourcesScope(visibleSources);
+      }
       const hasSubqueryInOn =
         (join.on !== undefined && expressionHasAnySubquery(join.on)) ||
         expressionHasAnySubquery(join.left) ||
@@ -1276,12 +1385,24 @@ function runJoinScopeAndCorrelation(
       }
       if (
         !alreadyValidated &&
-        (hasSubqueryInOn || excludeBase || commaWindowStart >= 0 || i < block.joins.length - 1)
+        (hasSubqueryInOn || excludeBase || commaWindowStart >= 0 || i < block.joins.length - 1) &&
+        !(
+          localValidatedExprs.has(join.left) &&
+          localValidatedExprs.has(join.right) &&
+          (join.on === undefined || localValidatedExprs.has(join.on))
+        )
       ) {
-        const visibleAliases = new Set(visibleSources.map((source) => source.alias));
-        const forbiddenAliases = new Set<string>();
-        for (const source of [block.base, ...block.joins]) {
-          if (!visibleAliases.has(source.alias)) forbiddenAliases.add(source.alias);
+        let forbiddenAliases: ReadonlySet<string>;
+        if (standardPrefix && incForbidden !== null) {
+          forbiddenAliases = incForbidden;
+        } else {
+          const vs = visibleSources ?? joinStepSources(block, i, commaWindowStart, excludeBase);
+          const visibleAliases = new Set(vs.map((source) => source.alias));
+          const forbidden = new Set<string>();
+          for (const source of allBlockSources) {
+            if (!visibleAliases.has(source.alias)) forbidden.add(source.alias);
+          }
+          forbiddenAliases = forbidden;
         }
         validateJoinOnScope(
           join.left,
