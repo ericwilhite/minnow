@@ -909,7 +909,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     // Queued startup calls have never reached an owner; draining them needs no connection.
     if (!this.shared.protocol.connected) this.shared.protocol.close();
     this.#lifecycle.closing?.();
-    return (this.#close = (async () => {
+    const close = (async () => {
       try {
         await Promise.allSettled(
           [...this.#liveStores].flatMap((ref) => {
@@ -958,6 +958,12 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         this.shared.protocol.close();
         await this.#lifecycle.close?.();
       }
-    })());
+    })();
+    this.#close = close;
+    close.catch(() => {
+      // The callers so far were told what may be lost. The client is closed all the same.
+      this.#close = Promise.resolve();
+    });
+    return close;
   }
 }

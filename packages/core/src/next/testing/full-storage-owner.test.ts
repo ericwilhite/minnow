@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as schema from "../../engine/schema.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { WritePathFailedError } from "../access/write-path.js";
+import { ClientClosedError } from "../owner/errors.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
 import * as localChannel from "../owner/local-channel.js";
 import type { ServerPort } from "../owner/server.js";
@@ -449,8 +450,14 @@ it.each(["close", "freeze", "lost fence"] as const)(
   "says that acknowledged commits are lost when their owner must go: %s",
   async (how) => {
     const { a, b, host, told, acknowledged } = await unsavedCommits();
-    if (how === "close") expect(await refusal(a.db.close())).toBeInstanceOf(StoreQuotaError);
-    else if (how === "freeze") host.lifecycle("freeze", { mobile: true });
+    if (how === "close") {
+      const calls = [a.db.close(), a.db.close()].map(refusal);
+      for (const error of await Promise.all(calls)) expect(error).toBeInstanceOf(StoreQuotaError);
+      // Closed all the same.
+      expect(a.db.status).toBe("closed");
+      await a.db.close();
+      expect(await refusal(a.db.query("SELECT 1"))).toBeInstanceOf(ClientClosedError);
+    } else if (how === "freeze") host.lifecycle("freeze", { mobile: true });
     else await host.stop("lockLost", false);
     await expect.poll(() => count(b.db), { timeout: 5_000 }).toBeLessThan(acknowledged);
     expect(told.b).toContain(
