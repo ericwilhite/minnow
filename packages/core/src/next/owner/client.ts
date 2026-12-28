@@ -538,6 +538,11 @@ export class ProtocolClient {
   /** The app's version, and the oldest one it works beside (its hello's; 0 if not given). */
   readonly appVersion: number;
   readonly minAppVersion: number;
+  /**
+   * This page's own owner did not start, or is of an older build: it asks no other owner, and no
+   * older version of the app, to step aside for it.
+   */
+  asksNobody = false;
   /** The oldest protocol this client speaks (its hello's `minProtocol`). */
   readonly minProtocol: number;
   /** The optional features this client offers in its hello. */
@@ -1176,7 +1181,7 @@ export class ProtocolClient {
         build: this.#build,
         engine: this.engine,
         appVersion: this.appVersion,
-        minAppVersion: this.minAppVersion,
+        minAppVersion: this.asksNobody ? 0 : this.minAppVersion,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
         previousOwnerId: this.#ownerId,

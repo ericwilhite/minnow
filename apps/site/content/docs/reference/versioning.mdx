@@ -63,6 +63,12 @@ try {
 }
 ```
 
+Options are the third argument, after the platform (`globalThis`):
+
+```ts
+await deleteLegacyDatabase("my-app", globalThis, { openTabs: "ask" });
+```
+
 - **After the error the old store is unchanged.** Nothing is deleted later either. Change the wait with
   `inUseTimeoutMs`.
 - **An IndexedDB store can be refused because of another database.** 0.x does not say which IndexedDB

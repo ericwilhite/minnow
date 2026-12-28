@@ -159,6 +159,7 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
     });
     const entry: World["owners"][number] = { host: null, context, kill: () => undefined };
     const reattach: Array<(instance: string) => void> = [];
+    let dead = false;
     const started = startOwnerHost({ ...init, t: "minnow:host" }, engines, {
       locks: context,
       ...(typeof init.settings.registrationTimeoutMs === "number"
@@ -174,6 +175,8 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       },
     }).then((host) => {
       entry.host = host;
+      // Killed while it started: a terminated worker runs no further.
+      if (dead) void host.stop("closing", false);
       const accept = host.server.accept.bind(host.server);
       host.server.accept = (port) => {
         ports.push(port as MessagePort);
@@ -182,7 +185,6 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       return host;
     });
     started.catch(() => undefined);
-    let dead = false;
     entry.kill = () => {
       if (dead) return;
       dead = true;
@@ -2405,7 +2407,7 @@ function silentTab(
     openBroker: () => {
       const { port1, port2 } = new MessageChannel();
       silent.ports++;
-      // A port opened while silent reaches the broker (and hears its announcement) only once the
+      // A port opened while silent hears that there is a broker, and reaches it only once the
       // silence ends; a port that reached it drops what it sends while silent.
       let route: ((event: MessageEvent) => void) | null = null;
       const reach = () => {
@@ -2422,8 +2424,10 @@ function silentTab(
         reach();
         route?.call(port1, event);
       };
-      if (silent.on) port1.onmessage = receive;
-      else reach();
+      if (silent.on) {
+        port1.onmessage = receive;
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "silent" });
+      } else reach();
       const post = port2.postMessage.bind(port2);
       port2.postMessage = ((message: unknown, transfer?: Transferable[]) => {
         silent.sent++;
@@ -2457,6 +2461,11 @@ function silentTab(
     connector.close();
   });
   return { connector, client, silent };
+}
+
+/** Until the tab has heard that there is a broker: it sends its request again then. */
+async function heard(silent: { readonly sent: number }): Promise<void> {
+  while (silent.sent < 2) await new Promise((resolve) => setImmediate(resolve));
 }
 
 /**
@@ -2508,13 +2517,15 @@ describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
       },
     );
     try {
+      await heard(silent);
       // Timer progress, rather than host scheduling latency, defines the 150 ms policy bound.
       await vi.advanceTimersByTimeAsync(149);
       expect(settled).toBe(false);
       expect(connector.status).toBe("connecting");
-      // Requests at 0, 20, 60 and 140 ms; the last two each open a fresh port. Count sends
-      // synchronously: delivery on real MessageChannels has an independent task queue.
-      expect(silent.sent).toBe(4);
+      // Requests at 0, 20, 60 and 140 ms (and when a port first speaks); the last two each open a
+      // fresh port. Count sends synchronously: delivery on real MessageChannels has an independent
+      // task queue.
+      expect(silent.sent).toBeGreaterThanOrEqual(5);
       expect(silent.ports).toBe(3);
       await vi.advanceTimersByTimeAsync(1);
       // Assert settlement before awaiting: a missing bound must fail here, never time out.
@@ -2796,7 +2807,7 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
     const timers = trackOwnerTimers();
     try {
       const w = world();
-      const { connector, client } = silentTab(w, [], { unresponsiveAfterMs: 1_000 });
+      const { connector, client, silent } = silentTab(w, [], { unresponsiveAfterMs: 1_000 });
       // Never sent: there is no connection yet.
       const waiting = settledAs(client.query("SELECT 1"));
       let settled = false;
@@ -2804,6 +2815,7 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
         settled = true;
       });
       void connector.start().catch(() => undefined);
+      await heard(silent);
       await vi.advanceTimersByTimeAsync(150);
       expect(connector.status).toBe("unreachable");
       await vi.advanceTimersByTimeAsync(999);

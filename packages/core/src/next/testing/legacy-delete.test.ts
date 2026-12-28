@@ -259,6 +259,15 @@ it("where a page cannot write files, 'ask' says so and changes nothing", async (
   expect(await deleteLegacyDatabase(NAME, page)).toBe(true);
 });
 
+it("options in the place of the platform are refused: they would do nothing", async () => {
+  const misplaced = { openTabs: "ask" } as unknown as StoragePlatform;
+  await expect(deleteLegacyDatabase(NAME, misplaced)).rejects.toThrow(
+    new TypeError("openTabs is an option: pass options as the third argument, after globalThis"),
+  );
+  const waiting = { inUseTimeoutMs: 0 } as unknown as StoragePlatform;
+  await expect(deleteDatabase(NAME, waiting)).rejects.toThrow(TypeError);
+});
+
 it("a database of that name that is not 0.x's is never changed", async () => {
   const world = newWorld();
   const own = await new Promise<IDBDatabase>((resolve, reject) => {

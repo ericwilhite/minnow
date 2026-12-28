@@ -133,6 +133,18 @@ export interface StoragePlatform {
   readonly FileSystemFileHandle?: { readonly prototype: object };
 }
 
+const DELETE_OPTIONS = ["openTabs", "signal", "inUseTimeoutMs", "blockedTimeoutMs"];
+
+/** Refuses a call that passes its options where the platform goes: they would do nothing. */
+export function refuseOptionsAsPlatform(platform: StoragePlatform): void {
+  if (platform === globalThis) return;
+  const option = DELETE_OPTIONS.find((name) => Object.hasOwn(platform, name));
+  if (option !== undefined)
+    throw new TypeError(
+      `${option} is an option: pass options as the third argument, after globalThis`,
+    );
+}
+
 export interface ChosenBackend {
   readonly kind: "opfs" | "indexeddb" | "memory";
   readonly backend: StorageBackend;
@@ -562,6 +574,7 @@ export async function deleteDatabase(
   options: DeleteDatabaseOptions = {},
 ): Promise<void> {
   const encoded = encodeStoreName(name);
+  refuseOptionsAsPlatform(platform);
   const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
   if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
     throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");

@@ -379,6 +379,22 @@ export const OWNER_BUILD_STATES = [
   "an older app version is superseded",
 ] as const;
 
+/** Pages that a newer build leaves behind (owner-superseded-pages.test.ts). */
+export const SUPERSEDED_PAGE_STATES = [
+  "no common protocol",
+  "a later version of the app",
+  "a page whose cache keeps the old build",
+  "a page that reloads into the newer build",
+  "a newer tab that cannot host",
+  "another old tab takes the database",
+  "a broker that never answers",
+  "a broker of a later build",
+  "no broker",
+  "the server is away",
+  "a frozen page",
+  "one page reloads again",
+] as const;
+
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */
 export const OWNER_DISCOVERY_STATES = [
   "delayed event-loop turn",

@@ -1,137 +1,348 @@
 /**
  * What a page does once a newer build has the database and this one cannot follow
- * (`whenSuperseded`): it reloads, which loads the newer build, and does so at most once a minute.
- * A server or a cache that still hands out the old page must not make it reload for ever: a page
- * superseded again right after a reload tries once more when the minute is over. It also tries
- * whenever the newer build has let go of the database, since this build may have it again then.
+ * (`whenSuperseded`): it reloads, which loads the newer build.
+ *
+ * A server or a cache may still hand out the old page, so every reload passes one limiter that
+ * outlives the page (`reloadNoteName`): the first is made at once, each further one after a longer
+ * pause (`reloadTiming.pausesMs`), and a page that worked with an owner for `worksMs` starts from
+ * the beginning. Superseded again after a reload, a page reloads:
+ * - once more after the longest pause, as the server may have the new build by then;
+ * - whenever this build can use the database again: nobody has it any more, or an owner has it that
+ *   accepts this build.
+ *
+ * It reloads only while its address answers: the browser's error page is worse than an old page.
  */
 import type { WebLockManager } from "../web-locks.js";
-import { hostLockName } from "./election.js";
+import { nextTask } from "./client.js";
+import {
+  compareProtocolRanges,
+  hostLockName,
+  openChannel,
+  skewChannelName,
+  type LifecycleEvent,
+  type SkewSignal,
+} from "./election.js";
 import type { SupersededError } from "./errors.js";
 import { watchLock } from "./web-locks.js";
 
 /** The slice of `window` this needs. */
-export interface SupersededPage extends Pick<EventTarget, "addEventListener"> {
-  readonly location: { reload(): void };
+export interface SupersededPage extends Pick<
+  EventTarget,
+  "addEventListener" | "removeEventListener"
+> {
+  readonly document: Pick<EventTarget, "addEventListener" | "removeEventListener">;
+  readonly location: { readonly href: string; reload(): void };
   readonly sessionStorage: Pick<Storage, "getItem" | "setItem">;
-  readonly navigator?: {
-    readonly onLine: boolean;
-    readonly serviceWorker?: { readonly controller: unknown };
-  };
+  readonly navigator?: { readonly serviceWorker?: { readonly controller: unknown } };
+  fetch(url: string, init: RequestInit): Promise<Pick<Response, "status" | "type" | "body">>;
 }
 
 /**
- * `intervalMs`: a page reloads at most once in it. `staysMs`: a page still there this long after
- * its reload counts as staying. `settlesMs`: a database without an owner for this long has none: a
- * further tab of the newer build would host it by then. Shorter in tests.
+ * `pausesMs`: the least time between two reloads, by how many were made; the last one for all
+ * further. `worksMs`: a page connected this long has got what it reloaded for. `staysMs`: a page
+ * still there this long after its reload counts as staying. `settlesMs`: a database without an
+ * owner for this long has none: a further tab of the newer build would host it by then.
+ * `answerMs`: how long the page's address has to answer. `askAgainMs`: the first and the longest
+ * pause before an address that did not is asked again. Shorter in tests.
  */
-export const reloadTiming = { intervalMs: 60_000, staysMs: 5_000, settlesMs: 1_000 };
+export const reloadTiming = {
+  pausesMs: [0, 1_000, 5_000, 30_000, 60_000],
+  worksMs: 60_000,
+  staysMs: 5_000,
+  settlesMs: 1_000,
+  answerMs: 10_000,
+  askAgainMs: [1_000, 30_000],
+};
 
 /**
- * The note a page leaves for the next load, in `sessionStorage`. Later builds read and write it
- * too, so its name and value keep their form: when the page reloaded last (`Date.now()`), and
- * after a space, `again` if that was its second reload in a row.
+ * The note a page leaves for its next load, in `sessionStorage`. Builds of all versions read and
+ * write it, so its name, `at` and `count` keep their meaning: when the page reloaded last
+ * (`Date.now()`), and how many reloads it made since it last worked. A later build may add fields,
+ * which the others ignore, and raises `v` then.
  */
 export const reloadNoteName = (database: string): string => `minnow:superseded-reload:${database}`;
 
-/** The reload before this load of the page: how long ago, and whether it was the second in a row. */
-function lastReload(page: SupersededPage, database: string, now: number) {
-  const [at, again] = (page.sessionStorage.getItem(reloadNoteName(database)) ?? "").split(" ");
-  // A clock that was set back does not end reloads for longer than the interval.
-  return { ago: at ? Math.abs(now - Number(at)) : Infinity, again: again !== undefined };
-}
+const NOTE_VERSION = 1;
 
-/** Notes that the page reloads now. False if it cannot keep a note: then it must not reload. */
-function noteReload(page: SupersededPage, database: string, again: boolean): boolean {
-  const note = String(Date.now()) + (again ? " again" : "");
-  page.sessionStorage.setItem(reloadNoteName(database), note);
-  return page.sessionStorage.getItem(reloadNoteName(database)) === note;
-}
+const longestPause = (): number => reloadTiming.pausesMs.at(-1) ?? 0;
 
-/**
- * Reloads a superseded page as far as the note allows, and tells the app (`tell`) each time it
- * changes whether the page reloads by itself. An owner that this page hosted has let go of the
- * storage by then: it says that it leaves only after that. Returns whether the page reloads now,
- * and what stops it.
- */
-export function supersedePage(options: {
+/** What a page's reloads depend on. */
+export interface PageReloadsOptions {
   readonly page: SupersededPage;
   readonly database: string;
   readonly locks: WebLockManager;
-  readonly error: SupersededError;
+  readonly client: {
+    readonly protocol: number;
+    readonly minProtocol: number;
+    readonly appVersion: number;
+  };
+  /** Resolves once an owner that this page hosted has let go of the database. */
+  readonly released: () => Promise<unknown>;
+  /** Told each time it changes whether the page reloads by itself. */
   readonly tell: (reloading: boolean) => void;
-}): { readonly reloading: boolean; stop(): void } {
-  const { page, database } = options;
-  let stopped = false;
-  let unwatch: (() => void) | null = null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let settling: ReturnType<typeof setTimeout> | undefined;
-  const stopWaiting = () => {
-    clearTimeout(timer);
-    clearTimeout(settling);
-    unwatch?.();
-  };
-  const reload = (again: boolean): void => {
-    const go = () => {
-      if (stopped) return;
-      noteReload(page, database, again);
-      page.location.reload();
-      // The page may stay: its `beforeunload` handler can let the user keep it.
-      timer = setTimeout(() => {
-        options.tell(false);
-      }, reloadTiming.staysMs);
-    };
-    const { navigator } = page;
-    // Offline, a reload ends on the browser's error page, unless a service worker answers it.
-    if (navigator?.onLine === false && !navigator.serviceWorker?.controller)
-      page.addEventListener("online", go, { once: true });
-    else go();
-  };
-  /** A reload after the first one that this load of the page could not make at once. */
-  const reloadLater = (again: boolean) => {
-    stopWaiting();
-    if (stopped || !noteReload(page, database, again)) return;
-    options.tell(true);
-    reload(again);
-  };
-  const whenFree = (then: () => void): void => {
-    const watch = watchLock(options.locks, hostLockName(database));
-    unwatch = watch.stop;
-    watch.gone.addEventListener("abort", () => {
-      settling = setTimeout(() => {
-        void (options.locks.query?.() ?? Promise.resolve({ held: [] })).then(({ held }) => {
-          if (stopped) return;
-          if (held?.some(({ name }) => name === hostLockName(database))) whenFree(then);
-          else then();
-        });
-      }, reloadTiming.settlesMs);
-    });
-  };
-  let reloading = false;
-  try {
-    const { ago, again } = lastReload(page, database, Date.now());
-    if (!(ago < reloadTiming.intervalMs)) {
-      reloading = noteReload(page, database, false);
-      if (reloading) reload(false);
-    } else {
-      if (!again)
-        timer = setTimeout(() => {
-          reloadLater(true);
-        }, reloadTiming.intervalMs - ago);
-      // Nobody else holds the database in the other cases: there is nothing to wait for.
-      if (options.error.reason === "protocol" || options.error.reason === "appVersion")
-        whenFree(() => {
-          reloadLater(again);
-        });
-    }
-  } catch {
-    // No `sessionStorage`: it keeps no note, so it does not reload.
+}
+
+export class PageReloads {
+  readonly #options: PageReloadsOptions;
+  #worksTimer: ReturnType<typeof setTimeout> | undefined;
+  #timers: Array<ReturnType<typeof setTimeout>> = [];
+  #watch: ReturnType<typeof watchLock> | null = null;
+  #channel: BroadcastChannel | null = null;
+  /** Raised when what runs must not go on: the page was frozen, or its client closed. */
+  #epoch = 0;
+  /** `waiting`: superseded, for this build to be of use. `leaving`: for the address to answer. */
+  #state: "working" | "waiting" | "leaving" | "ended" = "working";
+  /** This build could not use the database for who has it, not for what is stored or missing. */
+  #kept = false;
+  /** Somebody had it, so its being free is news. */
+  #taken = false;
+  #freeSince: number | null = null;
+  /** A timer waits for the limiter. */
+  #pausing = false;
+  /** The app was told that the page stays. */
+  #saidStays = false;
+
+  constructor(options: PageReloadsOptions) {
+    this.#options = options;
   }
-  return {
-    reloading,
-    stop: () => {
-      stopped = true;
-      stopWaiting();
-    },
-  };
+
+  /** The page has an owner, or has none any more. */
+  connected(connected: boolean): void {
+    clearTimeout(this.#worksTimer);
+    if (!connected || this.#state !== "working") return;
+    this.#worksTimer = setTimeout(() => {
+      const { at, count } = this.#read();
+      if (count > 0) this.#write(at, 0);
+    }, reloadTiming.worksMs);
+  }
+
+  /** The page is superseded. Returns whether it reloads now. */
+  supersede({ reason, cause }: SupersededError): boolean {
+    clearTimeout(this.#worksTimer);
+    const { at, count, ago } = this.#read();
+    // Without a note that lasts it must not reload.
+    if (!this.#write(at, count)) return false;
+    this.#kept = reason === "protocol" || reason === "appVersion";
+    // With a cause it met no other build: it only found no owner that it can use.
+    this.#taken = this.#kept && cause === undefined;
+    if (count === 0 || ago >= longestPause()) {
+      this.#leave();
+      return true;
+    }
+    this.#state = "waiting";
+    this.#saidStays = true;
+    this.#wait();
+    return false;
+  }
+
+  /** A frozen page keeps no lock request and no timer: it looks again when it is back. */
+  lifecycle(event: LifecycleEvent): void {
+    if (event === "freeze" || event === "pagehide") this.#stop();
+    else if (event === "resume" || event === "pageshow") {
+      this.#stop();
+      if (this.#state === "waiting") this.#wait();
+      else if (this.#state === "leaving") this.#leave();
+    }
+  }
+
+  close(): void {
+    this.#state = "ended";
+    clearTimeout(this.#worksTimer);
+    this.#stop();
+  }
+
+  #stop(): void {
+    this.#epoch++;
+    for (const timer of this.#timers.splice(0)) clearTimeout(timer);
+    this.#watch?.stop();
+    this.#watch = null;
+    this.#channel?.close();
+    this.#channel = null;
+    this.#freeSince = null;
+    this.#pausing = false;
+  }
+
+  #after(ms: number, then: () => void): void {
+    this.#timers.push(setTimeout(then, Math.max(0, ms)));
+  }
+
+  // ---- the limiter ----
+
+  #read(): { readonly at: number; readonly count: number; readonly ago: number } {
+    const { page, database } = this.#options;
+    let at = 0;
+    let count = 0;
+    try {
+      const text = page.sessionStorage.getItem(reloadNoteName(database));
+      if (text !== null) {
+        const note = JSON.parse(text) as { readonly at: unknown; readonly count: unknown };
+        // One that nobody can read counts as many reloads, the last just now.
+        at = Number.isFinite(note.at) ? (note.at as number) : Date.now();
+        count = Number.isSafeInteger(note.count) ? (note.count as number) : Infinity;
+      }
+    } catch {
+      [at, count] = [Date.now(), reloadTiming.pausesMs.length];
+    }
+    // A clock that was set back does not end reloads for longer than a pause.
+    return {
+      at,
+      count: Math.min(Math.max(count, 0), reloadTiming.pausesMs.length),
+      ago: Math.abs(Date.now() - at),
+    };
+  }
+
+  /** False if the page cannot keep a note. */
+  #write(at: number, count: number): boolean {
+    const { page, database } = this.#options;
+    const note = JSON.stringify({ v: NOTE_VERSION, at, count });
+    try {
+      page.sessionStorage.setItem(reloadNoteName(database), note);
+      return page.sessionStorage.getItem(reloadNoteName(database)) === note;
+    } catch {
+      return false;
+    }
+  }
+
+  // ---- waiting ----
+
+  #wait(): void {
+    const { count, ago } = this.#read();
+    if (count === 1)
+      this.#after(longestPause() - ago, () => {
+        this.#leave();
+      });
+    const epoch = this.#epoch;
+    void this.#options.released().then(() => {
+      if (epoch === this.#epoch) void this.#look();
+    });
+  }
+
+  /** Looks who has the database, and again whenever that changes. */
+  async #look(): Promise<void> {
+    const { database, locks, client } = this.#options;
+    const epoch = this.#epoch;
+    const { held } = (await locks.query?.().catch(() => undefined)) ?? {};
+    if (epoch !== this.#epoch) return;
+    if (this.#channel === null) {
+      this.#channel = openChannel(skewChannelName(database));
+      if (this.#channel !== null)
+        this.#channel.onmessage = ({ data }: MessageEvent<SkewSignal | null>) => {
+          if (
+            data?.t === "owner" &&
+            client.appVersion >= (data.minAppVersion ?? 0) &&
+            compareProtocolRanges(
+              { min: client.minProtocol, max: client.protocol },
+              { min: data.minProtocol ?? data.protocol, max: data.protocol },
+            ) === "compatible"
+          )
+            this.#usable();
+        };
+    }
+    if (held?.some(({ name }) => name === hostLockName(database))) {
+      this.#freeSince = null;
+      this.#taken = this.#kept;
+      this.#watch?.stop();
+      const watch = watchLock(locks, hostLockName(database));
+      this.#watch = watch;
+      watch.gone.addEventListener("abort", () => {
+        if (this.#watch === watch) void this.#look();
+      });
+      this.#channel?.postMessage({
+        t: "whoOwns",
+        protocol: client.protocol,
+        broker: null,
+      } satisfies SkewSignal);
+      return;
+    }
+    if (!this.#taken) return;
+    this.#freeSince ??= performance.now();
+    const settles = this.#freeSince + reloadTiming.settlesMs - performance.now();
+    if (settles > 0) this.#after(settles, () => void this.#look());
+    else this.#usable();
+  }
+
+  /** This build can use the database now: the page reloads as soon as the limiter lets it. */
+  #usable(): void {
+    if (this.#state !== "waiting" || this.#pausing) return;
+    const { count, ago } = this.#read();
+    const pause = (reloadTiming.pausesMs[count] ?? longestPause()) - ago;
+    if (pause <= 0) {
+      this.#leave();
+      return;
+    }
+    this.#pausing = true;
+    this.#after(pause, () => {
+      this.#pausing = false;
+      void this.#look();
+    });
+  }
+
+  // ---- reloading ----
+
+  #leave(): void {
+    this.#stop();
+    this.#state = "leaving";
+    void this.#reload();
+  }
+
+  async #reload(): Promise<void> {
+    const { page } = this.#options;
+    const epoch = this.#epoch;
+    const [first = 0, longest = 0] = reloadTiming.askAgainMs;
+    let pause = first;
+    // A service worker that controls the page answers the reload, also offline.
+    while (!page.navigator?.serviceWorker?.controller && !(await this.#answers())) {
+      if (epoch !== this.#epoch) return;
+      await new Promise<void>((resolve) => {
+        const again = () => {
+          page.removeEventListener("online", again);
+          resolve();
+        };
+        page.addEventListener("online", again);
+        this.#after(pause, again);
+      });
+      if (epoch !== this.#epoch) return;
+      pause = Math.min(2 * pause, longest);
+    }
+    if (epoch !== this.#epoch) return;
+    if (this.#write(Date.now(), this.#read().count + 1)) {
+      if (this.#saidStays) this.#options.tell(true);
+      page.location.reload();
+    }
+    // The page may stay: its `beforeunload` handler can let the user keep it.
+    this.#after(reloadTiming.staysMs, () => {
+      this.#state = "ended";
+      this.#options.tell(false);
+    });
+  }
+
+  /** Whether the server answers for the page's address. An error of the server is no answer. */
+  async #answers(): Promise<boolean> {
+    const { page } = this.#options;
+    let blocked = false;
+    const bound = new AbortController();
+    const timer = setTimeout(() => {
+      bound.abort();
+    }, reloadTiming.answerMs);
+    const violated = (event: Event) => {
+      blocked ||= (event as SecurityPolicyViolationEvent).effectiveDirective === "connect-src";
+    };
+    page.document.addEventListener("securitypolicyviolation", violated);
+    try {
+      const { status, type, body } = await page.fetch(page.location.href, {
+        cache: "no-store",
+        redirect: "manual",
+        signal: bound.signal,
+      });
+      void body?.cancel().catch(() => undefined);
+      return type === "opaqueredirect" || status < 500;
+    } catch {
+      await nextTask();
+      // The page's policy forbids the question: then nothing is known against a reload.
+      return blocked;
+    } finally {
+      clearTimeout(timer);
+      page.document.removeEventListener("securitypolicyviolation", violated);
+    }
+  }
 }

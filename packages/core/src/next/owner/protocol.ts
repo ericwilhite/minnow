@@ -379,6 +379,11 @@ export interface Successor {
   readonly engine: number;
   /** The oldest version of the app that may still use the database; absent means any. */
   readonly minAppVersion?: number;
+  /**
+   * The client that asked. It holds its liveness lock (election.ts `clientLockName`) until it has
+   * an owner again: the others leave the election to it for no longer than that.
+   */
+  readonly clientId?: string;
 }
 
 export interface RequestHeader {

@@ -127,7 +127,10 @@ export async function open(name: string, options: OpenOptions = {}): Promise<{ h
       state.superseded = true;
     },
   });
-  if (options.relayLifecycle !== false) relayPageLifecycle(connector, window);
+  if (options.relayLifecycle !== false)
+    relayPageLifecycle((event) => {
+      connector.lifecycle(event);
+    }, window);
   opened = { name, client, connector, state };
   await connector.start();
   return { hosting: connector.hosting };

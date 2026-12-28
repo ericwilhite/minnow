@@ -373,8 +373,8 @@ export class CancelledError extends MinnowError {
 
 /**
  * A newer build of the app has the database, and this page's build can no longer use it. With
- * `whenSuperseded: "reload"` the page reloads by itself, at most once a minute; otherwise every
- * call fails with this until the page reloads.
+ * `whenSuperseded: "reload"` the page reloads by itself, never in a loop; every call fails with
+ * this until then.
  */
 export class SupersededError extends MinnowError {
   readonly code = "MINNOW_SUPERSEDED";

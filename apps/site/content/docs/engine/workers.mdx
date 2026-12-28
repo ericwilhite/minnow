@@ -57,8 +57,9 @@ A tab becomes `"superseded"` when it can no longer use the database:
 By default the page then **reloads**, which loads the new build:
 
 - Calls that are still open fail first, each with an error that says whether it may have been stored. New calls fail with `SupersededError`. Live queries keep their last rows until the reload.
-- A page does not reload in a loop: it waits a minute before it reloads for this again. If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` and reloads once more when the minute is over. It does not wait that long if the last tab of the newer build closes, because the old build can then use the database again. So a tab also recovers after you roll a deploy back.
-- An offline page waits until it is online, unless a service worker controls the page and can answer the reload.
+- **It never reloads in a loop.** The first reload comes at once. Each further one waits longer: 1 second, 5 seconds, 30 seconds, then a minute. So there are at most four in the first minute. A page that worked for a minute starts from the beginning.
+- **It comes back when it can.** If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` and tries once more after a minute. It also reloads when the last tab of the newer build closes, or when another tab that this build can work with runs the database. So a tab recovers after you roll a deploy back.
+- **It reloads only when its address answers.** Before a reload, Minnow requests the page's own address. If the server is away, answers with a 5xx error, or the device is offline, the page waits and asks again. A service worker that controls the page can answer the reload, so then Minnow does not ask.
 - Only a page can reload. A client in a worker just becomes `"superseded"`.
 
 To choose the moment yourself, use `whenSuperseded: "prompt"`:
@@ -98,7 +99,7 @@ await db.migrate(appSchema);
 
 The tab that runs the database loads your worker file when it takes over, which can be hours after the page loaded. If a deploy has removed that file from the server by then, the tab cannot start the database. A bundler puts a hash in the file name, so this happens with every deploy that replaces all files.
 
-Minnow recovers by itself: the tab tries three times, lets another tab take over that can, and otherwise reloads the page. To avoid that reload, do one of these:
+Minnow recovers by itself: the tab tries for 15 seconds, lets another tab take over that can, and otherwise reloads the page. While the device is offline it does not reload: calls fail with `OwnerUnreachableError`, and a later call tries again. To avoid that reload, do one of these:
 
 - **Send the worker file with `Cache-Control: public, max-age=31536000, immutable`.** The browser then takes it from its cache. This is right for every file with a hash in its name, and usually enough.
 - **Keep the files of your last few deploys on the server.**
@@ -116,6 +117,7 @@ Tabs still share one database when they cannot reach the same SharedWorker. This
 - **The browser is Safari, or any browser on iOS.** When you close the tab that opened a SharedWorker first, WebKit can freeze or reload the other tabs that use it. So Minnow never calls `openBroker` there.
 - **Two builds of your app are open.** A bundler gives each build's broker file its own name, so each build has its own SharedWorker.
 - **The browser still runs the SharedWorker of another build** whose messages this one cannot read.
+- **The SharedWorker never answers,** for example because its file does not load. Minnow waits 3 seconds for it, then goes on without it. If it answers later, Minnow uses it from then on.
 - **You pass `openBroker: null`**, for example in an extension background script.
 
 The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. In Safari we measured no difference. Always pass `openBroker` as documented: Minnow uses it where it helps.

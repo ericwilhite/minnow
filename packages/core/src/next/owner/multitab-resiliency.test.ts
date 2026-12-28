@@ -941,6 +941,13 @@ describe("3+ tab reconnection storm wakes immediately on registered during settl
         return ch.port2;
       };
 
+      // Tab B holds the host lock from before its registration.
+      await new Promise<void>((resolve) => {
+        void registry.context().request(hostLockName("storm-db"), {}, () => {
+          resolve();
+          return new Promise(() => undefined);
+        });
+      });
       const clientC = new ProtocolClient();
       const connC = new OwnerConnector({
         database: "storm-db",

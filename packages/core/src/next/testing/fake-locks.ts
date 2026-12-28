@@ -162,11 +162,11 @@ export class FakeLockRegistry {
     for (const held of [...this.#held.values()].flat())
       if (held.context === context) held.release();
     for (const [name, queue] of this.#queues) {
-      const kept = queue.filter((request) => request.context !== context);
-      for (const request of queue)
-        if (request.context === context) request.reject(abortError("context is gone"));
-      queue.splice(0, queue.length, ...kept);
-      if (kept.length === 0) this.#queues.delete(name);
+      for (const request of queue.filter((waiting) => waiting.context === context)) {
+        queue.splice(queue.indexOf(request), 1);
+        request.reject(abortError("context is gone"));
+      }
+      if (queue.length === 0) this.#queues.delete(name);
       this.#next(name);
     }
   }

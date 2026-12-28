@@ -378,7 +378,7 @@ written by 0.x or a beta are refused and left unchanged.
   on a protocol version they both support, and a tab whose version is not supported is told at once
   instead of timing out. The newest build runs the database: an older tab finishes its running work,
   hands the database over, and goes on as a client of the newer tab. A page that is too old for the
-  newer build, or for the format it stored, reloads by itself at most once a minute
+  newer build, or for the format it stored, reloads by itself, never in a loop
   (`whenSuperseded`, `onSuperseded`). `appVersion` and `minAppVersion` do the same for a change of
   your own that older tabs cannot work with, such as a renamed column. A tab whose worker file a
   deploy removed from the server lets another tab run the database, or reloads: `SupersededError` then
