@@ -114,17 +114,24 @@ async function delivered(
   return deliveries;
 }
 
-/** Heap and buffers in use. Each turn between collections lets V8 finish freeing the last one's. */
+/** Counted bytes that one measurement compares, so that what else the process keeps is small. */
+const MEASURED = 3 * 1024 * 1024;
+
+/** Heap and buffers in use, collected until two readings agree: V8 frees some of it later. */
 const heap = async () => {
-  for (let i = 0; i < 4; i++) {
+  let last = Infinity;
+  for (let tries = 0; ; tries++) {
     gc();
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    gc();
+    const { heapUsed, arrayBuffers } = process.memoryUsage();
+    const now = heapUsed + arrayBuffers;
+    if (Math.abs(last - now) <= 4096 || tries === 50) return now;
+    last = now;
   }
-  const { heapUsed, arrayBuffers } = process.memoryUsage();
-  return heapUsed + arrayBuffers;
 };
 
-/** Six stores that get the same deliveries: what they count beside what the heap grew by. */
+/** Stores that get the same deliveries: what they count beside what the heap grew by. */
 async function compareWithHeap(deliveries: readonly Delivered[]) {
   for (const keyed of [false, true])
     for (const history of ["first result", "patched", "patched by resets"] as const) {
@@ -158,15 +165,24 @@ async function compareWithHeap(deliveries: readonly Delivered[]) {
         }
         return stores;
       };
-      for (const store of await build(1)) await store.close();
-      const before = await heap();
-      const stores = await build(6);
-      const real = (await heap()) - before;
-      const counted = stores.reduce((sum, store) => sum + store.usedBytes, 0);
+      const [first] = await build(1);
+      const copies = Math.max(6, Math.ceil(MEASURED / (first?.usedBytes ?? 1)));
+      await first?.close();
+      const measure = async () => {
+        const before = await heap();
+        const stores = await build(copies);
+        const real = (await heap()) - before;
+        const counted = stores.reduce((sum, store) => sum + store.usedBytes, 0);
+        for (const store of stores) await store.close();
+        return { real, counted };
+      };
+      let { real, counted } = await measure();
+      // No store keeps this little: something from before the first reading was freed meanwhile.
+      for (let again = 0; again < 3 && real < counted / 20; again++)
+        ({ real, counted } = await measure());
       const what = `${keyed ? "keyed" : "unkeyed"}, ${history}: ${String(real)} real`;
       expect(counted, what).toBeGreaterThanOrEqual(real);
       expect(counted, what).toBeLessThan(5 * real);
-      for (const store of stores) await store.close();
     }
 }
 
