@@ -174,6 +174,8 @@ export const WIDE_TEXT_SCAN_REACH = [
   "refused under a LIMIT",
   "one step refused with 53200",
   "read values of a megabyte",
+  "refused in a query that ends by itself",
+  "refused in a cursor",
 ] as const;
 
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
@@ -3564,6 +3566,8 @@ export const COMPACT_JOIN_REACH = [
   "rows of 300 KB and more spilled",
   "joined in chunks",
   "a partition split again",
+  "spilled in a query that ends by itself",
+  "spilled in a cursor",
 ] as const;
 
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
@@ -3588,6 +3592,8 @@ export const OPERATOR_MINIMUM_REACH = [
   "once per row",
   "beside another nested plan",
   "a hash aggregate that cannot hand over",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 export const TEXT_OUTPUT_REACH = [
@@ -6813,6 +6819,8 @@ export const PHASE_WIDE_ROWS_REACH = [
   "window over a document",
   "projection over a document",
   "a value of 1 MB and more",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 /** What start-over-pglite.test.ts must reach: inner plans that found no memory beside their reader. */
@@ -6844,4 +6852,6 @@ export const PLAN_MINIMUM_REACH = [
   "windows",
   "a union",
   "a sort",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
