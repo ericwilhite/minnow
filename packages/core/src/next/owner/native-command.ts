@@ -27,6 +27,7 @@ import {
 import { nativeParameterMinimumBytes } from "../exec/native-parameters.js";
 import { StatementImpl, type RowLimit } from "../write/transaction.js";
 import { pauseIfDue } from "../task.js";
+import { nativeMerge } from "./native-merge.js";
 import { NativeCommandReach, nativeCommandReachBytes } from "./command-reach.js";
 import {
   NativeCommandRoot,
@@ -133,10 +134,9 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
 /** What no row trigger runtime supports: 0A000. Also asked of a body before a batched run. */
 export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
-  if (root.op === "modify" && root.kind === "merge") refuse(rowHooksRefusal("MERGE"));
   if (
     root.op !== "modify" ||
-    !["insert", "update", "delete"].includes(root.kind) ||
+    !["insert", "update", "delete", "merge"].includes(root.kind) ||
     root.onConflict ||
     root.returning ||
     plan.columns.length
@@ -145,6 +145,17 @@ export function checkPlan(plan: PhysicalPlan): void {
   // The memory of one query at a time is prepaid.
   if (plan.ftsQueries?.length || plan.initPlans.length)
     refuse(rowHooksRefusal("MATCH, or a subquery that reads no outer column,"));
+}
+/** The plan the command runs: MERGE has its own (native-merge.ts). */
+function commandPlan(plan: PhysicalPlan, catalog: CatalogView): PhysicalPlan {
+  const { root } = plan;
+  if (root.op !== "modify" || root.kind !== "merge") return plan;
+  const table = catalog.table(root.tableId);
+  if (table === undefined) throw new TypeError("Missing MERGE table");
+  return (
+    nativeMerge(plan, table) ??
+    refuse(rowHooksRefusal("MERGE that takes values from one sequence in two places,"))
+  );
 }
 interface Want {
   readonly metadata: number;
@@ -251,12 +262,13 @@ async function executeNativeCommandAttempt(
   request: NativeCommandRequest,
   maskedInvalid: ReadonlySet<number>,
 ): Promise<NativeCommandResult | { readonly retryInvalidated: readonly number[] }> {
-  const { transaction, signal, plan, governor } = request;
+  const { transaction, signal, governor } = request;
   signal.throwIfAborted();
-  checkPlan(plan);
+  checkPlan(request.plan);
   const catalog = transaction.catalog;
-  if (catalog !== request.context.catalog || catalog.version !== plan.catalogVersion)
+  if (catalog !== request.context.catalog || catalog.version !== request.plan.catalogVersion)
     throw new TypeError("Stale native command catalog");
+  const plan = commandPlan(request.plan, catalog);
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,
