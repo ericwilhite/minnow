@@ -319,7 +319,12 @@ for (const store of ["opfs", "indexeddb"] as const) {
   for (const role of ["host", "connected"] as const)
     test(`${store}: a ${role} tab with an open dialog does not hold up the others`, async ({
       context,
+      browserName,
     }) => {
+      test.skip(
+        role === "host" && browserName === "webkit",
+        "WebKit stops the worker of a page with a dialog too (engine/workers.mdx); 0.20.1 as well",
+      );
       await withApp(context, store, current, async (app) => {
         const open = async (tab: string) => {
           const page = await app.open(tab, { work: "write" });

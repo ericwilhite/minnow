@@ -159,14 +159,14 @@ export class App {
     return { late, share };
   }
 
-  /** Writes that a page sent and never heard of again, though it went away by itself. */
-  unsettled(tab: string): string[] {
+  /** Writes that a load of `tab` (its first, or `-1` for its last) sent and has not heard of again. */
+  unsettled(tab: string, which = 0): string[] {
     const settled = new Set(
       this.site.reports
         .filter(({ kind }) => kind === "ack" || kind === "error")
         .flatMap(({ ids }) => ids ?? []),
     );
-    const page = this.site.of(tab, "load")[0]?.load;
+    const page = this.site.of(tab, "load").at(which)?.load;
     return this.site
       .of(tab, "sent")
       .filter(({ load }) => load === page)
@@ -202,7 +202,10 @@ export class App {
       await page.evaluate(() => (window as TabWindow).minnowTab?.stop());
     const page = this.#pages.get(tab);
     if (page === undefined) throw new Error(`no tab ${tab}`);
-    // The last write settles before the rows are read.
+    // The last writes settle before the rows are read; one may wait for a transaction of 1 s.
+    const inFlight = () => [...this.#pages.keys()].flatMap((open) => this.unsettled(open, -1));
+    for (const end = Date.now() + 5_000; inFlight().length > 0 && Date.now() < end;)
+      await page.waitForTimeout(50);
     await page.waitForTimeout(300);
     const stored = await page.evaluate(() => (window as TabWindow).minnowTab?.ids() ?? []);
     const acknowledged = this.acknowledged(builds);
