@@ -13,7 +13,7 @@ import { sleep, until } from "../async.test-support.js";
 import { classifyError } from "../owner/classify-error.js";
 import { loadTiming, stoppedHostTiming } from "../owner/connector.js";
 import { hostLockName, LIVENESS_IDLE_RELEASE_MS, ownerAliveLockName } from "../owner/election.js";
-import { SupersededError } from "../owner/errors.js";
+import { OwnerUnreachableError, SupersededError } from "../owner/errors.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { watchHost } from "../owner/web-locks.js";
 import type { WebLockManager } from "../web-locks.js";
@@ -144,7 +144,7 @@ const alive = () =>
   world.registry
     .query()
     .held.map(({ name }) => name)
-    .filter((name) => name.startsWith(ownerAliveLockName("db", "")));
+    .filter((name) => name.startsWith(ownerAliveLockName(world.name, "")));
 
 function openStoppable(): { readonly page: Page; readonly tab: Tab } {
   const page = new Page(world.registry.context());
@@ -339,26 +339,71 @@ it.each(["a broker", "no broker"])(
 );
 
 it.each(["a broker", "no broker"])(
-  "a page stops while its worker file loads, which never comes, with %s: another one takes over",
+  "a page stops as its worker file loads, beside three that wait, with %s: only the time of a stopped page",
   async (broker) => {
-    stoppedHostTiming.ms = 200;
-    const options = { brokerBoundMs: 1_000, ...(broker === "no broker" && { openBroker: null }) };
+    stoppedHostTiming.ms = 500;
+    const options = broker === "no broker" ? { openBroker: null } : {};
     const page = new Page(world.registry.context());
     const tab = open({ ...options, locks: page.locks });
     tab.loadMs = 60_000;
-    const stopped = tab.db.execute("CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)");
-    stopped.catch(() => undefined);
+    const create = "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)";
+    const stopped = tab.db.execute(create);
     await until(() => tab.starts === 1);
     page.stop();
-    // It asks when the one that stopped has had its time.
-    await sleep(1_000);
-    const next = open(options);
-    await within(2_000, next.db.execute("CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)"));
+    const next = Array.from({ length: 3 }, () => open(options));
+    await within(2_500, Promise.all(next.map(({ db }) => db.execute(create))));
     page.goOn();
+    await within(2_000, stopped);
     await within(2_000, tab.db.execute("INSERT INTO t VALUES (1)"));
-    expect((await next.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
+    expect((await next[0]?.db.query("SELECT id FROM t"))?.rows()).toEqual([{ id: 1 }]);
   },
 );
+
+it.each(
+  [1, 2, 4].flatMap((count) =>
+    (["a broker", "no broker"] as const).map((broker) => [count, broker] as const),
+  ),
+)(
+  "a worker file that needs longer than its first tries have loads in the end, in %i tab(s), with %s",
+  async (count, broker) => {
+    stoppedHostTiming.ms = 200;
+    const opened = Array.from({ length: count }, () => {
+      const tab = open({
+        ...{ brokerBoundMs: 600, noBrokerHostWaitMs: 600, unresponsiveAfterMs: 100 },
+        ...(broker === "no broker" && { openBroker: null }),
+      });
+      // It has 600 ms, 1.2 s, then 2.4 s.
+      tab.loadMs = 1_500;
+      return tab;
+    });
+    const calls = opened.map(({ db }) => db.query("SELECT 1 AS one"));
+    await sleep(1_500);
+    expect(opened.map(({ db }) => db.status)).toEqual(opened.map(() => "connecting"));
+    for (const call of calls) expect((await within(6_000, call)).rows()).toEqual([{ one: 1 }]);
+    expect(opened.reduce((sum, { starts }) => sum + starts, 0)).toBe(3);
+  },
+);
+
+it("a worker that never says a word: the calls fail once it had the longest time, and the next one works", async () => {
+  const opened = [1, 2].map(() => {
+    const tab = open({ brokerBoundMs: 200, unresponsiveAfterMs: 50 });
+    tab.loadMs = 60_000;
+    return tab;
+  });
+  stoppedHostTiming.ms = 200;
+  const began = performance.now();
+  await Promise.all(
+    opened.map(({ db }) =>
+      expect(db.query("SELECT 1")).rejects.toBeInstanceOf(OwnerUnreachableError),
+    ),
+  );
+  // 200, 400, 800 and 1,600 ms; the second tab may then try for as long as the first one last did.
+  expect(performance.now() - began).toBeGreaterThan(2_900);
+  expect(performance.now() - began).toBeLessThan(7_000);
+  for (const tab of opened) tab.loadMs = 0;
+  for (const { db } of opened) await db.query("SELECT 1").catch(() => undefined);
+  await until(() => opened.every(({ db }) => db.status === "ready"));
+});
 
 it("a page of a newer version leaves while its worker starts: it takes over from an older one when it is back", async () => {
   const window = new Window(world);
@@ -432,6 +477,13 @@ const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ t: fc.constant("open" as const), broker: fc.nat(2) }) },
   { weight: 4, arbitrary: fc.record({ t: fc.constant("slowStart" as const) }) },
   { weight: 5, arbitrary: fc.record({ t: fc.constant("deploy" as const), leaves: fc.boolean() }) },
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      t: fc.constant("badDeploy" as const),
+      why: fc.constantFrom("unloaded", "fails"),
+    }),
+  },
   { weight: 6, arbitrary: fc.record({ t: fc.constant("stop" as const), page: fc.nat() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant("stopAtGrant" as const) }) },
   {
@@ -463,10 +515,12 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
     onTestFinished(() => {
       errors.mockRestore();
     });
+    let histories = 0;
     await fc.assert(
       fc.asyncProperty(history, async (steps) => {
         const entered = new Set<string>();
-        world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+        const name = `history-${String(seed)}-${String(++histories)}`;
+        world = new FullStorageWorld({ store: "OPFS", durability: "strict", name });
         interface Open {
           readonly page: Page;
           readonly tab: Tab;
@@ -614,12 +668,29 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               const opened = add(false);
               opened.tab.loadMs = 50;
               if (!next.leaves) return;
-              const starts = () => holds(opened, hostLockName("db"));
+              const starts = () => holds(opened, hostLockName(name));
               await until(starts, 1_000).catch(() => undefined);
               if (starts()) entered.add("a page of a newer version leaves while its worker starts");
               await leave(opened, false, 0);
               await write(add(false, current - 1));
               goOn(opened);
+              return;
+            }
+            case "badDeploy": {
+              if (runs().length === 0) add(false);
+              const newest = Math.max(...runs().map(({ version }) => version));
+              const others = runs().filter(({ version }) => version === newest);
+              await Promise.all(others.map(write));
+              const opened = add(false, current + 1);
+              opened.tab[next.why] = true;
+              for (let i = 0; i < 3; i++) {
+                await sleep(40);
+                await Promise.all(others.map(write));
+              }
+              expect(others.map(({ tab }) => tab.db.status)).not.toContain("superseded");
+              if (opened.tab.starts > 0)
+                entered.add("a page of a newer version cannot run the database");
+              close(opened);
               return;
             }
             case "stop": {
@@ -644,7 +715,7 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               if (host === undefined) return;
               const opened = add(false);
               opened.stops++;
-              opened.page.stopsAt = hostLockName("db");
+              opened.page.stopsAt = hostLockName(name);
               await sleep(20);
               const others = runs().filter((other) => other !== host && other !== opened);
               for (const other of others) close(other);

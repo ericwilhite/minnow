@@ -67,6 +67,7 @@ import {
   BROKER_REQUEST_TIMEOUT_MS,
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
+  MAKES_WAY_NOTICE_MS,
   STEP_DOWN_CLOSE_MS,
   hostLockName,
   ownerAliveLockName,
@@ -710,6 +711,8 @@ async function startHost<F>(
         failure = error;
         console.error("Owner could not report release", error);
       }
+      if (reason === "superseded")
+        await new Promise((resolve) => setTimeout(resolve, MAKES_WAY_NOTICE_MS));
       // The providers may keep their loss signals alive: the watches go with the locks.
       for (const unwatch of lossWatches.splice(0)) unwatch();
       lock.release();
@@ -742,6 +745,11 @@ async function startHost<F>(
     return stopped;
   };
   const makeWay = (successor: Successor): void => {
+    const { clientId } = successor;
+    skew?.postMessage({
+      t: "makesWay",
+      ...(clientId === undefined ? {} : { clientId }),
+    } satisfies SkewSignal);
     void server.handOver(successor).then(() => stop("superseded", true));
   };
 

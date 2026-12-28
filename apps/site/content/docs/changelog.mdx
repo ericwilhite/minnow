@@ -382,10 +382,13 @@ written by 0.x or a beta are refused and left unchanged.
   hands the database over, and goes on as a client of the newer tab. A page that is too old for the
   newer build, or for the format it stored, reloads by itself, never in a loop
   (`whenSuperseded`, `onSuperseded`). `appVersion` and `minAppVersion` do the same for a change of
-  your own that older tabs cannot work with, such as a renamed column. A tab whose worker file a
-  deploy removed from the server lets another tab run the database, or reloads: `SupersededError` then
-  has the `reason` `"workerUnavailable"`. See
-  [Different builds](/docs/engine/workers#different-builds).
+  your own that older tabs cannot work with, such as a renamed column. An older tab leaves only
+  for a tab whose worker file loads, and takes the database back if that worker does not start. A tab
+  whose worker file a deploy removed from the server lets another tab run the database, or reloads:
+  `SupersededError` then has the `reason` `"workerUnavailable"`. A worker file that takes up to two
+  minutes to download loads in the end. See
+  [Different builds](/docs/engine/workers#different-builds) and
+  [Slow networks](/docs/engine/workers#slow-networks).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
   the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
   `ALL` drops rows already found, so a walk over a cyclic graph ends. Columns can be `TEXT`, `NUMERIC`,

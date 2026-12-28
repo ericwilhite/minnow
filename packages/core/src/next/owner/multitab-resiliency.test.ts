@@ -14,6 +14,7 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   clientLockName,
   hostLockName,
+  ownerAliveLockName,
   skewChannelName,
   type BrokerMessage,
   type HostContext,
@@ -277,6 +278,7 @@ function makeMockOwner(
     database: string;
     clientPort: MessagePort;
     brokerPort: MessagePort | null;
+    settings: Record<string, unknown>;
   }): OwnerHandle => {
     const workerLocks = registry.context();
     const ports: MessagePort[] = [];
@@ -334,6 +336,11 @@ function makeMockOwner(
     };
 
     const ready = new Promise<string>((resolve) => {
+      // As a real owner: its own lock first, by which the page knows who takes the host lock.
+      void workerLocks.request(
+        ownerAliveLockName(init.database, init.settings.ownerId as string),
+        () => new Promise<void>(() => undefined),
+      );
       void workerLocks.request(hostLockName(init.database), { steal: true }, () => {
         servePort(init.clientPort);
         if (init.brokerPort !== null) {
@@ -413,6 +420,7 @@ describe("self-hosted hung owner worker is terminated and replaced", () => {
       database: string;
       clientPort: MessagePort;
       brokerPort: MessagePort | null;
+      settings: Record<string, unknown>;
     }) => {
       spawned++;
       const id = `owner-${String(spawned)}`;

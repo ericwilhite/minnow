@@ -789,7 +789,10 @@ describe("step-down and version skew", () => {
     expect(older.connector.hosting).toBe(true);
     expect(superseded).toBe(0);
     signal({ t: "supersede", protocol, minProtocol: protocol, engine });
-    await until(() => superseded === 1);
+    await until(() => !older.connector.hosting);
+    // The one that asked never comes: the older build has the database back.
+    await until(() => older.connector.hosting);
+    expect(superseded).toBe(0);
   });
 
   it.each([
@@ -3197,6 +3200,7 @@ describe("responsive discovery still has a deadline", () => {
                             },
                           };
                         }
+                        let over = false;
                         return {
                           ready:
                             mode === "startup fails"
@@ -3217,7 +3221,8 @@ describe("responsive discovery still has a deadline", () => {
                             return undefined;
                           },
                           terminate() {
-                            terminated++;
+                            if (!over) terminated++;
+                            over = true;
                           },
                         };
                       }
@@ -3272,6 +3277,12 @@ describe("responsive discovery still has a deadline", () => {
                   // from there, so the common steps below end exactly at its deadline.
                   await vi.advanceTimersByTimeAsync(2 * (bound - 1) - (bound + 1));
                   expect(startEnded, "ended before the no-progress bound").toBe(false);
+                }
+                // The next workers get 2, 4 and 8 times the bound to say their first word.
+                if (mode === "never ready") {
+                  await vi.advanceTimersByTimeAsync(15 * bound - 1);
+                  expect(startEnded, "ended before the longest patience").toBe(false);
+                  await vi.advanceTimersByTimeAsync(100);
                 }
                 // Let responsive discovery repeat with deterministic FIFO delivery. A late turn
                 // fires due timers synchronously, withholding promise continuations until afterward.
@@ -3559,8 +3570,9 @@ describe("this page's own owner startup is bounded by its progress, not the disc
       () => null,
       (failure: unknown) => failure as Error,
     );
-    expect(started).toBe(2);
-    expect(error?.message).toMatch(/no startup progress within 150 ms \(last: starting the owner/);
+    // After the refused one, four that say nothing have 150, 300, 600 and 1,200 ms.
+    expect(started).toBe(5);
+    expect(error?.message).toMatch(/no startup progress within 1200 ms \(last: starting the owner/);
   });
 });
 
