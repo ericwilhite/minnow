@@ -1907,9 +1907,6 @@ export class ViewIndex implements IndexReader {
    * key ranges (perf step 3).
    */
   othersOverlap(low: Uint8Array, high: Uint8Array, own: KeyDelta | null): boolean {
-    const outside = (min: Uint8Array, max: Uint8Array) =>
-      compareBytes(max, 0, max.length, low, 0, low.length) < 0 ||
-      compareBytes(min, 0, min.length, high, 0, high.length) > 0;
     for (const run of this.table.tableView.runs.get(this.def.id) ?? NO_RUNS)
       if (!runOutsideKeys(run, low, high)) return true;
     for (const memtable of this.table.tableView.memtables) {
@@ -1923,8 +1920,7 @@ export class ViewIndex implements IndexReader {
       }
       const delta = memtable.deltas.get(this.def.id);
       if (delta === undefined || delta === own) continue;
-      const range = delta.keyRange();
-      if (range === null ? delta.keyCount > 0 : !outside(range.min, range.max)) return true;
+      if (delta.overlapsRange(low, high)) return true;
     }
     return false;
   }

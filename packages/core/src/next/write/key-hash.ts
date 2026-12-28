@@ -2191,9 +2191,56 @@ export class KeyDelta implements OrderHost {
     return range;
   }
 
+  /**
+   * Whether any key ever inserted into this delta could lie in `[low, high]` (byte order).
+   * Compares directly against the arena using cached slot indices, allocating zero memory and
+   * charging no grant — safe to call outside a write step.
+   */
+  overlapsRange(low: Uint8Array, high: Uint8Array): boolean {
+    const count = this.keyCount;
+    if (count === 0) return false;
+    if (this._range !== null && this._rangeKeys === count) {
+      const { min, max } = this._range;
+      return (
+        compareBytes(max, 0, max.length, low, 0, low.length) >= 0 &&
+        compareBytes(min, 0, min.length, high, 0, high.length) <= 0
+      );
+    }
+    const arena = this._arena;
+    const starts = this._keyStart;
+    const ends = this._keyEnd;
+    let min: number;
+    let max: number;
+    if (this._ascendingKeys) {
+      min = 0;
+      max = count - 1;
+    } else {
+      min = this._rangeSlots === 0 ? 0 : this._minSlot;
+      max = this._rangeSlots === 0 ? 0 : this._maxSlot;
+      for (let slot = Math.max(1, this._rangeSlots); slot < count; slot++) {
+        const start = starts[slot] ?? 0;
+        const end = ends[slot] ?? 0;
+        if (compareBytes(arena, start, end, arena, starts[min] ?? 0, ends[min] ?? 0) < 0)
+          min = slot;
+        if (compareBytes(arena, start, end, arena, starts[max] ?? 0, ends[max] ?? 0) > 0)
+          max = slot;
+      }
+      this._minSlot = min;
+      this._maxSlot = max;
+      this._rangeSlots = count;
+    }
+    return (
+      compareBytes(arena, starts[max] ?? 0, ends[max] ?? 0, low, 0, low.length) >= 0 &&
+      compareBytes(arena, starts[min] ?? 0, ends[min] ?? 0, high, 0, high.length) <= 0
+    );
+  }
+
   private _range: { readonly min: Uint8Array; readonly max: Uint8Array } | null = null;
   private _rangeKeys = 0;
   private _rangeBytes = 0;
+  private _minSlot = 0;
+  private _maxSlot = 0;
+  private _rangeSlots = 0;
 
   /**
    * Key slots in key-byte order, each with its entries in (row id, put before tombstone) order,
