@@ -148,7 +148,7 @@ import {
   type PushedPredicate,
 } from "./pushdown.js";
 import { engineChunkReads, type ChunkPages, type ChunkReads, type ColumnChunkRef } from "./scan.js";
-import { ReadAhead } from "../page/read-ahead.js";
+import { type AheadBudget, ReadAhead } from "../page/read-ahead.js";
 import { isDictionaryPage } from "../page/sizing-need.js";
 import { PAGE_CONSUMER_METADATA_BYTES, type ScanPageConsumer } from "./page-consumer.js";
 
@@ -353,6 +353,11 @@ export interface TableScanOptions {
    * under pressure): how far pages may be read ahead. Default: `rowsNeeded`, else the whole source.
    */
   readonly rowsAhead?: () => number;
+  /**
+   * Free memory for pages read ahead when `budget` has no room for them. A scan with small batches
+   * has a small budget, but how far it reads ahead follows what is free. `giveBack` returns it.
+   */
+  readonly admitAhead?: (bytes: number, giveBack: () => void) => AheadBudget | null;
   /** Synchronous work between the scan's task yields (default `YIELD_INTERVAL_MS`). */
   readonly yieldIntervalMs?: number;
   /** The clock in ms (default `performance.now`); injectable for tests. */
@@ -1663,7 +1668,10 @@ export class TableScan implements BatchSource {
     }
   }
 
-  /** The scan's read-ahead, funded from what its grant has to spare (`ScanMemory.spare`). */
+  /**
+   * The scan's read-ahead, funded from what its grant has to spare (`ScanMemory.spare`), else from
+   * what is free (`admitAhead`).
+   */
   #readAhead(): ReadAhead {
     if (this.#ahead !== null) return this.#ahead;
     const ahead = new ReadAhead(this.#options.pages, {
@@ -1673,7 +1681,14 @@ export class TableScan implements BatchSource {
         ? { retain: false }
         : {}),
       admit: (bytes) => {
-        if (!this.#memory.optionalAllocate(bytes)) return null;
+        this.#memory.spare = null;
+        if (!this.#memory.optionalAllocate(bytes))
+          return (
+            this.#options.admitAhead?.(bytes, () => {
+              ahead.giveBack();
+            }) ?? null
+          );
+        this.#memory.spare = ahead;
         let left = bytes;
         return {
           allocate(need) {
@@ -1691,7 +1706,6 @@ export class TableScan implements BatchSource {
       },
     });
     this.#ahead = ahead;
-    this.#memory.spare = ahead;
     return ahead;
   }
 
@@ -1699,8 +1713,9 @@ export class TableScan implements BatchSource {
    * Before `loads[k]` loads over a store whose reads cost transactions: reads its pages with those
    * of the columns after it, up to one slab. Where the scan is sure to need them (no filter, as far
    * as its consumer still asks for rows) the pages of the rows after `spec` follow: a small batch
-   * (one row under pressure) otherwise reads its table a page per transaction. Each reader still
-   * charges and releases its own pages, so a page never waits for its neighbours to be freed.
+   * (one row under pressure) otherwise reads its table a page per transaction. So do the pages of
+   * selected rows that leave one interval at a time. Each reader still charges and releases its own
+   * pages, so a page never waits for its neighbours to be freed.
    */
   *#pagesAhead(
     group: OpenGroup,
@@ -1732,9 +1747,24 @@ export class TableScan implements BatchSource {
     const later = sure && "from" in spec ? spec.to : Infinity;
     const end = "from" in spec ? Math.min(group.segment.rowCount, spec.from + demand) : 0;
     const { columns } = group;
+    const selected = all && this.#selectedLater(group) ? this.#pending : null;
+    const last = new Int32Array(selected === null ? 0 : columns.length).fill(-1);
     yield* this.#wait(
       ahead.read(function* () {
         for (const load of loads.slice(k)) yield* blobs(load);
+        last.fill(-1);
+        if (selected !== null)
+          for (let row = rowsIn(spec); row < group.pendingCount; row++)
+            for (let c = 0; c < columns.length; c++) {
+              const reader = at(columns, c).pages;
+              const chunk = reader === null ? null : chunkOf(c);
+              if (reader?.pageEntry === undefined || chunk === null) continue;
+              const from = selected[row] ?? 0;
+              const [page] = reader.pagesInRange(from, from + 1);
+              if (page === last[c]) continue;
+              last[c] = page;
+              if (!reader.isLoaded(page)) yield blobOf(chunk, reader.pageEntry(page));
+            }
         for (let row = later; row < end; row += BATCH_ROWS)
           for (let c = 0; c < columns.length; c++) {
             const reader = at(columns, c).pages;
@@ -2303,8 +2333,17 @@ export class TableScan implements BatchSource {
       if (this.#transactional) yield* this.#pagesAhead(group, spec, all, loads, k);
       yield* this.#wait(loadProfiled(reader, pages, this.stats), retired);
     }
-    // Only a range's later rows are worth holding on to.
-    if (!all || !("from" in spec)) this.#ahead?.drop();
+    // Only the rows that surely follow are worth holding on to.
+    if (!all || !("from" in spec || this.#selectedLater(group))) this.#ahead?.drop();
+  }
+
+  /** Whether the pending rows passed every filter and leave one read interval at a time. */
+  #selectedLater(group: OpenGroup): boolean {
+    return (
+      group.oneInterval &&
+      !group.pendingAll &&
+      (group.pendingFiltered || (this.#residual === null && group.deferred.length === 0))
+    );
   }
 
   /** Loads pages (unless already loaded), then the out-of-line values of exactly what `spec` decodes. */

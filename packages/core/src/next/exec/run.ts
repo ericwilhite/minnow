@@ -91,6 +91,7 @@ import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import { refusedReadBytes } from "../page/read-ahead.js";
+import { admitSpare } from "../page/columns-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
   aggregateLaneBytes,
@@ -1062,6 +1063,9 @@ export class QueryRuntime {
       ? pages
       : (this.#readStep?.reader(pages, this.#nonRetainingReads) ?? pages);
   }
+  /** Free memory for the pages this query's scans read ahead (`TableScanOptions.admitAhead`). */
+  readonly admitAhead = (bytes: number, giveBack: () => void): Grant | null =>
+    admitSpare(this.governor, `query#${String(this.request.queryId)}/read-ahead`, bytes, giveBack);
   readBoundary(): void {
     this.#readStep?.beforeDownstream();
   }

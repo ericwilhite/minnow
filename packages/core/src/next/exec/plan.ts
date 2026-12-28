@@ -3353,6 +3353,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   singleRows: runtime.sourceBatchRows(rel.id) !== undefined,
                   intervalRows: runtime.sourceSpanRows(rel.id) ?? BATCH_ROWS,
                   rowsAhead: () => rowsNeeded?.() ?? Infinity,
+                  admitAhead: runtime.admitAhead,
                 });
                 return fts.scan(runtime, rel, scan, countedSink, stops, retire);
               }),
@@ -5293,6 +5294,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       readTable: () => runtime.table(scan.tableId, grant),
                       boundedMemory: true,
                       pages: runtime.readPages(runtime.view.pages),
+                      admitAhead: runtime.admitAhead,
                       tableId: scan.tableId,
                       columns: scan.columns,
                       types: payload,

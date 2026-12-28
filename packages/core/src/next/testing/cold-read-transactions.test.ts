@@ -4,9 +4,12 @@
  * Law: the work a query does per platform transaction. A transaction costs a browser about the
  * same whatever little it reads, so a query's transactions must follow the bytes it needs (one per
  * MiB or so, and a few for metadata), never its pages or its columns. The rows are checked against
- * the inserted input. Counts, not times: a wall-clock limit would only measure the machine.
+ * the inserted input. Counts, not times: a wall-clock limit would only measure the machine. The same
+ * law holds under a small cap, where a scan decodes few rows at a time: how far it reads ahead
+ * follows the memory that is free, not the size of its batches. The clock stands still, so no scan
+ * pauses in the middle of a read interval: a pause costs a few reads more, on a busy machine only.
  */
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
@@ -14,6 +17,13 @@ import { SimDisk, SimLocks } from "../storage/sim-disk.js";
 import { simIndexedDb } from "../storage/sim-idb.js";
 
 const MiB = 1 << 20;
+
+beforeAll(() => {
+  vi.spyOn(performance, "now").mockReturnValue(1);
+});
+afterAll(() => {
+  vi.restoreAllMocks();
+});
 
 /** A store on one simulated disk whose transactions are counted. */
 class Counted {
@@ -81,9 +91,13 @@ it.each(
     const queries = [
       ["SELECT id, k, pad FROM w ORDER BY k, id LIMIT 20", sorted.slice(0, 20)],
       ["SELECT id, k, pad FROM w WHERE k < 1000 ORDER BY id", live.filter(({ k }) => k < 1000)],
+      [
+        "SELECT id FROM w WHERE pad LIKE '%7%'",
+        live.filter(({ pad }) => pad.includes("7")).map(({ id }) => ({ id })),
+      ],
       ["SELECT id, k, pad FROM w ORDER BY k, id", sorted],
     ] as const;
-    for (const cap of [256, 64, 32])
+    for (const cap of [256, 64, 48, 32, 28])
       for (const [sql, expected] of queries) {
         const db = await store.open(cap * MiB);
         try {

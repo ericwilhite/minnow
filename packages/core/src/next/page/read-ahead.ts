@@ -8,7 +8,8 @@
  *
  * Reading ahead is optional throughout: its memory never waits for anything (`admit` answers at
  * once), and when the bytes are refused it asks for fewer, then for none, and the caller reads each
- * blob alone exactly as it would without it.
+ * blob alone exactly as it would without it. A later read asks for more again: what is free changes
+ * while a sort or a join beside it grows and spills.
  */
 import type { TaskWork } from "../task.js";
 import {
@@ -61,7 +62,9 @@ export class ReadAhead {
   readonly #bytes = new Map<number, Uint8Array>();
   #budget: AheadBudget | null = null;
   #lease: ReadLease | null = null;
-  /** The largest read to try: less after each refusal, zero once it is not worth it. */
+  /** Its memory was asked for while a read into it was in flight. */
+  #askedBack = false;
+  /** The largest read to try: less after each refusal, twice as much for the next read. */
   #limit = MAX_SLAB;
 
   constructor(space: ExtentReader, options: ReadAheadOptions) {
@@ -125,6 +128,7 @@ export class ReadAhead {
    */
   async read(wanted: () => Iterable<BlobRef>): Promise<void> {
     this.drop();
+    this.#limit = Math.min(MAX_SLAB, 2 * Math.max(MIN_AHEAD_BYTES, this.#limit));
     while (this.#limit > 0) {
       const refs: BlobRef[] = [];
       let bytes = 0;
@@ -144,6 +148,7 @@ export class ReadAhead {
             signal,
             ...(task === undefined ? {} : { task }),
             ...(retain === undefined ? {} : { retain }),
+            ahead: true,
             site: "read-ahead",
           });
           this.#budget = budget;
@@ -152,6 +157,7 @@ export class ReadAhead {
             const blob = lease.bytes[k];
             if (blob !== undefined) this.#bytes.set(blobAddress(ref), blob);
           }
+          if (this.#askedBack) this.drop();
           return;
         } catch (error) {
           budget.close();
@@ -161,8 +167,15 @@ export class ReadAhead {
     }
   }
 
+  /** Its memory is asked for: at once what it holds, and a read in flight when it settles. */
+  giveBack(): void {
+    if (this.#lease === null) this.#askedBack = true;
+    else this.drop();
+  }
+
   /** Lets go of what it holds. A read in flight keeps its memory: drop again when it settles. */
   drop(): void {
+    this.#askedBack = false;
     this.#bytes.clear();
     this.#lease?.release();
     this.#lease = null;
