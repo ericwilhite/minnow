@@ -39,11 +39,12 @@ import { validateStoreName } from "../store-name.js";
  *
  * ## Stepping down
  * Deliberate shutdown (freeze, pagehide, replacement, close, mobile hidden) refuses new work,
- * drains active tasks and closes their sessions/engine within STEP_DOWN_DRAIN_MS, then awaits
- * closeFence (the lease.release adapter). Only then may the page terminate the worker.
- * Release failure or a drain timeout is logged and reported as SessionLostError(effect unknown)
- * with a reload suggestion. A stolen fence forces release immediately. Hidden on desktop only
- * flushes. Abrupt page destruction can still kill the worker before this protocol finishes.
+ * drains active tasks within STEP_DOWN_DRAIN_MS, closes their sessions/engine within
+ * STEP_DOWN_CLOSE_MS, then awaits closeFence (the lease.release adapter). Only then may the page
+ * terminate the worker.
+ * Release failure or a drain timeout is logged and reported as SessionLostError(effect unknown).
+ * A stolen fence forces release immediately. Hidden on desktop only flushes. Abrupt page
+ * destruction can still kill the worker before this protocol finishes.
  *
  * Relaxed durability: commits acknowledged and not yet durable are flushed as the engine closes,
  * for as long as storage takes; storage that stops answering ends the flush (silence.ts).
@@ -52,8 +53,8 @@ import { validateStoreName } from "../store-name.js";
  *
  * Full storage: commits acknowledged under relaxed durability may then be in this owner's memory
  * only. Its last act is one more try to store them; if storage still refuses, they are lost, which
- * is reported as such (`COMMITS_LOST_CONTEXT`, `commitsLost`), without a reload suggestion: the
- * release itself was clean. A mobile owner does not step down for being hidden while it holds
+ * is reported as such (`COMMITS_LOST_CONTEXT`, `commitsLost`), not as `unsettled`: the release
+ * itself was clean. A mobile owner does not step down for being hidden while it holds
  * such commits. It must for a freeze, a pagehide, a close or a lost fence.
  */
 import { OwnershipLostError, type OwnerLease } from "../storage/contract.js";
@@ -66,6 +67,7 @@ import {
   BROKER_REQUEST_TIMEOUT_MS,
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
+  STEP_DOWN_CLOSE_MS,
   hostLockName,
   ownerAliveLockName,
   lifecycleAction,
@@ -137,8 +139,8 @@ export type OwnerHostStatus =
       readonly reason: StepDown["reason"];
       /** From the start of the step-down to the fence released (measurement). */
       readonly stepDownMs: number;
-      /** Release did not settle cleanly: the page should reload before continuing. */
-      readonly reloadSuggested?: boolean;
+      /** Release did not settle cleanly. */
+      readonly unsettled?: boolean;
       /** Relaxed commits were lost, or may be: storage did not take them before the owner ended. */
       readonly commitsLost?: ReturnType<typeof toWireError>;
     };
@@ -296,7 +298,7 @@ async function startHost<F>(
       (remainingMs) => factory.openFence(database, { timeoutMs: remainingMs }),
       (fence) => {
         void Promise.resolve(factory.closeFence(fence)).catch((error: unknown) => {
-          console.error("Owner acquisition release failed; reload this page", error);
+          console.error("Owner acquisition release failed", error);
         });
       },
       {
@@ -335,7 +337,7 @@ async function startHost<F>(
           }),
         ]);
     } catch (closeError) {
-      console.error("Owner startup close failed; reload this page", closeError);
+      console.error("Owner startup close failed", closeError);
     } finally {
       clearTimeout(timer);
     }
@@ -345,7 +347,7 @@ async function startHost<F>(
       // release first, including the abort-settle window on a failed engine open.
       await factory.closeFence(fence);
     } catch (releaseError) {
-      console.error("Owner startup release failed; reload this page", releaseError);
+      console.error("Owner startup release failed", releaseError);
     }
     lock.release();
     aliveLock.release();
@@ -595,13 +597,13 @@ async function startHost<F>(
     return fenceClosing;
   };
   const isReleasing = () => fenceClosing !== null;
-  /** Only full storage ends an owner with its release clean: a reload would bring nothing back. */
+  /** Only full storage ends an owner with its release clean. */
   const reportRelease = (message: string, error: unknown) => {
     console.error(quotaRefusal(error) === null ? message : COMMITS_LOST_CONTEXT, error);
   };
   const forceRelease = () => {
     void closeFence().catch((error: unknown) => {
-      reportRelease("Forced owner release failed; reload this page", error);
+      reportRelease("Forced owner release failed", error);
     });
   };
   /** Removes the locks' loss listeners when the owner lets them go. */
@@ -633,6 +635,11 @@ async function startHost<F>(
       let failure: unknown;
       if (quiescence !== null) {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let expire: () => void = () => undefined;
+        const arm = (ms: number) => {
+          clearTimeout(timer);
+          timer = setTimeout(expire, ms);
+        };
         try {
           await Promise.race([
             // A timed-out drain or a stolen fence may already have begun release. A late
@@ -640,6 +647,7 @@ async function startHost<F>(
             quiescence.drained.then(async () => {
               if (isReleasing()) return;
               tellPage();
+              arm(STEP_DOWN_CLOSE_MS);
               try {
                 await engine.close();
               } catch (error) {
@@ -649,10 +657,10 @@ async function startHost<F>(
               if (!isReleasing()) await factory.closeSession?.(fence);
             }),
             new Promise<never>((_, reject) => {
-              timer = setTimeout(
-                () => reject(new Error("Owner drain did not settle")),
-                STEP_DOWN_DRAIN_MS,
-              );
+              expire = () => {
+                reject(new Error("Owner drain did not settle"));
+              };
+              arm(STEP_DOWN_DRAIN_MS);
             }),
           ]);
         } catch (error) {
@@ -690,7 +698,7 @@ async function startHost<F>(
               "unknown",
             )
           : null);
-      if (failure !== undefined) reportRelease("Owner release failed; reload this page", failure);
+      if (failure !== undefined) reportRelease("Owner release failed", failure);
       if (fatal) {
         // Let queued error and maintenance diagnostic frames on client MessagePorts deliver before
         // stepDown / lock release / minnow:stopped trigger immediate host replacement.
@@ -700,7 +708,7 @@ async function startHost<F>(
         quiescence?.finish(failure);
       } catch (error) {
         failure = error;
-        console.error("Owner could not report release; reload this page", error);
+        console.error("Owner could not report release", error);
       }
       // The providers may keep their loss signals alive: the watches go with the locks.
       for (const unwatch of lossWatches.splice(0)) unwatch();
@@ -728,7 +736,7 @@ async function startHost<F>(
         reason,
         stepDownMs: Math.round(performance.now() - started),
         ...(lost === null ? {} : { commitsLost: toWireError(lost) }),
-        ...(failure === undefined || refused !== null ? {} : { reloadSuggested: true }),
+        ...(failure === undefined || refused !== null ? {} : { unsettled: true }),
       });
     })();
     return stopped;

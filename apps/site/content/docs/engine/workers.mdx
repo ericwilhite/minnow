@@ -126,7 +126,7 @@ Tabs still share one database when they cannot reach the same SharedWorker. This
 
 The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. In Safari we measured no difference. Always pass `openBroker` as documented: Minnow uses it where it helps.
 
-If the owner does not answer within 6 seconds (it hangs, or the browser has no `BroadcastChannel`), calls fail with `OwnerUnreachableError`.
+If the owner does not answer within 13 seconds (it hangs, or the browser has no `BroadcastChannel`), calls fail with `OwnerUnreachableError`.
 
 ## Try it in your browser
 

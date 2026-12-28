@@ -22,7 +22,7 @@ interface Opened {
   readonly state: {
     superseded: boolean;
     worker: Worker | null;
-    stepDowns: Array<{ stepDownMs: number; reloadSuggested: boolean }>;
+    stepDowns: Array<{ stepDownMs: number; unsettled: boolean }>;
   };
 }
 
@@ -103,12 +103,12 @@ export async function open(name: string, options: OpenOptions = {}): Promise<{ h
           const status = event.data as {
             t: string;
             stepDownMs?: number;
-            reloadSuggested?: boolean;
+            unsettled?: boolean;
           };
           if (status.t === "minnow:stopped")
             state.stepDowns.push({
               stepDownMs: status.stepDownMs ?? -1,
-              reloadSuggested: status.reloadSuggested ?? false,
+              unsettled: status.unsettled ?? false,
             });
         });
         return worker;

@@ -160,10 +160,10 @@ export interface OwnerHandle {
   /** Stops it now, synchronously as far as the platform allows. */
   terminate(): void;
   /**
-   * Steps it down gracefully, then stops it: the owner stops starting
-   * storage work, lets what is in flight finish, closes its session and releases its lease; only
-   * then is the worker terminated, or after `STEP_DOWN_BOUND_MS` regardless. Without it (an owner
-   * that cannot step down), `terminate`.
+   * Steps it down gracefully, then stops it: the owner stops starting storage work, lets what is in
+   * flight finish, closes its session and releases its lease; only then is the worker terminated,
+   * or after `STEP_DOWN_BOUND_MS` regardless. Without it (an owner that cannot step down),
+   * `terminate`.
    *
    * With `untilStored` it waits longer while commits acknowledged under relaxed durability may not
    * be durable: for as long as the worker says that it goes on, and it gives up on silent storage
@@ -1274,25 +1274,35 @@ export class OwnerConnector {
     return false;
   }
 
-  /**
-   * Waits for whoever has the host lock to end, or an owner to announce itself. Without a broker a
-   * holder that did not answer (`#askOwner`) is waited for only as long as an owner that steps down
-   * takes to let go.
-   */
+  /** Waits for whoever has the host lock to end, or an owner to announce itself. */
   async #untilHostEnds(): Promise<void> {
-    const brokered = this.#openBroker !== null;
-    const registeredEpoch = this.#registeredEpoch;
     const watch = watchHost(this.#options.locks, this.#options.database);
-    await this.#untilClosed(
-      this.#nextRegistration(
-        brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
-        [watch.gone],
-        watch.stop,
-      ),
-    );
-    if (brokered || watch.gone.aborted || this.#registeredEpoch !== registeredEpoch) return;
-    if (!(await this.#untilClosed(this.#holderStopped())))
-      throw noBrokerError(this.#options.openBroker !== null);
+    try {
+      if ((await this.#untilClosed(this.#waitForHolder([watch.gone]))) && this.#openBroker === null)
+        throw noBrokerError(this.#options.openBroker !== null);
+    } finally {
+      watch.stop();
+    }
+  }
+
+  /**
+   * Waits for one of `signals`, or an owner to announce itself; true: in vain. Without a broker as
+   * long as an owner that steps down takes to let go, but not for a page that stopped.
+   */
+  async #waitForHolder(signals: readonly AbortSignal[]): Promise<boolean> {
+    const attempt = this.#attempt?.signal;
+    const registeredEpoch = this.#registeredEpoch;
+    const retryMs = this.#options.retryMs ?? 1_000;
+    const until =
+      performance.now() + (this.#openBroker !== null ? retryMs : this.#noBrokerWaitMs());
+    for (let left; (left = until - performance.now()) > 0;) {
+      await this.#nextRegistration(Math.min(retryMs, left), signals);
+      if (signals.some((signal) => signal.aborted) || attempt?.aborted === true) return false;
+      if (this.#registeredEpoch !== registeredEpoch) return false;
+      if (this.#openBroker === null && this.#mayHost() && (await this.#holderStopped()))
+        return false;
+    }
+    return true;
   }
 
   /**
@@ -1546,19 +1556,10 @@ export class OwnerConnector {
       v: BROKER_PROTOCOL,
       link,
     } satisfies SkewSignal);
-    const registeredEpoch = this.#registeredEpoch;
-    const brokered = this.#openBroker !== null;
-    await this.#nextRegistration(
-      brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
-      [watch.gone, answered.signal],
-      () => {
-        watch.stop();
-        // An owner that opened its end meanwhile ends the connection.
-        if (answer?.t !== "linked") leave(port);
-      },
-    );
-    const silent =
-      !watch.gone.aborted && signal?.aborted !== true && this.#registeredEpoch === registeredEpoch;
+    const silent = await this.#waitForHolder([watch.gone, answered.signal]);
+    watch.stop();
+    // An owner that opened its end meanwhile ends the connection.
+    if (answer?.t !== "linked") leave(port);
     if (answer?.t === "linked") return { t: "port", port, ownerId: answer.ownerId };
     if (answer?.t === "versionMismatch") {
       this.#brokerNewer = answer.supportedMin > BROKER_PROTOCOL;
@@ -1567,8 +1568,7 @@ export class OwnerConnector {
           "the owner refused this build's connection request",
       );
     }
-    if (silent && !brokered && !(this.#mayHost() && (await this.#holderStopped())))
-      throw noBrokerError(this.#options.openBroker !== null);
+    if (silent && this.#openBroker === null) throw noBrokerError(this.#options.openBroker !== null);
     return { t: "noOwner" };
   }
 
@@ -2453,8 +2453,10 @@ export function workerOwner(
         case "minnow:stopped":
           if (finished) return;
           finished = true;
-          if (status.reloadSuggested)
-            console.error("Owner release was unsettled; reload this page");
+          if (status.unsettled)
+            console.error(
+              "The database owner ended before it released its storage; the next one takes over",
+            );
           owes = false;
           if (status.commitsLost !== undefined)
             commitsLost = fromWireError(status.commitsLost, ownerErrorRegistry);
@@ -2536,7 +2538,9 @@ export function workerOwner(
             // above); a worker that does not answer in time is terminated anyway.
             worker.postMessage({ t: "minnow:stepDown", reason } satisfies OwnerHostCommand);
             const giveUp = () => {
-              console.error("Owner step-down did not settle; reload this page");
+              console.error(
+                `The database owner did not finish closing and was ended; the next one takes over${owes ? ", but the last relaxed commits may be lost" : ""}`,
+              );
               terminate();
             };
             if (untilStored && owes) await untilPaid(giveUp);
