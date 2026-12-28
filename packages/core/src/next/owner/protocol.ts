@@ -265,14 +265,17 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  *
  * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
  * further past `resolvedThrough` than the window: an owner without it refuses such a request.
+ *
+ * 13 has the owner count what a client will keep for a live result (`Done.liveSize`, `Live.size`):
+ * a client cannot show a result of an owner that does not say it.
  */
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 13;
 /**
  * The oldest protocol version this build still speaks (owner and client alike). 1.0 is the first
  * release of the 1.0 protocol chain, so its range is the one version; a later build that keeps
- * reading 12's messages keeps 12 here.
+ * reading 13's messages keeps 13 here.
  */
-export const MIN_PROTOCOL_VERSION = 12;
+export const MIN_PROTOCOL_VERSION = 13;
 /**
  * Optional protocol features this build supports, offered in `hello` and intersected in
  * `welcome`. Additive features land here instead of bumping `PROTOCOL_VERSION`; 1.0 has none.
