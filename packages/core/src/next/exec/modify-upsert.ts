@@ -338,6 +338,7 @@ function isTrue(condition: Vector, row: number): boolean {
 }
 
 export class UpsertWriter implements Operator {
+  readonly #assignedIds: readonly number[];
   readonly #insert: ReturnType<Statement["table"]>;
   readonly #update: ReturnType<Statement["table"]>;
   readonly #conflicts: {
@@ -456,9 +457,10 @@ export class UpsertWriter implements Operator {
       pool,
       { chunkRows: 1, targetBytes: 65536 },
     );
+    this.#assignedIds = assignments.map(({ column }) => column);
     this.#insert = statement.table(table.id);
     this.#update = statement.table(table.id, {
-      assigned: rel.onConflict?.assignments.map((a) => a.column) ?? [],
+      assigned: this.#assignedIds,
       onRepeat: "error",
       requireTrackedTargets: true,
     });
@@ -783,6 +785,12 @@ export class UpsertWriter implements Operator {
       if (at < 0 || !value) throw new TypeError("Missing conflict assignment");
       next[at] = value;
     }
+    const proposedRow: Batch = { length: 1, selection: null, columns: next };
+    const following = this.#update.followed?.(proposedRow, {
+      update: { old: current, assigned: this.#assignedIds },
+    });
+    const followed = (following instanceof Promise ? await following : following) ?? proposedRow;
+    next = [...followed.columns];
     await this.#hooks?.before("update", current, next);
     if (this.scope)
       next = [
@@ -797,7 +805,9 @@ export class UpsertWriter implements Operator {
       ];
     const writes: Vector[] = [];
     for (let j = 0; j < this.#kernels.assignments.length; j++) {
-      const value = next[this.#assignmentPositions[j] ?? -1];
+      // The writer follows the assigned references itself: one assigned in part changes others.
+      const value =
+        followed === proposedRow ? next[this.#assignmentPositions[j] ?? -1] : assigned[j];
       if (!value) throw new TypeError("Missing generated conflict assignment");
       writes.push(value);
     }
@@ -947,12 +957,22 @@ export class UpsertWriter implements Operator {
     }
     return false;
   }
-  async #write(batch: Batch): Promise<void> {
+  async #write(given: Batch): Promise<void> {
     const conflict = this.rel.onConflict;
     if (!conflict) throw new TypeError("Missing ON CONFLICT clause");
-    const activeCount = batch.selection?.count ?? batch.length;
+    const activeCount = given.selection?.count ?? given.length;
     if (activeCount === 0) return;
     const n = this.table.columns.length;
+    // A row proposed under a retired primary key is the row of its current one.
+    const byKey =
+      conflict.action === "update" && conflict.arbiters.includes(this.table.primaryKey ?? -1);
+    const proposed: Batch = { ...given, columns: given.columns.slice(0, n) };
+    const followed = this.#insert.followed?.(proposed, { retired: byKey ? "follow" : "keep" });
+    const rows = (followed instanceof Promise ? await followed : followed) ?? proposed;
+    const batch: Batch =
+      rows === proposed
+        ? given
+        : { ...given, columns: [...rows.columns, ...given.columns.slice(n)] };
     // Skip batching when RETURNING is present so per-row RETURNING expressions (e.g. 10/v)
     // evaluate in exact proposal order before later rows' constraint checks.
     const canTryBatch =

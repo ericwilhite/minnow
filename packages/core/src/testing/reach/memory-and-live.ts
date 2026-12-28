@@ -74,6 +74,8 @@ export const LIVE_IDENTITY_REACH = [
   "reuse destination",
   "retire chain",
   "swap",
+  "chain",
+  "shift",
   "unrelated",
   "new identity hop",
   "new identity insert",

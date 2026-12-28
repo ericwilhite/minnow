@@ -74,6 +74,7 @@
  * - **Coverage:** the log must reach every checkpoint the root claims: the last valid LSN must be
  *   ≥ globalLsn and ≥ every flushedThroughLsn (only a lying flush produces a shorter log).
  */
+import { KEY_FORWARDS_SCHEMA_VERSION, KEY_FORWARDS_TABLE_ID } from "./built-in-tables.js";
 import { LogCorruptionError } from "./log-frame.js";
 
 export interface TableCheckpoint {
@@ -141,6 +142,12 @@ export class Replayer {
     this.#rootSequence = checkpoint.rootSequence ?? 0;
     this.#nextTableId = checkpoint.nextTableId;
     this.#tables = new Map(checkpoint.tables);
+    // Never created by a frame: a root without it says it had no rows then.
+    if (!this.#tables.has(KEY_FORWARDS_TABLE_ID))
+      this.#tables.set(KEY_FORWARDS_TABLE_ID, {
+        flushedThroughLsn: checkpoint.globalLsn,
+        schemaVersion: KEY_FORWARDS_SCHEMA_VERSION,
+      });
     for (const [tableId, table] of checkpoint.tables)
       if (table.staged !== undefined && table.staged.size > 0)
         this.#unclaimed.set(tableId, new Map(table.staged));

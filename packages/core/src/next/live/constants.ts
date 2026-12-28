@@ -3,11 +3,25 @@ export const LIVE_UNACKED_DROP_MS = 60_000;
 
 /** Prepaid bounded diagnostic sizing/fallback, even when query admission has exhausted credit. */
 export const LIVE_ERROR_SCRATCH_BYTES = 16 * 1024;
+/** Prepaid copy of one error, for when nothing else is left to report that memory is missing. */
+export const LIVE_ERROR_ROOM_BYTES = 16 * 1024;
 /** Match the runtime's 64 KiB frame target; larger diagnostics become a 53200 error. */
 export const LIVE_ERROR_MAX_BYTES = 64 * 1024;
 
 /**
- * How long a subscription's runs may be refused memory that other work holds before its subscriber
- * is told. It keeps its last result meanwhile, and is run again on every poll, told or not.
+ * How long a live query without a result may be refused memory that other work holds before its
+ * subscriber is told. It is tried again all the while, told or not. One that has a result keeps it
+ * and is never told: it catches up.
  */
 export const LIVE_REFUSAL_GRACE_MS = 5_000;
+/** How long the page waits before it asks again for a live query the owner had no memory for. */
+export const LIVE_REFUSAL_RETRY_MS = 500;
+
+/**
+ * The changed results of a round are sent in one turn if all are there this long after the first,
+ * so that a component that reads several queries renders once for a commit. A query that takes
+ * longer sends its result later, with others that are late by then: it holds none up longer than this.
+ */
+export const LIVE_TOGETHER_MS = 200;
+/** The least buffer that sending a result moves and does not copy (owner/frame.ts `transferFor`). */
+export const LIVE_MOVED_BYTES = 1024;

@@ -217,16 +217,9 @@ it("updates rows one at a time with undo reads linear in the rows, a change feed
       for (const from of at) await writer.update(batch(locators([from], t), ints([-1])), null);
       await statement.end();
       const updating = count;
-      // One entry holds every new version, and each captured re-key names its own row in it.
+      // One entry holds every new version.
       const added = undo.filter((entry) => entry.kind === "rows");
       expect(added.map((entry) => entry.count)).toEqual([rows]);
-      const first = (added[0]?.memtable.firstRowId ?? 0) + (added[0]?.before ?? 0);
-      const captured = undo
-        .filter((entry) => entry.kind === "deletes")
-        .flatMap((entry) => entry.liveRekeys ?? [])
-        .filter((effect) => effect !== null && typeof effect === "object");
-      expect(captured.length).toBeGreaterThan(5);
-      expect(captured.map((effect) => effect.toRowId - first)).toEqual(captured.map((_, k) => k));
       tx.rollback();
       return updating / rows;
     } finally {

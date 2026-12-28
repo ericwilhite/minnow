@@ -37,17 +37,27 @@ Minnow does not cache query results: `db.query()` runs the query each time you c
 
 `store.getSnapshot()` always returns a stable object with one of three statuses:
 
-| Status      | Fields                                   | Meaning                                                                                     |
-| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                 |
-| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes`, `patch`, `keyChanges` when keyed).  |
-| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database). |
+| Status      | Fields                                   | Meaning                                                                                           |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                       |
+| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes` and `patch` when keyed, and `keyChanges`). |
+| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database).       |
 
 ## When a result does not change
 
 Your subscribers hear only of results that changed. After a commit that changes nothing your query selects, or a `store.refresh()` that finds the same result, `getSnapshot()` returns the same object with the same `rows` array, and no subscriber is called. So React does not render again.
 
 `version` is the commit that the current result came from. It does not advance for later commits that leave the result as it is.
+
+## Results of one commit appear together
+
+One commit can change many of your live queries. Their new results reach the page together, in one turn. So a component that reads several live queries renders once for the commit, and does not show some of them before the commit and others after it.
+
+This holds for all results that are ready within 200 ms after the first one. A slower query does not hold up the others: its result comes later, together with other late ones that are ready within the same time. Until then two live queries can show different commits for a moment. The quick ones also go on with later commits while the slow one still runs.
+
+Each result shows exactly one committed state and is never older than the one it replaces, and the last commit always arrives. A result brings the `keyChanges` it needs with it, also when it comes later. A snapshot does not tell you that a newer result is on its way: `version` is the commit that the result you see came from.
+
+The first results of new live queries appear one by one, as soon as each is ready.
 
 ## Keyed updates & structural sharing
 
@@ -60,6 +70,8 @@ const ordersLive = db.liveQuery<{ order_id: number; status: string; total: strin
   { key: "order_id" },
 );
 ```
+
+A row can also change its primary key, for example when an offline row gets its server key. Add `table: "orders"`, the table that the key belongs to, and the row is reported as one `"rekey"` change. Every snapshot also lists the changed keys in `keyChanges`. See [Changing primary keys](/docs/sql/changing-keys#live-queries).
 
 ## Async iteration
 
@@ -77,7 +89,7 @@ for await (const snap of pending) {
 
 - **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much a single subscription can keep on the page. A result with more rows than `maxRows` is an error. `memoryBytes` counts the rows and the encoded result, and must leave room for the next result beside them: its encoded form and the rows that changed, not a second copy of every row. When every row changes at once, that is as much again. Without `memoryBytes`, one live query can use all of the page's memory for live queries.
 - **Many live queries at once:** You can open hundreds or thousands of live queries in one go. Minnow sends the first reads in batches, and the rest wait their turn. Up to 4,096 requests can be unfinished at a time. While a `cursor()` is open that limit is 256, and a live query past it gets a `RangeError`: call `store.refresh()` after you close the cursor. Live queries that are already open are never dropped by these limits.
-- **How many fit:** There is no fixed number: it depends on how much the results hold. Live queries keep memory in two places. The page keeps the rows you read, up to `memoryLimitBytes` for each tab. The owner worker keeps the last encoded result of each query, up to a quarter of `memoryLimitBytes` for all tabs together. A row costs about 100 bytes plus its values; a live query without rows costs about 8 KB on the page. When the page has no room for a new result, a live query that already shows rows keeps them, without an error, and catches up when another live query makes room. One that has no rows yet reports `MemoryAdmissionError` after five seconds with `err.overCap` `false`, and still loads by itself once there is room: close the live queries you no longer show. If `err.overCap` is `true`, that one result is too large by itself: select fewer rows or columns, or raise `memoryLimitBytes` (or `memoryBytes`, if you set it). See [memory of live queries](/docs/engine/memory#memory-of-live-queries).
+- **How many fit:** There is no fixed number: it depends on how much the results hold. Live queries keep memory in two places. The page keeps the rows you read, up to `memoryLimitBytes` for each tab. The owner worker keeps a new result only until your page has it, in at most a quarter of `memoryLimitBytes` for all tabs together. A row costs about 100 bytes plus its values; a live query without rows costs about 8 KB on the page. When the page has no room for a new result, a live query that already shows rows keeps them, without an error, and catches up when another live query makes room. One that has no rows yet reports `MemoryAdmissionError` after five seconds with `err.overCap` `false`, and still loads by itself once there is room: close the live queries you no longer show. If `err.overCap` is `true`, that one result is too large by itself: select fewer rows or columns, or raise `memoryLimitBytes` (or `memoryBytes`, if you set it). See [memory of live queries](/docs/engine/memory#memory-of-live-queries).
 - **Manual refresh:** Call `await store.refresh()` to run the query again now. A `ready` live query stays `ready` with its rows meanwhile; the promise resolves when the new result is in place.
 - **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
 - **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly. A live query that is opened later on such a client gets the same error in its snapshot: `subscribe()` and `useLiveQuery` do not throw it.

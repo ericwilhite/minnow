@@ -10,12 +10,8 @@ import {
   type SimulatedQueryResult,
   type SimulationDriver,
 } from "../src/testing/interaction-simulator.js";
-import {
-  defaultErrorRegistry,
-  fromWireError,
-  toWireError,
-  type WireError,
-} from "../src/next/owner/errors.js";
+import { fromWireError, toWireError, type WireError } from "../src/next/owner/errors.js";
+import { defaultErrorRegistry } from "../src/next/owner/error-registry.test-support.js";
 import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**
@@ -193,7 +189,6 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       // A reload wipes the errors a page recorded, so they are collected before each reload.
       const tabErrors: TabError[] = [];
       const driver: SimulationDriver = {
-        keyForwarding: false,
         dropColumnTakesOwnObjects: true,
         open: async () => {
           const page = await storageContext.newPage();

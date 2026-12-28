@@ -42,6 +42,12 @@ import type {
   Cursor,
   CursorOptions,
   InsertOptions,
+  KeyChange,
+  KeyChangeOptions,
+  KeyInput,
+  KeyValue,
+  Value,
+  KeyedChanges,
   Param,
   PreparedStatement,
   Result,
@@ -63,7 +69,7 @@ import { resultColumn } from "./api.js";
 import { assertSqlArgs, ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, cancelledReason, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
-import { writeColumns } from "./client-input.js";
+import { writeColumns, type PreparedWriteColumns } from "./client-input.js";
 import { ClientClosedError } from "./errors.js";
 import { SessionLostError } from "../errors.js";
 import { storageUnresponsive } from "../storage-errors.js";
@@ -73,10 +79,13 @@ import { copyUint8Array, isSharedMemory, isUint8ArrayBrand } from "../buffer-bra
 import {
   type AdminOp,
   DEFAULT_RESULT_WINDOW_BYTES,
+  type BatchWrite,
   type WireUpsertConflictWhere,
   type WireValue,
+  type ResolvedKeys,
 } from "./protocol.js";
 import { decodeResult } from "./result.js";
+import { decodeFlat, required } from "./result-values.js";
 import { LiveStore, type LiveStoreOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
@@ -302,6 +311,63 @@ function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer
   return [...buffers];
 }
 
+/** A write's rows as columns; `KeyedChanges` have the keys apart from the new values. */
+function preparedWrite(
+  op: BatchWrite["op"],
+  rows: WriteInput | KeyedChanges,
+): PreparedWriteColumns & { readonly keys?: readonly WireInputColumn[] } {
+  if (Array.isArray(rows) || !("keys" in rows)) return writeColumns(rows as WriteInput);
+  const { keys, changes } = rows as KeyedChanges;
+  const [first] = keys;
+  const width = Array.isArray(first) ? first.length : 1;
+  const columns: Record<string, Param[]> = {};
+  for (let c = 0; c < width; c++) columns[c] = [];
+  for (const key of keys) {
+    const values = (Array.isArray(key) ? key : [key]) as readonly KeyValue[];
+    if (values.length !== width) throw new TypeError("The keys have different numbers of values");
+    for (const [c, value] of values.entries()) required(columns[c]).push(value);
+  }
+  const named = writeColumns({ columns });
+  if (op === "merge" || keys.length === 0)
+    return {
+      names: [],
+      columns: [],
+      rowCount: keys.length,
+      transfer: named.transfer,
+      keys: named.columns,
+    };
+  const values = writeColumns({ columns: changes });
+  if (values.names.length === 0) throw new TypeError("changes names no column");
+  if (values.rowCount !== keys.length)
+    throw new TypeError(
+      `${String(keys.length)} keys have ${String(values.rowCount)} rows of changes`,
+    );
+  return { ...values, transfer: [...values.transfer, ...named.transfer], keys: named.columns };
+}
+
+/** `keys` with those the owner resolved in the form that a query returns. */
+function resolvedKeys(keys: readonly KeyInput[], { columns, parts }: ResolvedKeys): KeyInput[] {
+  const current = [...keys];
+  for (const { rows, columns: vectors } of parts) {
+    const values = vectors.map(({ data, validity, length }, c) => {
+      const out: Value[] = [];
+      decodeFlat(required(columns[c]), data, validity, length, out, 0);
+      return out as KeyValue[];
+    });
+    const [only] = values;
+    for (const [k, row] of rows.entries())
+      current[row] =
+        values.length === 1 && only !== undefined
+          ? required(only[k])
+          : values.map((column) => required(column[k]));
+  }
+  return current;
+}
+
+/** A public method whose body is still to come. */
+const notImplemented = (method: string, ...args: readonly unknown[]): Promise<never> =>
+  Promise.reject(new Error(`${method} is not implemented yet (${String(args.length)} arguments)`));
+
 /** A signal that ends with the caller's or by `close()`, when the client closes. */
 function closableLink(signal: AbortSignal | undefined) {
   const closing = ownedController();
@@ -499,9 +565,9 @@ class ClientSql implements SqlExecutor {
     return prepared;
   }
   private async write(
-    op: "insert" | "upsert" | "update" | "delete",
+    op: BatchWrite["op"],
     table: string,
-    rows: WriteInput,
+    rows: WriteInput | KeyedChanges,
     options: InsertOptions & UpsertOptions,
   ): Promise<Result> {
     this.check();
@@ -517,7 +583,7 @@ class ClientSql implements SqlExecutor {
         ? normalizeConflictWhere(options.conflictWhere)
         : undefined;
     // Refuses shared memory in what it reads, each property once (client-input.ts).
-    const prepared = writeColumns(rows);
+    const prepared = preparedWrite(op, rows);
     const rawBody = {
       t: "write" as const,
       session: this.session,
@@ -526,6 +592,7 @@ class ClientSql implements SqlExecutor {
       names: prepared.names,
       columns: prepared.columns,
       rowCount: prepared.rowCount,
+      ...(prepared.keys === undefined ? {} : { keys: prepared.keys }),
       returning: options.returning ?? null,
       ignoreConflicts: options.ignoreConflicts ?? false,
       ...(conflictWhere === undefined ? {} : { conflictWhere }),
@@ -545,7 +612,7 @@ class ClientSql implements SqlExecutor {
     const input = localClone(rawBody, prepared.transfer);
     const task = this.shared.protocol.send(input, {
       ...(signal === undefined ? {} : { signal }),
-      transfer: collectColumnTransfer(input.columns),
+      transfer: collectColumnTransfer([...input.columns, ...(input.keys ?? [])]),
       owned: true,
     });
     return this.track(
@@ -560,11 +627,41 @@ class ClientSql implements SqlExecutor {
   upsert(table: string, rows: WriteInput, options: UpsertOptions = {}): Promise<Result> {
     return this.write("upsert", table, rows, options);
   }
-  update(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
+  update(
+    table: string,
+    rows: WriteInput | KeyedChanges,
+    options: WriteOptions = {},
+  ): Promise<Result> {
     return this.write("update", table, rows, options);
   }
   delete(table: string, rows: WriteInput, options: WriteOptions = {}): Promise<Result> {
     return this.write("delete", table, rows, options);
+  }
+  async resolveKey(table: string, key: KeyInput, options: CallOptions = {}): Promise<KeyInput> {
+    const [current] = await this.resolveKeys(table, [key], options);
+    return current ?? key;
+  }
+  async resolveKeys(
+    table: string,
+    keys: readonly KeyInput[],
+    options: CallOptions = {},
+  ): Promise<KeyInput[]> {
+    this.check();
+    const signal = this.signal(options.signal);
+    signal?.throwIfAborted();
+    // The keys as they are now: the caller may change its arrays while the reply is on its way.
+    const args = localClone([table, keys]);
+    const task = this.shared.protocol.send(
+      { t: "admin", session: this.session, op: "resolveKeys", args },
+      signal === undefined ? {} : { signal },
+    );
+    const { value } = await this.track(callTask(this.shared.protocol, task, signal));
+    return resolvedKeys(args[1] as readonly KeyInput[], value as ResolvedKeys);
+  }
+  mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void> {
+    return this.write("merge", table, { keys: [from, to], changes: {} }, options ?? {}).then(
+      () => undefined,
+    );
   }
 }
 export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
@@ -746,6 +843,12 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   }
   async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
     return this.#admin({ op: "catalog" }, options.signal);
+  }
+  onKeyChanges(
+    listener: (changes: readonly KeyChange[]) => void,
+    options?: KeyChangeOptions,
+  ): Promise<() => Promise<void>> {
+    return notImplemented("onKeyChanges", listener, options);
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {

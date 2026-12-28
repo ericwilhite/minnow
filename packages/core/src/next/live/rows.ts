@@ -2,6 +2,7 @@ import { dateMilliseconds } from "../../date-value.js";
 /** Decoder-neutral result reconciliation. The live store binds this to its external store and lossless
  * result decoder. Explicit resets never invent identity continuity across a missing history.
  */
+import type { KeyChange } from "../owner/api.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { liveBinaryCapacity, liveBinaryView } from "./binary.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory-values.js";
@@ -10,13 +11,11 @@ export type LiveKey = string | number | boolean | bigint | Date;
 export type LiveKeyOf<R extends object> = {
   [K in keyof R]-?: R[K] extends LiveKey ? K : never;
 }[keyof R];
-export interface KeyChange {
+/** A key change as the reconciler reads it, with the row links a native source knows. */
+export interface RowKeyChange extends KeyChange {
   readonly kind?: "update" | "delete";
   readonly fromRowId?: number;
   readonly toRowId?: number;
-  readonly table: string;
-  readonly from: LiveKey | readonly LiveKey[];
-  readonly to: LiveKey | readonly LiveKey[];
 }
 export type RowChange<R> =
   | { readonly type: "insert"; readonly row: R; readonly index: number }
@@ -51,6 +50,7 @@ export interface RowsSnapshot<R> {
   readonly patch: RowsPatch<R>;
   readonly reset: boolean;
   readonly version: number;
+  /** Rekeys and merges committed since the previous result, in commit order. */
   readonly keyChanges: readonly KeyChange[];
 }
 
@@ -318,14 +318,14 @@ export class HeldValues {
     this.#recountAt(apart, rows.length);
   }
   #recountAt(values: number, rows: number): void {
-    this.#recountAbove = 4096 + values * 1.25;
+    this.#recountAbove = 1024 + values * 1.25;
     this.#rows = rows;
   }
 }
 
 interface RowsDelivery {
   readonly reset?: boolean;
-  readonly keyChanges?: readonly KeyChange[];
+  readonly keyChanges?: readonly RowKeyChange[];
 }
 type OpenSource = (charge: Charge) => LiveRowSource<object>;
 type ApplySource = (
@@ -389,11 +389,7 @@ export class LiveRows<R extends object> {
     }
     return scalarKeyToken(value);
   }
-  apply(
-    input: readonly R[],
-    version: number,
-    delivery: { readonly reset?: boolean; readonly keyChanges?: readonly KeyChange[] } = {},
-  ): RowsSnapshot<R> {
+  apply(input: readonly R[], version: number, delivery: RowsDelivery = {}): RowsSnapshot<R> {
     return this.#apply((charge) => clonedLiveRows(input, this.key, charge), version, delivery);
   }
   #apply(

@@ -453,7 +453,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly brokenKeyForwards: readonly BrokenKeyForwardReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -478,10 +478,52 @@
               ]
             },
             {
+              "name": "Key",
+              "kind": "type",
+              "declarations": [
+                "export type Key = KeyValue | readonly KeyValue[];"
+              ]
+            },
+            {
+              "name": "KeyChange",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyChange {\n    readonly table: string;\n    readonly from: Key;\n    readonly to: Key;\n}"
+              ]
+            },
+            {
+              "name": "KeyChangeOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyChangeOptions extends CallOptions {\n    readonly onError?: (error: unknown) => void;\n}"
+              ]
+            },
+            {
+              "name": "KeyedChanges",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyedChanges {\n    readonly keys: readonly KeyInput[];\n    readonly changes: ColumnarInput[\"columns\"];\n}"
+              ]
+            },
+            {
               "name": "KeyedLiveStore",
               "kind": "type",
               "declarations": [
                 "export type KeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<LiveStore<R>, \"getSnapshot\"> & {\n    readonly $inferKey: R[K];\n    readonly getSnapshot: () => Exclude<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> | (Extract<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> & RowsSnapshot<R> & {\n        readonly result?: Result;\n    });\n};"
+              ]
+            },
+            {
+              "name": "KeyInput",
+              "kind": "type",
+              "declarations": [
+                "export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;"
+              ]
+            },
+            {
+              "name": "KeyValue",
+              "kind": "type",
+              "declarations": [
+                "export type KeyValue = string | number | bigint | boolean | Uint8Array;"
               ]
             },
             {
@@ -565,7 +607,7 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    onKeyChanges(listener: (changes: readonly KeyChange[]) => void, options?: KeyChangeOptions): Promise<() => Promise<void>>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -579,7 +621,7 @@
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    onKeyChanges(listener: (changes: readonly KeyChange[]) => void, options?: KeyChangeOptions): Promise<() => Promise<void>>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -601,6 +643,13 @@
               "kind": "type",
               "declarations": [
                 "export type MinnowSqlExecutor = Pick<SqlExecutor, \"query\" | \"execute\" | \"cursor\" | \"prepare\">;"
+              ]
+            },
+            {
+              "name": "MissingKeyError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class MissingKeyError extends MinnowError {\n    readonly code = \"MINNOW_MISSING_KEY\";\n    readonly sqlState = \"P0002\";\n    readonly name = \"MissingKeyError\";\n    readonly tableName: string;\n    readonly key: Key;\n    readonly argument: \"from\" | \"to\";\n    constructor(tableName: string, key: Key, argument: \"from\" | \"to\");\n}"
               ]
             },
             {
@@ -642,7 +691,7 @@
               "name": "OwnerBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -985,7 +1034,7 @@
               "name": "SqlExecutor",
               "kind": "type",
               "declarations": [
-                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
+                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput | KeyedChanges, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n    resolveKey(table: string, key: KeyInput, options?: CallOptions): Promise<KeyInput>;\n    resolveKeys(table: string, keys: readonly KeyInput[], options?: CallOptions): Promise<KeyInput[]>;\n    mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void>;\n}"
               ]
             },
             {
@@ -1733,7 +1782,7 @@
               "name": "IntegrityReport",
               "kind": "type",
               "declarations": [
-                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
+                "export interface IntegrityReport {\n    readonly ok: boolean;\n    readonly storageOk: boolean;\n    readonly storageChecked: boolean;\n    readonly storageError: string | null;\n    readonly invalidIndexes: readonly InvalidIndexReport[];\n    readonly corruptIndexes: readonly CorruptIndexReport[];\n    readonly brokenKeyForwards: readonly BrokenKeyForwardReport[];\n    readonly issues: readonly string[];\n    readonly checkedTables: number;\n    readonly checkedIndexes: number;\n}"
               ]
             },
             {
@@ -1751,10 +1800,52 @@
               ]
             },
             {
+              "name": "Key",
+              "kind": "type",
+              "declarations": [
+                "export type Key = KeyValue | readonly KeyValue[];"
+              ]
+            },
+            {
+              "name": "KeyChange",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyChange {\n    readonly table: string;\n    readonly from: Key;\n    readonly to: Key;\n}"
+              ]
+            },
+            {
+              "name": "KeyChangeOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyChangeOptions extends CallOptions {\n    readonly onError?: (error: unknown) => void;\n}"
+              ]
+            },
+            {
+              "name": "KeyedChanges",
+              "kind": "type",
+              "declarations": [
+                "export interface KeyedChanges {\n    readonly keys: readonly KeyInput[];\n    readonly changes: ColumnarInput[\"columns\"];\n}"
+              ]
+            },
+            {
               "name": "KeyedLiveStore",
               "kind": "type",
               "declarations": [
                 "export type KeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<LiveStore<R>, \"getSnapshot\"> & {\n    readonly $inferKey: R[K];\n    readonly getSnapshot: () => Exclude<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> | (Extract<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> & RowsSnapshot<R> & {\n        readonly result?: Result;\n    });\n};"
+              ]
+            },
+            {
+              "name": "KeyInput",
+              "kind": "type",
+              "declarations": [
+                "export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;"
+              ]
+            },
+            {
+              "name": "KeyValue",
+              "kind": "type",
+              "declarations": [
+                "export type KeyValue = string | number | bigint | boolean | Uint8Array;"
               ]
             },
             {
@@ -1838,14 +1929,14 @@
               "name": "MinnowClient",
               "kind": "type",
               "declarations": [
-                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
+                "export interface MinnowClient extends SqlExecutor, SnapshotApi {\n    readonly status: ClientStatus;\n    onStatusChange?(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    onKeyChanges(listener: (changes: readonly KeyChange[]) => void, options?: KeyChangeOptions): Promise<() => Promise<void>>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
               "name": "MinnowDatabaseClient",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
+                "export declare class MinnowDatabaseClient extends ClientSql implements MinnowClient {\n    #private;\n    liveQuery<R extends object = Row>(sql: string, params?: readonly Param[], options?: LiveStoreOptions<R>): LiveStore<R>;\n    constructor(protocol: ProtocolClient, lifecycle: ClientLifecycle);\n    get status(): ClientStatus;\n    onStatusChange(listener: (status: ClientStatus) => void): () => void;\n    ready(): Promise<void>;\n    transaction<T>(body: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;\n    catalog(options?: CallOptions): Promise<SchemaCatalog>;\n    onKeyChanges(listener: (changes: readonly KeyChange[]) => void, options?: KeyChangeOptions): Promise<() => Promise<void>>;\n    describeCatalog(options?: CallOptions): Promise<CatalogDescription>;\n    explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;\n    checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;\n    reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;\n    compact(options?: CompactOptions): Promise<CompactReport>;\n    memoryStats(options?: CallOptions): Promise<MemoryStats>;\n    storageStats(options?: CallOptions): Promise<StorageStats>;\n    migrate(definition: SchemaDefinition<readonly AnyTable[]>, options?: MigrationOptions): Promise<WireMigrationPlan>;\n    exportSnapshot(options?: SnapshotExportOptions): Promise<Uint8Array>;\n    exportSnapshotStream(options?: SnapshotExportOptions): AsyncGenerator<Uint8Array, void, void>;\n    importSnapshot(bytes: Uint8Array, options?: SnapshotImportOptions): Promise<void>;\n    importSnapshotStream(source: AsyncIterable<Uint8Array>, options?: SnapshotImportOptions): Promise<void>;\n    close(): Promise<void>;\n}"
               ]
             },
             {
@@ -1867,6 +1958,13 @@
               "kind": "type",
               "declarations": [
                 "export type MinnowSqlExecutor = Pick<SqlExecutor, \"query\" | \"execute\" | \"cursor\" | \"prepare\">;"
+              ]
+            },
+            {
+              "name": "MissingKeyError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class MissingKeyError extends MinnowError {\n    readonly code = \"MINNOW_MISSING_KEY\";\n    readonly sqlState = \"P0002\";\n    readonly name = \"MissingKeyError\";\n    readonly tableName: string;\n    readonly key: Key;\n    readonly argument: \"from\" | \"to\";\n    constructor(tableName: string, key: Key, argument: \"from\" | \"to\");\n}"
               ]
             },
             {
@@ -2174,7 +2272,7 @@
               "name": "SqlExecutor",
               "kind": "type",
               "declarations": [
-                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n}"
+                "export interface SqlExecutor {\n    query<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    execute<TRow = Row>(sql: string, params?: readonly Param[], options?: CallOptions): Promise<Result<TRow>>;\n    cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;\n    prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;\n    insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;\n    upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;\n    update(table: string, rows: WriteInput | KeyedChanges, options?: WriteOptions): Promise<Result>;\n    delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;\n    resolveKey(table: string, key: KeyInput, options?: CallOptions): Promise<KeyInput>;\n    resolveKeys(table: string, keys: readonly KeyInput[], options?: CallOptions): Promise<KeyInput[]>;\n    mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void>;\n}"
               ]
             },
             {
@@ -2407,10 +2505,17 @@
           "audience": "application",
           "exports": [
             {
+              "name": "Key",
+              "kind": "type",
+              "declarations": [
+                "export type Key = KeyValue | readonly KeyValue[];"
+              ]
+            },
+            {
               "name": "KeyChange",
               "kind": "type",
               "declarations": [
-                "export interface KeyChange {\n    readonly kind?: \"update\" | \"delete\";\n    readonly fromRowId?: number;\n    readonly toRowId?: number;\n    readonly table: string;\n    readonly from: LiveKey | readonly LiveKey[];\n    readonly to: LiveKey | readonly LiveKey[];\n}"
+                "export interface KeyChange {\n    readonly table: string;\n    readonly from: Key;\n    readonly to: Key;\n}"
               ]
             },
             {
@@ -2418,6 +2523,13 @@
               "kind": "type",
               "declarations": [
                 "export type KeyedLiveStore<R extends object, K extends LiveKeyOf<R>> = Omit<LiveStore<R>, \"getSnapshot\"> & {\n    readonly $inferKey: R[K];\n    readonly getSnapshot: () => Exclude<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> | (Extract<LiveSnapshot<R>, {\n        readonly status: \"ready\";\n    }> & RowsSnapshot<R> & {\n        readonly result?: Result;\n    });\n};"
+              ]
+            },
+            {
+              "name": "KeyValue",
+              "kind": "type",
+              "declarations": [
+                "export type KeyValue = string | number | bigint | boolean | Uint8Array;"
               ]
             },
             {
@@ -3388,7 +3500,7 @@
               "name": "OwnerBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3457,7 +3569,7 @@
               "name": "OwnerBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3498,7 +3610,7 @@
               "name": "OwnerBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {
@@ -3553,7 +3665,7 @@
               "name": "OwnerBootOptions",
               "kind": "type",
               "declarations": [
-                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}"
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
               ]
             },
             {

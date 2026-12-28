@@ -41,7 +41,7 @@ console.log(res.affectedRows, res.rows());
 
 ### Missing and repeated keys
 
-- **A key that no row has** changes nothing and is not an error: `db.update()` and `db.delete()` return `affectedRows: 0` for it. Check `affectedRows` when the row must exist, or use `db.upsert()`.
+- **A key that no row has** changes nothing and is not an error: `db.update()` and `db.delete()` return `affectedRows: 0` for it. Check `affectedRows` when the row must exist, or use `db.upsert()`. A key that a row had before finds it for 10 days: see [Changing primary keys](/docs/sql/changing-keys).
 - **A key listed twice** in `db.update()` is refused with a `TypeError` when a row has that key, and nothing changes, because Minnow cannot know which values you want. `typedTable().update()` refuses it too. Keys that SQL compares as equal count as the same key, such as a UUID in upper and lower case. Merge such rows before you call `db.update()`.
 - **A key listed twice** in `db.delete()` deletes its row once.
 
@@ -67,9 +67,10 @@ Minnow 1.0 keeps configuration intentionally small — no manual compaction knob
 
 | Option                     | Default                 | What it controls                                                                                                                                                                                                                                                                           |
 | -------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `memoryLimitBytes`         | `268_435_456` (256 MiB) | Memory cap of the worker, shared across memtables, page caches, query operators, and the encoded results of live queries. The page keeps the rows of its live queries under a second limit of the same size. Lower on low-memory phones. See [Memory & cancellation](/docs/engine/memory). |
+| `memoryLimitBytes`         | `536_870_912` (512 MiB) | Memory cap of the worker, shared across memtables, page caches, query operators, and the encoded results of live queries. The page keeps the rows of its live queries under a second limit of the same size. Lower on low-memory phones. See [Memory & cancellation](/docs/engine/memory). |
 | `durability`               | `"strict"`              | `"strict"` flushes every commit to durable storage before resolving; `"relaxed"` batches flushes for higher throughput when losing the last few milliseconds on a sudden tab crash is acceptable.                                                                                          |
 | `transactionIdleTimeoutMs` | `30_000` (30 s)         | Rolls back an open transaction that sits idle without activity so one forgotten transaction can't hold the writer slot forever (SQLSTATE `25P03`).                                                                                                                                         |
+| `keyForwardRetentionMs`    | `864_000_000` (10 days) | How long the old key of a row still finds it after its primary key changes. `0` turns this off. See [Changing primary keys](/docs/sql/changing-keys).                                                                                                                                      |
 
 ## Closing cleanly
 

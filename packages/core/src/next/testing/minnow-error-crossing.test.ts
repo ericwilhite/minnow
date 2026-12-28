@@ -31,12 +31,12 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import {
   ClientClosedError,
-  defaultErrorRegistry,
   fromWireError,
   ownerErrorRegistry,
   sqlErrorRegistry,
   toWireError,
 } from "../owner/errors.js";
+import { defaultErrorRegistry } from "../owner/error-registry.test-support.js";
 import { openOwner, type Owner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import type { Param } from "../owner/api.js";

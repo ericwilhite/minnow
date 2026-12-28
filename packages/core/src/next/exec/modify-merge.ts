@@ -2,7 +2,7 @@
  * source LEFT JOIN target rows, enforcing repeat-target 21000, constraints, generated columns,
  * FKs, triggers, memory admission, and AbortSignal. */
 import type { TableDef } from "../access/catalog.js";
-import type { Statement } from "../access/modify.js";
+import type { Statement, TableWriter } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
@@ -337,6 +337,9 @@ export class MergeWriter implements Operator {
             next[at] = value;
           }
         }
+        const proposed: Batch = { length: batch.length, selection: rows, columns: next };
+        const writer = action.kind === "insert" ? this.#insert : need(this.#updates.get(index));
+        next = [...(await this.#followed(writer, proposed, action, batch)).columns];
         for (const [c, column] of this.table.columns.entries()) {
           const value = next[c];
           if (value === undefined) return false;
@@ -383,6 +386,20 @@ export class MergeWriter implements Operator {
         written;
     }
     return true;
+  }
+
+  /** The rows an action proposes for `input`, as they will be stored (`TableWriter.followed`). */
+  async #followed(
+    writer: TableWriter,
+    proposed: Batch,
+    action: { readonly kind: string; readonly assigned: readonly number[] },
+    input: Batch,
+  ): Promise<Batch> {
+    if (writer.followed === undefined) return proposed;
+    if (action.kind !== "update") return writer.followed(proposed);
+    const first = (this.rel.merge?.sourceColumns ?? 0) + 1;
+    const old = input.columns.slice(first, first + this.table.columns.length);
+    return writer.followed(proposed, { update: { old, assigned: action.assigned } });
   }
 
   async #write(batch: Batch): Promise<void> {
@@ -459,6 +476,11 @@ export class MergeWriter implements Operator {
                 throw new TypeError("Missing MERGE update assignment");
               next[at] = value;
             }
+            const updateWriter = this.#updates.get(actionIndex);
+            if (!updateWriter) throw new TypeError("Missing MERGE update writer");
+            const proposed: Batch = { length: 1, selection: null, columns: next };
+            const followed = await this.#followed(updateWriter, proposed, action, evalBatch);
+            next = [...followed.columns];
             if (this.scope) {
               next = [
                 ...(await this.scope.prepare(
@@ -472,16 +494,16 @@ export class MergeWriter implements Operator {
               ];
             } else if (this.rel.deferGenerated)
               throw new TypeError("Generated MERGE update needs bound row rules");
-            const writes = action.assigned.map((columnId) => {
+            const writes = action.assigned.map((columnId, j) => {
               const at = this.#columnPositions.get(columnId);
-              const value = at === undefined ? undefined : next[at];
+              const written = at === undefined ? undefined : next[at];
+              // The writer follows the assigned references itself.
+              const value = followed === proposed ? written : computed[j];
               if (!value) throw new TypeError("Missing completed MERGE update column");
               return value;
             });
             if (this.#hooks) await this.#hooks.before("update", oldRow, next);
             this.#releaseIdle();
-            const updateWriter = this.#updates.get(actionIndex);
-            if (!updateWriter) throw new TypeError("Missing MERGE update writer");
             const doUpdate = () =>
               Promise.resolve(
                 updateWriter.update(
@@ -502,7 +524,11 @@ export class MergeWriter implements Operator {
           }
 
           // NOT MATCHED -> INSERT branch
-          let proposed = await this.#evalValues(actionIndex, action, row);
+          const computed = await this.#evalValues(actionIndex, action, row);
+          const given: Batch = { length: 1, selection: null, columns: computed };
+          let proposed = [
+            ...(await this.#followed(this.#insert, given, action, evalBatch)).columns,
+          ];
           if (this.scope) {
             proposed = [
               ...(await this.scope.prepare(

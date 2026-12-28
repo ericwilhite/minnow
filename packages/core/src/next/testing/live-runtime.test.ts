@@ -3,9 +3,14 @@ import { afterAll, describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_RUNTIME_REACH } from "../../testing/reach.js";
 import type { ClientLiveHandle } from "../owner/client.js";
-import { decodeColumn } from "../write/columns.js";
 import { autocommit, batch, texts } from "../write/test-support.js";
-import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
+import {
+  changedKeys,
+  setup,
+  until,
+  publicationTurn,
+  WITHOUT_FORWARDS,
+} from "./live-runtime.test-support.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { classifyError } from "../owner/classify-error.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -251,18 +256,12 @@ describe("native live-query runtime and MessageChannel transport", () => {
     for (const kind of ["rekey", "unchanged-result"] as const) {
       it(`keeps the last accepted watermark after ${kind} decode rejection seed=${String(seed)}`, async () => {
         reach.beginHistory();
-        const active = await setup(64 * 1024 * 1024);
+        const active = await setup(64 * 1024 * 1024, undefined, WITHOUT_FORWARDS);
         let handle: ClientLiveHandle | undefined;
         let observed = -1;
         let rejectNext = false;
         const errors: Error[] = [];
-        const notices: Array<{ reset: boolean; from: number[]; to: number[] }> = [];
-        const decode = (bytes: Uint8Array | undefined) => {
-          if (bytes === undefined) throw new Error("Key image missing");
-          const data = decodeColumn(bytes, { kind: "int32", bits: 32 }).data;
-          if (data.layout !== "i32") throw new Error("Wrong key image");
-          return data.values[0] ?? 0;
-        };
+        const notices: Array<ReturnType<typeof changedKeys>> = [];
         try {
           await active.client.query(
             kind === "rekey"
@@ -283,11 +282,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
                 throw error;
               }
               observed = Number(result.rows()[0]?.[0]);
-              notices.push({
-                reset: delivery.reset,
-                from: delivery.keyChanges.filter((e) => e.keyChanged).map((e) => decode(e.from[0])),
-                to: delivery.keyChanges.filter((e) => e.keyChanged).map((e) => decode(e.to[0])),
-              });
+              notices.push(changedKeys(delivery));
             },
             onError(error) {
               errors.push(error);
@@ -371,29 +366,19 @@ describe("native live-query runtime and MessageChannel transport", () => {
     async (seed) => {
       reach.beginHistory();
       const width = 4 + Math.floor(mulberry32(seed)() * 4);
-      const active = await setup(64 * 1024 * 1024);
+      const active = await setup(64 * 1024 * 1024, undefined, WITHOUT_FORWARDS);
       let release: (() => void) | undefined;
       let block: Promise<void> | null = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const updates: Array<{ reset: boolean; from: number[]; to: number[] }> = [];
+      const updates: Array<ReturnType<typeof changedKeys>> = [];
       const failures: Error[] = [];
-      const decode = (bytes: Uint8Array | undefined) => {
-        if (bytes === undefined) throw new Error("Key image missing");
-        const value = decodeColumn(bytes, { kind: "int32", bits: 32 }).data;
-        if (value.layout !== "i32") throw new Error("Wrong key layout");
-        return value.values[0] ?? 0;
-      };
       try {
         await active.client.query("CREATE TABLE keyed (id INTEGER PRIMARY KEY)");
         await active.client.query("INSERT INTO keyed VALUES (1)");
         const sub = active.client.subscribeLive("SELECT id FROM keyed ORDER BY id", [], {
           onResult(_result, _version, _generation, delivery) {
-            updates.push({
-              reset: delivery.reset,
-              from: delivery.keyChanges.filter((e) => e.keyChanged).map((e) => decode(e.from[0])),
-              to: delivery.keyChanges.filter((e) => e.keyChanged).map((e) => decode(e.to[0])),
-            });
+            updates.push(changedKeys(delivery));
             const pending = block;
             block = null;
             return pending ?? undefined;
@@ -467,7 +452,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
 
   const pressureDefaults = [8814, 8815, 8816, 8817, 8818, 8819, 8820, 8821, 8822, 8823, 8824, 8825];
   it.each(seedsFor("next-live-pressure", pressureDefaults))(
-    "refuses oversized retained state under a small cap and drains cancellation seed=%i",
+    "refuses a result above the live share under a small cap and drains cancellation seed=%i",
     async (seed) => {
       reach.beginHistory();
       const active = await setup(32 * 1024 * 1024);
@@ -491,7 +476,8 @@ describe("native live-query runtime and MessageChannel transport", () => {
         const table = active.h.path.catalog.tables.find((table) => table.name === "pressure");
         if (table === undefined) throw new Error("Pressure table missing");
         // Isolate live retention from the SQL mutation-input spool's separate progress recipe.
-        for (let i = 0; i < 6; i++) {
+        // More than the live share, a quarter of 28 MiB.
+        for (let i = 0; i < 8; i++) {
           await autocommit(active.h.path, (statement) =>
             statement.table(table.id).insert(batch(texts([payload])), null),
           );
@@ -657,7 +643,8 @@ describe("native live-query runtime and MessageChannel transport", () => {
     "registers during a transaction without exposing uncommitted data seed=%i",
     async (seed) => {
       reach.beginHistory();
-      const active = await setup();
+      // Without stored forwards: the change was made before anybody watched.
+      const active = await setup(undefined, undefined, WITHOUT_FORWARDS);
       const old = 1 + Math.floor(mulberry32(seed)() * 4),
         next = old + 10;
       const updates: Array<{ rows: unknown[][]; reset: boolean; notices: number }> = [],
@@ -672,7 +659,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
             updates.push({
               rows: result.rows(),
               reset: delivery.reset,
-              notices: delivery.keyChanges.length,
+              notices: delivery.rekeys.length,
             });
           },
           onError(error) {
@@ -854,7 +841,7 @@ describe("live subscription memory refusals say whether a retry can succeed", ()
         const error = refusal(snapshot);
         expect(error.overCap, error.message).toBe(true);
         expect(error.bytes).toBeGreaterThan(error.capacity);
-        expect(error.message).toMatch(/needs a minimum above the cap/u);
+        expect(error.message).toContain("or raise memoryLimitBytes");
         expect(classifyError(error)).toMatchObject({
           kind: "sql",
           retryable: false,

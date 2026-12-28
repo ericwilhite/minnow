@@ -9,7 +9,7 @@
  *   matches on that; they are branded with `markMinnowError`, so `instanceof MinnowError` holds
  *   for them too.
  * - Errors that cross the owner/client port are rebuilt from the client's registry
- *   (next/owner/errors.ts `defaultErrorRegistry`) on the class's own prototype, so both
+ *   (next/owner/errors.ts `sqlErrorRegistry`, `ownerErrorRegistry`) on the class's own prototype, so both
  *   `instanceof MinnowError` and `instanceof` the specific class hold after the crossing.
  */
 

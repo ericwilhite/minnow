@@ -1871,6 +1871,14 @@ export const LIVE_PUBLICATION_REACH = [
   "zero charges",
 ] as const;
 
+export const LIVE_KEY_STREAM_REACH = [
+  "a large rekey",
+  "a rekey rolled back",
+  "a page that waits",
+  "a reconnect",
+  "keys that hold a reference",
+] as const;
+
 export const LIVE_OBSERVER_REENTRY_REACH = [
   "subscribe",
   "unsubscribe",
@@ -2450,8 +2458,6 @@ export const LIVE_KEY_WRITER_STEPS_REACH = [
   "arbiter keys past 4 KiB",
   "a cascade delete",
   "a cascade in PostgreSQL's order, a chunk at a time",
-  "a re-key capture taken",
-  "a re-key reservation refused, the rows reset",
   "an update keeps wide index keys",
   "a delete step copies keys into its undo entries",
   "a delete step's mark tables grow",
@@ -2544,4 +2550,22 @@ export const WRITE_TASK_SLICING_REACH = [
   "unique violation at exact suspect yield boundary",
   "unique violation past suspect yield boundary",
   "non-uniform backfill delta rejected from staging",
+] as const;
+
+/** Stored key forwards against their model (`write/key-moves.test.ts`). */
+export const WRITE_KEY_MOVES_STATES = [
+  "chain",
+  "swap",
+  "expired",
+  "old key resolved",
+  "reference followed",
+  "unchecked reference moved",
+  "unchecked reference without a row",
+  "retired key refused",
+  "row of a forward deleted",
+  "savepoint rollback",
+  "crash",
+  "reopen",
+  "export and import",
+  "changes lost",
 ] as const;

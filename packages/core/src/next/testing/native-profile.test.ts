@@ -34,6 +34,7 @@ const known = {
   14: { manifest: 17, vocabulary: 2099132724 },
   15: { manifest: 18, vocabulary: 1626587138 },
   16: { manifest: 19, vocabulary: 514166712 },
+  17: { manifest: 19, vocabulary: 4201901159 },
 };
 for (const seed of seedsFor("next-native-profile", [0xb2a1, 0xb2a2]))
   it(`refuses an unassigned native vocabulary before acquisition seed ${String(seed)}`, () => {
@@ -48,9 +49,9 @@ for (const seed of seedsFor("next-native-profile", [0xb2a1, 0xb2a2]))
           expect(Object.isFrozen(NATIVE_READER_PROFILES)).toBe(true);
           expect(Object.isFrozen(NATIVE_READER_PROFILES[DURABLE_READER_VERSION])).toBe(true);
           const vocabulary = nativeVocabularyFingerprint();
-          expect(DURABLE_READER_VERSION).toBe(16);
+          expect(DURABLE_READER_VERSION).toBe(17);
           expect(MANIFEST_FORMAT_VERSION).toBe(19);
-          expect(vocabulary).toBe(known[16].vocabulary);
+          expect(vocabulary).toBe(known[17].vocabulary);
           expect(() =>
             requireNativeReaderProfile(DURABLE_READER_VERSION, MANIFEST_FORMAT_VERSION, vocabulary),
           ).not.toThrow();
@@ -65,10 +66,10 @@ for (const seed of seedsFor("next-native-profile", [0xb2a1, 0xb2a2]))
           reach.reach("unassigned nested vocabulary");
           // Preserve9..255:14 is now assigned, so assert its acceptance rather than removing it
           // from the generator. Every history also exercises mismatched older selectors.
-          for (const selector of [unsupported, 7, 8, 10, 11, 12, 13, 14, 15, 16, 255]) {
+          for (const selector of [unsupported, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 255]) {
             const check = () =>
               requireNativeReaderProfile(selector, MANIFEST_FORMAT_VERSION, vocabulary);
-            if (selector === 16) {
+            if (selector === 17) {
               expect(check).not.toThrow();
               reach.reach("assigned selector in preserved population");
             } else {
@@ -156,8 +157,9 @@ for (const seed of seedsFor("next-native-writer-profile", [0xb2c5, 0xb2c6]))
             14: { manifest: 17, vocabulary: 2099132724 },
             15: { manifest: 18, vocabulary: 1626587138 },
             16: { manifest: 19, vocabulary: 514166712 },
+            17: { manifest: 19, vocabulary: 4201901159 },
           };
-          expect(DURABLE_WRITER_VERSION).toBe(16);
+          expect(DURABLE_WRITER_VERSION).toBe(17);
           expect(NATIVE_WRITER_PROFILES).toEqual(knownWriter);
           const current = nativeVocabularyFingerprint(
             CATALOG_RECORD_SCHEMAS,
@@ -165,13 +167,13 @@ for (const seed of seedsFor("next-native-writer-profile", [0xb2c5, 0xb2c6]))
             "write",
           );
           expect(MANIFEST_FORMAT_VERSION).toBe(19);
-          expect(current).toBe(knownWriter[16].vocabulary);
+          expect(current).toBe(knownWriter[17].vocabulary);
           requireNativeWriterProfile(DURABLE_WRITER_VERSION, MANIFEST_FORMAT_VERSION, current);
           reach.reach("assigned rewrite vocabulary");
-          for (const selector of [future, 8, 10, 11, 12, 13, 14, 15, 16, 255]) {
+          for (const selector of [future, 8, 10, 11, 12, 13, 14, 15, 16, 17, 255]) {
             const check = () =>
               requireNativeWriterProfile(selector, MANIFEST_FORMAT_VERSION, current);
-            if (selector === 16) {
+            if (selector === 17) {
               expect(check).not.toThrow();
               reach.reach("assigned selector in preserved population");
             } else

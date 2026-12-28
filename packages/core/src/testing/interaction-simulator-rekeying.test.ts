@@ -38,29 +38,52 @@ const stores: ReadonlyArray<{ name: StoreKind }> = [
   { name: "opfs" },
 ];
 
-describe.each(stores)("interaction simulator with rekeying over $name", ({ name }) => {
-  const reach = createReach(`interaction-simulator-rekeying over ${name}`, DECLARED_REACH);
-  afterAll(() => {
-    reach.assertReached();
-  });
-  it.each(seedsFor("interaction-simulator-rekeying", [0x4e4b, 0xbeef]))("seed %i", async (seed) => {
-    const driver = await createNextInteractionDriver(name);
-    try {
-      const plan = generateInteractionPlan(seed, {
-        length: 200,
-        connections: 3,
-        tables: 2,
-        keySpace: 16,
-        rekeying: true,
-      });
-      expect(plan.interactions.some((interaction) => interaction.kind === "rekey")).toBe(true);
-      const result = await runInteractionPlan(plan, driver);
-      expect(result.interactions).toBe(plan.interactions.length);
-      expect(result.acceptedWrites).toBeGreaterThan(20);
-      expect(result.rejectedConflicts).toBe(0);
-      reach.recordHistory(result.reached);
-    } finally {
-      await driver.close();
-    }
-  });
-});
+/** With unique columns, whose upserts name the primary key beside another arbiter. */
+const campaigns = [
+  {
+    constraints: false,
+    seeds: seedsFor("interaction-simulator-rekeying", [0x4e4b, 0xbeef]),
+    reached: DECLARED_REACH,
+  },
+  {
+    constraints: true,
+    seeds: seedsFor("interaction-simulator-rekeying-constraints", [4, 14]),
+    reached: [...DECLARED_REACH, "retired-key-proposed"],
+  },
+] as const;
+
+const cases = stores.flatMap(({ name }) => campaigns.map((campaign) => ({ name, ...campaign })));
+
+describe.each(cases)(
+  "interaction simulator with rekeying over $name, constraints $constraints",
+  ({ name, constraints, seeds, reached }) => {
+    const reach = createReach<InteractionReachState>(
+      `rekeying simulator over ${name}, constraints ${String(constraints)}`,
+      reached,
+    );
+    afterAll(() => {
+      reach.assertReached();
+    });
+    it.each(seeds)("seed %i", async (seed) => {
+      const driver = await createNextInteractionDriver(name);
+      try {
+        const plan = generateInteractionPlan(seed, {
+          length: 200,
+          connections: 3,
+          tables: 2,
+          keySpace: 16,
+          rekeying: true,
+          constraints,
+        });
+        expect(plan.interactions.some((interaction) => interaction.kind === "rekey")).toBe(true);
+        const result = await runInteractionPlan(plan, driver);
+        expect(result.interactions).toBe(plan.interactions.length);
+        expect(result.acceptedWrites).toBeGreaterThan(20);
+        expect(result.rejectedConflicts).toBe(0);
+        reach.recordHistory(result.reached);
+      } finally {
+        await driver.close();
+      }
+    });
+  },
+);

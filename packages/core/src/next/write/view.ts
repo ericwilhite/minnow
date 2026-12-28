@@ -82,6 +82,7 @@ import { groupRootOf, type Memtable } from "./memtable.js";
 import type { KeyDelta } from "./key-hash.js";
 import { MAX_KEY_BYTES, type RunEntry, type RunReader } from "./runs.js";
 import {
+  groupDeletedCount,
   groupDeletions,
   resolveTableView,
   type Shared,
@@ -212,15 +213,6 @@ function missingStatistics(column: ColumnDef | undefined, rows: number): ColumnS
     missing !== null &&
     (missing.validity === null || ((missing.validity[0] ?? 0) & 1) !== 0);
   return { nullCount: valid ? 0 : rows, min: null, max: null, dictionarySize: null };
-}
-
-/** Count without allocating a deletion-position array during table totals. */
-function groupDeletedCount(view: TableView, groupId: number, bound: number): number {
-  const after = view.foldedThrough;
-  return (
-    (view.groupDeletes.byGroup.get(groupId)?.countBetween(after, bound) ?? 0) +
-    (view.groupSources.get(groupId)?.deletions.countBetween(after, bound) ?? 0)
-  );
 }
 
 /**
@@ -2431,6 +2423,25 @@ export class ViewIndex implements IndexReader {
     if (this.def.invalid === true) throw new IndexUnavailableError(this.def.id);
     if (this.def.kind !== "ordered") throw new TypeError("An equality index serves lookups only");
     return new StreamingRangeCursor(this, range, direction);
+  }
+
+  /** The first live row ids of `range`, at most `count`; memory it takes is given back at the end. */
+  async first(range: KeyRange, count: number): Promise<number[]> {
+    if (this.withRoom !== undefined)
+      return this.withRoom(() => new ViewIndex(this.def, this.table).first(range, count));
+    const cursor = this.range(range, "asc");
+    try {
+      const out = new Float64Array(count);
+      let found = 0;
+      while (found < count) {
+        const more = await cursor.next(out.subarray(found));
+        if (more === 0) break;
+        found += more;
+      }
+      return Array.from(out.subarray(0, found), (locator) => this.table.rowId(locator));
+    } finally {
+      cursor.close();
+    }
   }
 
   /** Every live (key, rowId) in `range`, resolved, sorted by key then row id. */

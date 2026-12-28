@@ -6,7 +6,7 @@
  * parent rows together is much faster, and ends the same unless one action changes what another one
  * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
-import { followsOnly, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
+import { updateAction, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { Catalog } from "./catalog.js";
 
@@ -91,8 +91,8 @@ interface KeyOfParent {
 const parentKeys = new WeakMap<Catalog, Map<number, readonly KeyOfParent[]>>();
 
 /**
- * The foreign keys that act when a key of `parentId` changes, in the order they were made: the
- * enforced ones, and those NOT ENFORCED that follow it (`followsOnly`).
+ * The foreign keys that act when a key of `parentId` changes, in the order they were made
+ * (`updateAction`).
  */
 export function followersOf(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
   let known = parentKeys.get(catalog);
@@ -102,7 +102,7 @@ export function followersOf(catalog: Catalog, parentId: number): readonly KeyOfP
   if (keys === undefined) {
     keys = catalog.tables
       .flatMap((child) => child.foreignKeys.map((fk) => ({ child, fk })))
-      .filter(({ fk }) => fk.parentTableId === parentId && (fk.enforced || followsOnly(fk)))
+      .filter(({ fk }) => fk.parentTableId === parentId)
       .sort((a, b) => a.fk.id - b.fk.id);
     known.set(parentId, keys);
   }
@@ -162,15 +162,12 @@ function planOf(
       ),
     );
   /** `filled`: the parent's columns that may have got anything but a NULL. */
-  const follows = ({ child, fk }: KeyOfParent, filled: boolean): Step =>
-    fk.onUpdate === "restrict" || fk.onUpdate === "noAction"
+  const follows = ({ child, fk }: KeyOfParent, filled: boolean): Step => {
+    const action = updateAction(fk);
+    return action === "restrict" || action === "noAction"
       ? reach(fk, child, "asks")
-      : reach(
-          fk,
-          child,
-          "assigns",
-          fk.onUpdate === "setNull" || (fk.onUpdate !== "setDefault" && !filled),
-        );
+      : reach(fk, child, "assigns", action === "setNull" || (action !== "setDefault" && !filled));
+  };
   const rekeyed = (
     parent: TableDef,
     assigned: ReadonlySet<number>,
@@ -293,7 +290,9 @@ function refusalsOf({ key, does, child, assigned, filled }: Step): number {
       (other) =>
         other.enforced &&
         writes(other) &&
-        (other.id !== key.id || key.onDelete === "setDefault" || key.onUpdate === "setDefault"),
+        (other.id !== key.id ||
+          key.onDelete === "setDefault" ||
+          updateAction(key) === "setDefault"),
     ).length
   );
 }
