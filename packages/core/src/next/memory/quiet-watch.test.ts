@@ -182,6 +182,19 @@ it("refuses a reader beside an idle writer that gives nothing back", async () =>
   expect(await after(ask("reader", SHORT))).toMatchObject(refused);
 });
 
+it("refuses a reader beside idle credit that whoever comes first may use", async () => {
+  const { governor, hold, ask } = await setup();
+  const credit = 4096;
+  const pool = await hold("shared idle credit", 0);
+  const phase = await hold("phase", credit);
+  expect(governor.transferCredit(phase, pool, credit)).toBe(true);
+  phase.close();
+  await governor.admitGroup({ label: "register", idleCredit: pool, grants: [] });
+  // It is served from that credit too, and lacks as much as without it.
+  expect(await after(ask("reader", SHORT + credit))).toMatchObject(refused);
+  expect(pool.held).toBe(credit);
+});
+
 it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void>]>([
   [
     "another query runs",

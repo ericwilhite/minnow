@@ -2755,12 +2755,13 @@ export class Governor implements MemoryGovernor {
    * is served once the statement it waits for is refused. Running work (another statement, a
    * flush, a merge, an export) holds a grant while it runs, and nothing is refused beside it. A
    * grant that keeps only idle credit counts as running too (a query between batches keeps its
-   * minimum). Three kinds of holder are not running:
+   * minimum). Four kinds of holder are not running:
    * - the statement itself and the writer it holds: it waits (`QuietOwner.keeps`);
    * - every other waiting request, and what it keeps: it frees nothing while it waits (so a
    *   reader queued behind a bulk write beside a live query is not counted as running work);
    * - what only an outside caller frees: a cursor whose client has not taken its frames
    *   (`waitForCaller`), and the caches' pinned bytes (live queries).
+   * - idle credit that the queries running in phases share: the head of the queue has it already.
    *
    * One wait is left: a statement without the writer's turn waits for an open transaction whose
    * caller has the next move, since its idle timeout ends it.
@@ -2790,7 +2791,7 @@ export class Governor implements MemoryGovernor {
       const callersTransaction =
         owner.idleTransaction() || writer.grants.some((grant) => parked.has(grant as GrantImpl));
       for (const grant of this.#grants) {
-        if (grant.closed || grant.held === 0) continue;
+        if (grant.closed || grant.held === 0 || this.#idleCredit.has(grant)) continue;
         if (!keeps.has(grant) && !this.#permanentGrants.has(grant) && !parked.has(grant))
           return null;
       }
