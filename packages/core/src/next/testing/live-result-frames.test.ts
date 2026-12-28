@@ -78,6 +78,16 @@ function wait(governor: Governor): Waiting {
     );
   return waiting;
 }
+/** Table `w`: so many columns that each buffer of a frame is short. */
+async function wide(client: ProtocolClient, rows: number): Promise<void> {
+  const columns = Array.from({ length: 150 }, (_, at) => String(at));
+  await client.query(
+    `CREATE TABLE w (id INTEGER PRIMARY KEY, ${columns.map((at) => `c${at} INTEGER`).join(", ")})`,
+  );
+  await client.query(
+    `INSERT INTO w SELECT i, ${columns.map((at) => `i + ${at}`).join(", ")} FROM generate_series(1, ${String(rows)}) i`,
+  );
+}
 /** Calls `then` when a live query has taken the first frame of a result. */
 function afterFirstFrame(engine: OwnerEngine, then: () => void): void {
   const open = engine.openSession.bind(engine);
@@ -303,6 +313,60 @@ it("a run behind a statement that waits gives it the room set aside for its resu
     handle.close();
   } finally {
     served?.close();
+    await owner.close();
+  }
+});
+
+// Sending copies a frame's short buffers, so the wide result has room for a copy of all of it.
+it("a result that was sent leaves nothing behind that a query beside it waits for", async () => {
+  const owner = await publicOwner({ capBytes: 32 << 20 });
+  const { governor } = owner.core.harness;
+  try {
+    await wide(owner.client, 1_500);
+    // The first one asks for nearly all that can be free, once the wide result is there.
+    let read: (() => void) | undefined;
+    const wideRead = new Promise<void>((resolve) => (read = resolve));
+    let asked = 0;
+    const open = owner.engine.openSession.bind(owner.engine);
+    vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = open(...args);
+      if (args[0] !== "live") return session;
+      if (asked === 0) {
+        const { capBytes, reserveBytes, permanentBytes } = governor;
+        const minimumBytes = (asked = capBytes - reserveBytes - permanentBytes - (1 << 20));
+        const begin = session.begin.bind(session);
+        vi.spyOn(session, "begin").mockImplementation(async (...input) => {
+          await begin(...input);
+          await wideRead;
+          (await governor.admit({ label: "nearly all", minimumBytes, spillable: false })).close();
+        });
+        return session;
+      }
+      const run = session.run.bind(session);
+      vi.spyOn(session, "run").mockImplementation((...input) => {
+        const execution = run(...input);
+        const next = execution.results.next.bind(execution.results);
+        vi.spyOn(execution.results, "next").mockImplementation(async () => {
+          const frame = await next();
+          if (frame === null) read?.();
+          return frame;
+        });
+        return execution;
+      });
+      return session;
+    });
+    const seen: string[] = [];
+    const subscribe = (sql: string) =>
+      owner.client.subscribeLive(sql, [], {
+        onResult: (result) => void seen.push(`${String(decodeResult(result).rowCount)} rows`),
+        onError: (error) => void seen.push(error.message),
+      });
+    const handles = [subscribe("SELECT count(*) AS n FROM w"), subscribe("SELECT * FROM w")];
+    await until(() => seen.length === 2);
+    expect(seen.sort()).toEqual(["1 rows", "1500 rows"]);
+    expect(asked).toBeGreaterThan(20 << 20);
+    for (const handle of handles) handle.close();
+  } finally {
     await owner.close();
   }
 });
