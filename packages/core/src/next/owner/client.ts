@@ -1238,8 +1238,10 @@ export class ProtocolClient {
     params: readonly WireValue[],
     options: ClientLiveOptions,
   ): ClientLiveHandle {
-    if (this.#closed) throw new ClientClosedError();
-    if (this.#replaced !== null) throw this.#replaced;
+    // A client that is superseded, or whose database was replaced (which also closes it), says so in
+    // the query's snapshot: this may run inside a render.
+    const ended = this.#superseded !== null || this.#replaced !== null;
+    if (this.#closed && !ended) throw new ClientClosedError();
     const state: ClientLiveState = {
       sql,
       params: structuredClone(params),
@@ -1255,10 +1257,8 @@ export class ProtocolClient {
       token: 0,
       closed: false,
     };
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
-    if (this.#closed) throw new ClientClosedError();
-    // A superseded client says so in the query's snapshot: this may run inside a render.
-    if (this.#superseded === null) this.#live.add(state);
+    if (this.#closed && !ended) throw new ClientClosedError();
+    if (!ended) this.#live.add(state);
     this.#startLive(state);
     this.onActivity?.();
     return {
@@ -1295,10 +1295,6 @@ export class ProtocolClient {
   }
   /** `restarting`: the client subscribes again on its own (`ClientLiveState.restarting`). */
   #startLive(state: ClientLiveState, restarting = false): void {
-    if (this.#replaced !== null) {
-      this.#liveError(state, this.#replaced);
-      return;
-    }
     const token = ++state.token;
     const generation = this.#generation;
     state.initialErrorHandled = false;
@@ -1310,13 +1306,17 @@ export class ProtocolClient {
       /* Consumer isolation. */
     }
     // Loading may close, refresh or reconnect synchronously. Only its current job registers.
-    if (state.closed || this.#closed || state.token !== token || generation !== this.#generation)
+    if (state.closed || state.token !== token || generation !== this.#generation) return;
+    if (this.#replaced !== null) {
+      this.#liveError(state, this.#replaced);
       return;
+    }
     if (this.#superseded !== null) {
       this.#supersededLives.push(state);
       if (!this.#keepsLives) this.endLives();
       return;
     }
+    if (this.#closed) return;
     const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
       live: state,
     });
