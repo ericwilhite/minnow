@@ -6769,6 +6769,18 @@ export const PHASE_WIDE_ROWS_REACH = [
   "a value of 1 MB and more",
 ] as const;
 
+/** What start-over-pglite.test.ts must reach: inner plans that found no memory beside their reader. */
+export const START_OVER_REACH = [
+  "one plan computed first",
+  "several plans computed first",
+  "beside a scalar subquery",
+  "beside a set subquery",
+  "beside a shared subquery",
+  "joined to groups",
+  "joined on computed values",
+  "a wide parameter",
+] as const;
+
 /** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
 export const PLAN_MINIMUM_REACH = [
   "many operators under a small cap",

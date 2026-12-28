@@ -6290,12 +6290,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           runtime.compactJoins.add(id);
         }
       };
-      if (runtime.minimumBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
+      if (runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
       const room = Math.min(unusedRoom(), servableCap());
       compact((id) => runtime.readsStoredValues(id));
-      if (runtime.minimumBytes(entries) > room) compact(() => true);
+      if (runtime.requiredBytes(entries) > room) compact(() => true);
       // Without a source, no smaller read can make room.
-      if (sources.length === 0 && runtime.minimumBytes(entries) > servableCap()) leastJoinSteps();
+      if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap()) leastJoinSteps();
     };
     /** Gives the aggregates that may spill the least buffers to do it with. */
     const leastSpillBuffers = (): void => {
@@ -6426,9 +6426,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       fitJoins();
       // A certified hash workspace is optional. Prefer external spilling when it has a smaller
       // complete minimum and is what makes this execution admissible. No credit is held yet.
-      while (runtime.minimumBytes(entries) > runtime.sizingBytes) {
+      while (runtime.requiredBytes(entries) > runtime.sizingBytes) {
         let best: (typeof entries)[number] | undefined,
-          total = runtime.minimumBytes(entries);
+          total = runtime.requiredBytes(entries);
         for (const entry of entries) {
           const planner = aggregatePlanners.get(entry.rel.id),
             prior = choices.get(entry.rel.id);
@@ -6438,7 +6438,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           entry.minimum = fallback.minimum;
           entry.loanSlots = fallback.loans;
           configureChoice(entry.rel.id, fallback);
-          const candidate = runtime.minimumBytes(entries);
+          const candidate = runtime.requiredBytes(entries);
           Object.assign(entry, saved);
           configureChoice(entry.rel.id, prior);
           if (candidate < total) {
@@ -6463,7 +6463,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             restored,
             (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
           );
-      if (runtime.minimumBytes(entries) + restored > Math.min(unusedRoom(), servableCap()))
+      if (runtime.requiredBytes(entries) + restored > Math.min(unusedRoom(), servableCap()))
         leastSpillBuffers();
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
@@ -7433,7 +7433,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // happens once on the ordinary path; only a sizing retry repeats it.
         if (needsChoices) yield* readValue(chooseAggregates());
         else fitJoins();
-        const minimum = runtime.minimumBytes(entries);
+        const minimum = runtime.requiredBytes(entries);
         const servable =
           runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
         const room = Math.min(unusedRoom(), servable);
@@ -7576,7 +7576,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const smaller = smallerProgram(
         () =>
           options.spooled === undefined
-            ? runtime.minimumBytes(entries)
+            ? runtime.requiredBytes(entries)
             : expansionMinimumBytes(runtime, entries),
         aggregatePlanners.size === 0 ? fallback : null,
       );
