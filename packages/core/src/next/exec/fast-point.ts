@@ -1229,12 +1229,6 @@ function collectCursors(
         open = false;
         cursor.close();
       };
-      const linked = ownedSignal(signal);
-      linked.addEventListener("abort", close, { once: true });
-      const cleanup = () => {
-        linked.removeEventListener("abort", close);
-        close();
-      };
 
       const pullFrom = (remSkip: number): MaybePromise<"done" | "overflow"> => {
         let skip = remSkip;
@@ -1280,10 +1274,17 @@ function collectCursors(
       try {
         stepRes = pullFrom(pi === 0 ? skipCount : 0);
       } catch (error) {
-        cleanup();
+        close();
         throw error;
       }
       if (isPromise(stepRes)) {
+        const linked = ownedSignal(signal);
+        if (linked.aborted) close();
+        else linked.addEventListener("abort", close, { once: true });
+        const cleanup = () => {
+          linked.removeEventListener("abort", close);
+          close();
+        };
         return stepRes.then(
           (status) => {
             cleanup();
@@ -1297,7 +1298,7 @@ function collectCursors(
           },
         );
       }
-      cleanup();
+      close();
       signal.throwIfAborted();
       if (stepRes === "overflow") return { kind: "overflow" };
     }
@@ -2768,14 +2769,14 @@ function tryFastRows(
                   spec,
                   runtime,
                   sink,
-                  index,
-                  indexWidth,
                   grants.scratch,
                   grants.result,
                   execTable,
                   retained,
                   sizingLimitVal,
                   sizingOffsetVal,
+                  sizingLocators,
+                  sizingCount,
                   sizingOrderSatisfied,
                   fallback,
                 );
@@ -2983,21 +2984,20 @@ function executeFastRowsAfterReserve(
   spec: FastRowsSpec,
   runtime: QueryRuntime,
   sink: Operator,
-  index: ReturnType<QueryRuntime["view"]["index"]>,
-  indexWidth: number,
   scratchGrant: Grant,
   resultGrant: Grant | null,
   cachedTable: TableSnapshot | null,
   retained: boolean,
   limitVal: number | null,
   offsetVal: number,
-  sizingOrderSatisfied: boolean,
+  locators: Float64Array,
+  locatorCount: number,
+  orderSatisfied: boolean,
   fallback: () => MaybePromise<void>,
 ): MaybePromise<void> {
   const openReaders: ChunkPages[] = [];
   const openedRoots: Array<Held<GroupRoot>> = [];
   const borrowedMemSegs: MemorySegment[] = [];
-  const keyBatches: KeyBatch[] = [];
   let execSlots: FlatVector[] = [];
   const transfer = { transferred: false, committed: false };
   const onTransfer = () => {
@@ -3008,7 +3008,7 @@ function executeFastRowsAfterReserve(
   };
 
   const cleanup = () => {
-    releaseFastScratch(openReaders, openedRoots, borrowedMemSegs, keyBatches, !retained);
+    releaseFastScratch(openReaders, openedRoots, borrowedMemSegs, [], !retained);
     closeGrant(scratchGrant);
     if (!transfer.transferred) resultGrant?.close();
   };
@@ -3282,70 +3282,21 @@ function executeFastRowsAfterReserve(
     }
   };
 
-  let execCollect: MaybePromise<CursorCollectResult>;
-  let execOrderSatisfied = sizingOrderSatisfied;
-  try {
-    const slots = bindFastParams(plan, runtime, scratchGrant);
-    if (slots === null) {
-      cleanup();
-      return fallback();
-    }
-    execSlots = slots;
-    const access = resolveAccess(spec, index, indexWidth, slots, scratchGrant, keyBatches);
-    if (access === null) {
-      cleanup();
-      return fallback();
-    }
-    if (access.empty) {
-      return finishWithLocators(EMPTY_LOCATORS, 0, false);
-    }
-    const deferSkip = spec.innerProjectInitSlots.length > 0 && offsetVal > 0;
-    execOrderSatisfied = access.orderSatisfied && !deferSkip;
-    const maxPull =
-      execOrderSatisfied && limitVal !== null
-        ? Math.min(limitVal, FAST_MAX_ROWS)
-        : FAST_MAX_ROWS + 1;
-    const skipCount = execOrderSatisfied && offsetVal > 0 ? offsetVal : 0;
-
-    const collected = collectAccess(
-      access,
-      index,
-      scratchGrant,
-      runtime.signal,
-      skipCount,
-      maxPull,
-    );
-    if (collected === null) {
-      cleanup();
-      return fallback();
-    }
-    execCollect = collected;
-  } catch (error) {
-    cleanup();
-    if (isFatalFastError(error, runtime.signal)) throw error;
-    return fallback();
-  }
-
-  if (isPromise(execCollect)) {
-    return execCollect.then(
-      (res) => {
-        if (res.kind !== "ok") {
-          cleanup();
-          return fallback();
-        }
-        return finishWithLocators(res.locators, res.count, execOrderSatisfied);
-      },
-      (error: unknown) => {
+  if (spec.outputExprs.some((expr) => expr.kind === "param" && !expr.isInitPlan)) {
+    try {
+      const slots = bindFastParams(plan, runtime, scratchGrant);
+      if (slots === null) {
         cleanup();
-        throw error;
-      },
-    );
+        return fallback();
+      }
+      execSlots = slots;
+    } catch (error) {
+      cleanup();
+      if (isFatalFastError(error, runtime.signal)) throw error;
+      return fallback();
+    }
   }
-  if (execCollect.kind !== "ok") {
-    cleanup();
-    return fallback();
-  }
-  return finishWithLocators(execCollect.locators, execCollect.count, execOrderSatisfied);
+  return finishWithLocators(locators, locatorCount, orderSatisfied);
 }
 
 type StoredChunk = GroupRoot["columns"][number];

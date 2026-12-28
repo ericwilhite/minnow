@@ -231,4 +231,88 @@ describe("fast-point regressions", () => {
       await core.close();
     }
   });
+
+  it("probes the index only once per fast-point lookup while preserving parameterized outputs", async () => {
+    const core = await new StorageCore(1024).open();
+    try {
+      await core.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)");
+      await core.execute(
+        "INSERT INTO items SELECT i, i % 10, i * 3 FROM generate_series(1, 200) AS s(i)",
+      );
+      await core.harness.path.quiesce();
+      const prep = core.prepare("SELECT id, grp, val FROM items WHERE id = $1");
+      const prepWithOut = core.prepare("SELECT id, $2::int AS tag FROM items WHERE id = $1");
+
+      let probes = 0;
+      const pin = core.harness.path.pin();
+      const countingPin = new Proxy(pin, {
+        get(target, prop) {
+          if (prop === "index") {
+            return (tableId: number, indexId: number) => {
+              const idx = target.index(tableId, indexId);
+              return new Proxy(idx, {
+                get(it, ip) {
+                  if (ip === "planProbe") {
+                    return (...args: Parameters<typeof it.planProbe>) => {
+                      probes++;
+                      return it.planProbe(...args);
+                    };
+                  }
+                  if (ip === "probe") {
+                    return (...args: Parameters<typeof it.probe>) => {
+                      probes++;
+                      return it.probe(...args);
+                    };
+                  }
+                  const v: unknown = Reflect.get(it, ip, it);
+                  return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(it) : v;
+                },
+              });
+            };
+          }
+          const v: unknown = Reflect.get(target, prop, target);
+          return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        },
+      });
+      try {
+        const exec1 = core.start(prep, [42], undefined, core.harness.governor, countingPin);
+        const rows1: unknown[][] = [];
+        for (;;) {
+          const frame = await exec1.execution.results.next();
+          if (frame === null) break;
+          rows1.push(frame.payload.columns.map((c) => (c.form === "flat" ? c.data : null)));
+          frame.release();
+        }
+        const done1 = await exec1.execution.executed;
+        expect(done1.rowCount).toBe(1);
+        expect(probes).toBe(1);
+
+        probes = 0;
+        const exec2 = core.start(
+          prepWithOut,
+          [42, 999],
+          undefined,
+          core.harness.governor,
+          countingPin,
+        );
+        for (;;) {
+          const frame = await exec2.execution.results.next();
+          if (frame === null) break;
+          frame.release();
+        }
+        const done2 = await exec2.execution.executed;
+        expect(done2.rowCount).toBe(1);
+        expect(probes).toBe(1);
+      } finally {
+        pin.release();
+      }
+      const res = await core.execute(
+        "SELECT id, $2::int AS tag FROM items WHERE id = $1",
+        [42, 999],
+      );
+      expect(rowsOf(res)).toEqual([{ id: 42, tag: 999 }]);
+    } finally {
+      await core.close();
+    }
+  });
 });
