@@ -56,6 +56,7 @@ export const FROZEN_SIGNALS = {
   supersede: { t: "supersede", ...VERSIONS },
   connect: { t: "connect", v: 1, link: "minnow:db:0123456789abcdef" },
   terminated: { t: "terminated", ownerId: "8899aabbccddeeff" },
+  cannotHost: { t: "cannotHost" },
 } as const;
 
 /**

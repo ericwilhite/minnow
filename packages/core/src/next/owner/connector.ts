@@ -1291,6 +1291,8 @@ export class OwnerConnector {
   }
 
   // ---- without a shared broker ----
+    if (this.#asked && !this.#asksNobody)
+      this.#announcements?.postMessage({ t: "cannotHost" } satisfies SkewSignal);
 
   #noBrokerWaitMs(): number {
     return this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS;
@@ -1863,6 +1865,11 @@ export class OwnerConnector {
     const holder = await this.#hostHolder();
     if (!this.#isConnected() || this.#client.generation !== generation) return;
     // Our owner still holds the host lock: the announcement is stale or forged.
+    if (signal.t === "cannotHost") {
+      this.#ownerMakesWay = false;
+      this.#yieldUntil = 0;
+      this.#wakeRegistered();
+    }
     if (owner !== null && owner !== "" && holder === owner) return;
     this.#ownerLeft("closing");
   }

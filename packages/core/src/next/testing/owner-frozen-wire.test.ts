@@ -190,6 +190,9 @@ it("the reload note keeps the form in which 1.0.0 writes and reads it", async ()
         tell: () => undefined,
       });
     const note = () => notes.get(FROZEN_NAMES.reloadNote);
+    // The newer build has the database all the time.
+    const held = world.registry.context();
+    void held.request(FROZEN_NAMES.hostLock, {}, () => new Promise(() => undefined));
     expect(supersede().reloading).toBe(true);
     expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.first);
     vi.setSystemTime(first + 10_000);
@@ -198,8 +201,6 @@ it("the reload note keeps the form in which 1.0.0 writes and reads it", async ()
     expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.second);
     // Then it waits for the newer build, and does not reload at the minute.
     vi.setSystemTime(first + 70_000);
-    const held = world.registry.context();
-    void held.request(FROZEN_NAMES.hostLock, {}, () => new Promise(() => undefined));
     expect(supersede().reloading).toBe(false);
     await vi.advanceTimersByTimeAsync(100_000);
     expect(note()).toBe(FROZEN_RELOAD_NOTES.second);
@@ -323,7 +324,8 @@ it("this build still sends every field that 1.0.0 reads", async () => {
   await until(() => unknown.heard.length > 0);
 
   for (const [name, message] of Object.entries(FROZEN_SIGNALS))
-    if (name !== "terminated") expectFields(sent(message), message, name);
+    // Sent by tabs in trouble: owner-handover.test.ts and multitab-resiliency.test.ts.
+    if (name !== "terminated" && name !== "cannotHost") expectFields(sent(message), message, name);
   for (const [name, message] of Object.entries(FROZEN_MESSAGES))
     expectFields(sent(message), message, name);
   expectFields(late.messages[0], FROZEN_LINK.linked, "linked");

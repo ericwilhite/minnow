@@ -2,8 +2,8 @@
  * What a page does once a newer build has the database and this one cannot follow
  * (`whenSuperseded`): it reloads, which loads the newer build, and does so at most once a minute.
  * A server or a cache that still hands out the old page must not make it reload for ever: a page
- * superseded again right after a reload tries once more when the minute is over, and then only
- * when the newer build has let go of the database.
+ * superseded again right after a reload tries once more when the minute is over. It also tries
+ * whenever the newer build has let go of the database, since this build may have it again then.
  */
 import type { WebLockManager } from "../web-locks.js";
 import { hostLockName } from "./election.js";
@@ -22,9 +22,10 @@ export interface SupersededPage extends Pick<EventTarget, "addEventListener"> {
 
 /**
  * `intervalMs`: a page reloads at most once in it. `staysMs`: a page still there this long after
- * its reload counts as staying. Shorter in tests.
+ * its reload counts as staying. `settlesMs`: a database without an owner for this long has none: a
+ * further tab of the newer build would host it by then. Shorter in tests.
  */
-export const reloadTiming = { intervalMs: 60_000, staysMs: 5_000 };
+export const reloadTiming = { intervalMs: 60_000, staysMs: 5_000, settlesMs: 1_000 };
 
 /**
  * The note a page leaves for the next load, in `sessionStorage`. Later builds read and write it
@@ -64,6 +65,12 @@ export function supersedePage(options: {
   let stopped = false;
   let unwatch: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settling: ReturnType<typeof setTimeout> | undefined;
+  const stopWaiting = () => {
+    clearTimeout(timer);
+    clearTimeout(settling);
+    unwatch?.();
+  };
   const reload = (again: boolean): void => {
     const go = () => {
       if (stopped) return;
@@ -82,9 +89,23 @@ export function supersedePage(options: {
   };
   /** A reload after the first one that this load of the page could not make at once. */
   const reloadLater = (again: boolean) => {
-    if (!noteReload(page, database, again)) return;
+    stopWaiting();
+    if (stopped || !noteReload(page, database, again)) return;
     options.tell(true);
     reload(again);
+  };
+  const whenFree = (then: () => void): void => {
+    const watch = watchLock(options.locks, hostLockName(database));
+    unwatch = watch.stop;
+    watch.gone.addEventListener("abort", () => {
+      settling = setTimeout(() => {
+        void (options.locks.query?.() ?? Promise.resolve({ held: [] })).then(({ held }) => {
+          if (stopped) return;
+          if (held?.some(({ name }) => name === hostLockName(database))) whenFree(then);
+          else then();
+        });
+      }, reloadTiming.settlesMs);
+    });
   };
   let reloading = false;
   try {
@@ -92,20 +113,17 @@ export function supersedePage(options: {
     if (!(ago < reloadTiming.intervalMs)) {
       reloading = noteReload(page, database, false);
       if (reloading) reload(false);
-    } else
-      timer = setTimeout(() => {
-        if (!again) {
+    } else {
+      if (!again)
+        timer = setTimeout(() => {
           reloadLater(true);
-          return;
-        }
-        // Nobody else holds the database in the other cases: there is nothing to wait for.
-        if (options.error.reason !== "protocol" && options.error.reason !== "appVersion") return;
-        const watch = watchLock(options.locks, hostLockName(database));
-        unwatch = watch.stop;
-        watch.gone.addEventListener("abort", () => {
-          reloadLater(false);
+        }, reloadTiming.intervalMs - ago);
+      // Nobody else holds the database in the other cases: there is nothing to wait for.
+      if (options.error.reason === "protocol" || options.error.reason === "appVersion")
+        whenFree(() => {
+          reloadLater(again);
         });
-      }, reloadTiming.intervalMs - ago);
+    }
   } catch {
     // No `sessionStorage`: it keeps no note, so it does not reload.
   }
@@ -113,8 +131,7 @@ export function supersedePage(options: {
     reloading,
     stop: () => {
       stopped = true;
-      clearTimeout(timer);
-      unwatch?.();
+      stopWaiting();
     },
   };
 }

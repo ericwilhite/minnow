@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sleep, until } from "../async.test-support.js";
-import { handoverTiming, skewChannelName } from "../owner/election.js";
+import { HANDOVER_YIELD_MS, handoverTiming, skewChannelName } from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -18,6 +18,7 @@ import {
   type Welcome,
 } from "../owner/protocol.js";
 import { SessionLostError } from "../errors.js";
+import { FROZEN_SIGNALS } from "./frozen-wire.test-support.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 const welcome: Welcome = {
@@ -170,6 +171,9 @@ it.each([
           },
     );
     b.unloaded = unloaded;
+    const heard: unknown[] = [];
+    const channel = new BroadcastChannel(skewChannelName("db"));
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
     const read = n(b, 1);
     let slowest = 0;
     for (const end = performance.now() + 5_000; performance.now() < end; await sleep(20)) {
@@ -177,9 +181,12 @@ it.each([
       await a.db.execute("UPDATE t SET n = n + 1 WHERE id = 2");
       slowest = Math.max(slowest, performance.now() - from);
     }
+    channel.close();
     expect(await read).toBe(0);
     expect(a.starts).toBe(2);
-    expect(slowest).toBeLessThan(4_000);
+    // The older tab hosts again as soon as it hears that: it leaves the newer one no more time.
+    expect(heard).toContainEqual(FROZEN_SIGNALS.cannotHost);
+    expect(slowest).toBeLessThan(HANDOVER_YIELD_MS / 2);
     expect(b.starts + failed).toBeLessThan(10);
     // The older tab goes away and comes back: nobody asks it to leave again.
     await a.db.close();

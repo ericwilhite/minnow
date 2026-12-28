@@ -134,7 +134,10 @@ export const randomId = (): string => {
 
 /** A client that asked an older owner to step aside looks this often whether it has. */
 export const HANDOVER_RETRY_MS = 100;
-/** How long the other clients leave the election to the one that asked the owner to leave. */
+/**
+ * How long the other clients leave the election to the one that asked the owner to leave, unless it
+ * says before that it `cannotHost`.
+ */
 export const HANDOVER_YIELD_MS = 2_000;
 /**
  * What an owner that hands over waits for: a transaction or cursor whose caller asks nothing of
@@ -430,7 +433,12 @@ export type SkewSignal =
    * From the page hosting a hung owner: it terminated that worker, so a successor can start once
    * the browser has freed the worker's locks. Older builds ignore it.
    */
-  | { readonly t: "terminated"; readonly ownerId: string };
+  | { readonly t: "terminated"; readonly ownerId: string }
+  /**
+   * From a client that asked the owner to step aside and whose own owner then did not start: the
+   * others need not leave the election to it any longer (`HANDOVER_YIELD_MS`).
+   */
+  | { readonly t: "cannotHost" };
 
 export function compareProtocol(
   client: number,

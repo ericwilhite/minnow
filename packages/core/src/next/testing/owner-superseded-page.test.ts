@@ -374,6 +374,36 @@ it("after the minute it reloads once more, then when the newer build has let go"
   await open(page, []).db.ready();
 });
 
+it("within the minute it reloads when the newer build has let go, not when a further tab of it hosts", async () => {
+  reloadTiming.settlesMs = 200;
+  const page = new Page();
+  const events: Events = [];
+  await open(page, events).db.ready();
+  const next = newer();
+  await until(() => page.reloads === 1);
+  await expect(open(page, events).db.ready()).rejects.toBeInstanceOf(SupersededError);
+  const further = newer();
+  await next.close();
+  await sleep(600);
+  expect(page.reloads).toBe(1);
+  await further.close();
+  await until(() => page.reloads === 2);
+  expect(events).toEqual([{ reloading: true }, { reloading: false }, { reloading: true }]);
+  await open(page, []).db.ready();
+});
+
+it("its last call before the reload still ends", async () => {
+  const page = new Page();
+  const old = open(page, []);
+  await old.db.ready();
+  newer();
+  await until(() => old.db.status === "superseded");
+  let ended = false;
+  void old.db.execute("SELECT 1").catch(() => (ended = true));
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+  expect(ended).toBe(true);
+});
+
 it("a closed client reloads nothing later", async () => {
   reloadTiming.intervalMs = 200;
   const page = new Page();

@@ -516,9 +516,13 @@ type WaiterQueue = Set<WindowWaiter>;
 const timeout = setTimeout;
 /** Lets the page's other work run first: a message, a timer, its reload. */
 export const nextTask = (): Promise<void> => new Promise((resolve) => timeout(resolve, 0));
+/** Refusals that last, one after the other, before the page's other work gets its turn. */
+const REFUSALS_PER_TASK = 100;
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
+  /** Lasting refusals in this task (`#refusesTooOften`). */
+  #refusals = 0;
   /**
    * The liveness lock this client holds and announces in `hello` (election.ts `clientLockName`).
    * The connector sets it before connecting; it must name the lock actually held, or the owner
@@ -2611,6 +2615,18 @@ export class ProtocolClient {
   }
 
   /**
+   * Whether a refusal that lasts (superseded, no owner) must wait for the page's other work: an
+   * application that calls again at once, each time, must not keep the page from its reload or
+   * from the next owner. The first ones in a task do not wait, so a page on its way out still
+   * hears of its last call.
+   */
+  #refusesTooOften(error: Error): boolean {
+    if (error !== this.#superseded && !(error instanceof OwnerUnreachableError)) return false;
+    if (this.#refusals++ === 0) void nextTask().then(() => (this.#refusals = 0));
+    return this.#refusals > REFUSALS_PER_TASK;
+  }
+
+  /**
    * A request refused before it was issued (closed, a lost session, a full window): its promise
    * rejects, and so does a cursor's queue, which its consumer waits on.
    */
@@ -2627,12 +2643,7 @@ export class ProtocolClient {
     };
     return {
       seq: -1,
-      // An application that calls again at once, each time, must not keep the page from its reload
-      // or from the next owner: this refusal lasts, so it comes after the page's other work.
-      promise:
-        error === this.#superseded || error instanceof OwnerUnreachableError
-          ? nextTask().then(refuse)
-          : new Promise(refuse),
+      promise: this.#refusesTooOften(error) ? nextTask().then(refuse) : new Promise(refuse),
       retired: Promise.resolve(),
       sent: () => false,
     };
