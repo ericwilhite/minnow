@@ -456,7 +456,7 @@ export class ForwardView implements KeyForwards {
     for (const ordinal of ordinals) {
       const done = index.resolve(ordinalKey(ordinal), one);
       if (done instanceof Promise) await done;
-      found.push(...one);
+      for (const rowId of one) found.push(rowId);
     }
     return found;
   }

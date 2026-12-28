@@ -21,6 +21,7 @@ import {
   type CompiledStatement,
   type ParsedOperands,
 } from "../../engine/query.js";
+import { NUL } from "../../engine/minted-names.js";
 import { expressionHasVolatileOrSequenceCall } from "../../engine/optimizer.js";
 import type { CompiledQuery, Expression, Predicate, TableSource } from "../../plan/model.js";
 import type {
@@ -123,7 +124,7 @@ function members(expression: Expression, operator: "and" | "or"): Expression[] {
 }
 
 /** The parser tells two outputs of one name apart behind a NUL. */
-const spelled = (name: string): string => name.split("\u0000", 1)[0] ?? name;
+const spelled = (name: string): string => name.split(NUL, 1)[0] ?? name;
 
 class Reader {
   readonly pins: Pin[][] = [];
@@ -253,7 +254,7 @@ class Reader {
       }
       const starred = this.#star(block, expression.table);
       if (starred === null) return null;
-      outputs.push(...starred);
+      for (const output of starred) outputs.push(output);
     }
     const listed = block.pendingOutputAliases?.columns ?? [];
     const named = outputs.map((output, at) => ({ ...output, name: listed[at] ?? output.name }));
@@ -312,7 +313,7 @@ class Reader {
       for (const source of sources) {
         const outputs = this.#sourceOutputs(source);
         if (outputs === null) return null;
-        found.push(...outputs.filter(({ name }) => is(last, name)));
+        for (const output of outputs) if (is(last, output.name)) found.push(output);
       }
       if (found.length === 0 && last === 0) continue;
       const [first] = found;
@@ -520,7 +521,8 @@ class Reader {
       if (statement.query !== undefined) this.#block(statement.query, null);
       sources.push({ table: statement.table, alias: "excluded" });
     } else if (statement.from !== undefined) {
-      sources.push(statement.from.base, ...statement.from.joins);
+      sources.push(statement.from.base);
+      for (const join of statement.from.joins) sources.push(join);
       this.#sources(sources.slice(1), null);
     }
     const names: Names = { sources, outer: null };
@@ -704,7 +706,7 @@ export function keyUses(
       if (named.size === 0) continue;
       const pinned = [...byColumn].filter(([id]) => named.has(id));
       // `id = 1 AND id = 2` names two keys.
-      const times = Math.max(...pinned.map(([, same]) => same.length));
+      const times = pinned.reduce((most, [, same]) => Math.max(most, same.length), 0);
       for (let time = 0; time < times; time++) {
         const columnIds: number[] = [];
         const at: number[] = [];

@@ -85,8 +85,8 @@ export async function completeWrite(
   followed: readonly Vector[] | null,
 ): Promise<{ columns: readonly Vector[]; affected: readonly Vector[] }> {
   const { kind, start, width, assigned, generated } = shape;
-  const affected = affectedRows(shape, batch);
-  if (followed !== null) affected.splice(0, width, ...followed);
+  const given = affectedRows(shape, batch);
+  const affected = followed === null ? given : [...followed, ...given.slice(width)];
   const write = kind === "insert" ? affected.slice(0, width) : batch.columns.slice(0, start);
   if (kind === "delete" || width === 0 || complete === null) return { columns: write, affected };
   const rows = await complete({ ...batch, columns: affected.slice(0, width) });

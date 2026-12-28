@@ -8828,7 +8828,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Forwards are read through the indexes just compared.
       if (corruptIndexes.length === 0) {
         try {
-          brokenForwards.push(...(await brokenKeyForwards(snapshot, signal)));
+          for (const broken of await brokenKeyForwards(snapshot, signal))
+            brokenForwards.push(broken);
         } catch (error) {
           if (!(error instanceof StoreCorruptionError)) throw error;
           issues.push(error.message);
