@@ -49,11 +49,14 @@
  * - The broker uses its own `BROKER_PROTOCOL` (importing only constants/types from `election.js`), so builds that share it share
  *   one SharedWorker (same script URL). Its `instance` announcement carries `v`, and it answers a
  *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
- *   once, never by silence: a context on the other side of a broker format change fails fast
- *   (`OwnerUnreachableError` naming both versions) instead of after `BROKER_REQUEST_BOUND_MS`. The owner tab's own client skips the broker: it talks to
- *   its owner worker over a MessageChannel it creates.
- * - Without a shared broker: no broker at all (`openBroker: null`, or a browser with no
- *   SharedWorker, `sharedWorkerMissing`), or another one than the owner's. A SharedWorker is found
+ *   once, never by silence. A client whose broker speaks only later versions goes on as one
+ *   without a broker (below); if it finds no owner either, a newer build has the database and the
+ *   page is superseded. One that speaks only earlier versions is an `OwnerUnreachableError` naming
+ *   both. The owner tab's own client skips the broker: it talks to its owner worker over a
+ *   MessageChannel it creates.
+ * - Without a shared broker: no broker at all (`openBroker: null`, a browser with no SharedWorker,
+ *   `sharedWorkerMissing`, WebKit, `sharedWorkerHarmful`, or a broker of a later format), or
+ *   another one than the owner's. A SharedWorker is found
  *   by its script's URL, and a bundler puts a content hash in it, so tabs of two builds may use
  *   two brokers, and the owner registers only with its own. The client then asks the owner
  *   itself: `SkewSignal` `connect` on the BroadcastChannel, naming a channel made for this
@@ -132,7 +135,10 @@ export const randomId = (): string => {
 
 /** A client that asked an older owner to step aside looks this often whether it has. */
 export const HANDOVER_RETRY_MS = 100;
-/** How long the other clients leave the election to the one that asked the owner to leave. */
+/**
+ * How long the other clients leave the election to the one that asked the owner to leave, unless it
+ * says before that it `cannotHost`.
+ */
 export const HANDOVER_YIELD_MS = 2_000;
 /**
  * What an owner that hands over waits for: a transaction or cursor whose caller asks nothing of
@@ -203,6 +209,11 @@ export const STEP_DOWN_DRAIN_MS = 500;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
 /**
+ * How long an owner keeps a connection that has not said `hello`: longer than its client waits for
+ * the answer. A tab that closed, or gave up, before the port reached it says nothing. Shorter in tests.
+ */
+export const helloTiming = { boundMs: 2 * HANDSHAKE_TIMEOUT_MS };
+/**
  * Short handshake probe timeout when the broker hands back a port to an owner already proven
  * silent past `SILENT_PROBES_LIMIT`: lets a live owner whose old port dropped welcome at once,
  * without spinning 3 × `HANDSHAKE_TIMEOUT_MS` (15 s) against a remote hung owner. It does not
@@ -257,6 +268,16 @@ export function sharedWorkerMissing(error: unknown): boolean {
     (error.name === "ReferenceError" || error.name === "TypeError") &&
     error.message.includes("SharedWorker")
   );
+}
+
+/**
+ * Whether this is WebKit (Safari, and every browser on iOS), where a page must not use a
+ * SharedWorker: when the tab that opened it first closes, WebKit can freeze every other tab that
+ * uses it, or start their pages again (webkit-sharedworker.md). No code in those tabs can help.
+ */
+export function sharedWorkerHarmful(): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Tells WebKit by any browser's name.
+  return typeof navigator !== "undefined" && navigator.vendor === "Apple Computer, Inc.";
 }
 
 // --- Broker ------------------------------------------------------------------------------------
@@ -423,7 +444,12 @@ export type SkewSignal =
    * From the page hosting a hung owner: it terminated that worker, so a successor can start once
    * the browser has freed the worker's locks. Older builds ignore it.
    */
-  | { readonly t: "terminated"; readonly ownerId: string };
+  | { readonly t: "terminated"; readonly ownerId: string }
+  /**
+   * From a client that asked the owner to step aside and whose own owner then did not start: the
+   * others need not leave the election to it any longer (`HANDOVER_YIELD_MS`).
+   */
+  | { readonly t: "cannotHost" };
 
 export function compareProtocol(
   client: number,

@@ -14,7 +14,7 @@ import {
   referenceParts,
   rememberIdentifierSource,
 } from "../../engine/identifier-sources.js";
-import { separateAliases } from "../../engine/alias-scopes.js";
+import { bindCteScopes, separateAliases } from "../../engine/alias-scopes.js";
 import { mint, NUL } from "../../engine/minted-names.js";
 import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
@@ -132,6 +132,16 @@ function insertExpression(value: InsertValue): Expression {
       return { kind: "literal", value, internalSqlValue: true, sqlDomain: { kind } };
   }
   return { kind: "literal", value: value as Exclude<InsertValue, object> | Date | null };
+}
+
+/** A value of a VALUES row. Its subqueries are prepared as those of a select list are. */
+function insertedValue(value: InsertValue, builder: PlanBuilder): Expression {
+  const expression = insertExpression(value);
+  if (!containsSubquery(expression)) return expression;
+  const row = parseQuery("SELECT 1");
+  row.select = [{ expression, alias: "value" }];
+  const prepared = prepareQuery(row, builder.catalog, { nested: true, ctes: builder.ctes });
+  return prepared.joins.length > 0 ? expression : (prepared.select[0]?.expression ?? expression);
 }
 
 /**
@@ -372,7 +382,7 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
             "428C9",
           );
         return coerce(
-          lowerExpression(insertExpression(value), noColumns, state),
+          lowerExpression(insertedValue(value, builder), noColumns, state),
           def.type,
           "assignment",
           builder.parameters,
@@ -1152,9 +1162,10 @@ function separateMergeAliases(
     orderBy: [],
   };
   const { columns } = statementCatalog(builder.catalog, builder.ctes);
+  const columnsOf = (name: string): readonly string[] | undefined => columns.get(name);
   // The names alone in an ON mean what it can see, or the outer row.
   const separated = qualifyCorrelatedReferences(
-    separateAliases(plan, (name) => columns.get(name)),
+    separateAliases(bindCteScopes(plan, columnsOf), columnsOf),
     columns,
   );
   let at = 0;

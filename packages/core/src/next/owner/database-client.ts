@@ -8,7 +8,7 @@ import type {
   InvalidIndexReport,
   ReindexReport,
 } from "../access/write-path.js";
-import type { AnyTable, AnyView, SchemaDefinition } from "../../engine/schema.js";
+import type { AnyColumn, AnyTable, SchemaDefinition } from "../../engine/schema.js";
 import type { WireMigrationStep } from "../../engine/schema-wire.js";
 import type { MigrationOptions } from "./catalog-migration.js";
 import type { MemoryStats, WireMigrationPlan } from "./compose.js";
@@ -71,6 +71,7 @@ import type { WireInputColumn } from "./frame.js";
 import { localClone, sharedMemoryRefusal } from "./local-clone.js";
 import { copyUint8Array, isSharedMemory, isUint8ArrayBrand } from "../buffer-brand.js";
 import {
+  type AdminOp,
   DEFAULT_RESULT_WINDOW_BYTES,
   type WireUpsertConflictWhere,
   type WireValue,
@@ -80,132 +81,80 @@ import { LiveStore, type LiveStoreOptions } from "./live-store.js";
 
 const MIGRATE_LITERAL_REF_KEY = "$minnowLiteralRef";
 
-function encodeMigrateLiteral(
-  value: boolean | number | bigint | string | Date | Uint8Array,
-  literals: WireValue[],
-): boolean | number | string | { readonly [MIGRATE_LITERAL_REF_KEY]: number } {
-  if (
-    value instanceof Date ||
-    typeof value === "bigint" ||
-    value instanceof Uint8Array ||
-    (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0)))
-  ) {
-    const index = literals.length;
-    literals.push(value instanceof Uint8Array ? new Uint8Array(value) : value);
-    return { [MIGRATE_LITERAL_REF_KEY]: index };
-  }
-  return value;
-}
+/** The schema fields the owner rebuilds a column, table and view from: data, no methods. */
+const COLUMN_FIELDS = [
+  "type",
+  "isNullable",
+  "isUnique",
+  "integer",
+  "declaredTypeName",
+  "sqlDomain",
+  "withoutTimeZone",
+  "defaultSpec",
+  "nativeDefaultValue",
+  "generatedSpec",
+  "renamedFromName",
+  "reference",
+  "enumValues",
+  "backfillValue",
+  "nativeBackfillValue",
+] as const satisfies ReadonlyArray<keyof AnyColumn>;
 
-function encodeColumnForWire(
-  definition: AnyTable["columns"][string],
-  literals: WireValue[],
-): Record<string, unknown> {
-  const rawBackfill =
-    typeof definition.backfillValue === "function"
-      ? definition.backfillValue()
-      : definition.backfillValue;
-  const rawNativeBackfill =
-    typeof definition.nativeBackfillValue === "function"
-      ? definition.nativeBackfillValue()
-      : definition.nativeBackfillValue;
-  const defaultSpec =
-    definition.defaultSpec === undefined
-      ? undefined
-      : definition.defaultSpec.kind === "literal"
-        ? {
-            kind: "literal" as const,
-            value: encodeMigrateLiteral(definition.defaultSpec.value, literals),
-          }
-        : { ...definition.defaultSpec };
-  return {
-    type: definition.type,
-    isNullable: definition.isNullable,
-    isUnique: definition.isUnique,
-    ...(definition.integer ? { integer: true } : {}),
-    ...(definition.declaredTypeName === undefined
-      ? {}
-      : { declaredTypeName: definition.declaredTypeName }),
-    ...(definition.sqlDomain === undefined
-      ? {}
-      : { sqlDomain: structuredClone(definition.sqlDomain) }),
-    ...(definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
-    ...(defaultSpec === undefined ? {} : { defaultSpec }),
-    ...(definition.nativeDefaultValue === undefined
-      ? {}
-      : { nativeDefaultValue: encodeMigrateLiteral(definition.nativeDefaultValue, literals) }),
-    ...(definition.generatedSpec === undefined
-      ? {}
-      : { generatedSpec: { ...definition.generatedSpec } }),
-    ...(definition.renamedFromName === undefined
-      ? {}
-      : { renamedFromName: definition.renamedFromName }),
-    ...(definition.reference === undefined ? {} : { reference: { ...definition.reference } }),
-    ...(definition.enumValues === undefined ? {} : { enumValues: [...definition.enumValues] }),
-    ...(rawBackfill === undefined
-      ? {}
-      : { backfillValue: encodeMigrateLiteral(rawBackfill, literals) }),
-    ...(rawNativeBackfill === undefined
-      ? {}
-      : { nativeBackfillValue: encodeMigrateLiteral(rawNativeBackfill, literals) }),
-  };
-}
-
-function encodeTableForWire(definition: AnyTable, literals: WireValue[]): Record<string, unknown> {
-  const indexes = definition.indexes ?? [];
-  return {
-    name: definition.name,
-    columns: Object.fromEntries(
-      Object.entries(definition.columns).map(([name, columnDefinition]) => [
-        name,
-        encodeColumnForWire(columnDefinition, literals),
-      ]),
-    ),
-    ...(definition.primaryKey.length === 0 ? {} : { primaryKey: [...definition.primaryKey] }),
-    ...(definition.foreignKeys.length === 0
-      ? {}
-      : { foreignKeys: structuredClone(definition.foreignKeys) }),
-    ...(definition.checks.length === 0
-      ? {}
-      : { checks: definition.checks.map((check) => ({ ...check })) }),
-    ...(indexes.length === 0
-      ? {}
-      : {
-          indexes: indexes.map((index) => ({
-            name: index.name,
-            columns: index.columns.map((entry) =>
-              typeof entry === "string" ? entry : { ...entry },
-            ),
-            ...(index.unique === undefined ? {} : { unique: index.unique }),
-          })),
+const encodeColumns = (columns: Readonly<Record<string, AnyColumn>>) =>
+  Object.fromEntries(
+    Object.entries(columns).map(([name, column]) => [
+      name,
+      Object.fromEntries(
+        COLUMN_FIELDS.map((field) => {
+          const value = column[field];
+          return [field, typeof value === "function" ? value() : value];
         }),
-  };
-}
+      ),
+    ]),
+  );
 
-function encodeViewForWire(definition: AnyView, literals: WireValue[]): Record<string, unknown> {
-  return {
-    name: definition.name,
-    sql: definition.sql,
-    columns: Object.fromEntries(
-      Object.entries(definition.columns).map(([name, columnDefinition]) => [
-        name,
-        encodeColumnForWire(columnDefinition, literals),
-      ]),
-    ),
-  };
-}
-
+/**
+ * The schema as JSON text, and the values JSON cannot hold (`bigint`, bytes, dates, `-0` and
+ * non-finite numbers), which the text names by position (`MIGRATE_LITERAL_REF_KEY`). JSON drops
+ * every field that is undefined.
+ */
 function encodeSchemaForWire(
   definition: SchemaDefinition<readonly AnyTable[]>,
 ): readonly [string, readonly WireValue[]] {
   const literals: WireValue[] = [];
   const wire = {
-    tables: definition.tables.map((t) => encodeTableForWire(t, literals)),
-    ...(definition.views.length === 0
-      ? {}
-      : { views: definition.views.map((v) => encodeViewForWire(v, literals)) }),
+    tables: definition.tables.map(
+      ({ name, columns, primaryKey, foreignKeys, checks, indexes }) => ({
+        name,
+        columns: encodeColumns(columns),
+        primaryKey: primaryKey.length === 0 ? undefined : primaryKey,
+        foreignKeys,
+        checks,
+        indexes,
+      }),
+    ),
+    views: definition.views.map(({ name, sql, columns }) => ({
+      name,
+      sql,
+      columns: encodeColumns(columns),
+    })),
   };
-  return [JSON.stringify(wire), literals];
+  const text = JSON.stringify(wire, function (this: Record<string, unknown>, key, encoded) {
+    // JSON.stringify has already made a date a string: `this` still holds the date.
+    const value = this[key];
+    if (
+      typeof value === "bigint" ||
+      value instanceof Date ||
+      value instanceof Uint8Array ||
+      (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0)))
+    )
+      return {
+        [MIGRATE_LITERAL_REF_KEY]:
+          literals.push(value instanceof Uint8Array ? new Uint8Array(value) : value) - 1,
+      };
+    return encoded as unknown;
+  });
+  return [text, literals];
 }
 export interface ClientLifecycle {
   readonly ready: Promise<void>;
@@ -344,21 +293,26 @@ function normalizeConflictWhere(raw: unknown): WireUpsertConflictWhere {
   };
 }
 
+/** Every buffer the columns are views of. */
 function collectColumnTransfer(columns: readonly WireInputColumn[]): ArrayBuffer[] {
   const buffers = new Set<ArrayBuffer>();
-  for (const col of columns) {
-    if (col.kind === "values") continue;
-    if (col.kind === "utf8") {
-      if (col.bytes.buffer instanceof ArrayBuffer) buffers.add(col.bytes.buffer);
-      if (col.offsets.buffer instanceof ArrayBuffer) buffers.add(col.offsets.buffer);
-    } else if (col.values.buffer instanceof ArrayBuffer) {
-      buffers.add(col.values.buffer);
-    }
-    if (col.validity !== null && col.validity.buffer instanceof ArrayBuffer) {
-      buffers.add(col.validity.buffer);
-    }
-  }
+  for (const column of columns)
+    for (const part of Object.values(column) as unknown[])
+      if (ArrayBuffer.isView(part) && part.buffer instanceof ArrayBuffer) buffers.add(part.buffer);
   return [...buffers];
+}
+
+/** A signal that ends with the caller's or by `close()`, when the client closes. */
+function closableLink(signal: AbortSignal | undefined) {
+  const closing = ownedController();
+  const linked = signal === undefined ? null : linkSignals([signal, closing.signal]);
+  return {
+    signal: linked?.signal ?? closing.signal,
+    close: () => {
+      closing.abort(new ClientClosedError());
+    },
+    release: () => linked?.release(),
+  };
 }
 
 class ClientSql implements SqlExecutor {
@@ -588,19 +542,12 @@ class ClientSql implements SqlExecutor {
     // The one copy of the caller's input: the request owns it (`owned`), so an in-process port
     // delivers it without a second copy, and a caller that changes its rows or typed arrays after
     // this call cannot change what is written.
-    const input =
-      prepared.transfer.length > 0 ? localClone(rawBody, prepared.transfer) : localClone(rawBody);
-    const wireTransfer = collectColumnTransfer(input.columns);
-    const task = this.shared.protocol.send(
-      input,
-      signal === undefined
-        ? wireTransfer.length > 0
-          ? { transfer: wireTransfer, owned: true }
-          : { owned: true }
-        : wireTransfer.length > 0
-          ? { signal, transfer: wireTransfer, owned: true }
-          : { signal, owned: true },
-    );
+    const input = localClone(rawBody, prepared.transfer);
+    const task = this.shared.protocol.send(input, {
+      ...(signal === undefined ? {} : { signal }),
+      transfer: collectColumnTransfer(input.columns),
+      owned: true,
+    });
     return this.track(
       task.promise.then(decodeResult<Row>, (error: unknown) => {
         throw cancelledReason(error, signal);
@@ -700,6 +647,14 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     };
     const tx = new ClientSql(this.shared, session, scope, signal);
     this.#activeTransactions.add(scope);
+    const end = () => {
+      scope.active = false;
+      this.#activeTransactions.delete(scope);
+    };
+    const drain = async () => {
+      await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
+      await Promise.allSettled([...scope.calls]);
+    };
     const run = async () => {
       let begin: ProtocolTask | null = null;
       let failed = false;
@@ -714,10 +669,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         this.check();
         signal?.throwIfAborted();
         const value = await body(tx);
-        await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
-        await Promise.allSettled([...scope.calls]);
-        scope.active = false;
-        this.#activeTransactions.delete(scope);
+        await drain();
+        end();
         signal?.throwIfAborted();
         this.check();
         const committed = await this.track(
@@ -736,10 +689,8 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         return value;
       } catch (error) {
         failed = true;
-        scope.active = false;
-        this.#activeTransactions.delete(scope);
-        await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
-        await Promise.allSettled([...scope.calls]);
+        end();
+        await drain();
         // A BEGIN that was never sent opened nothing on the owner, so there is no ROLLBACK to send
         // or reply to wait for.
         if (!scope.rolledBack && (begin === null || begin.sent())) {
@@ -760,85 +711,62 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         if (scope.opening !== null && this.shared.closing) throw new ClientClosedError();
         throw error;
       } finally {
-        scope.active = false;
-        this.#activeTransactions.delete(scope);
         for (const prepared of scope.preparations) {
-          if (failed) {
-            try {
-              prepared.close();
-            } catch {
-              /* Cleanup must not mask the transaction's terminal failure. */
-            }
-          } else prepared.close();
+          try {
+            prepared.close();
+          } catch (error) {
+            // Cleanup must not mask the transaction's terminal failure.
+            // eslint-disable-next-line no-unsafe-finally
+            if (!failed) throw error;
+          }
         }
-        if (failed) {
-          this.shared.protocol.retireSession(session, { force: true });
-        } else this.shared.protocol.retireSession(session);
+        this.shared.protocol.retireSession(session, { force: failed });
       }
     };
     // User callbacks may await close(). Only actual requests/cursors are teardown
     // dependencies: tracking the callback itself would make close wait on itself.
     return run();
   }
-  async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
+  /** One request to the owner outside SQL. `session: 0` reads through the default SQL session. */
+  async #admin<T>(
+    request: { readonly op: AdminOp; readonly args?: readonly WireValue[]; readonly session?: 0 },
+    signal: AbortSignal | undefined,
+    mutation = false,
+  ): Promise<T> {
     this.check();
-    options.signal?.throwIfAborted();
-    return (
-      await this.track(
-        callTask(
-          this.shared.protocol,
-          this.shared.protocol.send({ t: "admin", op: "catalog", args: [] }),
-          options.signal,
-        ),
-      )
-    ).value as SchemaCatalog;
+    signal?.throwIfAborted();
+    const { protocol } = this.shared;
+    // The request takes the signal too: one that waits for its place in the window has no
+    // sequence to cancel yet.
+    const task = protocol.send(
+      { t: "admin", args: [], ...request },
+      { ...(signal === undefined ? {} : { signal }), ...(mutation ? { mutation } : {}) },
+    );
+    return (await this.track(callTask(protocol, task, signal))).value as T;
+  }
+  async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
+    return this.#admin({ op: "catalog" }, options.signal);
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {
-    this.check();
-    options.signal?.throwIfAborted();
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", session: 0, op: "describeCatalog", args: [] }),
-        options.signal,
-      ),
-    );
-    return task.value as CatalogDescription;
+    return this.#admin({ op: "describeCatalog", session: 0 }, options.signal);
   }
   /** Logical lowered operators; never executes SQL or claims runtime measurements. */
   async explain(sql: string, options: CallOptions = {}): Promise<ExplainDescription> {
     this.check();
     assertSqlArgs(sql);
-    options.signal?.throwIfAborted();
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", session: 0, op: "explain", args: [sql] }),
-        options.signal,
-      ),
-    );
-    return task.value as ExplainDescription;
+    return this.#admin({ op: "explain", args: [sql], session: 0 }, options.signal);
   }
   /** Runs physical/extent-space, catalog/index validity, and logical index integrity checks on the owner. */
   async checkIntegrity(options: CheckIntegrityOptions = {}): Promise<IntegrityReport> {
     this.check();
-    options.signal?.throwIfAborted();
-    const args = options.verifyIndexes === undefined ? [] : [options.verifyIndexes];
-    const signal =
-      options.signal === undefined
-        ? this.#checkAbort.signal
-        : sharedSignal([this.#checkAbort.signal, options.signal]);
-    // The request takes the signal too: one that waits for its place in the window has no
-    // sequence to cancel yet.
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args }, { signal }),
-        signal,
-      ),
+    const { signal, verifyIndexes } = options;
+    signal?.throwIfAborted();
+    const { signal: closing } = this.#checkAbort;
+    return this.#admin(
+      { op: "checkIntegrity", args: verifyIndexes === undefined ? [] : [verifyIndexes] },
+      signal === undefined ? closing : sharedSignal([closing, signal]),
     );
-    return task.value as IntegrityReport;
   }
   /**
    * Rebuilds standalone secondary indexes in one atomic DDL write transaction on the owner.
@@ -853,71 +781,24 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     options.signal?.throwIfAborted();
     if (indexName !== undefined && tableName === undefined)
       throw new TypeError("reindex requires tableName when indexName is specified");
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send(
-          {
-            t: "admin",
-            op: "reindex",
-            args: [tableName ?? null, indexName ?? null],
-          },
-          options.signal === undefined
-            ? { mutation: true }
-            : { signal: options.signal, mutation: true },
-        ),
-        options.signal,
-      ),
-    );
-    return task.value as ReindexReport;
+    const args = [tableName ?? null, indexName ?? null];
+    return this.#admin({ op: "reindex", args }, options.signal, true);
   }
   /**
    * Compacts dead/sparse row groups, refreshes planning statistics, merges index runs, and
    * relocates tail extents into lower free space so backing files can shrink.
    */
   async compact(options: CompactOptions = {}): Promise<CompactReport> {
-    this.check();
-    options.signal?.throwIfAborted();
     const args = options.tableName === undefined ? [] : [options.tableName];
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send(
-          { t: "admin", op: "compact", args },
-          options.signal === undefined
-            ? { mutation: true }
-            : { signal: options.signal, mutation: true },
-        ),
-        options.signal,
-      ),
-    );
-    return task.value as CompactReport;
+    return this.#admin({ op: "compact", args }, options.signal, true);
   }
   /** Reports governor and write-path memory accounting snapshot from the owner. */
   async memoryStats(options: CallOptions = {}): Promise<MemoryStats> {
-    this.check();
-    options.signal?.throwIfAborted();
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", op: "memoryStats", args: [] }),
-        options.signal,
-      ),
-    );
-    return task.value as MemoryStats;
+    return this.#admin({ op: "memoryStats" }, options.signal);
   }
   /** Reports write-path and storage accounting statistics from the owner. */
   async storageStats(options: CallOptions = {}): Promise<StorageStats> {
-    this.check();
-    options.signal?.throwIfAborted();
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", op: "storageStats", args: [] }),
-        options.signal,
-      ),
-    );
-    return task.value as StorageStats;
+    return this.#admin({ op: "storageStats" }, options.signal);
   }
   /**
    * Applies a declarative schema migration atomically on the owner across the wire boundary.
@@ -930,39 +811,15 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   ): Promise<WireMigrationPlan> {
     this.check();
     options.signal?.throwIfAborted();
-    const raw: unknown = definition;
-    if (
-      typeof raw !== "object" ||
-      raw === null ||
-      !Array.isArray((raw as { tables?: unknown }).tables)
-    )
+    if (!Array.isArray((definition as { tables?: unknown } | null | undefined)?.tables))
       throw new TypeError("migrate() requires a SchemaDefinition");
-    const [schemaJson, literals] = encodeSchemaForWire(definition);
-    options.signal?.throwIfAborted();
-    this.check();
-    const task = await this.track(
-      callTask(
-        this.shared.protocol,
-        this.shared.protocol.send(
-          {
-            t: "admin",
-            op: "migrate",
-            args: [
-              schemaJson,
-              literals,
-              options.allowDestructive === true,
-              options.schemaOwnsDatabase === true,
-              options.expectedVersion ?? null,
-            ],
-          },
-          options.signal === undefined
-            ? { mutation: true }
-            : { signal: options.signal, mutation: true },
-        ),
-        options.signal,
-      ),
-    );
-    return task.value as WireMigrationPlan;
+    const args = [
+      ...encodeSchemaForWire(definition),
+      options.allowDestructive === true,
+      options.schemaOwnsDatabase === true,
+      options.expectedVersion ?? null,
+    ];
+    return this.#admin({ op: "migrate", args }, options.signal, true);
   }
   /** Exports the database as a portable 1.0 snapshot byte array. */
   async exportSnapshot(options: SnapshotExportOptions = {}): Promise<Uint8Array> {
@@ -975,25 +832,20 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     options: SnapshotExportOptions = {},
   ): AsyncGenerator<Uint8Array, void, void> {
     this.check();
-    const closeAbort = ownedController();
-    const linked =
-      options.signal === undefined ? null : linkSignals([options.signal, closeAbort.signal]);
-    const inner = this.shared.protocol.exportSnapshotStream({
-      ...options,
-      signal: linked === null ? closeAbort.signal : linked.signal,
-    });
+    const link = closableLink(options.signal);
+    const inner = this.shared.protocol.exportSnapshotStream({ ...options, signal: link.signal });
     const streams = this.#snapshotStreams;
     const shared = this.shared;
     const handle = {
       close: async () => {
         streams.delete(handle);
-        closeAbort.abort(new ClientClosedError());
+        link.close();
         try {
           await generator.return();
         } catch {
           /* Best-effort stream teardown on client close. */
         } finally {
-          linked?.release();
+          link.release();
         }
       },
     };
@@ -1010,7 +862,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         try {
           await inner.return();
         } finally {
-          linked?.release();
+          link.release();
         }
       }
     })();
@@ -1030,16 +882,14 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   ): Promise<void> {
     this.check();
     options.signal?.throwIfAborted();
-    const closeAbort = ownedController();
-    const linked =
-      options.signal === undefined ? null : linkSignals([options.signal, closeAbort.signal]);
-    const signal = linked === null ? closeAbort.signal : linked.signal;
+    const link = closableLink(options.signal);
+    const { signal } = link;
     const streams = this.#snapshotStreams;
     let work: Promise<void> | null = null;
     const handle = {
       close: async () => {
         streams.delete(handle);
-        closeAbort.abort(new ClientClosedError());
+        link.close();
         await work?.catch(() => undefined);
       },
     };
@@ -1047,7 +897,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     work = this.track(
       this.shared.protocol.importSnapshotStream(source, { ...options, signal }).finally(() => {
         streams.delete(handle);
-        linked?.release();
+        link.release();
       }),
     );
     return work;

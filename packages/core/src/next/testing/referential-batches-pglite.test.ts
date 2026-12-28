@@ -29,7 +29,14 @@ import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/t
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
+const TEST_TIMEOUT_MS = heavyTestTimeout(240_000);
+vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
+
+/**
+ * The engines run a statement one after the other, so the transaction of one is idle while the
+ * others work. On a busy machine that takes longer than the default idle time.
+ */
+const transactionIdleTimeoutMs = TEST_TIMEOUT_MS;
 
 const reach = createReach("referential batches", REFERENTIAL_BATCH_REACH);
 type State = Parameters<typeof reach.reach>[0];
@@ -172,9 +179,15 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       const label = `seed ${String(seed)} history ${String(history)}`;
       const chosen = CHOSEN[history];
       const backend = new MemoryBackend();
-      let batched = await MinnowDatabase.open({ backend });
-      const writer = await MinnowDatabase.open({ backend: new MemoryBackend() });
-      const single = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      let batched = await MinnowDatabase.open({ backend, transactionIdleTimeoutMs });
+      const writer = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        transactionIdleTimeoutMs,
+      });
+      const single = await MinnowDatabase.open({
+        backend: new MemoryBackend(),
+        transactionIdleTimeoutMs,
+      });
       const outside = (): Databases => ({ batched, writer, single });
       const ran: string[] = [];
       const all = async (on: Databases, sql: string, pgSql = sql): Promise<void> => {
@@ -500,7 +513,7 @@ for (const seed of seedsFor("next-referential-batches", [0xfa01, 0xfa02, 0xfa03,
       expect((await batched.checkIntegrity()).ok, label).toBe(true);
       if (chance(0.3)) {
         await batched.close();
-        batched = await MinnowDatabase.open({ backend });
+        batched = await MinnowDatabase.open({ backend, transactionIdleTimeoutMs });
         reach.reach("reopened");
         await compare(outside(), "reopened", false);
       }

@@ -1,4 +1,5 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
+import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { RekeyEffect } from "../access/changes.js";
 import {
   SnapshotClient,
@@ -108,32 +109,11 @@ import {
   isResendable,
   type StatementKind,
 } from "./sequence.js";
-import { recyclingFrame } from "./recycling-frame.js";
 import { ENGINE_VERSION } from "./engine-version.js";
-import { postOwnedMessage, type ProtocolPort } from "./local-port.js";
+import { leave, postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
-
-/** Dedicated views remain valid until release(), including across cancellation/reconnect.
- * release() is idempotent and detaches the frame's typed views permanently. Dictionaries have
- * independent compact storage, shared by this stream's handles, and are not relinquished here.
- */
-export interface ExportFrame {
-  readonly payload: FramePayload;
-  readonly dictionaries: StreamDictionaries;
-  release(): void;
-}
-
-export interface ExportStream {
-  readonly seq: number;
-  readonly columns: Promise<readonly WireColumnMeta[]>;
-  readonly frames: AsyncIterableIterator<ExportFrame>;
-  readonly done: Promise<StatementSummary>;
-  /** Stop iteration normally; only frames not yet handed to the consumer are relinquished. */
-  close(): void;
-  cancel(): void;
-}
 
 export interface ClientResult {
   readonly columns: readonly WireColumnMeta[];
@@ -172,6 +152,8 @@ export interface ProtocolClientOptions {
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
   readonly errorRegistry?: ErrorRegistry;
+  /** What all live results of this client may keep on the page; by the device when omitted. */
+  readonly liveMemoryBytes?: number;
 }
 
 /**
@@ -389,10 +371,6 @@ class CursorQueue {
   }
 }
 
-class ExportQueue extends CursorQueue {
-  readonly handles = new WeakMap<FramePayload, ExportFrame>();
-}
-
 export interface PreparedInfo {
   readonly id: number;
   readonly columns: readonly WireColumnMeta[];
@@ -534,9 +512,17 @@ interface WindowWaiter {
 /** In issue order. A waiter leaves it once it is about to be sent, or never will be. */
 type WaiterQueue = Set<WindowWaiter>;
 
+/** Taken as this module loads: fake timers installed later (`vi.useFakeTimers()`) do not hold it. */
+const timeout = setTimeout;
+/** Lets the page's other work run first: a message, a timer, its reload. */
+export const nextTask = (): Promise<void> => new Promise((resolve) => timeout(resolve, 0));
+/** Refusals that last, one after the other, before the page's other work gets its turn. */
+const REFUSALS_PER_TASK = 100;
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
+  /** Lasting refusals in this task (`#refusesTooOften`). */
+  #refusals = 0;
   /**
    * The liveness lock this client holds and announces in `hello` (election.ts `clientLockName`).
    * The connector sets it before connecting; it must name the lock actually held, or the owner
@@ -670,6 +656,8 @@ export class ProtocolClient {
   #superseded: SupersededError | null = null;
   /** Live queries of a superseded client that were not told yet (`endLives`). */
   readonly #supersededLives: ClientLiveState[] = [];
+  /** The page is to reload: until it has, live queries wait instead of failing. */
+  #keepsLives = false;
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
@@ -688,7 +676,11 @@ export class ProtocolClient {
   onDatabaseReplaced: ((error: DatabaseReplacedError) => void) | null = null;
   onOwnerError: ((event: { kind: string; context: string; error: Error }) => void) | null = null;
 
+  /** `ProtocolClientOptions.liveMemoryBytes`, for the live stores of this client. */
+  readonly liveMemoryBytes: number;
+
   constructor(options: ProtocolClientOptions = {}) {
+    this.liveMemoryBytes = options.liveMemoryBytes ?? defaultMemoryLimitBytes();
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
     this.engine = options.engine ?? ENGINE_VERSION;
@@ -999,21 +991,7 @@ export class ProtocolClient {
             new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
           );
           if (pending.cursor !== null) {
-            if (pending.cursor instanceof ExportQueue) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(
-                pending.cursor,
-                pending.seq,
-                window,
-                pending.sentOn === this.#generation,
-              );
-              pending.cursor.rejectColumns(error);
-            } else {
-              this.#releaseFrames(pending, pending.cursor.frames.takeAll());
-            }
+            this.#releaseFrames(pending, pending.cursor.frames.takeAll());
             pending.cursor.error = error;
             pending.cursor.wake?.();
           }
@@ -1090,6 +1068,7 @@ export class ProtocolClient {
       live.params = EMPTY_LIVE_PARAMS;
       this.#supersededLives.push(live);
     }
+    this.#keepsLives = keepLives;
     if (!keepLives) this.endLives();
     this.#welcome?.reject(error);
     this.#welcome = null;
@@ -1123,16 +1102,17 @@ export class ProtocolClient {
 
   /** Ends the live queries of a superseded client with its error (`markSuperseded`). */
   endLives(): void {
+    this.#keepsLives = false;
     for (const live of this.#supersededLives.splice(0)) this.#liveError(live, this.#superseded);
   }
 
   #open(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     if (this.#replaced !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#replaced);
     }
     if (this.#superseded !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#superseded);
     }
     // Releases name the old connection's streams, which ended with it.
@@ -1158,7 +1138,7 @@ export class ProtocolClient {
       // Refuse before registering a listener on the signal, which would keep a closed client
       // reachable.
       this.#port = null;
-      port.close();
+      leave(port);
       const refused = new OwnerUnreachableError("the owner did not answer the handshake");
       // Formatted now: V8 keeps an unformatted stack's receivers, this client among them, for as
       // long as the caller keeps the error.
@@ -1170,7 +1150,7 @@ export class ProtocolClient {
         if (this.#port !== port || this.#welcome === null) return;
         this.#welcome = null;
         this.#port = null;
-        port.close();
+        leave(port);
         reject(formatted(new OwnerUnreachableError("the owner did not answer the handshake")));
       };
       ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
@@ -1255,7 +1235,6 @@ export class ProtocolClient {
   ): ClientLiveHandle {
     if (this.#closed) throw new ClientClosedError();
     if (this.#replaced !== null) throw this.#replaced;
-    if (this.#superseded !== null) throw this.#superseded;
     const state: ClientLiveState = {
       sql,
       params: structuredClone(params),
@@ -1273,7 +1252,8 @@ export class ProtocolClient {
     };
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
     if (this.#closed) throw new ClientClosedError();
-    this.#live.add(state);
+    // A superseded client says so in the query's snapshot: this may run inside a render.
+    if (this.#superseded === null) this.#live.add(state);
     this.#startLive(state);
     this.onActivity?.();
     return {
@@ -1314,10 +1294,6 @@ export class ProtocolClient {
       this.#liveError(state, this.#replaced);
       return;
     }
-    if (this.#superseded !== null) {
-      this.#liveError(state, this.#superseded);
-      return;
-    }
     const token = ++state.token;
     const generation = this.#generation;
     state.initialErrorHandled = false;
@@ -1331,6 +1307,11 @@ export class ProtocolClient {
     // Loading may close, refresh or reconnect synchronously. Only its current job registers.
     if (state.closed || this.#closed || state.token !== token || generation !== this.#generation)
       return;
+    if (this.#superseded !== null) {
+      this.#supersededLives.push(state);
+      if (!this.#keepsLives) this.endLives();
+      return;
+    }
     const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
       live: state,
     });
@@ -1859,123 +1840,6 @@ export class ProtocolClient {
       owned.removeEventListener("abort", abort);
     };
     if (signal.aborted) abort();
-  }
-
-  /** Explicit columnar streaming export. Credits return on handout, buffers only on release. */
-  exportStream(
-    sql: string,
-    params: readonly WireValue[] = [],
-    options: { readonly windowBytes?: number; readonly session?: number } = {},
-  ): ExportStream {
-    const queue = new ExportQueue();
-    const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
-    const { seq, promise } = this.#request(
-      {
-        t: "statement",
-        session: options.session ?? 0,
-        text: sql,
-        prepared: null,
-        knownColumnsVersion: -1,
-        params,
-        result: { windowBytes: window, frameRows: null, wantRows: true, recycle: true },
-      },
-      queue,
-    );
-    const done = promise.then((result) => result.summary);
-    done.catch(() => undefined);
-    const stop = (cancel: boolean) => {
-      queue.stopped = true;
-      this.#discardExport(queue, seq, window);
-      if (cancel) queue.error = new CancelledError();
-      const pending = this.#pending.get(seq);
-      if (pending !== undefined && !pending.sent) {
-        this.#fail(pending, new CancelledError());
-        return;
-      }
-      this.cancel(seq, !cancel);
-      queue.wake?.();
-    };
-    let pulling = false;
-    const frames: AsyncIterableIterator<ExportFrame> = {
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-      next: async (): Promise<IteratorResult<ExportFrame>> => {
-        if (pulling) throw new TypeError("Only one export next() may be pending");
-        pulling = true;
-        try {
-          for (;;) {
-            const frame = queue.frames.take();
-            if (frame !== undefined) {
-              const handle = queue.handles.get(frame);
-              if (!handle) throw new Error("Missing export frame handle");
-              queue.handles.delete(frame);
-              this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
-              return { value: handle, done: false };
-            }
-            if (queue.error !== null)
-              throw queue.error instanceof SessionLostError && this.#replaced !== null
-                ? this.#replaced
-                : queue.error;
-            if (queue.stopped || queue.done !== null) return { value: undefined, done: true };
-            await new Promise<void>((resolve) => {
-              queue.wake = resolve;
-            });
-          }
-        } finally {
-          pulling = false;
-        }
-      },
-      return: () => {
-        stop(false);
-        return Promise.resolve({ value: undefined, done: true });
-      },
-    };
-    return {
-      seq,
-      columns: queue.columns,
-      frames,
-      done,
-      close: () => stop(false),
-      cancel: () => stop(true),
-    };
-  }
-
-  #discardExport(queue: ExportQueue, seq: number, window: number, credit = true): void {
-    for (const frame of queue.frames.takeAll()) {
-      const bytes = payloadBytes(frame);
-      queue.handles.get(frame)?.release();
-      queue.handles.delete(frame);
-      if (credit) this.#queueRelease(seq, frame.sequence, bytes, window);
-    }
-  }
-
-  #exportFrame(
-    frame: FramePayload,
-    ids: readonly number[],
-    dictionaries: StreamDictionaries,
-  ): ExportFrame {
-    const port = this.#port,
-      generation = this.#generation;
-    const handle = recyclingFrame(frame, ids, (buffers, transfer) => {
-      // A capability belongs to the connection that issued it. Never route it through reconnect.
-      if (
-        !this.#closed &&
-        port !== null &&
-        this.#port === port &&
-        this.#generation === generation
-      ) {
-        try {
-          port.postMessage({ t: "returnBuffers", through: frame.sequence, buffers }, transfer);
-          return;
-        } catch {
-          /* A lost return is disposal, never a reason to wait or replay on another owner. */
-        }
-      }
-      const live = transfer.filter((buffer) => buffer.byteLength > 0);
-      if (live.length > 0) structuredClone(null, { transfer: live });
-    });
-    return { ...handle, dictionaries };
   }
 
   /**
@@ -2751,21 +2615,35 @@ export class ProtocolClient {
   }
 
   /**
+   * Whether a refusal that lasts (superseded, no owner) must wait for the page's other work: an
+   * application that calls again at once, each time, must not keep the page from its reload or
+   * from the next owner. The first ones in a task do not wait, so a page on its way out still
+   * hears of its last call.
+   */
+  #refusesTooOften(error: Error): boolean {
+    if (error !== this.#superseded && !(error instanceof OwnerUnreachableError)) return false;
+    if (this.#refusals++ === 0) void nextTask().then(() => (this.#refusals = 0));
+    return this.#refusals > REFUSALS_PER_TASK;
+  }
+
+  /**
    * A request refused before it was issued (closed, a lost session, a full window): its promise
    * rejects, and so does a cursor's queue, which its consumer waits on.
    */
   #refuse(error: Error, cursor: CursorQueue | null, reason: unknown = error): ProtocolTask {
     formatted(error);
-    if (cursor !== null) {
-      cursor.error = error;
-      cursor.rejectColumns(error);
-      cursor.wake?.();
-    }
-    // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+    const refuse = () => {
+      if (cursor !== null) {
+        cursor.error = error;
+        cursor.rejectColumns(error);
+        cursor.wake?.();
+      }
+      // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+      throw reason;
+    };
     return {
       seq: -1,
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      promise: Promise.reject(reason),
+      promise: this.#refusesTooOften(error) ? nextTask().then(refuse) : new Promise(refuse),
       retired: Promise.resolve(),
       sent: () => false,
     };
@@ -2786,16 +2664,7 @@ export class ProtocolClient {
     this.#settle(pending.seq);
     if (pending.abandoned) return; // The caller's original unknown outcome stays terminal.
     if (pending.cursor !== null) {
-      if (pending.cursor instanceof ExportQueue) {
-        const window =
-          "result" in pending.body ? pending.body.result.windowBytes : DEFAULT_RESULT_WINDOW_BYTES;
-        this.#discardExport(
-          pending.cursor,
-          pending.seq,
-          window,
-          pending.sentOn === this.#generation,
-        );
-      } else if (pending.cancelRequested) {
+      if (pending.cancelRequested) {
         // The caller aborted this cursor via AbortSignal: release any buffered unread frames now
         // so they do not stay pinned on the owner if the caller never calls cursor.close().
         const last = pending.cursor.frames.takeAll().at(-1);
@@ -3008,40 +2877,14 @@ export class ProtocolClient {
         // session-0 cursor whose reply does not say it holds the session ran outside a
         // transaction; one issued before a reply that said the session was idle is outside one
         // too, whatever a late reply says (#heldBy).
-        if (
-          pending.cursor !== null &&
-          !(pending.cursor instanceof ExportQueue) &&
-          pending.session !== null
-        ) {
+        if (pending.cursor !== null && pending.session !== null) {
           if (message.holdsSession !== true) {
             if (pending.session === 0) this.#unhold(pending.cursor);
           } else if (pending.session !== 0 || pending.seq > this.#session0.idleThrough)
             this.#hold(pending.cursor, pending.session);
         }
         try {
-          if (pending.cursor instanceof ExportQueue) {
-            const queue = pending.cursor;
-            if (message.frames.length !== (message.bufferIds?.length ?? 0))
-              throw new RangeError("Missing export frame capabilities");
-            for (let i = 0; i < message.frames.length; i++) {
-              const frame = message.frames[i];
-              const ids = message.bufferIds?.[i];
-              if (frame === undefined || ids === undefined)
-                throw new RangeError("Missing export frame");
-              pending.dictionaries.apply(frame, true);
-              queue.handles.set(frame, this.#exportFrame(frame, ids, pending.dictionaries));
-              queue.frames.push(frame);
-            }
-            if (pending.columns !== null || message.t === "done")
-              queue.resolveColumns(pending.columns ?? []);
-            if (queue.stopped) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(queue, pending.seq, window);
-            }
-          } else for (const frame of message.frames) pending.dictionaries.apply(frame);
+          for (const frame of message.frames) pending.dictionaries.apply(frame);
         } catch (error) {
           // A frame out of order or a broken delta: fail this request, never the handler.
           this.cancel(message.seq);
@@ -3061,18 +2904,16 @@ export class ProtocolClient {
         }
         const last = message.frames.at(-1);
         if (pending.cursor !== null) {
-          if (!(pending.cursor instanceof ExportQueue)) {
-            if (!pending.cursor.stopped) {
-              for (const frame of message.frames) pending.cursor.frames.push(frame);
-            } else if (last !== undefined) {
-              // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
-              // never be read by the caller: release them immediately on the owner.
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#queueRelease(message.seq, last.sequence, window, window);
-            }
+          if (!pending.cursor.stopped) {
+            for (const frame of message.frames) pending.cursor.frames.push(frame);
+          } else if (last !== undefined) {
+            // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
+            // never be read by the caller: release them immediately on the owner.
+            const window =
+              "result" in pending.body
+                ? pending.body.result.windowBytes
+                : DEFAULT_RESULT_WINDOW_BYTES;
+            this.#queueRelease(message.seq, last.sequence, window, window);
           }
           if (message.frames.length > 0) pending.handedOut = true;
           if (message.t === "rows") this.#releaseWatermark(pending);

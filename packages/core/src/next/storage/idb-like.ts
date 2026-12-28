@@ -29,9 +29,9 @@
 import { DURABLE_FORMATS, DurableFormatError } from "../durable-format.js";
 import { SpaceFailedError } from "../storage-errors.js";
 import {
-  indexedDbStores,
   isLegacyIndexedDb,
   LegacyDataError,
+  probeIndexedDb,
   refuseLegacyIndexedDb,
 } from "./legacy-data.js";
 import { StoreCorruptionError, StoreQuotaError } from "./contract.js";
@@ -113,6 +113,31 @@ export function idbLayout(stores: readonly string[]): IdbLayout {
 }
 
 /**
+ * The IndexedDB database `name` of a 1.0 store, or null when there is none. `published`: it has a
+ * root, so it holds a database. A creation that ended before its first root holds none.
+ */
+export function inspectIndexedDb(
+  factory: IDBFactory,
+  name: string,
+): Promise<{ readonly stores: readonly string[]; readonly published: boolean } | null> {
+  return probeIndexedDb(factory, name, async (database) => {
+    const stores = Array.from(database.objectStoreNames as ArrayLike<string>);
+    if (!stores.includes("roots")) return { stores, published: false };
+    const roots = await new Promise<number>((resolve, reject) => {
+      const tx = database.transaction("roots", "readonly");
+      const count = tx.objectStore("roots").count();
+      count.onsuccess = () => {
+        resolve(count.result);
+      };
+      tx.onabort = () => {
+        reject(tx.error ?? new Error(`Cannot inspect IndexedDB ${name}`));
+      };
+    });
+    return { stores, published: roots > 0 };
+  });
+}
+
+/**
  * The typed refusal for a database whose layout is not this build's to `open` or `delete`, or
  * null. A 0.x layout is `LegacyDataError`; an unknown layout is `StoreCorruptionError`. Deleting
  * an empty database is allowed (it holds nothing); opening one is not, because a fresh native
@@ -149,14 +174,20 @@ const NATIVE_IDB_PREFIX = "minnow-core:";
  * `createIndexedDbBackend` needs it.
  */
 export async function openIndexedDb(factory: IDBFactory, name: string): Promise<IdbDatabaseLike> {
-  // Unversioned inspection precedes the native schema upgrade, including direct callers.
-  if (name.startsWith(NATIVE_IDB_PREFIX) && name.length > NATIVE_IDB_PREFIX.length)
+  // Unversioned inspection precedes the native schema upgrade, including direct callers. A 0.x
+  // store of the same name counts only where there is no 1.0 store yet: a tab that still runs 0.x
+  // may have made it since.
+  const found = await inspectIndexedDb(factory, name);
+  if (
+    found?.published !== true &&
+    name.startsWith(NATIVE_IDB_PREFIX) &&
+    name.length > NATIVE_IDB_PREFIX.length
+  )
     await refuseLegacyIndexedDb(factory, name.slice(NATIVE_IDB_PREFIX.length));
   // An existing database must already hold the native layout; anything else (0.x, another
   // application's, empty) refuses here, read-only, before the versioned open could upgrade it.
-  const stores = await indexedDbStores(factory, name);
-  if (stores !== null) {
-    const refusal = indexedDbLayoutRefusal(name, idbLayout(stores), "open");
+  if (found !== null) {
+    const refusal = indexedDbLayoutRefusal(name, idbLayout(found.stores), "open");
     if (refusal !== null) throw refusal;
   }
   const database = await new Promise<IDBDatabase>((resolve, reject) => {

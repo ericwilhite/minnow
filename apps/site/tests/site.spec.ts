@@ -654,7 +654,7 @@ test("the docs sidebar offers the version it is showing", async ({ page }) => {
   await expect(picker).toBeVisible();
   // The unprefixed build is the current release, and the picker says so.
   await expect(picker).toHaveValue("/");
-  await expect(picker.locator("option")).toHaveText([/1\.x \(beta\)/]);
+  await expect(picker.locator("option")).toHaveText([/1\.x \(latest\)/]);
 });
 
 test("search reads the index the build wrote", async ({ page }) => {

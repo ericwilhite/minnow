@@ -34,11 +34,11 @@ import {
   StoreConflictError,
   chooseBackend,
   deleteDatabase,
-  deleteLegacyDatabase,
   encodeLegacySegment,
   listDatabases,
   type StoragePlatform,
 } from "../storage/select.js";
+import { deleteLegacyDatabase } from "../storage/legacy-delete.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { SimLocks } from "../storage/sim-disk.js";

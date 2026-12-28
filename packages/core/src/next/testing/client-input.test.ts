@@ -10,7 +10,7 @@ import { COLUMNAR_PACK_THRESHOLD, writeColumns } from "../owner/client-input.js"
 import { MinnowDatabase } from "../owner/database.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ProtocolClient } from "../owner/client.js";
-import { createLocalChannel } from "../owner/local-port.js";
+import { createLocalChannel } from "../owner/local-channel.js";
 
 /** What an input that is no batch of rows is refused with. */
 const MISSHAPEN = expect.objectContaining({
@@ -1096,7 +1096,7 @@ describe("writeColumns client-side columnar packing", () => {
     async (transport) => {
       const owner = await publicOwner();
       const local = transport === "local channel" ? createLocalChannel() : null;
-      let protocol = owner.client;
+      let protocol: ProtocolClient = owner.client;
       if (local !== null) {
         protocol = new ProtocolClient();
         owner.server.accept(local.port2);

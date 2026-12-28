@@ -48,13 +48,17 @@ After you deploy, a new tab can open while tabs of the old build are still open.
 A tab becomes `"superseded"` when it can no longer use the database:
 
 - it shares no wire protocol version with the newer build that runs the database,
-- a newer build stored the database in a format that this one cannot read (it refuses such a database without changing it), or
-- your new build [does not accept its version of your app](#changes-that-older-tabs-cannot-work-with).
+- a newer build stored the database in a format that this one cannot read (it refuses such a database without changing it),
+- your new build [does not accept its version of your app](#changes-that-older-tabs-cannot-work-with), or
+- it has to run the database itself, and [its worker file is gone](#keep-the-worker-files-of-older-builds).
+
+`err.reason` of `SupersededError` says which one it was.
 
 By default the page then **reloads**, which loads the new build:
 
 - Calls that are still open fail first, each with an error that says whether it may have been stored. New calls fail with `SupersededError`. Live queries keep their last rows until the reload.
-- A page reloads for this at most once a minute. If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` instead of reloading for ever.
+- A page does not reload in a loop: it waits a minute before it reloads for this again. If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` and reloads once more when the minute is over. It does not wait that long if the last tab of the newer build closes, because the old build can then use the database again. So a tab also recovers after you roll a deploy back.
+- An offline page waits until it is online, unless a service worker controls the page and can answer the reload.
 - Only a page can reload. A client in a worker just becomes `"superseded"`.
 
 To choose the moment yourself, use `whenSuperseded: "prompt"`:
@@ -64,8 +68,9 @@ const db = connectWorkerClient({
   // ...
   whenSuperseded: "prompt",
   onSuperseded: ({ reloading }) => {
-    // Also called in "reload" mode; `reloading` is false when the page stays.
-    if (!reloading) showReloadBanner();
+    // Also called in "reload" mode, and again when `reloading` changes: it is false when the
+    // page stays, for example because its `beforeunload` handler let the user keep it.
+    showReloadBanner(!reloading);
   },
 });
 ```
@@ -89,6 +94,18 @@ await db.migrate(appSchema);
 - **Never use a lower number.** To undo a deploy, ship the old code with a higher `appVersion`.
 - **It is not stored.** Once the last new tab has closed, an old tab can connect again, and its `migrate()` sees a schema it does not know. `migrate()` refuses to drop a column unless you pass `allowDestructive: true`: with that, an old build drops the column that the new one renamed, and its values are lost. So do not pass it in code that runs at every start.
 
+### Keep the worker files of older builds
+
+The tab that runs the database loads your worker file when it takes over, which can be hours after the page loaded. If a deploy has removed that file from the server by then, the tab cannot start the database. A bundler puts a hash in the file name, so this happens with every deploy that replaces all files.
+
+Minnow recovers by itself: the tab tries three times, lets another tab take over that can, and otherwise reloads the page. To avoid that reload, do one of these:
+
+- **Send the worker file with `Cache-Control: public, max-age=31536000, immutable`.** The browser then takes it from its cache. This is right for every file with a hash in its name, and usually enough.
+- **Keep the files of your last few deploys on the server.**
+- **Precache the worker file in your service worker.** This also works offline.
+
+Serve an unknown path as 404, not as your `index.html`. If no tab ever got the worker file, for example because its URL is wrong, calls fail with `OwnerUnreachableError` after a few seconds and nothing reloads.
+
 Pass `build` in your connection options to label which build of your app each tab runs.
 
 ## Without a shared broker
@@ -96,10 +113,12 @@ Pass `build` in your connection options to label which build of your app each ta
 Tabs still share one database when they cannot reach the same SharedWorker. This happens when:
 
 - **The browser has no SharedWorker** (Samsung Internet, Opera Mobile, Safari on iOS 15). Keep the documented `openBroker`. Minnow sees that `SharedWorker` is missing and goes on without it. A wrong script URL or an error of your own in `openBroker` is still reported.
+- **The browser is Safari, or any browser on iOS.** When you close the tab that opened a SharedWorker first, WebKit can freeze or reload the other tabs that use it. So Minnow never calls `openBroker` there.
 - **Two builds of your app are open.** A bundler gives each build's broker file its own name, so each build has its own SharedWorker.
+- **The browser still runs the SharedWorker of another build** whose messages this one cannot read.
 - **You pass `openBroker: null`**, for example in an extension background script.
 
-The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. Prefer a broker where the browser has one.
+The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. In Safari we measured no difference. Always pass `openBroker` as documented: Minnow uses it where it helps.
 
 If the owner does not answer within 6 seconds (it hangs, or the browser has no `BroadcastChannel`), calls fail with `OwnerUnreachableError`.
 

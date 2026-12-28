@@ -152,7 +152,7 @@
               "name": "ClientConnectionOptions",
               "kind": "type",
               "declarations": [
-                "export interface ClientConnectionOptions extends Omit<ConnectorOptions, \"client\" | \"onSuperseded\" | \"reloads\"> {\n    readonly appVersion?: number;\n    readonly minAppVersion?: number;\n    readonly whenSuperseded?: \"reload\" | \"prompt\";\n    readonly onSuperseded?: (event: {\n        readonly reloading: boolean;\n    }) => void;\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
+                "export interface ClientConnectionOptions extends Omit<ConnectorOptions, \"client\" | \"onSuperseded\" | \"reloads\"> {\n    readonly appVersion?: number;\n    readonly minAppVersion?: number;\n    readonly whenSuperseded?: \"reload\" | \"prompt\";\n    readonly onSuperseded?: (event: {\n        readonly reloading: boolean;\n    }) => void;\n    readonly protocolOptions?: Omit<ProtocolClientOptions, \"protocol\" | \"minProtocol\" | \"capabilities\" | \"engine\" | \"appVersion\" | \"minAppVersion\">;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
               ]
             },
             {
@@ -1041,7 +1041,7 @@
               "name": "SupersededError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SupersededError extends MinnowError {\n    readonly code = \"MINNOW_SUPERSEDED\";\n    readonly name = \"SupersededError\";\n    readonly reason: \"protocol\" | \"storedFormat\" | \"appVersion\";\n    constructor(reason: SupersededError[\"reason\"], options?: ErrorOptions);\n}"
+                "export declare class SupersededError extends MinnowError {\n    readonly code = \"MINNOW_SUPERSEDED\";\n    readonly name = \"SupersededError\";\n    readonly reason: \"protocol\" | \"storedFormat\" | \"appVersion\" | \"workerUnavailable\";\n    readonly effect = \"none\";\n    constructor(reason: SupersededError[\"reason\"], options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -1481,7 +1481,7 @@
               "name": "ClientConnectionOptions",
               "kind": "type",
               "declarations": [
-                "export interface ClientConnectionOptions extends Omit<ConnectorOptions, \"client\" | \"onSuperseded\" | \"reloads\"> {\n    readonly appVersion?: number;\n    readonly minAppVersion?: number;\n    readonly whenSuperseded?: \"reload\" | \"prompt\";\n    readonly onSuperseded?: (event: {\n        readonly reloading: boolean;\n    }) => void;\n    readonly protocolOptions?: ProtocolClientOptions;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
+                "export interface ClientConnectionOptions extends Omit<ConnectorOptions, \"client\" | \"onSuperseded\" | \"reloads\"> {\n    readonly appVersion?: number;\n    readonly minAppVersion?: number;\n    readonly whenSuperseded?: \"reload\" | \"prompt\";\n    readonly onSuperseded?: (event: {\n        readonly reloading: boolean;\n    }) => void;\n    readonly protocolOptions?: Omit<ProtocolClientOptions, \"protocol\" | \"minProtocol\" | \"capabilities\" | \"engine\" | \"appVersion\" | \"minAppVersion\">;\n    readonly onOwnerError?: ProtocolClient[\"onOwnerError\"];\n    readonly onStatusChange?: (status: ClientStatus) => void;\n    readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;\n}"
               ]
             },
             {
@@ -2230,7 +2230,7 @@
               "name": "SupersededError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class SupersededError extends MinnowError {\n    readonly code = \"MINNOW_SUPERSEDED\";\n    readonly name = \"SupersededError\";\n    readonly reason: \"protocol\" | \"storedFormat\" | \"appVersion\";\n    constructor(reason: SupersededError[\"reason\"], options?: ErrorOptions);\n}"
+                "export declare class SupersededError extends MinnowError {\n    readonly code = \"MINNOW_SUPERSEDED\";\n    readonly name = \"SupersededError\";\n    readonly reason: \"protocol\" | \"storedFormat\" | \"appVersion\" | \"workerUnavailable\";\n    readonly effect = \"none\";\n    constructor(reason: SupersededError[\"reason\"], options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -3023,7 +3023,14 @@
               "name": "deleteLegacyDatabase",
               "kind": "value",
               "declarations": [
-                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteDatabaseOptions): Promise<boolean>;"
+                "export declare function deleteLegacyDatabase(name: string, platform?: StoragePlatform, options?: DeleteLegacyDatabaseOptions): Promise<boolean>;"
+              ]
+            },
+            {
+              "name": "DeleteLegacyDatabaseOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface DeleteLegacyDatabaseOptions {\n    readonly signal?: AbortSignal;\n    readonly openTabs?: \"refuse\" | \"ask\";\n    readonly inUseTimeoutMs?: number;\n}"
               ]
             },
             {
@@ -3031,6 +3038,13 @@
               "kind": "value",
               "declarations": [
                 "export declare function ensureOriginPersistence(policy?: OriginPersistencePolicy, storageManager?: PersistenceStorageManager | undefined): Promise<OriginPersistenceStatus>;"
+              ]
+            },
+            {
+              "name": "LegacyDatabaseInUseError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class LegacyDatabaseInUseError extends MinnowError {\n    readonly code = \"MINNOW_LEGACY_DATABASE_IN_USE\";\n    readonly name = \"LegacyDatabaseInUseError\";\n    readonly store: \"opfs\" | \"indexeddb\";\n    constructor(store: \"opfs\" | \"indexeddb\", databaseName: string, options?: ErrorOptions);\n}"
               ]
             },
             {
@@ -3985,7 +3999,7 @@
               "name": "MinnowResultDecoding",
               "kind": "type",
               "declarations": [
-                "export interface MinnowResultDecoding {\n    readonly numeric?: \"number\";\n    readonly json?: \"parse\";\n}"
+                "export interface MinnowResultDecoding {\n    readonly numeric?: \"number\";\n    readonly json?: \"parse\";\n    readonly timestamp?: \"Date\";\n}"
               ]
             },
             {

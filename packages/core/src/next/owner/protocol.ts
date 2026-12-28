@@ -210,9 +210,11 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
  *   reason means "connect again".
  * - Tabs that share no protocol version still have to hand the database over. What they use for
- *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, the messages and names
- *   in election.ts, and the reload note (superseded-page.ts). `frozen-wire.test-support.ts` lists
- *   each field as 1.0.0 sends it, and `owner-frozen-wire.test.ts` holds this build to it.
+ *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, `bye`, the messages and
+ *   names in election.ts, how each lock is asked for, the `minnow:*` messages between a page and
+ *   its worker (host.ts), and the reload note (superseded-page.ts). `frozen-wire.test-support.ts`
+ *   lists each field as 1.0.0 sends it; `owner-frozen-wire.test.ts` and
+ *   `owner-frozen-broker.test.ts` hold this build to it.
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
@@ -736,7 +738,6 @@ export interface StatementSummary {
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;
-  /** The session's transaction state after the request, like PostgreSQL's ReadyForQuery. */
   /**
    * The session's transaction state after the request, like PostgreSQL's ReadyForQuery: `failed`
    * after an error inside it (25P02 until it ends), `timedOut` after the idle timeout.

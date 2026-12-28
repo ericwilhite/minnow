@@ -114,6 +114,7 @@ const SUPERSEDED: OutcomeTemplate = ["superseded", false, false, false];
 const CONNECTION_LOST_RETRYABLE: OutcomeTemplate = ["connection-lost", true, false, false];
 const CONNECTION_LOST_FATAL: OutcomeTemplate = ["connection-lost", false, false, false];
 const LOCKED: OutcomeTemplate = ["locked", false, false, false];
+const LEGACY_IN_USE: OutcomeTemplate = ["locked", true, false, true];
 const LEGACY_USABLE: OutcomeTemplate = ["legacy-data", false, false, true];
 const LEGACY_FATAL: OutcomeTemplate = ["legacy-data", false, false, false];
 const STORE_CONFLICT: OutcomeTemplate = ["store-conflict", false, false, false];
@@ -339,6 +340,8 @@ const DIRECT_RULES: readonly DirectRule[] = [
 
   // 4. Open/storage refusal categories: locked, legacy-data, store-conflict.
   [[StoreLockedError], ["StoreLockedError"], ["MINNOW_STORE_LOCKED"], LOCKED],
+  // By name only: a page that never deletes a 0.x store does not load the class.
+  [[], ["LegacyDatabaseInUseError"], ["MINNOW_LEGACY_DATABASE_IN_USE"], LEGACY_IN_USE],
   [[LegacySnapshotError], ["LegacySnapshotError"], [], LEGACY_USABLE],
   [[LegacyDataError], ["LegacyDataError"], ["MINNOW_LEGACY_DATA"], LEGACY_FATAL],
   [[StoreConflictError], ["StoreConflictError"], ["MINNOW_STORE_CONFLICT"], STORE_CONFLICT],

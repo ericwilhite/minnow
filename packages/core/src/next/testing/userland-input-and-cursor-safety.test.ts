@@ -502,7 +502,7 @@ describe("userland input, cursor, and lifecycle safety", () => {
     }
   });
 
-  it("abandoned LiveStores are garbage-collected and release CLIENT_LIVE_CAP accounting", async () => {
+  it("abandoned LiveStores are garbage-collected and release what they count of the page's limit", async () => {
     const { setFlagsFromString } = await import("node:v8");
     const { runInNewContext } = await import("node:vm");
     const { LiveStore } = await import("../owner/live-store.js");

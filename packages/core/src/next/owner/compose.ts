@@ -9,7 +9,6 @@ import {
   checkPlan,
   executeNativeCommand,
   NativeRefusal,
-  qualify,
   rowHooksRefusal,
 } from "./native-command.js";
 import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
@@ -679,7 +678,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     }
     const plans = bodies;
     try {
-      const batches = triggerBatchPlan(plan, {
+      return triggerBatchPlan(plan, {
         catalog,
         rules,
         defaults: (table) => this.#options.planner.lowerTableRules(table, catalog).defaults ?? [],
@@ -697,10 +696,6 @@ class ComposedEngine implements CatalogOwnerEngine {
           return lowered;
         },
       });
-      // Row rules the row path refuses are refused here too, by that path.
-      for (const id of batches?.tables ?? [])
-        if (catalog.table(id)?.checks.length !== 0) qualify(rules(id));
-      return batches;
     } catch {
       return null; // Whatever it is, the row path meets it again and says so.
     }
@@ -1216,7 +1211,11 @@ class ComposedSession implements EngineSession {
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
   readonly #statementTimes = new WeakMap<RunContext, bigint>();
-  #lastCommitLsn: number | null = null;
+  /**
+   * The last LSN an answer of this session rested on: its own commits, and what its writes saw of
+   * others, which strict durability may not have stored yet. No later read sees less.
+   */
+  #seenLsn = 0;
   /**
    * Savepoints, oldest first. Names may repeat: the newest shadows older ones, and RELEASE or
    * ROLLBACK TO name the newest (PostgreSQL). A pinned read-only transaction's entries carry
@@ -1265,13 +1264,11 @@ class ComposedSession implements EngineSession {
     return this.#modes.readOnly;
   }
 
-  get lastCommitLsn(): number | null {
-    return this.#lastCommitLsn;
-  }
-
   /** The catalog this session's statements see. */
   #catalog(): CatalogView {
-    return this.#tx?.catalog ?? this.#readPin?.catalog ?? this.#writePath().catalog;
+    return (
+      this.#tx?.catalog ?? this.#readPin?.catalog ?? this.#writePath().catalogFor(this.#seenLsn)
+    );
   }
 
   waitHoldings(): StatementHoldings | null {
@@ -1380,8 +1377,14 @@ class ComposedSession implements EngineSession {
     if (takes) this.#takeSnapshot();
   }
 
+  async #beginWrite(options: Parameters<WritePath["begin"]>[0]): Promise<WriteTransaction> {
+    const tx = await this.#writePath().begin(options);
+    this.#seenLsn = Math.max(this.#seenLsn, tx.baseLsn);
+    return tx;
+  }
+
   #pinOptions() {
-    return this.#lastCommitLsn === null ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#lastCommitLsn };
+    return this.#seenLsn === 0 ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#seenLsn };
   }
 
   #rules(catalog: () => CatalogView) {
@@ -2681,7 +2684,7 @@ class ComposedSession implements EngineSession {
       for (let attempt = 0; ; attempt++) {
         let tx: WriteTransaction;
         try {
-          tx = await writePath.begin({ signal: context.signal });
+          tx = await this.#beginWrite({ signal: context.signal });
         } catch (error) {
           stream.fail(error);
           throw error;
@@ -2717,7 +2720,7 @@ class ComposedSession implements EngineSession {
           stream.attach(started.results ?? emptyStream());
           started.acknowledge();
           if (receipt.wrote) {
-            this.#lastCommitLsn = receipt.lsn;
+            this.#seenLsn = receipt.lsn;
             this.#engine.committed(executed.tables);
           }
           return {
@@ -3026,7 +3029,7 @@ class ComposedSession implements EngineSession {
         this.#savepoints = this.#savepoints.map((entry) => ({ ...entry, savepoint: null }));
       } else if (!readOnly && this.#tx === null) {
         // It holds the read pin while it waits for the turn (released once it has it).
-        const tx = await this.#writePath().begin({ signal, holdsCredit: this.#readPin !== null });
+        const tx = await this.#beginWrite({ signal, holdsCredit: this.#readPin !== null });
         this.#tx = tx;
         this.#readPin?.release();
         this.#readPin = null;
@@ -3196,7 +3199,7 @@ class ComposedSession implements EngineSession {
     if (this.#state !== "idle")
       throw new TypeError("A transaction is already open in this session");
     // A read-only transaction takes its snapshot at its first statement (`#transactionPin`).
-    if (!readOnly) this.#tx = await this.#writePath().begin({ signal });
+    if (!readOnly) this.#tx = await this.#beginWrite({ signal });
     this.#modes = { ...DEFAULT_TRANSACTION_MODES, readOnly };
     this.#snapshotTaken = false;
     this.#hasWrites = false;
@@ -3258,7 +3261,7 @@ class ComposedSession implements EngineSession {
             : { ...context.request, counts, returning: false, command: "COMMIT" },
         );
         if (writePath.durability === "strict") await receipt.durable;
-        if (receipt.wrote) this.#lastCommitLsn = receipt.lsn;
+        if (receipt.wrote) this.#seenLsn = receipt.lsn;
         return {
           command: "COMMIT",
           rowCount: null,

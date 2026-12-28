@@ -5,16 +5,21 @@
  * request takes effect once. Only what has to be cut short fails, with an error that says that
  * nothing of it took effect.
  */
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sleep, until } from "../async.test-support.js";
-import type { ClientConnectionOptions } from "../owner/client-connect.js";
-import { handoverTiming, skewChannelName } from "../owner/election.js";
+import { HANDOVER_YIELD_MS, handoverTiming, skewChannelName } from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
-import { PROTOCOL_VERSION, type ClientMessage, type Welcome } from "../owner/protocol.js";
+import {
+  PROTOCOL_VERSION,
+  type ClientMessage,
+  type OwnerMessage,
+  type Welcome,
+} from "../owner/protocol.js";
 import { SessionLostError } from "../errors.js";
-import { FullStorageWorld, type Tab } from "./full-storage.test-support.js";
+import { FROZEN_SIGNALS } from "./frozen-wire.test-support.js";
+import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 const welcome: Welcome = {
   t: "welcome",
@@ -36,17 +41,56 @@ const welcome: Welcome = {
 const production = { ...handoverTiming };
 let world: FullStorageWorld;
 let tabs: Tab[];
+
+/**
+ * Law: protocol.ts `Held`: "It gets no other answer here". Every message that an owner sends goes
+ * through a `MessagePort` here, some in the frames of a `ChannelPort`.
+ */
+let held: number;
+let answeredTwice: string[];
+function checkHeld(): void {
+  const answers = new WeakMap<MessagePort, Map<number, string>>();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its port below.
+  const post = MessagePort.prototype.postMessage;
+  vi.spyOn(MessagePort.prototype, "postMessage").mockImplementation(function (
+    this: MessagePort,
+    data: unknown,
+    transfer?: unknown,
+  ) {
+    const { t, seq } = ((data as { message?: unknown }).message ??
+      data) as Partial<OwnerMessage> & {
+      seq?: number;
+    };
+    if (seq !== undefined && ["held", "done", "error", "columns", "frame"].includes(t ?? "")) {
+      const mine = answers.get(this) ?? new Map<number, string>();
+      answers.set(this, mine);
+      const before = mine.get(seq);
+      if (before !== undefined && (before === "held" || t === "held"))
+        answeredTwice.push(`${before}, then ${String(t)}`);
+      if (t === "held") held++;
+      mine.set(seq, String(t));
+    }
+    // Node posts on a BroadcastChannel through this method too, and needs what it returns.
+    return post.call(this, data, transfer as StructuredSerializeOptions);
+  });
+}
+
 beforeEach(() => {
+  held = 0;
+  answeredTwice = [];
+  checkHeld();
   world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   tabs = [];
 });
 afterEach(async () => {
   Object.assign(handoverTiming, production);
   await Promise.allSettled(tabs.map(({ db }) => db.close()));
+  vi.restoreAllMocks();
+  expect(answeredTwice).toEqual([]);
 });
 
 /** A tab of the build `newer` steps after this one, page and worker. */
-function open(newer: number, options: Partial<ClientConnectionOptions> = {}): Tab {
+function open(newer: number, options: TabOptions = {}): Tab {
   const engine = ENGINE_VERSION + newer;
   const tab = world.tab({
     announcements: true,
@@ -97,6 +141,76 @@ it("the newer build hosts, both tabs go on, and an older one hosts again when it
   await a.db.execute("UPDATE t SET n = 6 WHERE id = 1");
   await until(() => live.getSnapshot().rows[0]?.n === 6);
   expect([a.starts, b.starts, c.starts]).toEqual([2, 1, 0]);
+});
+
+it.each([
+  ["does not load", { unloaded: true }],
+  ["fails to start", { unloaded: false }],
+])(
+  "a newer tab whose own worker %s asks once, then uses the older owner",
+  async (_, { unloaded }) => {
+    const a = await older();
+    let failed = 0;
+    const b = open(
+      1,
+      unloaded
+        ? {}
+        : {
+            startOwner: () => {
+              failed++;
+              let end: (reason: "closing") => void = () => undefined;
+              return {
+                ready: sleep(5).then(() => Promise.reject(new Error("no start"))),
+                stopped: new Promise((resolve) => (end = resolve)),
+                lifecycle: () => undefined,
+                terminate: () => {
+                  end("closing");
+                },
+              };
+            },
+          },
+    );
+    b.unloaded = unloaded;
+    const heard: unknown[] = [];
+    const channel = new BroadcastChannel(skewChannelName("db"));
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
+    const read = n(b, 1);
+    let slowest = 0;
+    for (const end = performance.now() + 5_000; performance.now() < end; await sleep(20)) {
+      const from = performance.now();
+      await a.db.execute("UPDATE t SET n = n + 1 WHERE id = 2");
+      slowest = Math.max(slowest, performance.now() - from);
+    }
+    channel.close();
+    expect(await read).toBe(0);
+    expect(a.starts).toBe(2);
+    // The older tab hosts again as soon as it hears that: it leaves the newer one no more time.
+    expect(heard).toContainEqual(FROZEN_SIGNALS.cannotHost);
+    expect(slowest).toBeLessThan(HANDOVER_YIELD_MS / 2);
+    expect(b.starts + failed).toBeLessThan(10);
+    // The older tab goes away and comes back: nobody asks it to leave again.
+    await a.db.close();
+    b.unloaded = false;
+    const c = open(0);
+    expect(await n(c, 1)).toBe(0);
+    expect(await n(b, 1)).toBe(0);
+  },
+);
+
+it("a newer tab whose worker does not load leaves an owner that it cannot talk to alone", async () => {
+  await older();
+  const range = { protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION + 1 };
+  const b = open(1, { protocolOptions: { engine: ENGINE_VERSION + 1, ...range } });
+  b.unloaded = true;
+  const ready = expect(b.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+  await until(() => b.starts > 0);
+  // A tab of the older build comes back and hosts: it keeps the database.
+  const c = open(0);
+  expect(await n(c, 1)).toBe(0);
+  await ready;
+  await sleep(300);
+  expect(await n(c, 1)).toBe(0);
+  expect([c.starts, c.db.status]).toEqual([1, "ready"]);
 });
 
 it("a tab of the same or an older build that comes later joins: it neither asks nor takes over", async () => {
@@ -155,6 +269,7 @@ it("an open transaction and a running write end where they began; what comes aft
   await Promise.all([ready, ...later]);
   expect(await n(c, 1)).toBe(3);
   expect(await n(a, 2)).toBe(1110);
+  expect(held).toBeGreaterThan(0);
   await until(() => live.getSnapshot().rows[0]?.n === 1110);
   expect([a.starts, b.starts, c.starts]).toEqual([1, 0, 1]);
   expect(statuses).not.toContain("unreachable");
@@ -235,32 +350,41 @@ it("a statement that runs for longer than the bound is cut: its transaction fail
   expect([await n(b, 1), await n(b, 2)]).toEqual([0, 0]);
 });
 
-it("what an owner that makes way did not read goes to the next one as new, never to it", async () => {
-  const connection = () => {
-    const { port1, port2 } = new MessageChannel();
-    const requests: Array<{ readonly seq: number; readonly retry?: boolean }> = [];
-    port2.onmessage = ({ data }: MessageEvent<ClientMessage>) => {
-      if (data.t === "hello") port2.postMessage(welcome);
-      else if (data.t === "statement") requests.push(data);
-    };
-    return { client: port1, owner: port2, requests };
+/** One end of a connection for a client, and what the owner at the other end got. */
+function connection() {
+  const { port1, port2 } = new MessageChannel();
+  const hellos: Array<{ readonly clientId: string }> = [];
+  const requests: Array<{ readonly seq: number; readonly retry?: boolean }> = [];
+  port2.onmessage = ({ data }: MessageEvent<ClientMessage>) => {
+    if (data.t === "hello") {
+      hellos.push(data);
+      port2.postMessage(welcome);
+    } else if (data.t === "statement") requests.push(data);
   };
+  const post = (message: OwnerMessage) => {
+    port2.postMessage(message);
+  };
+  return { client: port1, owner: port2, hellos, requests, post };
+}
+const insert = (client: ProtocolClient) =>
+  client.query("INSERT INTO t VALUES (1)", [], { mutation: true });
+
+it("what an owner that makes way did not read goes to the next one as new, never to it", async () => {
   const [first, second] = [connection(), connection()];
   const client = new ProtocolClient();
-  const insert = () =>
-    void client.query("INSERT INTO t VALUES (1)", [], { mutation: true }).catch(() => undefined);
+  const send = () => void insert(client).catch(() => undefined);
   try {
     await client.connect(first.client);
     let left = false;
     client.onStepDown = () => {
       left = true;
-      insert();
+      send();
     };
-    insert();
-    insert();
+    send();
+    send();
     await until(() => first.requests.length === 2);
     const through = first.requests[0]?.seq ?? 0;
-    first.owner.postMessage({ t: "stepDown", reason: "superseded", through });
+    first.post({ t: "stepDown", reason: "superseded", through });
     await until(() => left);
     await sleep(20);
     expect(first.requests).toHaveLength(2);
@@ -274,6 +398,53 @@ it("what an owner that makes way did not read goes to the next one as new, never
   } finally {
     client.close();
     for (const { owner } of [first, second]) owner.close();
+  }
+});
+
+it("a held request goes to the next owner under its own id; `held` for another one is ignored", async () => {
+  const [first, second] = [connection(), connection()];
+  const client = new ProtocolClient();
+  try {
+    await client.connect(first.client);
+    let left = false;
+    client.onStepDown = () => (left = true);
+    const answered = insert(client);
+    const waiting = insert(client);
+    await until(() => first.requests.length === 2);
+    const [one, two] = first.requests.map(({ seq }) => seq) as [number, number];
+    const done = (seq: number): OwnerMessage => ({
+      t: "done",
+      seq,
+      columns: null,
+      frames: [],
+      summary: {
+        command: "INSERT",
+        rowCount: 1,
+        counts: null,
+        lsn: null,
+        replayed: false,
+        closedEarly: false,
+        transaction: "idle",
+        catalogVersion: 1,
+      },
+    });
+    first.post(done(one));
+    for (const seq of [one, two, two, two + 1]) first.post({ t: "held", seq });
+    first.post({ t: "stepDown", reason: "superseded", through: two });
+    expect((await answered).summary.command).toBe("INSERT");
+    await until(() => left);
+    await client.connect(second.client);
+    await until(() => second.requests.length > 0);
+    await sleep(20);
+    expect(second.requests.map(({ seq, retry }) => [seq, retry ?? false])).toEqual([[two, false]]);
+    expect(second.hellos[0]?.clientId).toBe(first.hellos[0]?.clientId);
+    second.post(done(two));
+    await waiting;
+  } finally {
+    client.close();
+    for (const { owner } of [first, second]) owner.close();
+    // This owner breaks the rule on purpose.
+    answeredTwice = [];
   }
 });
 

@@ -14,6 +14,7 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   clientLockName,
   hostLockName,
+  skewChannelName,
   type BrokerMessage,
   type HostContext,
 } from "./election.js";
@@ -545,19 +546,27 @@ describe("a terminated hung worker that the browser frees late", () => {
   };
 
   it("keeps every tab's requests waiting for the successor instead of failing them", async () => {
-    // Freed after four dead-owner handshakes: WebKit took 0.2-3 s and more, the handshake is 3 s.
-    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 400);
+    // Freed after more than one whole give-up: WebKit took more than 10 s in some runs.
+    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 1_400);
+    const heard: unknown[] = [];
+    const channel = new BroadcastChannel(skewChannelName("freed-late"));
+    cleanups.push(() => {
+      channel.close();
+    });
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
     expect(await outcomes).toEqual(["owner-2", "owner-2"]);
+    // The words of 1.0.0, which every later build still says.
+    expect(heard).toContainEqual({ t: "terminated", ownerId: "owner-1" });
     expect(terminatedAt).toHaveLength(1);
     expect(spawned()).toBe(2);
   });
 
-  it("still fails every tab's requests one give-up after the termination when it is never freed", async () => {
+  it("still fails every tab's requests two give-ups after the termination when it is never freed", async () => {
     const { outcomes, terminatedAt } = await twoTabs("never-freed", 30_000);
     const errors = await outcomes;
     const waited = Date.now() - (terminatedAt[0] ?? 0);
     for (const error of errors) expect(error).toBeInstanceOf(OwnerUnreachableError);
-    expect(waited).toBeGreaterThanOrEqual(timings.unresponsiveAfterMs - 50);
+    expect(waited).toBeGreaterThanOrEqual(2 * timings.unresponsiveAfterMs - 50);
     expect(waited).toBeLessThan(5_000);
   });
 });

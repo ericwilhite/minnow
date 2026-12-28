@@ -29,9 +29,9 @@ const topOrders = await kysely
 
 If you don't use Minnow's schema DSL, construct Kysely with `new Kysely<MyDatabase>({ dialect: new MinnowDialect({ driver: db }) })`.
 
-## Result decoding (`numeric` & `json`)
+## Result decoding (`numeric`, `json` & `timestamp`)
 
-By default, Minnow returns `NUMERIC` and `JSON`/`JSONB` columns as exact strings so precision is never lost. If you want Kysely to parse them automatically for a database instance, pass `resultDecoding`:
+By default, Minnow returns `NUMERIC`, `JSON`/`JSONB`, and `TIMESTAMP`/`TIMESTAMPTZ` columns as exact strings so precision is never lost. If you want Kysely to convert them for a database instance, pass `resultDecoding`:
 
 ```ts
 const kysely = createKysely({
@@ -40,6 +40,7 @@ const kysely = createKysely({
   resultDecoding: {
     numeric: "number", // converts NUMERIC columns to JS numbers (default: "string")
     json: "parse", // parses JSON/JSONB columns with JSON.parse (default: "string")
+    timestamp: "Date", // converts TIMESTAMP/TIMESTAMPTZ columns to a Date (default: "string")
   },
 });
 ```
@@ -50,7 +51,10 @@ const kysely = createKysely({
 - `BIGINT` → `bigint` (`COUNT(*)` → `number`)
 - `NUMERIC` → `string`, or `number` with `resultDecoding: { numeric: "number" }`. `fn.avg()` over an
   integer or `NUMERIC` column is `NUMERIC`, as in PostgreSQL; over a float column it is a `number`
-- `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` → `string` (ISO 8601; `Date` is accepted on write/parameter input)
+- `TIMESTAMP` / `TIMESTAMPTZ` → `string` (ISO 8601 with microseconds), or `Date` with
+  `resultDecoding: { timestamp: "Date" }`. A `Date` has only milliseconds, and an infinite timestamp
+  fails with `RangeError`. You can always write a `Date`
+- `DATE` / `TIME` → `string`
 - `BYTEA` → `Uint8Array`
 - `T[]` → JavaScript arrays
 

@@ -57,13 +57,15 @@ function integer(value: bigint, render: WireColumnMeta["render"]): number | bigi
   if (!Number.isSafeInteger(number)) throw new UnsafeIntegerError();
   return number;
 }
+/** Joined at once: text grown piece by piece stays a tree of its pieces in memory. */
 function uuid(bytes: Uint8Array): string {
-  let text = "";
+  const parts = new Array<string>(20);
+  let at = 0;
   for (let i = 0; i < 16; i++) {
-    if (i === 4 || i === 6 || i === 8 || i === 10) text += "-";
-    text += required(bytes[i]).toString(16).padStart(2, "0");
+    if (i === 4 || i === 6 || i === 8 || i === 10) parts[at++] = "-";
+    parts[at++] = required(bytes[i]).toString(16).padStart(2, "0");
   }
-  return text;
+  return parts.join("");
 }
 function arrayElement(type: PhysicalType, value: ArrayElement | null): Value {
   if (value === null) return null;

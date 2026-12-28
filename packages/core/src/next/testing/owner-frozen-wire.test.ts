@@ -5,9 +5,10 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { until } from "../async.test-support.js";
-import type { ClientConnectionOptions } from "../owner/client-connect.js";
 import {
+  HANDOVER_YIELD_MS,
   clientLockName,
+  helloTiming,
   hostLockName,
   ownerLockName,
   skewChannelName,
@@ -15,25 +16,37 @@ import {
   type SkewSignal,
 } from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
-import { reloadNoteName } from "../owner/superseded-page.js";
+import { SupersededError } from "../owner/errors.js";
+import { reloadNoteName, supersedePage } from "../owner/superseded-page.js";
 import {
   MIN_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
+  type Bye,
   type Hello,
   type OwnerMessage,
   type Refused,
+  type Successor,
   type Welcome,
 } from "../owner/protocol.js";
+import { REASON, expectFields } from "./frozen-fields.test-support.js";
 import {
+  FROZEN_APP_SUCCESSOR,
   FROZEN_LINK,
+  FROZEN_LOCKS,
   FROZEN_MESSAGES,
   FROZEN_NAMES,
+  FROZEN_REFUSALS,
+  FROZEN_RELOAD_NOTES,
   FROZEN_SIGNALS,
+  FROZEN_TIMES,
 } from "./frozen-wire.test-support.js";
-import { FullStorageWorld, deferred, type Tab } from "./full-storage.test-support.js";
-
-const REASON =
-  "tabs of Minnow 1.0.0 are still open when this build loads and cannot be updated: without this " +
-  "they and this build cannot hand the database over. Add fields; never rename, retype or drop one.";
+import type { OwnerServer } from "../owner/server.js";
+import {
+  FullStorageWorld,
+  deferred,
+  type Tab,
+  type TabOptions,
+} from "./full-storage.test-support.js";
 
 // What 1.0.0 sends is still what this build's types say it can receive.
 void (Object.values(FROZEN_SIGNALS) satisfies readonly SkewSignal[]);
@@ -45,6 +58,9 @@ void ([
   FROZEN_MESSAGES.refusedSuperseded,
 ] satisfies readonly Refused[]);
 void ([FROZEN_MESSAGES.held, FROZEN_MESSAGES.stepDown] satisfies readonly OwnerMessage[]);
+void (FROZEN_MESSAGES.bye satisfies Bye);
+void (FROZEN_APP_SUCCESSOR satisfies Successor);
+void (FROZEN_REFUSALS satisfies ReadonlyArray<Refused["reason"]>);
 
 type Message = Record<string, unknown> & { readonly t: string };
 const newer = { ...FROZEN_SIGNALS.supersede, engine: ENGINE_VERSION + 1 };
@@ -79,7 +95,7 @@ afterEach(async () => {
 });
 
 /** A tab of this build that shares no broker with any other: all it says is on BroadcastChannels. */
-function open(options: Partial<ClientConnectionOptions> = {}): Tab {
+function open(options: TabOptions = {}): Tab {
   const tab = world.tab({ announcements: true, openBroker: null, ...options });
   tabs.push(tab);
   return tab;
@@ -112,19 +128,6 @@ class Raw {
   }
 }
 
-/** Each field of the frozen message is in the sent one, with the same type; null fits any. */
-function expectFields(sent: object | undefined, frozen: object, what: string): void {
-  expect(sent, `${what} is no longer sent: ${REASON}`).toBeDefined();
-  for (const [field, value] of Object.entries(frozen) as Array<[string, unknown]>) {
-    const now = (sent as Record<string, unknown>)[field];
-    const same = now === null || value === null ? now !== undefined : typeof now === typeof value;
-    expect(same, `${what}.${field} is ${typeof now} now: ${REASON}`).toBe(true);
-    if (field === "t" || field === "reason") expect(now).toBe(value);
-    if (value !== null && typeof value === "object" && !Array.isArray(value))
-      expectFields(now as object, value, `${what}.${field}`);
-  }
-}
-
 /** The last message of the kind that this build posted, in a frame or on its own. */
 const sent = (like: { readonly t: string; readonly reason?: string }): Message | undefined =>
   posted
@@ -143,8 +146,138 @@ it("the names under which builds find each other", () => {
     },
     REASON,
   ).toEqual(FROZEN_NAMES);
+  expect({ yieldMs: HANDOVER_YIELD_MS, helloMs: helloTiming.boundMs }, REASON).toEqual(
+    FROZEN_TIMES,
+  );
 });
 
+it("each lock is asked for as 1.0.0 does", async () => {
+  const asked = new Map<string, Set<string>>();
+  const request = vi.spyOn(world.registry, "request");
+  const engine = ENGINE_VERSION + 1;
+  await open().db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  await open().db.query("SELECT id FROM t");
+  await open({ protocolOptions: { engine }, settings: { engine } }).db.query("SELECT id FROM t");
+  for (const [, name, options] of request.mock.calls) {
+    const kind = name.replace(/:client:.*/u, ":client:*");
+    const how = (options.steal === true ? "steal" : "wait") + (options.mode ?? "");
+    asked.set(kind, (asked.get(kind) ?? new Set()).add(how));
+  }
+  expect(
+    Object.fromEntries([...asked].map(([name, hows]) => [name, [...hows].sort()])),
+    REASON,
+  ).toEqual(FROZEN_LOCKS);
+});
+
+it("the reload note keeps the form in which 1.0.0 writes and reads it", async () => {
+  const first = Number(FROZEN_RELOAD_NOTES.first);
+  vi.useFakeTimers({ now: first });
+  try {
+    const notes = new Map<string, string>();
+    const supersede = () =>
+      supersedePage({
+        page: {
+          location: { reload: () => undefined },
+          sessionStorage: {
+            getItem: (name) => notes.get(name) ?? null,
+            setItem: (name, value) => void notes.set(name, value),
+          },
+          addEventListener: () => undefined,
+        },
+        database: "db",
+        locks: world.registry.context(),
+        error: new SupersededError("protocol"),
+        tell: () => undefined,
+      });
+    const note = () => notes.get(FROZEN_NAMES.reloadNote);
+    // The newer build has the database all the time.
+    const held = world.registry.context();
+    void held.request(FROZEN_NAMES.hostLock, {}, () => new Promise(() => undefined));
+    expect(supersede().reloading).toBe(true);
+    expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.first);
+    vi.setSystemTime(first + 10_000);
+    expect(supersede().reloading).toBe(false);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.second);
+    // Then it waits for the newer build, and does not reload at the minute.
+    vi.setSystemTime(first + 70_000);
+    expect(supersede().reloading).toBe(false);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(note()).toBe(FROZEN_RELOAD_NOTES.second);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("an owner of this build refuses for the reasons that 1.0.0 knows, and hears its bye", async () => {
+  const range = {
+    protocol: PROTOCOL_VERSION,
+    minProtocol: PROTOCOL_VERSION,
+    maxProtocol: PROTOCOL_VERSION,
+  };
+  const connect = async (server: OwnerServer | undefined, hello: object) => {
+    const { port1, port2 } = new MessageChannel();
+    ends.push(() => {
+      port1.close();
+    });
+    const heard: Message[] = [];
+    port1.onmessage = ({ data }: MessageEvent<Message>) => heard.push(data);
+    server?.accept(port2);
+    port1.postMessage({ ...FROZEN_MESSAGES.hello, ...range, ...hello });
+    await until(() => heard.length > 0);
+    return { port: port1, first: heard[0] };
+  };
+  const owner = async () => {
+    const host = open();
+    await host.db.ready();
+    return host.hosts[0]?.server;
+  };
+  const server = await owner();
+  const guest = await connect(server, {});
+  expect(guest.first).toMatchObject({ t: "welcome" });
+  expect(server?.stats.connections).toBe(2);
+  const refusals = [
+    await connect(server, { protocol: 1, minProtocol: 1, maxProtocol: 1 }),
+    await connect(server, { databaseId: 5n }),
+    // The connection it has already.
+    await connect(server, {}),
+  ];
+  guest.port.postMessage(FROZEN_MESSAGES.bye);
+  await until(() => server?.stats.connections === 1);
+  // The app of this tab is newer than the owner's.
+  const app = { clientId: "f".repeat(32), appVersion: 2, minAppVersion: 2 };
+  const newerApp = await connect(server, app);
+  expectFields(newerApp.first?.successor as object, FROZEN_APP_SUCCESSOR, "successor");
+  refusals.push(newerApp);
+  world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const leaving = await owner();
+  leaving?.stepDown("closing");
+  refusals.push(await connect(leaving, {}));
+  expect(new Set(refusals.map(({ first }) => first?.t))).toEqual(new Set(["refused"]));
+  expect(refusals.map(({ first }) => first?.reason).sort(), REASON).toEqual(
+    [...FROZEN_REFUSALS].sort(),
+  );
+});
+
+it("an owner of 1.0.0 says that the database was replaced", async () => {
+  const left = deferred();
+  const host = world.registry.context().request(FROZEN_NAMES.hostLock, {}, () => left.promise);
+  const channel = new Raw(FROZEN_NAMES.channel);
+  channel.onmessage = (signal) => {
+    if (signal.t !== "connect") return;
+    const link = new Raw(signal.link as string);
+    link.post({ n: 0, message: FROZEN_LINK.linked });
+    link.onmessage = ({ message }) => {
+      const refused = { ...FROZEN_MESSAGES.refusedVersion, reason: "databaseReplaced" };
+      if ((message as Message | undefined)?.t === "hello") link.post({ n: 1, message: refused });
+    };
+  };
+  await expect(open().db.query("SELECT 1")).rejects.toMatchObject({
+    code: "MINNOW_DATABASE_REPLACED",
+  });
+  left.resolve();
+  await host;
+});
 it("this build still sends every field that 1.0.0 reads", async () => {
   const host = open();
   await host.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
@@ -177,6 +310,7 @@ it("this build still sends every field that 1.0.0 reads", async () => {
   go.resolve();
   await transaction;
   expect((await waiting).rows()).toEqual([{ id: 1 }]);
+  await guest.db.close();
 
   // One that speaks only a protocol no build has, and one whose connection request is of a later kind.
   const foreign = new Raw("minnow:db:foreign");
@@ -190,7 +324,8 @@ it("this build still sends every field that 1.0.0 reads", async () => {
   await until(() => unknown.heard.length > 0);
 
   for (const [name, message] of Object.entries(FROZEN_SIGNALS))
-    if (name !== "terminated") expectFields(sent(message), message, name);
+    // Sent by tabs in trouble: owner-handover.test.ts and multitab-resiliency.test.ts.
+    if (name !== "terminated" && name !== "cannotHost") expectFields(sent(message), message, name);
   for (const [name, message] of Object.entries(FROZEN_MESSAGES))
     expectFields(sent(message), message, name);
   expectFields(late.messages[0], FROZEN_LINK.linked, "linked");

@@ -7,11 +7,11 @@ import {
   chooseBackend,
   decodeLegacySegment,
   deleteDatabase,
-  deleteLegacyDatabase,
   encodeLegacySegment,
   listDatabases,
   type StoragePlatform,
 } from "./select.js";
+import { deleteLegacyDatabase } from "./legacy-delete.js";
 import { SimLocks } from "./sim-disk.js";
 import { StoreCorruptionError } from "./contract.js";
 import { IDB_STORES } from "./idb-like.js";
@@ -30,7 +30,7 @@ interface FakeDirectory {
   getFileHandle(
     name: string,
     options?: { create?: boolean },
-  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<{ size: number }> }>;
+  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<Blob> }>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterableIterator<[string, { readonly kind: "directory" | "file" }]>;
   keys(): AsyncIterableIterator<string>;
@@ -60,7 +60,7 @@ function directory(): FakeDirectory {
       }
       return {
         createSyncAccessHandle: async () => ({}),
-        getFile: async () => ({ size: fileSizes.get(name) ?? 0 }),
+        getFile: async () => new Blob([new Uint8Array(fileSizes.get(name) ?? 0)]),
       };
     },
     removeEntry: async (name) => {
@@ -81,6 +81,15 @@ function directory(): FakeDirectory {
   };
 }
 
+/** The request that counts the roots of a database that has one. */
+function oneRoot(): object {
+  const request = { result: 1, onsuccess: () => undefined };
+  queueMicrotask(() => {
+    request.onsuccess();
+  });
+  return request;
+}
+
 /** An IDBFactory whose `open` fires upgradeneeded for a missing database and honours its abort. */
 function factory(databases: Map<string, string[]>): IDBFactory {
   return {
@@ -89,7 +98,11 @@ function factory(databases: Map<string, string[]>): IDBFactory {
       queueMicrotask(() => {
         const stores = databases.get(name);
         if (stores !== undefined) {
-          request.result = { objectStoreNames: stores, close: () => undefined };
+          request.result = {
+            objectStoreNames: stores,
+            close: () => undefined,
+            transaction: () => ({ objectStore: () => ({ count: () => oneRoot() }) }),
+          };
           (request.onsuccess as () => void)();
           return;
         }
@@ -386,7 +399,7 @@ describe("backend choice", () => {
       chooseBackend("db", { indexedDB: transientUnknownIdb }, new SimLocks()),
     ).rejects.toThrow("UnknownError");
 
-    // Conflict probe failure (after legacy probe succeeded) MUST also reject rather than assuming absent.
+    // A failure of the second probe (after the first succeeded) MUST also reject rather than assuming absent.
     let openCalls = 0;
     const flakyConflictIdb = {
       open() {
@@ -742,7 +755,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       "minnow-core:app",
     ]);
 
-    // Validates legacy name length/well-formedness, blockedTimeoutMs, and AbortSignal.
+    // Validates legacy name length/well-formedness, inUseTimeoutMs, and AbortSignal.
     // Legacy 0.x allowed empty segment "%" and names up to 256 characters (longer than 1.0's 80-byte limit).
     const longLegacyName = "é".repeat(50); // 100 UTF-8 bytes (> 80-byte 1.0 cap), 50 chars (<= 256 0.x cap)
     await legacyNs.getDirectoryHandle(encodeLegacySegment(""), { create: true });
@@ -754,7 +767,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
 
     await expect(deleteLegacyDatabase("a".repeat(257), platform)).rejects.toThrow(RangeError);
     await expect(deleteLegacyDatabase("\uD800", platform)).rejects.toThrow(TypeError);
-    await expect(deleteLegacyDatabase("app", platform, { blockedTimeoutMs: -1 })).rejects.toThrow(
+    await expect(deleteLegacyDatabase("app", platform, { inUseTimeoutMs: -1 })).rejects.toThrow(
       RangeError,
     );
     const aborted = new AbortController();
@@ -806,33 +819,6 @@ describe("listDatabases and deleteLegacyDatabase", () => {
     expect(await idb.databases()).toEqual([]);
   });
 
-  it("deleteLegacyDatabase honors blockedTimeoutMs when bare legacy IDB delete is blocked", async () => {
-    const blockedFactory = {
-      open() {
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
-            close: () => undefined,
-          };
-          (req.onsuccess as () => void)();
-        });
-        return req;
-      },
-      deleteDatabase() {
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          (req.onblocked as () => void)();
-        });
-        return req;
-      },
-    } as unknown as IDBFactory;
-
-    await expect(
-      deleteLegacyDatabase("stuck-old", { indexedDB: blockedFactory }, { blockedTimeoutMs: 15 }),
-    ).rejects.toThrow(/blocked/u);
-  });
-
   it("listDatabases skips stalled foreign IDB probes and invalid minnow-core: names", async () => {
     const stalledFactory = {
       async databases() {
@@ -868,39 +854,6 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       { name: "legacy-ok", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "valid-10", backends: { opfs: false, indexeddb: true }, legacy: false },
     ]);
-  });
-
-  it("deleteLegacyDatabase with small blockedTimeoutMs still deletes an unblocked store whose open takes > blockedTimeoutMs", async () => {
-    let deletedName: string | null = null;
-    const slowOpenFactory = {
-      open() {
-        const req: Record<string, unknown> = {};
-        setTimeout(() => {
-          req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
-            close: () => undefined,
-          };
-          (req.onsuccess as () => void)();
-        }, 12);
-        return req;
-      },
-      deleteDatabase(name: string) {
-        deletedName = name;
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          (req.onsuccess as () => void)();
-        });
-        return req;
-      },
-    } as unknown as IDBFactory;
-
-    const deleted = await deleteLegacyDatabase(
-      "unblocked-old",
-      { indexedDB: slowOpenFactory },
-      { blockedTimeoutMs: 1 },
-    );
-    expect(deleted).toBe(true);
-    expect(deletedName).toBe("unblocked-old");
   });
 
   it("listDatabases omits invalid legacy names (>256 chars or lone surrogates) matching deleteLegacyDatabase", async () => {

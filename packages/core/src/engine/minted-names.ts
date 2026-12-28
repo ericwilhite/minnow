@@ -71,6 +71,7 @@ export type MintKind =
   /** A FROM entry that shared its alias with an outer one (engine/alias-scopes.ts). */
   | "written entry"
   | "bound entry"
+  | "cte entry"
   | "view binding"
   | "row presence"
   | "view source"

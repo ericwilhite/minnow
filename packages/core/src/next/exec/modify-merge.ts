@@ -444,7 +444,7 @@ export class MergeWriter implements Operator {
               if (deleted > 0) {
                 this.statement.noteFtsMutation(this.table.id, "delete");
                 this.counts.deleted += deleted;
-                if (this.#hooks) this.#hooks.after("delete", oldRow, null);
+                await this.#hooks?.after("delete", oldRow, null);
               }
               break;
             }
@@ -496,7 +496,7 @@ export class MergeWriter implements Operator {
             if (updated > 0) {
               this.statement.noteFtsMutation(this.table.id, "update");
               this.counts.updated += updated;
-              if (this.#hooks) this.#hooks.after("update", oldRow, next);
+              await this.#hooks?.after("update", oldRow, next);
             }
             break;
           }
@@ -527,7 +527,7 @@ export class MergeWriter implements Operator {
           if (inserted > 0) {
             this.statement.noteFtsMutation(this.table.id, "upsert");
             this.counts.inserted += inserted;
-            if (this.#hooks) this.#hooks.after("insert", null, proposed);
+            await this.#hooks?.after("insert", null, proposed);
           }
           break;
         }

@@ -19,7 +19,7 @@ Minnow 1.0 is designed around four straightforward ideas that work together clea
 ```
 
 - Tabs coordinate through Web Locks (`navigator.locks`) so only one dedicated Web Worker opens storage for a database at a time.
-- Every tab talks to that owner over a direct `MessageChannel` port wired by the SharedWorker broker, or over a `BroadcastChannel` when it shares no broker with the owner. Non-owner tabs load only the lightweight client (~zero engine weight).
+- Every tab talks to that owner over a direct `MessageChannel` port wired by the SharedWorker broker, or over a `BroadcastChannel` when it shares no broker with the owner, as always in Safari. Non-owner tabs load only the lightweight client (~zero engine weight).
 - `MinnowDatabase.open()` runs the owner and its client in the same thread. They speak the same protocol over an in-process channel instead of a `MessageChannel`: messages are still copied as `structuredClone` copies them, and replies still arrive asynchronously, each in a microtask instead of a message task. A long burst of round trips yields to the event loop every 4 ms, so timers, input and rendering still run.
 - An on-disk **request ledger** tracks committed client sequences, so if the hosting tab closes or crashes mid-write, another tab takes over, replays the WAL, and preserves exactly-once semantics.
 
@@ -36,4 +36,4 @@ Both OPFS and IndexedDB implement the exact same `StorageBackend` contract:
 
 - **PostgreSQL-style planner & vectorized operators:** Queries are parsed, lowered, decorrelated, and executed in columnar batches using encoded page reductions, hash joins, radix/hybrid grouping, and bounded top-N / window operators.
 - **Cooperative yielding:** Long scans, joins, and bulk writes yield back to the worker event loop periodically so concurrent short reads stay fast.
-- **Single memory cap:** A central `Governor` accounts for memtables, page caches, active query operators, and retained live stores under `memoryLimitBytes` (256 MiB default, less on low-memory phones). Heavy sorts, joins, aggregates, and window functions spill temporary runs to scratch extents on storage whenever memory gets tight.
+- **Single memory cap:** A central `Governor` accounts for memtables, page caches, active query operators, and the encoded results kept for live queries under `memoryLimitBytes` (256 MiB default, less on low-memory phones). The rows of live queries live on the page, which counts them under [a limit of its own](/docs/engine/memory#memory-of-live-queries). Heavy sorts, joins, aggregates, and window functions spill temporary runs to scratch extents on storage whenever memory gets tight.

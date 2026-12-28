@@ -24,7 +24,7 @@
  */
 import type { ScalarExpr } from "../ir/ir.js";
 import { joinRangeShape, operandColumns, type RangeCmp } from "../ir/join-range.js";
-import { decimalToFloat, safeDecimalToFloat } from "../types.js";
+import { decimalToFloat, safeDecimalToFloat } from "../numeric.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import {
   BATCH_ROWS,

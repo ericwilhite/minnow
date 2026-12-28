@@ -1,6 +1,6 @@
 /** Real native write path and executor behind the owner protocol; no stand-in engine. */
 import { Governor } from "../memory/governor.js";
-import { ProtocolClient } from "../owner/client.js";
+import { ExportClient } from "./export-client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
 import { directChunkReads } from "../exec/scan.js";
@@ -43,7 +43,7 @@ export async function publicOwner(
       : { abandonedStreamMs: options.abandonedStreamMs }),
   });
   const channel = new MessageChannel();
-  const client = new ProtocolClient();
+  const client = new ExportClient();
   server.accept(channel.port2);
   let closing: Promise<void> | undefined;
   const close = () =>

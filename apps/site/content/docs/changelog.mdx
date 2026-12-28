@@ -28,9 +28,113 @@ written by 0.x or a beta are refused and left unchanged.
   refuses it with a `TypeError`.
 - **Errors in a transaction.** After a statement fails inside `db.transaction()`, later statements fail
   with `25P02` and nothing is committed, even if your callback catches the error. Use a savepoint to go on.
+- **Open 0.x tabs.** `deleteLegacyDatabase()` no longer deletes the store of a tab that still runs 0.x,
+  or fails with a raw browser error. It fails with `LegacyDatabaseInUseError`, or makes those tabs reload
+  with `openTabs: "ask"`. If a 0.x tab makes a new 0.x store beside your 1.0 database, the 1.0 database
+  still opens. See
+  [moving from 0.x with tabs open](/docs/reference/versioning#moving-from-0x-with-tabs-open).
 - **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
   holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
+- **`INTEGER` has 32 bits.** `column.integer()` and SQL `INTEGER` hold -2,147,483,648 to 2,147,483,647. A
+  larger value, such as `3000000000` or `Date.now()`, was stored in 0.x and now fails with `22003`. So
+  does a sum or product of `INTEGER` values that is out of this range. Change each column that can hold
+  larger numbers:
+  - `column.number()` keeps JavaScript numbers, which are exact up to 2^53. Use it for milliseconds.
+  - `column.bigint()` is exact for 64 bits and returns a `bigint`. It works for keys too, also with
+    `.autoIncrement()`. A column that references such a key must be `column.bigint()` as well.
+- **Values in results.** Some types come back as another JavaScript type:
+
+  | SQL type                   | 0.x       | 1.0                                               | To get the 0.x value                                    |
+  | -------------------------- | --------- | ------------------------------------------------- | ------------------------------------------------------- |
+  | `TIMESTAMPTZ`, `TIMESTAMP` | `Date`    | ISO text, such as `"2026-01-02T03:04:05.123456Z"` | `new Date(text)`; `typedTable()` still returns a `Date` |
+  | `BIGINT`                   | `number`  | `bigint`, but `COUNT(*)` is still a `number`      | `Number(value)`, or `x::DOUBLE PRECISION` in SQL        |
+  | An array, such as `TEXT[]` | JSON text | a JavaScript array                                | `JSON.stringify(value)`                                 |
+
+  Writes and parameters still accept a `Date`. **With Kysely**, `createKysely()` returns the same values.
+  Pass `resultDecoding: { timestamp: "Date" }` to get a `Date` for every timestamp, in rows and in types.
+  See [result decoding](/docs/adapters/kysely#result-decoding-numeric-json--timestamp).
+
+- **Mixed types in SQL.** Minnow now follows PostgreSQL's rules, and refuses some SQL that 0.x ran. If
+  your app stores SQL that its users wrote, run it once against the new version before you ship.
+
+  | SQL                                                                   | Now                    | Write instead               |
+  | --------------------------------------------------------------------- | ---------------------- | --------------------------- |
+  | `text_value >= CURRENT_DATE`, which 0.x ran in some queries           | `42883`                | `text_value::DATE >= ...`   |
+  | `ROUND(x, 2)` and `MOD(x, 2)` of a `DOUBLE PRECISION`                 | `42883`                | `ROUND(x::NUMERIC, 2)`      |
+  | `MAX` or `MIN` of a `BOOLEAN`                                         | `42883`                | `BOOL_OR(x)`, `BOOL_AND(x)` |
+  | `COALESCE(int_column, '')` and `CASE ... THEN int_column ELSE '' END` | `22P02`                | `COALESCE(x::TEXT, '')`     |
+  | `COALESCE(int_column, text_column)`, and `CASE` with such branches    | `42804`                | cast one side               |
+  | An `INTEGER` times or divided by a decimal, such as `quantity * 1.5`  | `NUMERIC`, as a string | `(...)::DOUBLE PRECISION`   |
+  | A very large or small `DOUBLE PRECISION` as text                      | `1e+15`, `1e-07`       | `TO_CHAR(...)`              |
+  | `STRING_AGG(DISTINCT a, ',' ORDER BY b)`                              | `42P10`                | order by `a`                |
+  | `GROUP BY` a `JSON` column                                            | `42883`                | `GROUP BY x::JSONB`         |
+
+- **Same SQL, other result.** These expressions gave a different result in 0.x. They now do what
+  PostgreSQL does.
+
+  | SQL                                                       | 0.x               | Now                                                                          |
+  | --------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------- |
+  | `x / 0` and `x % 0`                                       | `NULL`            | fails with `22012`; write `x / NULLIF(y, 0)` to keep `NULL`                  |
+  | `ROUND` of the `DOUBLE PRECISION` values `2.5` and `-0.5` | `3`, `-1`         | `2`, `0`: a half rounds to the even number                                   |
+  | `NUMERIC(8, 2)` as text                                   | `2.5`             | `2.50`                                                                       |
+  | `JSONB` as text                                           | `{"a":2,"b":1}`   | `{"a": 2, "b": 1}`                                                           |
+  | `'a_b' LIKE 'a\_b'`                                       | `false`           | `true`: a backslash makes the next `%` or `_` an ordinary character          |
+  | `EXTRACT(YEAR FROM ts)`                                   | the number `2026` | `NUMERIC`, the string `"2026"`; `DATE_PART('year', ts)` still gives a number |
+
+- **New names.** The engine is new, so most entry points have new names. See
+  [installation](/docs/installation) for the two worker files.
+
+  | 0.x                                                                                                                                        | 1.0                                                                                   |
+  | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+  | `new MinnowDatabase(new MemoryBlockStore())`                                                                                               | `await MinnowDatabase.open({ backend: new MemoryBackend() })`                         |
+  | `new MinnowDatabaseClient(worker, options)`                                                                                                | `connectWorkerClient({ database, createOwnerWorker, openBroker })`                    |
+  | `@minnowdb/core/worker/auto` as the whole worker                                                                                           | a worker file that calls `installOwnerWorker()`, and one that calls `installBroker()` |
+  | `client.write(callback)`, which returned `{ result }`                                                                                      | `client.transaction(callback)`, which returns the callback's value                    |
+  | `insertBatch`, `upsertBatch`, `updateBatch`, `deleteBatch`                                                                                 | `insert`, `upsert`, `update`, `delete`                                                |
+  | `listTables()`                                                                                                                             | `describeCatalog()`                                                                   |
+  | `onWorkerError`, `onConnectionLost`                                                                                                        | `onOwnerError`, `onUnreachable`                                                       |
+  | `close({ terminateWorker: true })`                                                                                                         | `close()`                                                                             |
+  | `deleteOpfsDatabase()`, `forgetStoreChoice()`                                                                                              | `deleteDatabase()`; `deleteLegacyDatabase()` for a 0.x database                       |
+  | `UniqueConstraintError`                                                                                                                    | `UniqueViolationError`                                                                |
+  | `UnknownTableError`                                                                                                                        | `classifyError(error).sqlState === "42P01"`                                           |
+  | `StorageFormatVersionError`, `StorageUpgradeBlockedError`, `ConnectionLostError`, `OpfsCoordinationError`, `DatabaseStoreUnavailableError` | `classifyError(error).kind`; see [errors](/docs/engine/errors)                        |
+  | `QueryValue`, `QueryParameter`                                                                                                             | `Value`, `Param`                                                                      |
+
+- **New calls.** These do the same as before with other arguments or another result.
+
+  | 0.x                                                                | 1.0                                                                            |
+  | ------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+  | `db.query(sql, { params, signal })`                                | `db.query(sql, params, { signal })`                                            |
+  | `result.rows`                                                      | `result.rows()`                                                                |
+  | `db.execute(sql)` returned `{ kind: "update", rowCount }`          | it returns a `Result`: read `command`, `affectedRows`, and `rows()`            |
+  | `db.queryCursor(sql, options)`                                     | `db.cursor(sql, params, options)`; call `rows()` on each frame                 |
+  | the `schema` option, then `db.migrate()`                           | `db.migrate(schema)`                                                           |
+  | `db.readTable("orders")`                                           | `db.query("SELECT * FROM orders")`, or `typedTable(db, orders)`                |
+  | `createTable()`, `createIndex()`, `createView()`, `dropTable()`, … | `db.execute("CREATE TABLE …")`                                                 |
+  | `db.introspect()`                                                  | `db.catalog()`                                                                 |
+  | `db.snapshot(callback)`                                            | `db.transaction(callback, { readOnly: true })`                                 |
+  | `db.liveQueries().subscribe(...)`, `createLiveQueryManager()`      | `db.liveQuery(sql, params)`; see [live queries](/docs/extensions/live-queries) |
+  | `subscribePatches()`                                               | `db.liveQuery(sql, params, { key: "id" })`, then `changes` in its snapshot     |
+  | `db.bufferedWriter()`, `attachLifecycleFlush()`                    | `db.insert(table, rows)` with many rows at once                                |
+  | `client.superseded`                                                | `client.status === "superseded"`                                               |
+  | `client.reopen()`                                                  | connect a new client                                                           |
+  | `requestTimeoutMs`                                                 | `{ signal: AbortSignal.timeout(ms) }` on the call                              |
+  | `bufferPoolBytes`, `executionMemoryBudgetBytes`                    | one [`memoryLimitBytes`](/docs/engine/memory) for the whole database           |
+
+- **Removed without a replacement.** You do not need these any more, so delete the calls and options.
+  - Maintenance runs by itself: `compactTable()`, `collectGarbage()`, their steps and jobs,
+    `cleanupQuerySpill()`, `buildFtsIndex()`, `autoCompact`, `autoCollect`, `compaction`. `db.compact()`
+    runs it at once. `storageStats()` and `memoryStats()` replace `maintenanceStatus()` and
+    `bufferPoolStats()`.
+  - Query options: `memoize`, `version`, `onStats`, `spillToStorage`, and `spillPageRows`.
+  - Entry points of the old storage layer: `@minnowdb/core/block-format`, `/plan`, `/schema-wire`,
+    `/storage`, `/storage/snapshots`, `/storage/toolkit`, `/testing`, `/transactions`, `/worker`,
+    `/worker-host`, and `/worker-protocol`. For a store of your own, use
+    `@minnowdb/core/storage/contracts`. For snapshot files, use `@minnowdb/core/snapshots`.
+- **Error classes.** Most 0.x error classes are gone, such as `WriteConflictError`,
+  `QueryMemoryBudgetError`, and `StorageCorruptionError`. Decide by `classifyError(error)`: its `kind`,
+  `retryable`, and `sqlState` cover every error. See [errors](/docs/engine/errors).
 
 **Stored data**
 
@@ -69,6 +173,9 @@ written by 0.x or a beta are refused and left unchanged.
   `DevtoolsResult`, `DevtoolsNativeLiveStore` → `DevtoolsLiveStore`.
 - **Renamed field (`@minnowdb/core`).** The result of `classifyError()` now has `sqlState` instead of
   `sqlstate`, to match the errors.
+- **`protocolOptions` (`@minnowdb/core`).** It no longer takes `protocol`, `minProtocol`,
+  `capabilities`, `engine`, `appVersion`, and `minAppVersion`, which were for tests. Pass `appVersion` and
+  `minAppVersion` beside it.
 - **Removed exports (`@minnowdb/core`, `@minnowdb/devtools`, `@minnowdb/kysely`).**
   These names were internal. Use the replacement:
   - `openNativeOwner`, `NativeOwner` → `MinnowDatabase.open()`, or `installOwnerWorker()` in a worker.
@@ -220,6 +327,9 @@ written by 0.x or a beta are refused and left unchanged.
   with `OwnerUnreachableError`, and in a browser without `SharedWorker` the documented setup failed in
   the first tab too. No change to your code is needed. See
   [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+- **Closing a tab in Safari no longer harms the others (`@minnowdb/core`).** When the tab that opened the
+  SharedWorker first closed, WebKit could freeze every other tab of the app, or reload them. Minnow no
+  longer uses a SharedWorker in Safari and in browsers on iOS. No change to your code is needed.
 - **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
   deleted rows, merges index data, empties the log, and shrinks the OPFS files after a large delete or
   `DROP TABLE`. Tables with a full-text index only get back row groups in which every row was deleted.
@@ -252,13 +362,27 @@ written by 0.x or a beta are refused and left unchanged.
 - **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
   64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
   otherwise. A value you pass always wins.
+- **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
+  does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
+  subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
+  [when a result does not change](/docs/extensions/live-queries#when-a-result-does-not-change).
+- **Much more room for live queries (`@minnowdb/core`).** Live queries failed with
+  `MemoryAdmissionError` at ordinary sizes, such as 20 queries of 3,000 rows, because the page counted
+  up to 20 times what a row really takes. It now counts close to the real size, keeps each row once
+  instead of twice, and rows with more than 16 columns take a fifth of the memory. After a commit
+  it decodes only the rows that changed. A live query that shows rows keeps them when the page has no
+  room for the next result, and catches up when another one closes. The page's limit for
+  live queries is now `memoryLimitBytes` instead of a fixed 64 MiB. See
+  [memory of live queries](/docs/engine/memory#memory-of-live-queries).
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
   on a protocol version they both support, and a tab whose version is not supported is told at once
   instead of timing out. The newest build runs the database: an older tab finishes its running work,
   hands the database over, and goes on as a client of the newer tab. A page that is too old for the
   newer build, or for the format it stored, reloads by itself at most once a minute
   (`whenSuperseded`, `onSuperseded`). `appVersion` and `minAppVersion` do the same for a change of
-  your own that older tabs cannot work with, such as a renamed column. See
+  your own that older tabs cannot work with, such as a renamed column. A tab whose worker file a
+  deploy removed from the server lets another tab run the database, or reloads: `SupersededError` then
+  has the `reason` `"workerUnavailable"`. See
   [Different builds](/docs/engine/workers#different-builds).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
   the previous step with tables, subqueries, and other CTEs, and use `EXISTS` and `IN`. `UNION` without
@@ -304,7 +428,8 @@ written by 0.x or a beta are refused and left unchanged.
   [what is still refused](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger).
 - **Kysely (`@minnowdb/kysely`).** `fn.jsonAgg()`, `fn.toJson()`, `json_build_object`, the JSON helpers in
   `kysely/helpers/postgres`, `alterColumn()` for defaults and `NOT NULL`, `dropType()`,
-  `createView().temporary()`, and `thenDoNothing()` in a merge now run.
+  `createView().temporary()`, and `thenDoNothing()` in a merge now run. The
+  new option `timestamp: "Date"` of `resultDecoding` returns a `Date` for every timestamp.
 - **`onRestored` (`@minnowdb/devtools`).** This new option runs after a snapshot restore, so your app
   can open a new client without a page reload.
 - **Custom stores (`@minnowdb/core`).** `StoreSession` in `@minnowdb/core/storage/contracts` has two new
@@ -359,6 +484,8 @@ written by 0.x or a beta are refused and left unchanged.
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
   table of a million rows, from 50 to 70 ms before.
+- **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
+  stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
   condition reads no rows, and the newest row of each key reads a few entries. Long `IN` and
   `= ANY($1)` lists use the index when it helps, and a condition that matches most rows scans the table.
@@ -391,6 +518,17 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Fixed
 
+- **A query that never ended (`@minnowdb/core`).** A query that built several `JSON_OBJECT` values
+  beside about 70 or more text columns could hang the database, even on empty tables. It now returns.
+- **Two tabs at the same moment (`@minnowdb/core`).** With strict durability, a statement that met
+  another tab's commit before it was stored could be answered too early. `CREATE TABLE IF NOT EXISTS`
+  succeeded and the next query failed with `relation "..." does not exist`. After a duplicate key, or a
+  write that changed nothing, the next query could miss the other tab's rows. Such an answer now waits
+  until the commit is stored, and the next query sees what it rested on. No stored data was wrong.
+- **Small writes beside loading live queries (`@minnowdb/core`).** An `upsert()` of one row could be
+  refused with a retryable memory error (`53200`) while two or more live queries were loading, even
+  on tiny tables. So could the key and foreign key checks of other writes, a write inside a
+  transaction beside many live queries, a write that fires row triggers, and a subquery of a write. They now wait for memory, as the rest of the write already did.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
@@ -440,6 +578,31 @@ written by 0.x or a beta are refused and left unchanged.
   value of any type, and an integer constant past `2^53` returns as a `bigint`.
   `VALUES (NULL), (NULL), (3)` is a column of integers. `DISTINCT ON`, and `DISTINCT` over groups or
   windows, may return two columns of the same name.
+- **Quoted names in nested subqueries (`@minnowdb/core`).** With `SELECT *` or `SELECT c.*`, a quoted
+  column such as `p."Id"` failed with `42702` when two of the queries around it had a `p`. It is a
+  column of the nearest one, as in PostgreSQL.
+- **A `WITH` inside a subquery (`@minnowdb/core`).** A CTE there may read a column of the queries
+  around its `WITH`. When a subquery read that CTE and a table in between had the same alias, or the
+  same column name, the CTE took the value from that table: `SELECT`, `UPDATE` and `DELETE` could
+  match the wrong rows. It now reads the column that PostgreSQL reads. A CTE that names a table which
+  only its reader has in `FROM` fails with `42P01` or `42703`.
+- **`ORDER BY` a quoted column of `*` (`@minnowdb/core`).** `SELECT p.* FROM c JOIN p ... ORDER BY "Id"`
+  failed with `42702` when `c` has an `"Id"` too. The name means the column of the select list, as it
+  does without quotes.
+- **`*` with a grouped primary key (`@minnowdb/core`).** `SELECT p.*, count(*) FROM p ... GROUP BY p.id`
+  works when `id` is the whole primary key of `p`, and so does `SELECT *`. They failed with `42803`.
+- **Subqueries in `INSERT ... VALUES` (`@minnowdb/core`).** A value such as
+  `(SELECT max(n) FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.id = c.id))` works, in a trigger body
+  too. A subquery inside a value's subquery failed with `0A000` when it read the row around it.
+- **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** Two forms failed with `42703`: an outer
+  column read by the subqueries in `FROM` of two nested queries, when an alias was used twice, and a
+  nested `EXISTS (SELECT p.x ...)` over a `WITH`, where `p.x` came from a subquery in `FROM`.
+- **`JSON_OBJECT` with a colon (`@minnowdb/core`).** `JSON_OBJECT('id': o.id, 'total': o.total)` works, as
+  in PostgreSQL 16, beside `'id' VALUE o.id`. The key may be a column named `key`, with a colon or with
+  `VALUE`. A `:` in a wrong place, such as `:name`, now fails with `42601`, not `0A000`.
+- **`date_add` and `date_subtract` (`@minnowdb/core`).** `date_add(placed_at, INTERVAL '1 month')` failed with
+  `0A000`. Both functions now work as in PostgreSQL 16 and return a `TIMESTAMPTZ`. A third argument, the
+  time zone, is refused with `0A000`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
@@ -493,6 +656,12 @@ written by 0.x or a beta are refused and left unchanged.
   `UPDATE p SET id = id + 1` no longer fails with `23505` where a unique column references `id` with
   `ON UPDATE CASCADE`. A large `UPDATE` or `DELETE` that fires no trigger, and whose foreign-key actions
   break a rule, fails several times faster.
+- **Changing a key (`@minnowdb/core`).** An `UPDATE` of a key failed with `0A000` when a child table has a
+  `NOT ENFORCED` foreign key, when the table references itself, or when a trigger fires another one, and
+  a table on the way has a `CHECK` or generated column that builds or compares text, `NUMERIC`, UUID, or
+  JSON values. It now works, and the child rows follow the new key. A `MERGE` that changes no key no
+  longer fails because of the child tables. See
+  [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.
@@ -517,6 +686,12 @@ written by 0.x or a beta are refused and left unchanged.
   right after a large write, could fail with `53200` while Minnow merged data in the background and still
   kept free memory for the next write. It now gets that memory. The message of a refusal names
   background work too, not only your own queries.
+- **Upserts of existing rows in wide tables (`@minnowdb/core`).** An upsert that updates its rows one by
+  one, such as one with `RETURNING`, could fail with `53200` on a table with many columns while plenty of
+  memory was free. It no longer does.
+- **Triggers that change many rows (`@minnowdb/core`).** A trigger statement that updated or deleted
+  more than about 2 MB of rows, or inserted a subquery's value of that size, waited for ever, and so
+  did every write after it. It now finishes.
 - **Grouped aggregates over large text (`@minnowdb/core`).** Some `GROUP BY` queries with `max()` or
   `min()` over computed text asked for more memory than they need, and failed with `53200` under a small
   `memoryLimitBytes`. They now run. When a query like this can never fit, `err.overCap` is now `true`.

@@ -14,7 +14,7 @@ import * as schema from "../../engine/schema.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { WritePathFailedError } from "../access/write-path.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
-import * as localPort from "../owner/local-port.js";
+import * as localChannel from "../owner/local-channel.js";
 import type { ServerPort } from "../owner/server.js";
 import {
   SpillQuotaError,
@@ -32,7 +32,7 @@ import {
 
 /** Delays the owner's farewell on the in-page channel, which may deliver it as late as it likes. */
 let stepDownDelayMs = 0;
-vi.mock(import("../owner/local-port.js"), async (original) => {
+vi.mock(import("../owner/local-channel.js"), async (original) => {
   const real = await original();
   return {
     ...real,
@@ -58,7 +58,7 @@ let logged: string[] = [];
 const open: MinnowDatabaseClient[] = [];
 
 beforeEach(() => {
-  expect(localPort.createLocalChannel).toBeTypeOf("function");
+  expect(localChannel.createLocalChannel).toBeTypeOf("function");
   stepDownDelayMs = 0;
   logged = [];
   vi.spyOn(console, "error").mockImplementation((...parts: unknown[]) => {

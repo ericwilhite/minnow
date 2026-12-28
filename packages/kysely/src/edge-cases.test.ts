@@ -155,6 +155,55 @@ describe("kysely live query, decoding, and lifecycle edge cases", () => {
     }
   });
 
+  it("decodes TIMESTAMP and TIMESTAMPTZ to Date under resultDecoding: { timestamp: 'Date' }", async () => {
+    const eventsSchema = schema([
+      table("events", {
+        id: column.integer().unique(),
+        at: column.timestamptz(),
+        plain: column.timestamp().nullable(),
+        day: column.date(),
+      }),
+    ]);
+    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    await db.migrate(eventsSchema);
+    const resultDecoding = { timestamp: "Date" } as const;
+    const kysely = createKysely({ driver: db, schema: eventsSchema, resultDecoding });
+    try {
+      const at = new Date("2026-12-27T10:20:30.456Z");
+      await kysely
+        .insertInto("events")
+        .values([
+          { id: 1, at, plain: at, day: "2026-12-27" },
+          // Before 1970, where milliseconds round down, too.
+          { id: 2, at: new Date(-1), plain: null, day: "1969-12-31" },
+        ])
+        .execute();
+      const rows = await kysely
+        .selectFrom("events")
+        .select((eb) => ["at", "plain", "day", eb.cast("plain", "timestamp").as("cast")])
+        .where("at", "<=", at)
+        .orderBy("id")
+        .execute();
+      expectTypeOf(rows).toEqualTypeOf<
+        Array<{ at: Date; plain: Date | null; day: string; cast: Date | null }>
+      >();
+      // A TIMESTAMP has no zone: read as UTC, whatever the zone of the page.
+      expect(rows).toEqual([
+        { at, plain: at, day: "2026-12-27", cast: at },
+        { at: new Date(-1), plain: null, day: "1969-12-31", cast: null },
+      ]);
+      const text = createKysely({ driver: db, schema: eventsSchema }).selectFrom("events");
+      const plain = await text.select("at").where("id", "=", 1).execute();
+      expectTypeOf(plain).toEqualTypeOf<Array<{ at: string }>>();
+      expect(plain).toEqual([{ at: "2026-12-27T10:20:30.456000Z" }]);
+      await db.execute("UPDATE events SET at = 'infinity' WHERE id = 1");
+      await expect(kysely.selectFrom("events").select("at").execute()).rejects.toThrow(RangeError);
+    } finally {
+      await kysely.destroy();
+      await db.close();
+    }
+  });
+
   it("decodes SUM(BIGINT) to number under resultDecoding: { numeric: 'number' } and matches inferred TS types", async () => {
     const metricsSchema = schema([
       table("metrics", {

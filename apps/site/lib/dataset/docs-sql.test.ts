@@ -123,7 +123,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (12 blocks)
+  // sql/dml.mdx (13 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -228,6 +228,11 @@ const documentedSqlCases: DocumentedSqlCase[] = [
       "INSERT INTO orders VALUES ('tmp:42')",
     ],
   },
+  {
+    file: "sql/dml.mdx",
+    block: 13,
+    setup: ["CREATE TABLE shipments (shipment_id INTEGER PRIMARY KEY, order_id TEXT)"],
+  },
   // sql/full-text-search.mdx (4 blocks)
   ...[1, 2, 3, 4].map<DocumentedSqlCase>((block) => ({
     file: "sql/full-text-search.mdx",
@@ -278,10 +283,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(31);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(32);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(31);
+    ).toBe(32);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

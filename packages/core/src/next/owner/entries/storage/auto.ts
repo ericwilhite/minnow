@@ -2,7 +2,6 @@
 export {
   chooseBackend,
   deleteDatabase,
-  deleteLegacyDatabase,
   listDatabases,
   LegacyDataError,
   StoreConflictError,
@@ -15,7 +14,9 @@ export type {
   ListDatabasesOptions,
   StoragePlatform,
 } from "../../../storage/select.js";
-export { StoreLockedError } from "../../../storage-errors.js";
+export { deleteLegacyDatabase } from "../../../storage/legacy-delete.js";
+export type { DeleteLegacyDatabaseOptions } from "../../../storage/legacy-delete.js";
+export { LegacyDatabaseInUseError, StoreLockedError } from "../../../storage-errors.js";
 export {
   ensureOriginPersistence,
   OriginPersistenceRequiredError,

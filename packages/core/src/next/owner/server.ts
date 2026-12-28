@@ -46,7 +46,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
  */
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { Fifo } from "../fifo.js";
-import { LIVENESS_IDLE_RELEASE_MS, handoverTiming } from "./election.js";
+import { LIVENESS_IDLE_RELEASE_MS, handoverTiming, helloTiming } from "./election.js";
 import { ENGINE_VERSION } from "./engine-version.js";
 import { beginTask } from "../exec/pipeline.js";
 import { QueryCancelledError } from "../exec/errors.js";
@@ -723,6 +723,8 @@ class Connection {
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
+  /** Until its `hello`. */
+  readonly #greeting: ReturnType<typeof setTimeout>;
   #livenessHeld = false;
   #onDrained: (() => void) | null = null;
   #drainWait: Promise<void> | null = null;
@@ -731,6 +733,9 @@ class Connection {
     this.#server = server;
     this.#port = port;
     this.#prepared = server.engine.createPreparedCache();
+    this.#greeting = setTimeout(() => {
+      this.end("bye");
+    }, helloTiming.boundMs);
   }
 
   get sessionCount(): number {
@@ -954,6 +959,7 @@ class Connection {
         this.#protocolFailure(data, new ProtocolError("The first message must be hello"));
         return;
       }
+      clearTimeout(this.#greeting);
       this.#hello(message);
       return;
     }
@@ -3209,6 +3215,7 @@ class Connection {
       this.#endGeneration(slot);
       if (!slot.busy && slot.bypassing.size === 0) this.#closeSession(slot);
     }
+    clearTimeout(this.#greeting);
     if (this.#aliveTimer !== null) clearInterval(this.#aliveTimer);
     if (this.#sweepTimer !== null) clearInterval(this.#sweepTimer);
     this.#aliveTimer = null;

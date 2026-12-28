@@ -169,6 +169,27 @@ export class LegacyDataError extends MinnowError {
   }
 }
 
+/**
+ * `deleteLegacyDatabase()` found tabs that still run Minnow 0.x: that store is unchanged. Try again
+ * later, or ask them to reload (`openTabs: "ask"`).
+ */
+export class LegacyDatabaseInUseError extends MinnowError {
+  readonly code = "MINNOW_LEGACY_DATABASE_IN_USE";
+  override readonly name = "LegacyDatabaseInUseError";
+  readonly store: "opfs" | "indexeddb";
+  constructor(store: "opfs" | "indexeddb", databaseName: string, options?: ErrorOptions) {
+    super(
+      `The Minnow 0.x database "${databaseName}" was not deleted: ${
+        store === "opfs"
+          ? "a tab that runs Minnow 0.x has it open"
+          : "a tab that runs Minnow 0.x may have it open (0.x does not say which IndexedDB database a tab uses)"
+      }. Try again when those tabs are closed or reloaded.`,
+      options,
+    );
+    this.store = store;
+  }
+}
+
 /** The database exists in a store other than the one this context would open. */
 export class StoreConflictError extends MinnowError {
   readonly code = "MINNOW_STORE_CONFLICT";

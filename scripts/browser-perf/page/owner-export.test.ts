@@ -10,7 +10,7 @@ import {
 import { MemoryExtentSpace } from "../../../packages/core/src/next/page/memory-extents.js";
 import { defined, valueAt, writeGroup } from "../../../packages/core/src/next/page/test-support.js";
 import { Governor } from "../../../packages/core/src/next/memory/governor.js";
-import { ProtocolClient } from "../../../packages/core/src/next/owner/client.js";
+import { ExportClient } from "../../../packages/core/src/next/testing/export-client.js";
 import { payloadBytes } from "../../../packages/core/src/next/owner/frame.js";
 import type { WireFlat } from "../../../packages/core/src/next/exec/result.js";
 import { isValid } from "../../../packages/core/src/next/vector/validity.js";
@@ -48,7 +48,7 @@ for (const seed of seedsFor("owner-api-bench", [0xb2f2, 0xb2f3]))
             { space },
           );
           const channels = new MessageChannel(),
-            client = new ProtocolClient();
+            client = new ExportClient();
           const actor = prepareOwnerExport(space, [{ rows: count, chunks: group.columns }], {
             governor,
             poolTrace: true,

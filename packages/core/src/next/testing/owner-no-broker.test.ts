@@ -8,7 +8,7 @@
  * covers this context's own owner startup after the grant (OPFS_OWNER_OPEN_UNREACHABLE owns that
  * budget).
  */
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { sleep, until } from "../async.test-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, type OwnerHandle } from "../owner/connector.js";
@@ -212,6 +212,30 @@ it.each([
   }
 });
 
+it("in WebKit a page never opens the SharedWorker, and tabs share the database", async () => {
+  for (const [vendor, opened] of [
+    ["Apple Computer, Inc.", false],
+    ["Google Inc.", true],
+  ] as const) {
+    vi.stubGlobal("navigator", { vendor });
+    cleanups.push(() => vi.unstubAllGlobals());
+    const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+    const openBroker = vi.fn((): MessagePort => {
+      const { port1, port2 } = new MessageChannel();
+      world.broker.accept(port1);
+      return port2;
+    });
+    const tabs = [1, 2].map(() => world.tab({ openBroker, announcements: true }));
+    try {
+      for (const { db } of tabs) expect((await db.query("SELECT 1 AS n")).rowCount).toBe(1);
+      expect(tabs.map(({ starts }) => starts)).toEqual([1, 0]);
+      expect(openBroker.mock.calls.length > 0).toBe(opened);
+    } finally {
+      await Promise.allSettled(tabs.map(({ db }) => db.close()));
+    }
+  }
+});
+
 it("a channel keeps a port's bounds: an unread cursor holds the same frames, 100,000 rows go in", async () => {
   const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
   const host = world.tab({ announcements: true });
@@ -228,6 +252,8 @@ it("a channel keeps a port's bounds: an unread cursor holds the same frames, 100
     await tabs[1]?.db.insert("t", {
       columns: { id: ids, v: Array.from(ids, (id) => `row ${String(id)}`) },
     });
+    // The frames' sizes depend on how the rows are stored, which must not change in between.
+    await host.db.compact();
     const held: number[] = [];
     for (const { db } of tabs) {
       const cursor = db.cursor("SELECT id, v FROM t ORDER BY id", [], { prefetchBytes: 65_536 });
