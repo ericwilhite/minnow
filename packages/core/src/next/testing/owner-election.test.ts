@@ -721,6 +721,48 @@ describe("step-down and version skew", () => {
     expect(client.supersededError).toBeNull();
   });
 
+  it("a broker that names an owner nobody has is asked ever less often", async () => {
+    const w = world();
+    let asked = 0;
+    const client = new ProtocolClient();
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks: w.registry.context(),
+      startOwner: null,
+      context: (): HostContext => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      brokerBoundMs: 800,
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "i" });
+        port1.onmessage = ({ data }: MessageEvent<{ t: string; nonce: number }>) => {
+          if (data.t !== "connect") return;
+          asked++;
+          port1.postMessage({ t: "unreachable", nonce: data.nonce });
+        };
+        cleanups.push(() => {
+          port1.close();
+        });
+        return port2;
+      },
+    });
+    cleanups.push(() => {
+      connector.close();
+      client.close();
+    });
+    await expect(connector.start()).rejects.toThrow(
+      "a tab with a different build of this app may hold the database",
+    );
+    // After 10, 20, 40, 80, 160 and 320 ms.
+    expect(asked).toBeGreaterThan(3);
+    expect(asked).toBeLessThan(10);
+  });
+
   it("an owner steps aside only for a newer build or one it cannot talk to", async () => {
     const w = world();
     let superseded = 0;

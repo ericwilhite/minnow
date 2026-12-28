@@ -6,7 +6,8 @@
  * outlives the page (`reloadNoteName`): the first is made at once, each further one after a longer
  * pause (`reloadTiming.pausesMs`), and a page that worked with an owner for `worksMs` starts from
  * the beginning. Superseded again after a reload, a page reloads:
- * - once more after the longest pause, as the server may have the new build by then;
+ * - after a minute, and then ever less often (`reloadTiming.stillMs`), as the server or the cache
+ *   may have the new build by then;
  * - whenever this build can use the database again: nobody has it any more, or an owner has it that
  *   accepts this build.
  *
@@ -39,7 +40,8 @@ export interface SupersededPage extends Pick<
 
 /**
  * `pausesMs`: the least time between two reloads, by how many were made; the last one for all
- * further. `worksMs`: a page connected this long has got what it reloaded for. `staysMs`: a page
+ * further. `stillMs`: the pause before the next one while this build still cannot use the database,
+ * by how many were made: 1, 5 and 15 minutes after the first, then every hour. `worksMs`: a page connected this long has got what it reloaded for. `staysMs`: a page
  * still there this long after its reload counts as staying. `settlesMs`: a database without an
  * owner for this long has none: a further tab of the newer build would host it by then.
  * `answerMs`: how long the page's address has to answer. `askAgainMs`: the first and the longest
@@ -47,6 +49,7 @@ export interface SupersededPage extends Pick<
  */
 export const reloadTiming = {
   pausesMs: [0, 1_000, 5_000, 30_000, 60_000],
+  stillMs: [60_000, 240_000, 600_000, 3_600_000],
   worksMs: 60_000,
   staysMs: 5_000,
   settlesMs: 1_000,
@@ -176,12 +179,12 @@ export class PageReloads {
       const text = page.sessionStorage.getItem(reloadNoteName(database));
       if (text !== null) {
         const note = JSON.parse(text) as { readonly at: unknown; readonly count: unknown };
-        // One that nobody can read counts as many reloads, the last just now.
+        // One that nobody can read counts as a reload just now.
         at = Number.isFinite(note.at) ? (note.at as number) : Date.now();
-        count = Number.isSafeInteger(note.count) ? (note.count as number) : Infinity;
+        count = Number.isSafeInteger(note.count) ? (note.count as number) : 1;
       }
     } catch {
-      [at, count] = [Date.now(), reloadTiming.pausesMs.length];
+      [at, count] = [Date.now(), 1];
     }
     // A clock that was set back does not end reloads for longer than a pause.
     return {
@@ -207,10 +210,10 @@ export class PageReloads {
 
   #wait(): void {
     const { count, ago } = this.#read();
-    if (count === 1)
-      this.#after(longestPause() - ago, () => {
-        this.#leave();
-      });
+    const { stillMs } = reloadTiming;
+    this.#after((stillMs[count - 1] ?? stillMs.at(-1) ?? 0) - ago, () => {
+      this.#leave();
+    });
     const epoch = this.#epoch;
     void this.#options.released().then(() => {
       if (epoch === this.#epoch) void this.#look();

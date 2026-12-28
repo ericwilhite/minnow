@@ -2,20 +2,23 @@
  * A deploy that older code of the app cannot work with. Law: `appVersion` and `minAppVersion` in
  * client-connect.ts, engine/workers.mdx "Changes that older tabs cannot work with": from the moment
  * the new tab is ready, no older tab reads or writes the database, and none loses work it was told
- * is stored.
+ * is stored. Older tabs leave only for a tab that could run the database in their place.
  */
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { sleep, until } from "../async.test-support.js";
+import { loadTiming } from "../owner/connector.js";
 import { SupersededError } from "../owner/errors.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 let world: FullStorageWorld;
 let tabs: Tab[];
+const production = { ...loadTiming };
 beforeEach(() => {
   world = new FullStorageWorld({ store: "IndexedDB", durability: "strict" });
   tabs = [];
 });
 afterEach(async () => {
+  Object.assign(loadTiming, production);
   await Promise.allSettled(tabs.map(({ db }) => db.close()));
 });
 
@@ -105,6 +108,83 @@ it("a new tab beside tabs that are all new enough changes nothing for them", asy
   await next.db.ready();
   await old.db.query("SELECT 1");
   expect([old.starts, next.starts]).toEqual([1, 0]);
+});
+
+/** The new tab fails its calls for the older ones that are open, and changes nothing for them. */
+const waits = async (next: Tab, old: Tab) => {
+  const error: unknown = await next.db.query("SELECT 1").then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  expect(error).toMatchObject({
+    name: "SupersededError",
+    reason: "workerUnavailable",
+    effect: "none",
+    cause: { message: expect.stringContaining("older version of this app") as string },
+  });
+  expect(next.db.status).not.toBe("ready");
+  await old.db.query("SELECT 1");
+};
+
+it("a tab whose worker file is missing waits for the older tabs, until the file is back", async () => {
+  Object.assign(loadTiming, { olderTabsMs: 20 });
+  const old = open({ appVersion: 1 });
+  await old.db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+  const next = open({ appVersion: 2, minAppVersion: 2 });
+  next.unloaded = true;
+  const live = next.db.liveQuery("SELECT 1 AS one");
+  live.subscribe(() => undefined);
+  await expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+  await waits(next, old);
+  await until(() => live.getSnapshot().status === "error");
+  expect(live.getSnapshot()).toMatchObject({ error: { reason: "workerUnavailable" } });
+  next.unloaded = false;
+  await until(() => next.db.status === "ready");
+  await next.db.execute("ALTER TABLE t RENAME COLUMN name TO title");
+  await superseded(old);
+  await until(() => live.getSnapshot().status === "ready");
+});
+
+it("a tab whose worker failed once is not ready beside an older tab that came meanwhile", async () => {
+  const next = open({ appVersion: 2, minAppVersion: 2 });
+  next.unloaded = true;
+  void next.db.ready().catch(() => undefined);
+  await until(() => next.starts === 1);
+  await sleep(10);
+  next.unloaded = false;
+  const old = open({ appVersion: 1 });
+  await old.db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT)");
+  await next.db.ready();
+  await next.db.execute("ALTER TABLE t RENAME COLUMN name TO title");
+  await superseded(old);
+  await superseded(open({ appVersion: 1 }));
+});
+
+it("a tab that waits works once the older tabs are gone, and asks the server ever less", async () => {
+  Object.assign(loadTiming, { olderTabsMs: 20 });
+  const host = open({ appVersion: 2 });
+  await host.db.ready();
+  const old = open({ appVersion: 1 });
+  await old.db.ready();
+  const next = open({ appVersion: 2, minAppVersion: 2 });
+  next.unloaded = true;
+  await expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+  await sleep(300);
+  // At 0, 20, 60, 140 and 300 ms, and not each time that it looks for older tabs.
+  expect(next.starts).toBeGreaterThan(1);
+  expect(next.starts).toBeLessThanOrEqual(5);
+  await waits(next, old);
+  await old.db.close();
+  await until(() => next.db.status === "ready");
+  await superseded(open({ appVersion: 1 }));
+});
+
+it("a tab that cannot run the database never makes the older ones leave", async () => {
+  const old = open({ appVersion: 1 });
+  await old.db.ready();
+  const next = open({ appVersion: 2, minAppVersion: 2, startOwner: null });
+  await expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+  await waits(next, old);
 });
 
 it.each([

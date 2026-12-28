@@ -539,10 +539,12 @@ export class ProtocolClient {
   readonly appVersion: number;
   readonly minAppVersion: number;
   /**
-   * This page's own owner did not start, or is of an older build: it asks no other owner, and no
-   * older version of the app, to step aside for it.
+   * This page's own owner did not start, or is of an older build: it asks no owner of an older
+   * build to step aside for it.
    */
   asksNobody = false;
+  /** `Hello.waits`: until its worker file has loaded, no older tab leaves for this client. */
+  waits = true;
   /** The oldest protocol this client speaks (its hello's `minProtocol`). */
   readonly minProtocol: number;
   /** The optional features this client offers in its hello. */
@@ -612,8 +614,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
-  /** Full storage, when that is why (the owner could not start): what requests then fail with. */
-  #storageFull: StoreQuotaError | null = null;
+  /** The true cause, where requests fail with it: full storage, or older tabs (`Hello.waits`). */
+  #refusal: StoreQuotaError | SupersededError | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
@@ -971,7 +973,7 @@ export class ProtocolClient {
   giveUp(detail: string, cause: Error = new OwnerUnreachableError(detail)): void {
     if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
-    this.#storageFull = quotaRefusal(cause);
+    this.#refusal = cause instanceof SupersededError ? cause : quotaRefusal(cause);
     const awaitingRead = new Set(
       [...this.#live].filter((live) => live.waiter !== null || this.#pending.has(live.seq)),
     );
@@ -1006,13 +1008,13 @@ export class ProtocolClient {
       } else
         this.#fail(
           pending,
-          effect === "none" && this.#storageFull !== null
+          effect === "none" && this.#refusal !== null
             ? this.#unreachableError(detail)
             : new OwnerUnreachableError(detail, {
                 sequence: pending.seq,
                 effect,
                 read: pending.sent && changesNothing(pending),
-                ...(this.#storageFull === null ? {} : { cause: this.#storageFull }),
+                ...(this.#refusal === null ? {} : { cause: this.#refusal }),
               }),
         );
     }
@@ -1028,9 +1030,9 @@ export class ProtocolClient {
 
   /** What a request without effect fails with once the client gave up: its true cause. */
   #unreachableError(detail: string): Error {
-    return this.#storageFull === null
-      ? new OwnerUnreachableError(detail, { effect: "none" })
-      : new StoreQuotaError(this.#storageFull.message);
+    const refusal = this.#refusal;
+    if (refusal === null) return new OwnerUnreachableError(detail, { effect: "none" });
+    return refusal instanceof StoreQuotaError ? new StoreQuotaError(refusal.message) : refusal;
   }
 
   /**
@@ -1181,7 +1183,8 @@ export class ProtocolClient {
         build: this.#build,
         engine: this.engine,
         appVersion: this.appVersion,
-        minAppVersion: this.asksNobody ? 0 : this.minAppVersion,
+        minAppVersion: this.minAppVersion,
+        waits: this.waits,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
         previousOwnerId: this.#ownerId,
@@ -1896,9 +1899,9 @@ export class ProtocolClient {
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
-    if (this.#storageFull !== null && this.onRequestWhileFull?.() === true) {
+    if (this.#refusal instanceof StoreQuotaError && this.onRequestWhileFull?.() === true) {
       this.#unreachable = null;
-      this.#storageFull = null;
+      this.#refusal = null;
     }
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
@@ -2626,7 +2629,7 @@ export class ProtocolClient {
    * hears of its last call.
    */
   #refusesTooOften(error: Error): boolean {
-    if (error !== this.#superseded && !(error instanceof OwnerUnreachableError)) return false;
+    if (!(error instanceof SupersededError || error instanceof OwnerUnreachableError)) return false;
     if (this.#refusals++ === 0) void nextTask().then(() => (this.#refusals = 0));
     return this.#refusals > REFUSALS_PER_TASK;
   }

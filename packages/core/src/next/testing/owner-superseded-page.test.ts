@@ -27,8 +27,10 @@ import { NewerBuild, Page, laterBroker, silentBroker } from "./superseded-page.t
 const production = { ...reloadTiming };
 const triesMs = loadTiming.triesMs;
 /** The limiter's pauses, `scale` times as fast. */
-const faster = (scale: number): number[] =>
-  (reloadTiming.pausesMs = production.pausesMs.map((pause) => pause / scale));
+const faster = (scale: number): void => {
+  reloadTiming.pausesMs = production.pausesMs.map((pause) => pause / scale);
+  reloadTiming.stillMs = production.stillMs.map((pause) => pause / scale);
+};
 /** The note of a page that reloaded `count` times, the last time `ago` ms ago. */
 const reloaded = (count: number, ago = 0): string =>
   JSON.stringify({ v: 1, at: Date.now() - ago, count });
@@ -311,6 +313,36 @@ it("the note counts for a minute, for its database, whatever the clock does", as
   await build.close();
 });
 
+it("goes on trying while the newer build is open: after 1, 5 and 15 minutes, then every hour", async () => {
+  const minute = 20;
+  faster(60_000 / minute);
+  const page = new Page(world);
+  const at: number[] = [];
+  const next = newer();
+  cached(page, () => {
+    at.push(performance.now() / minute);
+    return open(page, []);
+  });
+  await until(() => page.reloads === 6, 10_000);
+  await next.close();
+  const pauses = at.slice(2).map((time, i) => time - (at[i + 1] ?? 0));
+  for (const [i, least] of [1, 4, 10, 60, 60].entries()) {
+    expect(pauses[i], String(i)).toBeGreaterThanOrEqual(least - 0.5);
+    expect(pauses[i], String(i)).toBeLessThan(least + 30);
+  }
+}, 20_000);
+
+it("a note that nobody can read does not keep the page from the new build for an hour", async () => {
+  faster(600);
+  const page = new Page(world);
+  page.notes.set(reloadNoteName("db"), "null");
+  newer();
+  void open(page, [])
+    .db.ready()
+    .catch(() => undefined);
+  await until(() => page.reloads === 1, 2_000);
+});
+
 it("after the minute it reloads once more, then when the newer build has let go", async () => {
   faster(150);
   const page = new Page(world);
@@ -389,17 +421,15 @@ it("a newer tab that cannot host leaves the database to the old build", async ()
   await old().db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
   const next = open(null, [], { appVersion: 2, minAppVersion: 2 });
   next.unloaded = true;
-  const write = next.db.execute("INSERT INTO t VALUES (1)");
-  await write;
-  await until(() => old().db.status === "ready");
-  const reloads = page.reloads;
-  expect(reloads).toBeLessThanOrEqual(2);
   for (let i = 0; i < 20; i++) {
-    await next.db.query("SELECT 1");
-    expect((await old().db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
-    await sleep(50);
+    await expect(next.db.execute("INSERT INTO t VALUES (1)")).rejects.toMatchObject({
+      code: "MINNOW_SUPERSEDED",
+      reason: "workerUnavailable",
+    });
+    expect((await old().db.query("SELECT id FROM t")).rows()).toEqual([]);
+    await sleep(20);
   }
-  expect([page.reloads, old().hosts.length]).toEqual([reloads, 1]);
+  expect([page.reloads, old().hosts.length]).toEqual([0, 1]);
 });
 
 it("a free database is no news to a page that found nobody there", async () => {

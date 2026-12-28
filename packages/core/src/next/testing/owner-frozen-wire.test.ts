@@ -256,7 +256,9 @@ it("an owner of this build refuses for the reasons that 1.0.0 knows, and hears i
   await until(() => server?.stats.connections === 1);
   // The app of this tab is newer than the owner's.
   const app = { clientId: "f".repeat(32), appVersion: 2, minAppVersion: 2 };
-  const newerApp = await connect(server, app);
+  refusals.push(await connect(server, { ...app, waits: true }));
+  // A hello that does not say whether it waits makes this tab leave.
+  const newerApp = await connect(server, { ...app, waits: undefined });
   expectFields(newerApp.first?.successor as object, FROZEN_APP_SUCCESSOR, "successor");
   refusals.push(newerApp);
   world = new FullStorageWorld({ store: "OPFS", durability: "strict" });

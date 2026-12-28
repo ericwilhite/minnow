@@ -368,6 +368,12 @@ export interface Hello {
   /** The app's own version, and the oldest one it still works beside; absent means 0. */
   readonly appVersion?: number;
   readonly minAppVersion?: number;
+  /**
+   * This client does not know that it could run the database, so the owner must not make way for
+   * its `minAppVersion`: while the owner's page or a connected tab is too old for it, the owner
+   * refuses this `hello` with `olderTabs`. Absent means false: the owner makes way.
+   */
+  readonly waits?: boolean;
 }
 
 /** The newer build an owner makes way for or, where that is the app's, that a client is too old for. */
@@ -696,9 +702,15 @@ export interface Refused {
    *   connects again; one that does not must reload.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
+   * - `olderTabs`: only for a `hello` that `waits`.
    */
   readonly reason:
-    "version" | "steppingDown" | "superseded" | "staleGeneration" | "databaseReplaced";
+    | "version"
+    | "steppingDown"
+    | "superseded"
+    | "staleGeneration"
+    | "databaseReplaced"
+    | "olderTabs";
   /** The newest version the owner speaks. */
   readonly ownerProtocol: number;
   /** The oldest version the owner speaks; absent means `ownerProtocol`. */

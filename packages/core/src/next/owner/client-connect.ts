@@ -31,7 +31,8 @@ export interface ClientConnectionOptions extends Omit<
   /**
    * What to do once a newer build of the app has the database and this one cannot use it any more.
    * `"reload"` (default) reloads the page once its address answers, never in a loop: at most four
-   * times in the first minute, then at most once a minute.
+   * times in the first minute, then at most once a minute, and ever less often if it gets the old
+   * build each time.
    * `"prompt"` leaves that to you. Outside a page (a worker) nothing reloads.
    */
   readonly whenSuperseded?: "reload" | "prompt";

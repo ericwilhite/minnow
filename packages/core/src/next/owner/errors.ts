@@ -384,7 +384,8 @@ export class SupersededError extends MinnowError {
    * - `storedFormat`: the newer build stored the database in a format this one cannot read.
    * - `appVersion`: the newer build does not work beside this version of the app (`minAppVersion`).
    * - `workerUnavailable`: this page has to run the database itself and cannot: its worker file no
-   *   longer loads (a deploy removed it, or the browser is offline), or is of another build.
+   *   longer loads (a deploy removed it, or the browser is offline), or is of another build. If
+   *   the `cause` names older tabs, the page tries again by itself.
    */
   readonly reason: "protocol" | "storedFormat" | "appVersion" | "workerUnavailable";
   /** Nothing of the call that failed with this was stored. */
@@ -502,10 +503,12 @@ export class SavepointNotFoundError extends MinnowError {
  * - `steppingDown`: this owner is leaving; the client reconnects through the broker.
  * - `superseded`: a newer build owns (or is taking) the database.
  * - `staleGeneration`: the hello belongs to a connection that already ended.
+ * - `olderTabs`: a tab is open that is too old for this client's `minAppVersion`.
  * A `databaseReplaced` refusal is not a `ConnectionRefusedError`: the client fails its calls with
  * `DatabaseReplacedError` instead.
  */
-export type ConnectionRefusedReason = "version" | "steppingDown" | "superseded" | "staleGeneration";
+export type ConnectionRefusedReason =
+  "version" | "steppingDown" | "superseded" | "staleGeneration" | "olderTabs";
 
 /**
  * The owner refused the connection (protocol.ts `refused`): another protocol version, or the
