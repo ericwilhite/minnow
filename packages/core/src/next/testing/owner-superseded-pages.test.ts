@@ -104,6 +104,7 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
   async (seed) => {
     Object.assign(reloadTiming, {
       pausesMs: production.pausesMs.map((ms) => ms / SCALE),
+      stillMs: production.stillMs.map((ms) => ms / SCALE),
       worksMs: production.worksMs / SCALE,
       staysMs: production.staysMs / SCALE,
       settlesMs: production.settlesMs / SCALE,

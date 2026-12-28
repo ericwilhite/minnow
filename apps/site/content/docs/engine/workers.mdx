@@ -58,8 +58,9 @@ By default the page then **reloads**, which loads the new build:
 
 - Calls that are still open fail first, each with an error that says whether it may have been stored. New calls fail with `SupersededError`. Live queries keep their last rows until the reload.
 - **It never reloads in a loop.** The first reload comes at once. Each further one waits longer: 1 second, 5 seconds, 30 seconds, then a minute. So there are at most four in the first minute. A page that worked for a minute starts from the beginning.
-- **It comes back when it can.** If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` and tries once more after a minute. It also reloads when the last tab of the newer build closes, or when another tab that this build can work with runs the database. So a tab recovers after you roll a deploy back.
+- **It comes back when it can.** If the reload gets the old build again (a stale cache, a server that is not up to date), the tab stays `"superseded"` and tries again 1, 5, and 15 minutes after the first reload, and then every hour. It also reloads when the last tab of the newer build closes, or when another tab that this build can work with runs the database. So a tab recovers after you roll a deploy back.
 - **It reloads only when its address answers.** Before a reload, Minnow requests the page's own address. If the server is away, answers with a 5xx error, or the device is offline, the page waits and asks again. A service worker that controls the page can answer the reload, so then Minnow does not ask.
+- **It reloads only if it can count its reloads.** Minnow keeps the count in `sessionStorage`. If that is full or blocked, the page does not reload by itself: `onSuperseded` gets `reloading: false`, so ask the user to reload.
 - Only a page can reload. A client in a worker just becomes `"superseded"`.
 
 To choose the moment yourself, use `whenSuperseded: "prompt"`:
