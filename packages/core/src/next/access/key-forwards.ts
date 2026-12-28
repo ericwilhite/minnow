@@ -121,4 +121,6 @@ export interface KeyForwards {
     count: number,
     now: number,
   ): Promise<ReadonlyMap<number, readonly Vector[]>>;
+  /** Whether `tableId` currently keeps any stored forward row (active, expired, or spent). */
+  hasTable(tableId: number): Promise<boolean>;
 }

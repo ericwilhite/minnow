@@ -886,8 +886,10 @@ export class LiveRuntime {
             forced ??= new Set();
             if (!forced.has(entry)) {
               forced.add(entry);
+              const shape = entry.gate?.shape ?? "alwaysRun";
+              this.#clearGate(entry);
               this.#dirty(entry);
-              this.#recordRun(entry.gate?.shape ?? "alwaysRun");
+              this.#recordRun(shape);
             }
           }
         }
