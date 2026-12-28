@@ -21,6 +21,11 @@ import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
+/**
+ * 1, as a subquery that only the writer can run beside triggers. Without it a statement that the
+ * writer has no memory for goes on through storage, for a minute at these sizes.
+ */
+const ONE = "(SELECT 1)";
 
 // Set anew before each test, never after one: a test that timed out still runs beside the next.
 beforeEach(() => {
@@ -100,10 +105,20 @@ for (const cap of [22, 23])
  * it either: each such statement kept 10 KB until the page closed, and as "other work" that would
  * give memory back it left every later wait without an end.
  *
- * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit.
+ * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit. Batches of
+ * triggers keep no row back.
  */
-for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
-  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back`, async () => {
+for (const [rows, way] of [
+  [8_000, "row by row"],
+  [11_000, "row by row"],
+  [14_000, "row by row"],
+  [32_000, "row by row"],
+  [64_000, "row by row"],
+  [11_000, "in batches"],
+  [64_000, "in batches"],
+] as const)
+  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back, ${way}`, async () => {
+    triggerBatchTuning.enabled = way === "in batches";
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
@@ -121,13 +136,14 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
         );
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1`,
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + ${ONE}`,
           [],
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(rows === 64_000 ? "53200" : "done");
-      const written = rows === 64_000 ? 0 : rows;
+      const isRefused = rows === 64_000 && way === "row by row";
+      expect(outcome).toBe(isRefused ? "53200" : "done");
+      const written = isRefused ? 0 : rows;
       expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
         [written, written === 0 ? null : written],
       );
@@ -168,6 +184,7 @@ for (const [cap, takenBack, ends] of [
     const { governor } = owner.core.harness;
     const stop = new AbortController();
     bodyRowsTuning.enabled = false;
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
@@ -184,7 +201,7 @@ for (const [cap, takenBack, ends] of [
       const first = (await cursor.next()) as IteratorYieldResult<{ readonly rowCount: number }>;
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + ${ONE} WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')`,
           [],
           { signal: stop.signal },
         ),
@@ -225,6 +242,7 @@ for (const beyond of [0.5, 1])
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
     const stop = new AbortController();
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
@@ -287,6 +305,7 @@ for (const [kind, sql] of [
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
+    triggerBatchTuning.enabled = !kind.includes("row by row");
     try {
       for (const setup of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",

@@ -523,54 +523,51 @@ describe("initPlan scalar subqueries, WITH ... DML, and Upsert", () => {
     ).rejects.toMatchObject({ code: "42702" });
   });
 
-  it("refuses MERGE with cascaded child triggers or nested trigger-body triggers with 0A000", async () => {
+  it("fires the triggers of the children a MERGE removes, and those of the tables its triggers write", async () => {
     const h = await openPair();
     try {
-      // Child FK ON DELETE CASCADE has a trigger while parent also has a trigger
-      await h.db.execute("CREATE TABLE par (id INTEGER PRIMARY KEY, v INTEGER)");
-      await h.db.execute(
+      for (const sql of [
+        "CREATE TABLE par (id INTEGER PRIMARY KEY, v INTEGER)",
         "CREATE TABLE chi (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES par(id) ON DELETE CASCADE)",
-      );
-      await h.db.execute("CREATE TABLE plog (x INTEGER)");
-      await h.db.execute("CREATE TABLE clog (x INTEGER)");
-      await h.db.execute("CREATE TABLE src (id INTEGER PRIMARY KEY)");
-      await h.db.execute(
-        "CREATE TRIGGER tr_p AFTER DELETE ON par FOR EACH ROW BEGIN INSERT INTO plog VALUES (OLD.id); END",
-      );
-      await h.db.execute(
-        "CREATE TRIGGER tr_c AFTER DELETE ON chi FOR EACH ROW BEGIN INSERT INTO clog VALUES (OLD.id); END",
-      );
-      await h.db.execute("INSERT INTO par VALUES (1, 10)");
-      await h.db.execute("INSERT INTO chi VALUES (20, 1)");
-      await h.db.execute("INSERT INTO src VALUES (1)");
-
-      await expect(
-        h.db.execute("MERGE INTO par t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE"),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      // Neither parent nor child was mutated
-      expect((await h.db.query("SELECT id FROM par")).rows()).toEqual([{ id: 1 }]);
-      expect((await h.db.query("SELECT id FROM chi")).rows()).toEqual([{ id: 20 }]);
-
-      // Nested trigger: trigger on tgt writes to mid, which itself has a trigger
-      await h.db.execute("CREATE TABLE tgt (id INTEGER PRIMARY KEY, v INTEGER)");
-      await h.db.execute("CREATE TABLE mid (x INTEGER)");
-      await h.db.execute("CREATE TABLE log2 (x INTEGER)");
-      await h.db.execute(
-        "CREATE TRIGGER tr_tgt AFTER UPDATE ON tgt FOR EACH ROW BEGIN INSERT INTO mid VALUES (NEW.v); END",
-      );
-      await h.db.execute(
-        "CREATE TRIGGER tr_mid AFTER INSERT ON mid FOR EACH ROW BEGIN INSERT INTO log2 VALUES (NEW.x); END",
-      );
-      await h.db.execute("INSERT INTO tgt VALUES (1, 5)");
-
-      await expect(
-        h.db.execute(
-          "MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 99",
-        ),
-      ).rejects.toMatchObject({ sqlState: "0A000" });
-      expect((await h.db.query("SELECT v FROM tgt")).rows()).toEqual([{ v: 5 }]);
-      expect((await h.db.query("SELECT x FROM mid")).rows()).toEqual([]);
-      expect((await h.db.query("SELECT x FROM log2")).rows()).toEqual([]);
+        "CREATE TABLE plog (x INTEGER)",
+        "CREATE TABLE clog (x INTEGER)",
+        "CREATE TABLE src (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE tgt (id INTEGER PRIMARY KEY, v INTEGER)",
+        "CREATE TABLE mid (x INTEGER)",
+        "CREATE TABLE log2 (x INTEGER)",
+      ])
+        await h.execBoth(sql);
+      for (const [event, table, body] of [
+        ["DELETE", "par", "INSERT INTO plog VALUES (OLD.id)"],
+        ["DELETE", "chi", "INSERT INTO clog VALUES (OLD.id)"],
+        ["UPDATE", "tgt", "INSERT INTO mid VALUES (NEW.v)"],
+        ["INSERT", "mid", "INSERT INTO log2 VALUES (NEW.x)"],
+      ] as const) {
+        const head = `CREATE TRIGGER tr_${table} AFTER ${event} ON ${table} FOR EACH ROW`;
+        await h.db.execute(`${head} BEGIN ${body}; END`);
+        await h.pg.exec(
+          `CREATE FUNCTION f_${table}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$; ${head} EXECUTE FUNCTION f_${table}()`,
+        );
+      }
+      for (const sql of [
+        "INSERT INTO par VALUES (1, 10), (2, 20)",
+        "INSERT INTO chi VALUES (20, 1), (21, 2)",
+        "INSERT INTO src VALUES (1)",
+        "INSERT INTO tgt VALUES (1, 5), (2, 6)",
+        "MERGE INTO par t USING src s ON t.id = s.id WHEN MATCHED THEN DELETE",
+        "MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 99",
+      ])
+        await h.execBoth(sql);
+      for (const [table, rows] of [
+        ["par", 1],
+        ["chi", 1],
+        ["plog", 1],
+        ["clog", 1],
+        ["tgt", 2],
+        ["mid", 1],
+        ["log2", 1],
+      ] as const)
+        expect(await h.expectSameRows(`SELECT * FROM ${table} ORDER BY 1`)).toHaveLength(rows);
     } finally {
       await h.close();
     }

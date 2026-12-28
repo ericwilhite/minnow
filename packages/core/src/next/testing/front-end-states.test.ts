@@ -450,6 +450,50 @@ describe("every pattern's code against PostgreSQL", () => {
     ]);
   });
 
+  it("refuses a function of rows it does not run with 0A000, not as unknown or a syntax error", async () => {
+    const next = new LoweredDatabase();
+    for (const sql of SETUP) next.execute(sql);
+    // The statements above may leave a transaction open, and the session read only.
+    await pg.exec("ROLLBACK; SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE");
+    for (const sql of SETUP) await pg.exec(sql.replace("TABLE", "TABLE IF NOT EXISTS"));
+    for (const [sql, message] of [
+      ["SELECT x FROM unnest($1::text[]) AS x", "UNNEST supports only an ARRAY constructor"],
+      ["SELECT x FROM unnest('{a}'::text[]) AS x", "UNNEST supports only an ARRAY constructor"],
+      [
+        "INSERT INTO a (id) SELECT x FROM unnest($1::int[]) AS x",
+        "UNNEST supports only an ARRAY constructor",
+      ],
+      [
+        "SELECT x, y FROM unnest($1::int[], $2::text[]) AS u(x, y)",
+        "UNNEST supports only one ARRAY constructor",
+      ],
+      [
+        "SELECT x, y FROM unnest(ARRAY[1], ARRAY['a']) AS u(x, y)",
+        "UNNEST supports only one ARRAY constructor",
+      ],
+      [
+        "SELECT x FROM a, unnest(ARRAY[a.id]) AS x",
+        "UNNEST of members that refer to table rows is not supported",
+      ],
+      ["SELECT unnest($1::text[])", "unnest is only supported in FROM"],
+      ["SELECT unnest(ARRAY[1, 2])", "unnest is only supported in FROM"],
+      [
+        "SELECT id FROM a WHERE id IN (SELECT unnest($1::int[]))",
+        "unnest is only supported in FROM",
+      ],
+      ["SELECT generate_series(1, 3)", "generate_series is only supported in FROM"],
+      ["SELECT jsonb_array_elements($1::jsonb)", "jsonb_array_elements is only supported in FROM"],
+    ] as const) {
+      // PostgreSQL takes it, so it is a limit of this database.
+      await pg.describeQuery(sql);
+      const failure = expect.objectContaining({
+        sqlState: "0A000",
+        message: expect.stringContaining(message) as string,
+      }) as unknown;
+      expect(() => next.lower(sql), sql).toThrow(failure);
+    }
+  });
+
   it("gives 54000 to a statement past a limit on its size", () => {
     const next = new LoweredDatabase();
     for (const [sql, message] of [
