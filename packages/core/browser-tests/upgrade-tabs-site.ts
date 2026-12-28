@@ -4,7 +4,7 @@
  * worker and broker files as a bundler makes them, on one origin that can deploy another build,
  * keep serving old files to a tab (a stale cache), or drop a build's files.
  */
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,6 +131,21 @@ function bundler(id: string, plugins: Plugin[]) {
   return { files, add };
 }
 
+/** Sends `body` in twenty pieces over `ms`, unless the browser hangs up. */
+function trickle(response: ServerResponse, body: Buffer, ms: number): void {
+  const size = Math.ceil(body.length / 20);
+  let sent = 0;
+  const timer = setInterval(() => {
+    response.write(body.subarray(sent, (sent += size)));
+    if (sent < body.length) return;
+    clearInterval(timer);
+    response.end();
+  }, ms / 20);
+  response.on("close", () => {
+    clearInterval(timer);
+  });
+}
+
 export class Site {
   readonly reports: Report[] = [];
   /** Tabs a stale cache keeps on one build. */
@@ -145,7 +160,7 @@ export class Site {
   policy: string | null = null;
   /** The network is gone: pages and files get no answer. The test's own reports still arrive. */
   away = false;
-  /** Files that arrive only after so many milliseconds, by URL. */
+  /** Files whose text arrives piece by piece, over so many milliseconds, by URL. */
   readonly slow = new Map<string, number>();
   /** Files that answer 404. */
   readonly missing = new Set<string>();
@@ -208,14 +223,10 @@ export class Site {
         if (file === undefined) continue;
         const text = this.replaced.get(url.pathname);
         if (url.pathname === candidate.worker) this.workers.push(candidate);
-        setTimeout(
-          () => {
-            response
-              .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
-              .end(text ?? file);
-          },
-          this.slow.get(url.pathname) ?? 0,
-        );
+        response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
+        const slow = this.slow.get(url.pathname);
+        if (slow === undefined) response.end(text ?? file);
+        else trickle(response, Buffer.from(text ?? file), slow);
         return;
       }
       response.writeHead(404, { "cache-control": "no-store" }).end();

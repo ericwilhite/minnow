@@ -1,0 +1,179 @@
+/**
+ * Tabs whose worker file is slow, missing, or started by a page that then stops, in real browsers
+ * over real storage. Builds and tabs as in upgrade-tabs.spec.ts.
+ *
+ * Authority: /docs/engine/workers. A page works once its worker file is there, however long that
+ * takes, and does not start it over and over. A newer tab whose worker file does not load changes
+ * nothing for the older tabs: it says so, and works once the file is there.
+ */
+import { expect } from "@playwright/test";
+import { test } from "./fixtures.js";
+import { withApp, type App } from "./upgrade-tabs-app.js";
+import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs-site.js";
+
+let current: Build;
+let otherProtocol: Build;
+let app1: Build;
+let app3: Build;
+
+test.beforeAll(async () => {
+  [current, otherProtocol, app1, app3] = await Promise.all([
+    bundle("current"),
+    bundle("other-protocol", [LATER_ENGINE, OTHER_PROTOCOL]),
+    bundle("app-1", [], { appVersion: 1 }),
+    bundle("app-3", [], { appVersion: 3, minAppVersion: 2 }),
+  ]);
+});
+
+const startsOf = (app: App, { worker }: Build): number =>
+  app.site.starts.filter((url) => url === worker).length;
+
+const firstAnswer = (app: App, tab: string, since: number, build?: string): number =>
+  Math.round((app.site.of(tab, "answer", build).find(({ t }) => t > since)?.t ?? NaN) - since);
+
+/** The longest time from `since` on in which `tab` got no answer, until now. */
+function longestPause(app: App, tab: string, since: number): number {
+  const times = [since, ...app.site.of(tab, "answer").map(({ t }) => t), Date.now()];
+  return Math.round(
+    Math.max(...times.map((t, i) => (t > since ? t - Math.max(times[i - 1] ?? 0, since) : 0))),
+  );
+}
+
+/** What the app of `tab` was told since `since`, each thing once. */
+const told = (app: App, tab: string, since: number): string[] => [
+  ...new Set(
+    [...app.site.of(tab, "superseded"), ...app.site.of(tab, "error")]
+      .filter(({ t }) => t > since)
+      .map(({ kind, name, reason, message }) =>
+        kind === "superseded"
+          ? "onSuperseded"
+          : `${String(name)} (${String(reason)}): ${String(message)}`,
+      ),
+  ),
+];
+
+const note = (type: string, value: unknown): void => {
+  test.info().annotations.push({ type, description: JSON.stringify(value) });
+};
+
+// The store plays no part before the worker runs, so each time is tried over one of them.
+for (const [store, seconds] of [
+  ["opfs", 25],
+  ["indexeddb", 40],
+] as const)
+  for (const count of [1, 2])
+    test(`${store}: ${String(count)} new tab(s) work though the worker file needs ${String(seconds)} s`, async ({
+      context,
+    }) => {
+      test.setTimeout(240_000);
+      await withApp(context, store, current, async (app) => {
+        app.site.slow.set(current.worker, seconds * 1_000);
+        const opened = Date.now();
+        const tabs = ["a", "b"].slice(0, count);
+        for (const tab of tabs) {
+          const page = await app.open(tab, { work: "write" });
+          if (count > 1) await page.waitForTimeout(2_000);
+        }
+        const end = opened + 180_000;
+        const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
+        while (!answered() && Date.now() < end) await new Promise((next) => setTimeout(next, 200));
+        note(
+          "first answers, ms",
+          tabs.map((tab) => firstAnswer(app, tab, opened)),
+        );
+        note("starts of the worker", startsOf(app, current));
+        for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
+        expect(answered(), "every tab works in the end").toBe(true);
+        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(3);
+        await app.audit("a", [current]);
+      });
+    });
+
+for (const store of ["opfs", "indexeddb"] as const) {
+  for (const [what, builds] of [
+    ["speaks another protocol", () => [current, otherProtocol]],
+    ["refuses the app version of the older tab", () => [app1, app3]],
+  ] as const)
+    test(`${store}: an older tab in use ("prompt") goes on beside a build that ${what} and whose worker file is missing`, async ({
+      context,
+    }) => {
+      test.setTimeout(120_000);
+      const [older, next] = builds() as [Build, Build];
+      await withApp(context, store, older, async (app) => {
+        await app.open("old", { work: "write", whenSuperseded: "prompt" });
+        await app.answers("old", older);
+        app.site.deploy(next);
+        app.site.missing.add(next.worker);
+        const opened = Date.now();
+        const page = await app.open("new", { work: "write" });
+        await page.waitForTimeout(25_000);
+        note("longest pause of the older tab, ms", longestPause(app, "old", opened));
+        note("told to the older tab", told(app, "old", opened));
+        note("told to the new tab", told(app, "new", opened));
+        note("starts of the missing worker", startsOf(app, next));
+        expect.soft(longestPause(app, "old", opened), "pause of the older tab").toBeLessThan(5_000);
+        expect.soft(told(app, "old", opened), "told to the older tab").toEqual([]);
+        expect
+          .soft(app.site.of("new", "error").at(-1), "the new tab says why it does not work")
+          .toMatchObject({ name: "SupersededError", reason: "workerUnavailable" });
+        expect(startsOf(app, next), "starts of the missing worker").toBeLessThan(10);
+        await app.answersAfter(["old"], Date.now());
+
+        app.site.missing.delete(next.worker);
+        const back = Date.now();
+        await app.answers("new", next, 65_000);
+        note("the file is back: first answer of the new tab, ms", firstAnswer(app, "new", back));
+        note("the file is back: told to the older tab", told(app, "old", back));
+        expect(app.reloads("old"), "only the user reloads a tab that is in use").toBe(0);
+        expect(app.unsettled("old"), "the older tab heard of each of its writes").toEqual([]);
+        await app.audit("new", [older, next]);
+      });
+    });
+
+  test(`${store}: a first tab that stops as its worker starts does not hold up the next ones`, async ({
+    context,
+  }) => {
+    test.setTimeout(120_000);
+    await context.addInitScript(() => {
+      if (new URL(location.href).searchParams.get("tab") !== "stopped") return;
+      window.Worker = class extends Worker {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          setTimeout(() => {
+            alert("Still there?");
+          });
+        }
+      };
+    });
+    await withApp(context, store, current, async (app) => {
+      const dialog = context.waitForEvent("dialog");
+      await app.open("stopped", { work: "write" });
+      const shown = await dialog;
+      const stopped = Date.now();
+      const tabs = ["a", "b"];
+      for (const tab of tabs) await app.open(tab, { work: "write" });
+      const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
+      while (!answered() && Date.now() < stopped + 60_000)
+        await new Promise((next) => setTimeout(next, 200));
+      note(
+        "first answers of the next tabs, ms",
+        tabs.map((tab) => firstAnswer(app, tab, stopped)),
+      );
+      note(
+        "told to them",
+        tabs.flatMap((tab) => told(app, tab, stopped)),
+      );
+      await shown.accept();
+      const wentOn = Date.now();
+      await app.answers("stopped", current, 30_000);
+      note(
+        "first answer of the stopped tab once it goes on, ms",
+        firstAnswer(app, "stopped", wentOn),
+      );
+      for (const tab of tabs)
+        expect(firstAnswer(app, tab, stopped), `first answer of ${tab}`).toBeLessThan(12_000);
+      expect(firstAnswer(app, "stopped", wentOn)).toBeLessThan(3_000);
+      await app.audit("a", [current]);
+    });
+  });
+}
