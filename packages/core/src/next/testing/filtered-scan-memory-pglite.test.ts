@@ -5,7 +5,9 @@
  *
  * Law (next/memory/README.md, "The minimum of a plan"): a statement that is alone in the database
  * runs, or its minimum is above the cap and the refusal says so (`overCap`). A scan that is
- * admitted has room for what its filter decodes, whatever the size of its batches.
+ * admitted has room for what its filter decodes, whatever the size of its batches. A small cap makes
+ * the steps of a scan smaller, not the pieces of its result: they are about as many as under a large
+ * one.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -125,6 +127,8 @@ it.each(seedsFor("filtered-scan-memory", [0xf501, 0xf502, 0xf503]))(
               const lowered = core.lowerer.lower(sql, core.context());
               if (lowered.kind !== "query") throw new Error("Expected a query");
               const prepared = core.executor.prepare(lowered.plan);
+              /** The pieces of the result, by whether the query ends by itself. */
+              const pieces = new Map<boolean, number>();
               for (const [cap, endsByItself] of CAPS.flatMap((cap) => [
                 [cap, true] as const,
                 [cap, false] as const,
@@ -140,9 +144,12 @@ it.each(seedsFor("filtered-scan-memory", [0xf501, 0xf502, 0xf503]))(
                     smaller = Math.max(smaller, this.smallerBatches);
                     return reserve.apply(this, args);
                   });
-                let actual: string[] | null = null;
+                let actual: string[] | null = null,
+                  count = 0;
                 try {
                   const result = await core.read(prepared, [], undefined, governor, view);
+                  if (!("batches" in result)) throw new Error("Expected rows");
+                  count = result.batches.length;
                   actual = bag(oracleRows(result));
                 } catch (error) {
                   if (!(error instanceof MemoryAdmissionError && error.overCap))
@@ -154,6 +161,16 @@ it.each(seedsFor("filtered-scan-memory", [0xf501, 0xf502, 0xf503]))(
                 expect(core.spill.bytesInUse, where).toBe(0);
                 if (actual === null) continue;
                 expect(actual, where).toEqual(expected);
+                if (joins === 0) {
+                  const first = pieces.get(endsByItself) ?? count;
+                  pieces.set(endsByItself, first);
+                  // Where a batch ends at a page, it can be one more or less.
+                  expect(
+                    Math.abs(count - first),
+                    `${where}: ${String(count)} pieces, ${String(first)} at the least cap`,
+                  ).toBeLessThanOrEqual(1 + first / 4);
+                  if (cap <= 32 && count > 9) reach.reach("a long result under a small cap");
+                }
                 reach.reach(joins === 0 ? "one table" : "joins");
                 reach.reach(stored > 0 ? "stored and recent rows" : "recent rows only");
                 reach.reach(endsByItself ? "a query" : "a cursor");

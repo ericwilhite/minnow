@@ -7548,12 +7548,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor's sources were kept before
+        // waiting on credit (`wait = false`, `tryAdmit` only). A plan that fits only with smaller
+        // batches takes its usual ones without that envelope. A cursor's sources were kept before
         // the first round, but for a lookup that became a scan.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
           (runtime.request.endsByItself !== true ||
+            runtime.smallerBatches > 1 ||
             entries.some(
               (entry) =>
                 entry.rel.op === "aggregate" ||

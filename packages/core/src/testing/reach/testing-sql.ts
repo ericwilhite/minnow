@@ -3495,6 +3495,7 @@ export const FILTERED_SCAN_MEMORY_REACH = [
   "a cursor",
   "a filter over five columns and more",
   "smaller batches",
+  "a long result under a small cap",
 ] as const;
 
 /** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */

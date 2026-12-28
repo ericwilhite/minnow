@@ -79,10 +79,12 @@ statement for something its own statement does not need.
   pages that its filter decodes. The room is what is free beside other statements, not only the cap.
   Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
   fixed part and a part for each operator.
-- **Smaller batches cost no more reads.** How far a scan reads ahead follows the memory that is free,
-  not its batches. Read-ahead has a grant that never waits and goes back when anything asks
-  (`page/columns-ahead.ts` `admitSpare`), and it takes nothing from the credit of the reads a step
-  needs (`ReadOptions.ahead`). `testing/cold-read-transactions.test.ts` counts the transactions.
+- **Smaller batches cost no more reads, and no more pieces of the result.** A query of one table
+  gives about as many pieces under a small cap (`testing/filtered-scan-memory-pglite.test.ts`). How
+  far a scan reads ahead follows the memory that is free, not its batches. Read-ahead has a grant
+  that never waits and goes back when anything asks (`page/columns-ahead.ts` `admitSpare`), and it
+  takes nothing from the credit of the reads a step needs (`ReadOptions.ahead`).
+  `testing/cold-read-transactions.test.ts` counts the transactions.
 - **Inner plans.** A subquery that is refused beside the plan that waits for its value is refused by
   its own statement. The outer plan gives its memory back and starts over with the subquery computed
   first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
