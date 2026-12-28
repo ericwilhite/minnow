@@ -238,24 +238,26 @@ written by 0.x or a beta are refused and left unchanged.
   IndexedDB database belongs to Minnow 1.0 before they list or delete it.
 - **Changed SQLSTATEs.** These follow PostgreSQL:
 
-  | Statement                                                                             | SQLSTATE now            |
-  | ------------------------------------------------------------------------------------- | ----------------------- |
-  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)   |
-  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)   |
-  | A table's original name after it has an alias                                         | `42P01`                 |
-  | A `GROUP BY` constant that is not a position                                          | `42601`                 |
-  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                 |
-  | An unknown collation                                                                  | `42704`                 |
-  | Text whose collations disagree                                                        | `42P21` or `42P22`      |
-  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                 |
-  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`      |
-  | A stray backslash or brace                                                            | `42601`                 |
-  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                 |
-  | More than one character after `ESCAPE`                                                | `22025`                 |
-  | `reindex()` or `compact()` of a missing table                                         | `42P01`                 |
-  | Dropping or renaming a column that a view uses                                        | `2BP01`                 |
-  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows |
-  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows |
+  | Statement                                                                             | SQLSTATE now                     |
+  | ------------------------------------------------------------------------------------- | -------------------------------- |
+  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)            |
+  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)            |
+  | A table's original name after it has an alias                                         | `42P01`                          |
+  | A `GROUP BY` constant that is not a position                                          | `42601`                          |
+  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                          |
+  | An unknown collation                                                                  | `42704`                          |
+  | Text whose collations disagree                                                        | `42P21` or `42P22`               |
+  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                          |
+  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`               |
+  | A stray backslash or brace                                                            | `42601`                          |
+  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                          |
+  | More than one character after `ESCAPE`                                                | `22025`                          |
+  | `STRING_AGG`, `CONCAT_WS`, `FORMAT` or `DATE_TRUNC` of types they do not take         | `42883` (was `42804`)            |
+  | `UNNEST` of an array parameter or column, or outside `FROM`                           | `0A000` (was `42601` or `42883`) |
+  | `reindex()` or `compact()` of a missing table                                         | `42P01`                          |
+  | Dropping or renaming a column that a view uses                                        | `2BP01`                          |
+  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows          |
+  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows          |
 
 ### Added
 
@@ -291,6 +293,18 @@ written by 0.x or a beta are refused and left unchanged.
 - **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
   64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
   otherwise. A value you pass always wins.
+- **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
+  does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
+  subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
+  [when a result does not change](/docs/extensions/live-queries#when-a-result-does-not-change).
+- **Much more room for live queries (`@minnowdb/core`).** Live queries failed with
+  `MemoryAdmissionError` at ordinary sizes, such as 20 queries of 3,000 rows, because the page counted
+  up to 20 times what a row really takes. It now counts close to the real size, keeps each row once
+  instead of twice, and rows with more than 16 columns take a fifth of the memory. After a commit
+  it decodes only the rows that changed. A live query that shows rows keeps them when the page has no
+  room for the next result, and catches up when another one closes. The page's limit for
+  live queries is now `memoryLimitBytes` instead of a fixed 64 MiB. See
+  [memory of live queries](/docs/engine/memory#memory-of-live-queries).
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
   on a protocol version they both support. A newer build replaces an older one only when they share
   none, and a tab whose version is not supported is told at once instead of timing out.
@@ -328,6 +342,10 @@ written by 0.x or a beta are refused and left unchanged.
   `STRING_AGG`, and the JSON aggregates; `HAVING` without `GROUP BY`; window frames over time
   (`RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW`); a subquery as the offset or default of
   `LAG` and `LEAD`; and `WINDOW w2 AS (w ...)`.
+- **PostgreSQL's words in type errors (`@minnowdb/core`).** An operator or function that does not take
+  the types you give it now fails with PostgreSQL's message, such as
+  `operator does not exist: text + integer`. Before, the message named internal functions and types,
+  such as `function add(text, int4)`.
 - **Smaller SQL forms (`@minnowdb/core`).** `IS` after a comparison without parentheses, `ISNULL` and
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
@@ -393,6 +411,8 @@ written by 0.x or a beta are refused and left unchanged.
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
   table of a million rows, from 50 to 70 ms before.
+- **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
+  stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
   condition reads no rows, and the newest row of each key reads a few entries. Long `IN` and
   `= ANY($1)` lists use the index when it helps, and a condition that matches most rows scans the table.
@@ -434,8 +454,8 @@ written by 0.x or a beta are refused and left unchanged.
   until the commit is stored, and the next query sees what it rested on. No stored data was wrong.
 - **Small writes beside loading live queries (`@minnowdb/core`).** An `upsert()` of one row could be
   refused with a retryable memory error (`53200`) while two or more live queries were loading, even
-  on tiny tables. So could the key and foreign key checks of other writes. They now wait for memory,
-  as the rest of the write already did.
+  on tiny tables. So could the key and foreign key checks of other writes, a write inside a
+  transaction beside many live queries, a write that fires row triggers, and a subquery of a write. They now wait for memory, as the rest of the write already did.
 - **Wrong totals over a join (`@minnowdb/core`).** In all three betas, an aggregate over a join could
   return a wrong result when it read exactly two columns of one table, an `INTEGER` and a
   `DOUBLE PRECISION`. No stored value was wrong.
@@ -488,6 +508,28 @@ written by 0.x or a beta are refused and left unchanged.
 - **Quoted names in nested subqueries (`@minnowdb/core`).** With `SELECT *` or `SELECT c.*`, a quoted
   column such as `p."Id"` failed with `42702` when two of the queries around it had a `p`. It is a
   column of the nearest one, as in PostgreSQL.
+- **A `WITH` inside a subquery (`@minnowdb/core`).** A CTE there may read a column of the queries
+  around its `WITH`. When a subquery read that CTE and a table in between had the same alias, or the
+  same column name, the CTE took the value from that table: `SELECT`, `UPDATE` and `DELETE` could
+  match the wrong rows. It now reads the column that PostgreSQL reads. A CTE that names a table which
+  only its reader has in `FROM` fails with `42P01` or `42703`.
+- **`ORDER BY` a quoted column of `*` (`@minnowdb/core`).** `SELECT p.* FROM c JOIN p ... ORDER BY "Id"`
+  failed with `42702` when `c` has an `"Id"` too. The name means the column of the select list, as it
+  does without quotes.
+- **`*` with a grouped primary key (`@minnowdb/core`).** `SELECT p.*, count(*) FROM p ... GROUP BY p.id`
+  works when `id` is the whole primary key of `p`, and so does `SELECT *`. They failed with `42803`.
+- **Subqueries in `INSERT ... VALUES` (`@minnowdb/core`).** A value such as
+  `(SELECT max(n) FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.id = c.id))` works, in a trigger body
+  too. A subquery inside a value's subquery failed with `0A000` when it read the row around it.
+- **Subqueries in `FROM` inside `EXISTS` (`@minnowdb/core`).** Two forms failed with `42703`: an outer
+  column read by the subqueries in `FROM` of two nested queries, when an alias was used twice, and a
+  nested `EXISTS (SELECT p.x ...)` over a `WITH`, where `p.x` came from a subquery in `FROM`.
+- **`JSON_OBJECT` with a colon (`@minnowdb/core`).** `JSON_OBJECT('id': o.id, 'total': o.total)` works, as
+  in PostgreSQL 16, beside `'id' VALUE o.id`. The key may be a column named `key`, with a colon or with
+  `VALUE`. A `:` in a wrong place, such as `:name`, now fails with `42601`, not `0A000`.
+- **`date_add` and `date_subtract` (`@minnowdb/core`).** `date_add(placed_at, INTERVAL '1 month')` failed with
+  `0A000`. Both functions now work as in PostgreSQL 16 and return a `TIMESTAMPTZ`. A third argument, the
+  time zone, is refused with `0A000`.
 - **Columns with a dot in the name (`@minnowdb/core`).** `CHECK` constraints and generated columns take
   such a quoted column (`"net.total" INT CHECK ("net.total" > 0)`), and so does `DISTINCT` over groups
   or windows. An unknown quoted name now fails with `42703` also when it has a space, and a `CHECK`
@@ -541,6 +583,18 @@ written by 0.x or a beta are refused and left unchanged.
   `UPDATE p SET id = id + 1` no longer fails with `23505` where a unique column references `id` with
   `ON UPDATE CASCADE`. A large `UPDATE` or `DELETE` that fires no trigger, and whose foreign-key actions
   break a rule, fails several times faster.
+- **Changing a key (`@minnowdb/core`).** An `UPDATE` of a key failed with `0A000` when a child table has a
+  `NOT ENFORCED` foreign key, when the table references itself, or when a trigger fires another one, and
+  a table on the way has a `CHECK` or generated column that builds or compares text, `NUMERIC`, UUID, or
+  JSON values. It now works, and the child rows follow the new key. `MERGE` now takes the same foreign-key
+  actions and triggers as `UPDATE`; before, one that changed a key failed with `0A000` when a foreign key
+  names an `ON UPDATE` action. Two rows can also swap their keys when their table references itself and
+  a child table has the reference in its own key; before, this failed with `23505`. A `MERGE` that
+  deletes a row and gives its key to another row now fails with `0A000` when an `ON DELETE` action has to
+  change children of the deleted row; before, it could keep or change the wrong child rows. An
+  `UPDATE` that swaps the values of a key that references itself (`id INT PRIMARY KEY REFERENCES p (id)`)
+  now fails with `23505`, as in PostgreSQL; before, it never ended. See
+  [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.
@@ -577,6 +631,12 @@ written by 0.x or a beta are refused and left unchanged.
   right after a large write, could fail with `53200` while Minnow merged data in the background and still
   kept free memory for the next write. It now gets that memory. The message of a refusal names
   background work too, not only your own queries.
+- **Upserts of existing rows in wide tables (`@minnowdb/core`).** An upsert that updates its rows one by
+  one, such as one with `RETURNING`, could fail with `53200` on a table with many columns while plenty of
+  memory was free. It no longer does.
+- **Triggers that change many rows (`@minnowdb/core`).** A trigger statement that updated or deleted
+  more than about 2 MB of rows, or inserted a subquery's value of that size, waited for ever, and so
+  did every write after it. It now finishes.
 - **Grouped aggregates over large text (`@minnowdb/core`).** Some `GROUP BY` queries with `max()` or
   `min()` over computed text asked for more memory than they need, and failed with `53200` under a small
   `memoryLimitBytes`. They now run. When a query like this can never fit, `err.overCap` is now `true`.

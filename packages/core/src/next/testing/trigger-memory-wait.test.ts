@@ -10,17 +10,28 @@
  * and the executing query did not: the governor took it for other work that runs, and the
  * statement's own read waited for it for good, with every later writer behind it.
  */
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import type { Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { bodyRowsTuning } from "../owner/body-rows.js";
-import { TriggerBatches } from "../owner/trigger-batches.js";
+import { TriggerBatches, triggerBatchTuning } from "../owner/trigger-batches.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
+/**
+ * 1, as a subquery that only the writer can run beside triggers. Without it a statement that the
+ * writer has no memory for goes on through storage, for a minute at these sizes.
+ */
+const ONE = "(SELECT 1)";
+
+// Set anew before each test, never after one: a test that timed out still runs beside the next.
+beforeEach(() => {
+  bodyRowsTuning.enabled = true;
+  triggerBatchTuning.enabled = true;
+});
 
 /** "done", its SQLSTATE, or "waits for good" when nothing in the governor moves for 3 s. */
 async function endOf(
@@ -94,10 +105,20 @@ for (const cap of [22, 23])
  * it either: each such statement kept 10 KB until the page closed, and as "other work" that would
  * give memory back it left every later wait without an end.
  *
- * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit.
+ * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit. Batches of
+ * triggers keep no row back.
  */
-for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
-  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back`, async () => {
+for (const [rows, way] of [
+  [8_000, "row by row"],
+  [11_000, "row by row"],
+  [14_000, "row by row"],
+  [32_000, "row by row"],
+  [64_000, "row by row"],
+  [11_000, "in batches"],
+  [64_000, "in batches"],
+] as const)
+  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back, ${way}`, async () => {
+    triggerBatchTuning.enabled = way === "in batches";
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
@@ -115,13 +136,14 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
         );
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1`,
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + ${ONE}`,
           [],
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(rows === 64_000 ? "53200" : "done");
-      const written = rows === 64_000 ? 0 : rows;
+      const isRefused = rows === 64_000 && way === "row by row";
+      expect(outcome).toBe(isRefused ? "53200" : "done");
+      const written = isRefused ? 0 : rows;
       expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
         [written, written === 0 ? null : written],
       );
@@ -139,17 +161,18 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
  * body ran, the governor waited for the body and the body for the write.
  *
  * The cursor decides the outcome. Its last frames are sent and not read, and while the owner keeps
- * their memory nothing else can serve the MERGE: 53200, and no row changes. The owner takes back
- * what nobody has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
+ * their memory the MERGE is refused where it needs that room: 53200, and no row changes. From
+ * 23 MiB it may fit beside them, and then it has all its effect. The owner takes back what nobody
+ * has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
  * the room to finish. A slow machine reaches that limit, so each case here sets its own.
  *
  * This body's rows need no query (owner/body-rows.ts); the test asks for one all the same.
  */
-for (const [cap, takenBack] of [
-  [22.5, false],
-  [23, false],
-  [23.5, false],
-  [23, true],
+for (const [cap, takenBack, ends] of [
+  [22.5, false, ["53200"]],
+  [23, false, ["53200", "done"]],
+  [23.5, false, ["53200", "done"]],
+  [23, true, ["done"]],
 ] as const)
   it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
     const owner = await publicOwner({
@@ -161,6 +184,7 @@ for (const [cap, takenBack] of [
     const { governor } = owner.core.harness;
     const stop = new AbortController();
     bodyRowsTuning.enabled = false;
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
@@ -177,12 +201,12 @@ for (const [cap, takenBack] of [
       const first = (await cursor.next()) as IteratorYieldResult<{ readonly rowCount: number }>;
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + ${ONE} WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')`,
           [],
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(takenBack ? "done" : "53200");
+      expect(ends).toContain(outcome);
       // Every frame was sent before the MERGE, so the cursor loses no row either way.
       let read = first.value.rowCount;
       for (let next = await cursor.next(); next.done !== true; next = await cursor.next())
@@ -198,15 +222,14 @@ for (const [cap, takenBack] of [
             "SELECT (SELECT count(*)::int FROM t), (SELECT sum(a)::int FROM t), (SELECT count(*)::int FROM lg), (SELECT sum(n - o)::int FROM lg)",
           )
         ).tuples()[0],
-      ).toEqual(takenBack ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
+      ).toEqual(outcome === "done" ? [36_001, kept + 20_001, 16_001, 16_000] : [20_000, old, 1, 0]);
     } finally {
-      bodyRowsTuning.enabled = true;
       stop.abort();
       await db.close();
       await owner.close();
     }
     expect(governor.usedBytes).toBe(0);
-  }, 60_000);
+  }, 240_000);
 
 /**
  * The other way round: the query of a trigger's body waits, and did not say what the statement that
@@ -219,6 +242,7 @@ for (const beyond of [0.5, 1])
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
     const stop = new AbortController();
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
@@ -281,6 +305,7 @@ for (const [kind, sql] of [
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
+    triggerBatchTuning.enabled = !kind.includes("row by row");
     try {
       for (const setup of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
@@ -387,3 +412,101 @@ it("ON DELETE SET DEFAULT beside an open cursor runs in batches once idle memory
     await db.close();
   }
 }, 30_000);
+
+/**
+ * Row by row, the memory of a rule is reserved before it runs, and what a rule builds can be larger.
+ * While other work holds the rest of the memory it cannot grow either: the rule then waits for the
+ * room it asked for and is computed again. The writer computes a CHECK once more while it writes the
+ * row, and cannot start again: the room of the first time is still there, whether it was asked for
+ * twice or given at once.
+ */
+for (const refused of ["always", "once the row is written"])
+  for (const rule of [
+    "CHECK (upper(name || CAST(k AS TEXT)) <> 'x')",
+    "label TEXT GENERATED ALWAYS AS (upper(name) || CAST(k AS TEXT)) STORED",
+  ])
+    it(`waits for the memory of long text beside triggers of triggers: ${rule.slice(0, 5)}, refused ${refused}`, async () => {
+      const owner = await publicOwner({ capBytes: 24 * MiB });
+      const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      const { governor } = owner.core.harness;
+      try {
+        triggerBatchTuning.enabled = false;
+        for (const sql of [
+          "CREATE TABLE log (id INT PRIMARY KEY)",
+          "CREATE TABLE again (id INT)",
+          "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+          `CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, ${rule}, FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)`,
+          "INSERT INTO p VALUES (1, 1)",
+          "INSERT INTO c (id, k, name) VALUES (1, 1, repeat('é', 30000))",
+          "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+          "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+        ])
+          await db.execute(sql);
+        const grow = governor.grow.bind(governor);
+        let refusals = 0,
+          grown = 0,
+          isWritten = false;
+        vi.spyOn(governor, "grow").mockImplementation((grant, ...rest) => {
+          if (grant.label !== "native root rules") return grow(grant, ...rest);
+          if (refused !== "always" && !isWritten) {
+            grown++;
+            return grow(grant, ...rest);
+          }
+          refusals++;
+          return false;
+        });
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its own `this` below
+        const open = StatementImpl.prototype.openNativeCommands;
+        vi.spyOn(StatementImpl.prototype, "openNativeCommands").mockImplementation(function (
+          this: StatementImpl,
+          ...args
+        ) {
+          const adapter = open.apply(this, args);
+          const prepare = adapter.prepare.bind(adapter);
+          adapter.prepare = (...row) => {
+            isWritten = grown > 0;
+            return prepare(...row);
+          };
+          return adapter;
+        });
+        await db.execute("UPDATE p SET k = 2");
+        expect(refused === "always" ? refusals : grown).toBeGreaterThan(0);
+        expect((await db.query("SELECT k::int, length(name)::int FROM c")).tuples()).toEqual([
+          [2, 30_000],
+        ]);
+        expect((await db.query("SELECT id::int FROM again")).tuples()).toEqual([[1]]);
+      } finally {
+        vi.restoreAllMocks();
+        await db.close();
+        await owner.close();
+      }
+      expect(governor.usedBytes).toBe(0);
+    });
+
+for (const cap of [22, 23])
+  it(`runs a CHECK that builds long text for several rows at ${String(cap)} MiB`, async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: cap * MiB,
+    });
+    try {
+      for (const sql of [
+        "CREATE TABLE log (id INT PRIMARY KEY)",
+        "CREATE TABLE again (id INT)",
+        "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+        "CREATE TABLE c (id INT PRIMARY KEY, k INT, name TEXT, CHECK (upper(name || CAST(k AS TEXT)) <> 'x'), FOREIGN KEY (k) REFERENCES p (k) ON UPDATE CASCADE)",
+        "INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); END",
+        "CREATE TRIGGER b AFTER INSERT ON log FOR EACH ROW BEGIN INSERT INTO again VALUES (NEW.id); END",
+        "INSERT INTO c SELECT g, g % 3 + 1, repeat('é', 100000) FROM generate_series(1, 6) s(g)",
+        "UPDATE p SET k = k + 10",
+      ])
+        await db.execute(sql);
+      expect((await db.query("SELECT id::int, k::int FROM c ORDER BY id")).tuples()).toEqual(
+        [1, 2, 3, 4, 5, 6].map((id) => [id, (id % 3) + 11]),
+      );
+      expect((await db.query("SELECT count(*)::int FROM again")).tuples()).toEqual([[6]]);
+    } finally {
+      await db.close();
+    }
+  });

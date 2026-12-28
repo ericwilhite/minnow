@@ -16,13 +16,8 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import {
-  integerInput,
-  MICROS_PER_DAY,
-  numericInput,
-  samePhysicalType,
-  type PhysicalType,
-} from "../types.js";
+import { integerInput, MICROS_PER_DAY, samePhysicalType, type PhysicalType } from "../types.js";
+import { numericInput } from "../numeric.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
@@ -1054,8 +1049,8 @@ export function settle(typed: Typed, parameters: ParameterTypes): Typed {
 /** An operand's type as PostgreSQL's operator errors print it: `format_type_be`, without a type
  * modifier (`character varying`, `character`, `numeric`). */
 export function operandName(type: PhysicalType): string {
-  if (type.kind === "text" && type.maxLength !== undefined)
-    return type.fixed === true ? "character" : "character varying";
+  if (type.kind === "text" && type.fixed === true) return "character";
+  if (type.kind === "text" && type.maxLength !== undefined) return "character varying";
   return sqlTypeName(baseType(type));
 }
 
@@ -1107,7 +1102,7 @@ export function comparisonType(
         commonType([left, right], "comparison");
       } catch {
         throw new PlanningError(
-          `operator does not exist: ${operandName(left.expr.type)} ${operator} ${operandName(right.expr.type)}`,
+          `operator does not exist: ${nameOf(left)} ${operator} ${nameOf(right)}`,
           "42883",
         );
       }
@@ -1173,7 +1168,75 @@ export function typedAs(type: PhysicalType): Typed {
 
 /** An operand as PostgreSQL's operator error names it: an untyped literal is `unknown`. */
 export function nameOf(value: Typed): string {
-  return value.pending === undefined ? operandName(value.expr.type) : "unknown";
+  if (value.pending !== undefined) return "unknown";
+  return value.varchar === true ? "character varying" : operandName(value.expr.type);
+}
+
+/** The functions of the table (ir/functions.ts) that lowering calls for an operator. */
+const OPERATORS: Readonly<Record<string, string>> = {
+  add: "+",
+  sub: "-",
+  neg: "-",
+  json_get: "->",
+  json_get_text: "->>",
+};
+
+/** What a statement calls, as PostgreSQL's errors name it. */
+export interface Callee {
+  readonly kind: "function" | "operator";
+  readonly name: string;
+}
+
+function calleeOf(fn: string): Callee {
+  const operator = OPERATORS[fn];
+  return operator === undefined
+    ? { kind: "function", name: fn }
+    : { kind: "operator", name: operator };
+}
+
+/** "text + integer", "- text" or "round(text, integer)": the call by its arguments' types. */
+function signatureOf(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null,
+): string {
+  const names = args.map((arg) => {
+    const fixed =
+      arg.pending?.kind === "param" ? (parameters?.type(arg.pending.index) ?? null) : null;
+    return fixed === null ? nameOf(arg) : operandName(fixed);
+  });
+  if (callee.kind === "function") return `${callee.name}(${names.join(", ")})`;
+  return names.length === 1 ? `${callee.name} ${names.join("")}` : names.join(` ${callee.name} `);
+}
+
+/** No function or operator of the name takes arguments of these types (42883). */
+export function noSuchCall(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null = null,
+): PlanningError {
+  const call = signatureOf(callee, args, parameters);
+  return new PlanningError(
+    callee.kind === "function"
+      ? `function ${call} does not exist`
+      : `operator does not exist: ${call}`,
+    "42883",
+  );
+}
+
+/** More than one takes them, and none is the better match (42725). */
+export function ambiguousCall(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null = null,
+): PlanningError {
+  const call = signatureOf(callee, args, parameters);
+  return new PlanningError(
+    callee.kind === "function"
+      ? `function ${call} is not unique`
+      : `operator is not unique: ${call}`,
+    "42725",
+  );
 }
 
 /**
@@ -1481,15 +1544,16 @@ interface Candidate {
  * unknown argument the string category if a candidate accepts it, else the one category every
  * candidate accepts; finally, when every known argument has one type, the candidate taking that
  * type at the unknown positions. Throws 42883 when nothing fits and 42725 when more than one
- * candidate is left (`'1' + '2'`, as PostgreSQL).
+ * candidate is left (`'1' + '2'`, as PostgreSQL), and names `callee` in both.
  */
 export function resolveFunction(
   fn: string,
   args: readonly Typed[],
   parameters: ParameterTypes,
+  callee: Callee = calleeOf(fn),
 ): Resolved {
   const overloads = FUNCTIONS[fn];
-  if (overloads === undefined) throw new PlanningError(`function ${fn} does not exist`, "42883");
+  if (overloads === undefined) throw noSuchCall(callee, args, parameters);
   const array = overloads.find((o) => o.arrayArgument !== undefined);
   if (array?.arrayArgument !== undefined && args.length === 2) {
     const at = array.arrayArgument,
@@ -1564,8 +1628,7 @@ export function resolveFunction(
       throw new PlanningError("could not identify a comparison function for type json", "42883");
     return { fn, args: args.map(() => type), result: type };
   }
-  if (kinds.includes(null))
-    throw new PlanningError(`function ${fn} does not accept these argument types`, "42883");
+  if (kinds.includes(null)) throw noSuchCall(callee, args, parameters);
   const candidates: Candidate[] = expanded.flatMap(({ overload, params }) =>
     params.includes("T") || params.includes("any")
       ? []
@@ -1597,8 +1660,7 @@ export function resolveFunction(
       );
     }),
   );
-  if (viable.length === 0)
-    throw new PlanningError(`function ${fn}(${kinds.join(", ")}) does not exist`, "42883");
+  if (viable.length === 0) throw noSuchCall(callee, args, parameters);
   const keepMost = (score: (candidate: Candidate) => number): void => {
     const best = Math.max(...viable.map(score));
     viable = viable.filter((candidate) => score(candidate) === best);
@@ -1634,7 +1696,6 @@ export function resolveFunction(
     if (same.length === 1) viable = same;
   }
   const [only] = viable;
-  if (only === undefined || viable.length > 1)
-    throw new PlanningError(`function ${fn}(${kinds.join(", ")}) is not unique`, "42725");
+  if (only === undefined || viable.length > 1) throw ambiguousCall(callee, args, parameters);
   return resolved(only);
 }

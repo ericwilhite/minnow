@@ -87,6 +87,16 @@ statement for something its own statement does not need.
   With no ordinary room left, that one step is lent from the reserve if it can be at once.
   The loan is at most 64 KiB, since a cursor may wait for its reader while it holds it. After a row
   that had to borrow, a projection borrows once for as many rows as fit in that.
+  A write that still lacks the room waits for it in the session tier, beside all it keeps, as its row
+  reads do (`QueryRuntime.waitForRequiredStep`). So do a query that runs for a write and what a write
+  keeps for its row triggers (`rowTriggerHooks`). So does a subquery of a write (`initPlanRequest`).
+  A read outside a write does not: it starts over. The write first gives back what it has free, then
+  waits for the whole amount. What a step has then taken or waited for is not asked back as idle memory before
+  the task that allocates it ends (`Grant.keepForStep`): a request in the queue asks at every
+  release, also at one inside the step.
+  The query of a native trigger body cannot wait beside its prepaid source. It gives everything back,
+  waits for what it needed and runs again (`owner/body-host.ts`), unless it calls a volatile function
+  or has recorded a row to change: then it is refused.
 - **What is kept for the next write.** The writer keeps room for the next write's rows and for its
   commit. While no transaction is open and no write runs, both are idle, though a flush, a merge, a
   compaction or a log recycle runs: those use the metadata and merge credit. So a required step, and

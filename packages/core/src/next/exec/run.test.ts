@@ -51,6 +51,15 @@ function input(options: { signal?: AbortSignal; windowBytes?: number } = {}) {
   return { plan, request, governor };
 }
 
+it("installs the recipes of any number of sources", () => {
+  const h = input();
+  // A table that keeps nothing to install: the next source comes at once.
+  const view = { table: () => ({ segments: [], columns: [] }) } as unknown as Snapshot;
+  const runtime = new QueryRuntime(h.plan, h.request, view, new AbortController().signal);
+  const sources = Array.from({ length: 50_000 }, (_, tableId) => ({ tableId }));
+  expect(runtime.retryResidentSources(sources)).toBe(false);
+});
+
 it("reserves nested loan owners before fixed buffers and keeps them independent behind a queued admission", async () => {
   const h = input();
   const runtime = new QueryRuntime(

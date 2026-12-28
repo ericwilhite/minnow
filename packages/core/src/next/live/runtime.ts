@@ -22,6 +22,7 @@ import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engi
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
+import { sameLiveResult } from "./equal.js";
 import { prepareLiveError } from "./errors.js";
 import {
   LIVE_ERROR_SCRATCH_BYTES,
@@ -347,49 +348,6 @@ function fingerprintsEqual(left: ResultFingerprint, right: ResultFingerprint): b
     left.columns === right.columns &&
     left.frames === right.frames
   );
-}
-
-function bytesEqual(left: ArrayBufferView, right: ArrayBufferView): boolean {
-  if (left.constructor !== right.constructor || left.byteLength !== right.byteLength) return false;
-  const a =
-    left instanceof Uint8Array
-      ? left
-      : new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
-  const b =
-    right instanceof Uint8Array
-      ? right
-      : new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-function equal(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (left === null || right === null || typeof left !== "object" || typeof right !== "object")
-    return false;
-  if (ArrayBuffer.isView(left)) {
-    return ArrayBuffer.isView(right) && bytesEqual(left, right);
-  }
-  if (ArrayBuffer.isView(right)) return false;
-  if (Array.isArray(left)) {
-    if (!Array.isArray(right) || left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i++) if (!equal(left[i], right[i])) return false;
-    return true;
-  }
-  if (Array.isArray(right)) return false;
-  const leftRec = left as Record<string, unknown>;
-  const rightRec = right as Record<string, unknown>;
-  let leftCount = 0;
-  for (const key in leftRec) {
-    if (!Object.hasOwn(leftRec, key)) continue;
-    leftCount++;
-    if (!Object.hasOwn(rightRec, key) || !equal(leftRec[key], rightRec[key])) return false;
-  }
-  let rightCount = 0;
-  for (const key in rightRec) {
-    if (Object.hasOwn(rightRec, key)) rightCount++;
-  }
-  return leftCount === rightCount;
 }
 
 /** Budget captured parameters before structured clone. Includes array/object/map descriptors. */
@@ -1073,8 +1031,7 @@ export class LiveRuntime {
           result.rekeys.length === 0 &&
           !result.reset &&
           (entry.retained !== null
-            ? equal(entry.retained.columns, result.columns) &&
-              equal(entry.retained.frames, result.frames)
+            ? sameLiveResult(entry.retained, result)
             : entry.fingerprint !== null &&
               fingerprintsEqual(
                 entry.fingerprint,

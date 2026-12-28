@@ -145,6 +145,7 @@ import {
 import { retryGuard } from "../memory/retry-guard.js";
 import {
   RowExpressionHost,
+  KeyStepCharge,
   StepCharge,
   allocatableFree,
   ensureRowExpressionHost,
@@ -357,8 +358,7 @@ async function growRequiredStep(
     const extraLoan = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
     if (extraLoan !== null) return extraLoan;
   } else {
-    const ok = await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
-    if (ok && allocatableFree(grant) >= bytes) return null;
+    await runtime.reclaimForRequiredStep(grant, bytes, runtime.signal);
   }
   const afterFree = allocatableFree(grant);
   if (afterFree >= bytes) return null;
@@ -379,6 +379,11 @@ async function growRequiredStep(
     }
     const loan = await runtime.borrowForRequiredStep(grant, bytes, runtime.signal);
     if (loan !== null) return loan;
+  }
+  if (await runtime.waitForRequiredStep(grant, bytes)) {
+    if (!(grant instanceof ReservedGrant && grant.bounded)) return null;
+    const waited = await runtime.growRequiredExtra(grant, bytes, runtime.signal);
+    if (waited !== null) return waited;
   }
   throwExpressionAdmissionError(
     runtime,
@@ -2312,7 +2317,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 )
               )
                 throw new UnsupportedPlanError(
-                  "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+                  "ON CONFLICT DO UPDATE that sets a column of the primary key or of the conflict key: change the key with an UPDATE",
                 );
             }
             return then(
@@ -4748,9 +4753,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 : [...lk.types, ...rk.types];
           // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
           // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
-          const keyArena = hasVariableKey
-            ? new OutputArena(context.arena.charge, BATCH_ROWS)
-            : null;
+          const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
+          const keyArena = keyCharge !== null ? new OutputArena(keyCharge, BATCH_ROWS) : null;
           const keyRowHost =
             keyArena !== null
               ? new RowExpressionHost(keyArena, {
@@ -4762,6 +4766,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const setKeyGrant = (dedicated: Grant) => {
             keyGrant = dedicated;
             keyRowHost?.useVariableGrant(dedicated);
+            keyCharge?.useGrant(dedicated);
           };
           const keyProgress =
             runtime !== undefined && grant !== null && keyRowHost !== null

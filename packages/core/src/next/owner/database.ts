@@ -17,7 +17,7 @@ import { MinnowDatabaseClient } from "./database-client.js";
 import type { ClientStatus } from "./api.js";
 import { ProtocolClient } from "./client.js";
 import { ClientClosedError, DatabaseReplacedError, OwnerUnreachableError } from "./errors.js";
-import { createLocalChannel } from "./local-port.js";
+import { createLocalChannel } from "./local-channel.js";
 import { notBefore, RestartPace } from "./full-storage-timing.js";
 import { openOwner, type Owner, type OwnerBootOptions } from "./native-boot.js";
 import { isTerminalStartupError } from "./startup-errors.js";
@@ -28,7 +28,9 @@ export class MinnowDatabase extends MinnowDatabaseClient {
     pace.started();
     let owner = await openOwner(options);
     let activeChannel = createLocalChannel();
-    const client = new ProtocolClient();
+    const client = new ProtocolClient(
+      options.memoryLimitBytes === undefined ? {} : { liveMemoryBytes: options.memoryLimitBytes },
+    );
     const statusListeners = new Set<(status: ClientStatus) => void>();
     let currentStatus: ClientStatus = "ready";
     let closed = false;

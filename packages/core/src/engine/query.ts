@@ -242,6 +242,8 @@ const functionSpellings: ReadonlyMap<string, string> = new Map([
   ["CHAR_LENGTH", "LENGTH"],
   ["CHARACTER_LENGTH", "LENGTH"],
   ["POW", "POWER"],
+  // DATE_ADD is what the parser makes of `value ± INTERVAL '…'`, whose arguments are others.
+  ["DATE_ADD", "MINNOW_DATE_ADD"],
   // PostgreSQL's JSON spellings of the standard constructors and aggregate. jsonb and json
   // produce the same document text here, so both prefixes name one function.
   ["ARRAY_AGG", "JSON_ARRAYAGG"],
@@ -1004,14 +1006,16 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
     // A derived source's alias used as a value (`json_agg(agg)`) expands here, where its
     // columns are already known; a plain table's alias waits for the catalog. So does the rest: a
     // column list may name only the first columns of a `SELECT *`.
-    rejectRepeatedColumnReferences(plan, () => undefined);
-    // An alias can only hide one of a query around it.
-    if (parser.selectBlocks > 1) plan = separateAliases(plan);
-    if (options.optimize === false && planHasPendingSelectShapes(plan)) {
-      plan.preserveUnoptimizedShape = true;
+    const pending = planHasPendingSelectShapes(plan);
+    // The names of a CTE that a subquery reads are bound first, which takes the catalog.
+    if (!parser.readsCteInside) {
+      rejectRepeatedColumnReferences(plan, () => undefined);
+      // An alias can only hide one of a query around it.
+      if (parser.selectBlocks > 1) plan = separateAliases(plan);
     }
+    if (options.optimize === false && pending) plan.preserveUnoptimizedShape = true;
     compiled =
-      options.optimize === false || planHasPendingSelectShapes(plan) ? plan : optimizePlan(plan);
+      options.optimize === false || pending || parser.readsCteInside ? plan : optimizePlan(plan);
   } catch (error) {
     // Compile-time rewrites (for example decorrelation) reject unsupported shapes; those
     // errors locate on the statement like any other compile failure.
@@ -2307,6 +2311,39 @@ const cteReadsOf = (source: object) => (source as { [CTE_READS]?: CteReads })[CT
 /** Whether `source` reads a CTE that is MATERIALIZED, or that the statement reads more than once. */
 export const readsWholeCte = (source: object): boolean => cteReadsOf(source)?.whole === true;
 
+/**
+ * A WITH clause. The query of a CTE is copied to each place that reads it, but its names mean what
+ * they mean where the WITH stands. `alias-scopes.ts` binds them there, by these marks.
+ */
+export interface WithScope {
+  /** The subqueries in expressions and in LATERAL around the clause. */
+  readonly depth: number;
+  /** The statement's own WITH, which no query is around. */
+  readonly statement: boolean;
+}
+
+/** On a query, the WITH clauses it opens with; on a source, the clause of the CTE it copies. */
+const WITH_SCOPES = Symbol("WITH scopes");
+interface InWithScopes {
+  [WITH_SCOPES]?: readonly WithScope[];
+}
+
+function markWithScope(node: object, scope: WithScope): void {
+  (node as InWithScopes)[WITH_SCOPES] = [...withScopesOf(node), scope];
+}
+
+const NO_SCOPES: readonly WithScope[] = [];
+export const withScopesOf = (node: object): readonly WithScope[] =>
+  (node as InWithScopes)[WITH_SCOPES] ?? NO_SCOPES;
+
+export function forgetWithScopes(node: object): void {
+  Reflect.deleteProperty(node, WITH_SCOPES);
+}
+
+let cteScopes = false;
+/** Whether a statement ever read a CTE in a subquery inside its WITH query; if not, no plan does. */
+export const cteScopesParsed = (): boolean => cteScopes;
+
 /** On the block itself, so that a block made of one (`{ ...block, limit }`) keeps it. */
 const OF_EXISTS = Symbol("subquery of EXISTS");
 /** Marks `block`, and the blocks that hold its select list where the parser wrapped them. */
@@ -2636,6 +2673,8 @@ function cloneTreeValue(
   copyIdentifierSource(value, copy);
   copyExplicitSourceAlias(value, copy);
   markCteReads(copy, cteReadsOf(value));
+  const scopes = withScopesOf(value);
+  if (scopes.length > 0) (copy as InWithScopes)[WITH_SCOPES] = scopes;
   if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
   copyCatalogDeclarations(value, copy);
   copyDiscardedExists(value, copy, memo, budget);
@@ -3623,6 +3662,16 @@ export function extendGroupByWithKeyDependents(
           if (!referenced.has(idKey)) referenced.set(idKey, expression);
           return;
         }
+        if (expression.kind === "wildcard") {
+          if (insideAggregate || (expression.table ?? source.alias) !== source.alias) return;
+          for (const column of columns) {
+            const grouped = block.groupBy.some((expr) =>
+              groupMatchesSourceColumn(expr, source, columns, column),
+            );
+            if (!grouped) collect(qualifiedColumnExpr(source.alias, column), false);
+          }
+          return;
+        }
         if (expression.kind === "subquery" || expression.kind === "exists") {
           for (const read of outsideColumns(expression.block)) collect(read, insideAggregate);
           return;
@@ -3828,6 +3877,8 @@ function datetimeTyped(expression: Expression): boolean {
     expression.name === "CURRENT_DATE" ||
     expression.name === "DATE_TRUNC" ||
     expression.name === "DATE_ADD" ||
+    expression.name === "MINNOW_DATE_ADD" ||
+    expression.name === "DATE_SUBTRACT" ||
     expression.name === "TO_TIMESTAMP" ||
     expression.name === "MAKE_TIMESTAMP"
   );
@@ -4818,6 +4869,8 @@ export function inferMergedExpressionType(
         : undefined;
     if (callName === "CURRENT_TIMESTAMP")
       return args.length <= 1 ? { tag: "timestamptz" } : undefined;
+    if (callName === "MINNOW_DATE_ADD" || callName === "DATE_SUBTRACT")
+      return { tag: "timestamptz" };
     if (callName === "TO_TIMESTAMP") {
       if (args.length === 1) return isNumericType(inferArg(0)) ? { tag: "timestamptz" } : undefined;
       return args.length === 2 && isTextOrUnknownArg(0) && isTextOrUnknownArg(1)
@@ -5583,6 +5636,8 @@ class Parser {
 
   /** How many SELECTs were parsed, those inside others included. */
   selectBlocks = 0;
+  /** Whether a subquery of an expression or a LATERAL reads a CTE of a WITH outside it. */
+  readsCteInside = false;
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
   /** Set when the statement names NEXTVAL or CURRVAL. */
@@ -5611,6 +5666,10 @@ class Parser {
   readonly #cteReads = new WeakMap<CompiledQuery, CteReads>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
+  /** The WITH clause of each CTE, by the query `#ctes` or `#recursiveCtes` holds. */
+  readonly #withScopes = new WeakMap<CompiledQuery, WithScope>();
+  /** The subqueries in expressions and in LATERAL around the place the parser is at. */
+  #subqueryDepth = 0;
   /** The volatile CTEs, by the query `#ctes` or `#recursiveCtes` holds. */
   readonly #sharedCtes = new WeakMap<CompiledQuery, SharedCte>();
   /** Whether the CTE query being parsed called a volatile function so far. */
@@ -5648,7 +5707,7 @@ class Parser {
     this.text = text;
   }
 
-  #withClause(): CompiledQuery[] {
+  #withClause(scope: WithScope): CompiledQuery[] {
     if (!this.#isKeyword("WITH")) return [];
     const declarations: CompiledQuery[] = [];
     this.#keyword("WITH");
@@ -5706,6 +5765,7 @@ class Parser {
       const recursiveBody = this.#recursiveCtes.get(name);
       const body = this.#ctes.get(name) ?? recursiveBody?.base;
       if (body !== undefined) {
+        this.#withScopes.set(body, scope);
         // Retain both members under the declaration's external reference count. Its
         // self-reference alone does not plan it; an unused sibling's reference does.
         if (recursiveBody !== undefined)
@@ -5814,7 +5874,7 @@ class Parser {
    * which the caller routes through the query pipeline.
    */
   parseStatementWithCtes(): CompiledStatement | undefined {
-    const declarations = this.#withClause();
+    const declarations = this.#withClause({ depth: 0, statement: true });
     const token = this.#peek();
     const keyword =
       token.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
@@ -5824,7 +5884,7 @@ class Parser {
   }
 
   parse(sql: string): CompiledQuery {
-    const declarations = this.#withClause();
+    const declarations = this.#withClause({ depth: 0, statement: true });
     const plan = this.#queryExpression(sql);
     this.#take("eof");
     this.#recordRowLockCtes(declarations, plan);
@@ -5845,8 +5905,10 @@ class Parser {
       const outerRecursive = new Map(this.#recursiveCtes);
       const outerCandidate = this.#recursiveCandidate;
       try {
-        const declarations = this.#withClause();
+        const scope: WithScope = { depth: this.#subqueryDepth, statement: false };
+        const declarations = this.#withClause(scope);
         const plan = this.#queryExpression(sql);
+        if (this.readsCteInside) markWithScope(plan, scope);
         this.#recordRowLockCtes(declarations, plan);
         return plan;
       } finally {
@@ -7838,9 +7900,23 @@ class Parser {
 
   /** The query of a subquery whose opening parenthesis is read, and its closing parenthesis. */
   #subqueryBody(label = "(subquery)"): CompiledQuery {
-    const block = this.#queryExpression(label);
-    this.#expectPunctuation(")");
-    return block;
+    this.#subqueryDepth += 1;
+    try {
+      const block = this.#queryExpression(label);
+      this.#expectPunctuation(")");
+      return block;
+    } finally {
+      this.#subqueryDepth -= 1;
+    }
+  }
+
+  /** Marks `source`, a copy of the CTE `body`, if its names may read an entry around the copy. */
+  #markCteScope(source: TableSource, body: CompiledQuery): void {
+    const scope = this.#withScopes.get(body);
+    if (scope === undefined || this.#subqueryDepth <= scope.depth) return;
+    markWithScope(source, scope);
+    this.readsCteInside = true;
+    cteScopes = true;
   }
 
   /**
@@ -9070,8 +9146,7 @@ class Parser {
     }
     if (lateral) {
       this.#expectPunctuation("(");
-      const derived = this.#queryExpression("(lateral)");
-      this.#expectPunctuation(")");
+      const derived = this.#subqueryBody("(lateral)");
       const alias = this.#derivedAlias();
       if (this.#punctuation("(")) {
         this.#applyColumnAliases(derived, alias);
@@ -9087,13 +9162,15 @@ class Parser {
       if (upper === "UNNEST") {
         this.#expectPunctuation("(");
         const operand = this.#expression();
+        if (this.#peek().text === ",")
+          throw new TypeError("UNNEST supports only one ARRAY constructor");
         this.#expectPunctuation(")");
         // A cast of the constructor to T[] is each member's cast to T.
         const cast = operand.kind === "call" && operand.name === "MINNOW_ARRAY_CAST";
         const array = cast ? operand.arguments[0] : operand;
         const element = cast ? operand.arguments[1] : undefined;
         if (array?.kind !== "call" || array.name !== "ARRAY")
-          throw new TypeError("UNNEST currently requires an ARRAY constructor");
+          throw new TypeError("UNNEST supports only an ARRAY constructor");
         if (
           array.arguments.some(
             (argument) =>
@@ -9102,7 +9179,7 @@ class Parser {
               containsWindow(argument),
           )
         )
-          throw new TypeError("UNNEST ARRAY members cannot refer to table rows");
+          throw new TypeError("UNNEST of members that refer to table rows is not supported");
         let ordinality = false;
         if (this.#isKeyword("WITH")) {
           this.#keyword("WITH");
@@ -9245,6 +9322,7 @@ class Parser {
       const reads = this.#cteReads.get(cte);
       if (reads !== undefined) reads.whole ||= (this.#cteRefCounts.get(cte) ?? 0) > 1;
       markCteReads(derived, reads);
+      this.#markCteScope(derived, cte);
       markWrittenAlias(derived, parsedAlias);
       return derived;
     }
@@ -9268,6 +9346,7 @@ class Parser {
           Math.max(1, tableToken.end - tableToken.start),
         ),
       };
+      this.#markCteScope(recSource, recursive.base);
       if (this.#punctuation("(")) recSource.columnAliases = this.#columnAliases();
       markWrittenAlias(recSource, parsedAlias);
       return recSource;
@@ -10656,10 +10735,13 @@ class Parser {
         name === "MINNOW_REGEX_MATCH" ||
         name === "MINNOW_LIKE_ESCAPE" ||
         name === "MINNOW_TIMESTAMP_TEXT" ||
+        upper === "MINNOW_DATE_ADD" ||
         name === "MINNOW_TO_CHAR_LOCAL"
       ) {
         throw new TypeError(`Unsupported function: ${identifier}`);
       }
+      if (upper === "UNNEST" || upper === "GENERATE_SERIES" || jsonRowsFunctions.has(upper))
+        throw new TypeError(`${identifier} is only supported in FROM`);
       if (!aggregateNames.has(name as AggregateName) && !scalarFunctionNames.has(name))
         throw new TypeError(`Unsupported function: ${identifier}`);
       if (name === "NEXTVAL" || name === "CURRVAL")
@@ -10732,7 +10814,7 @@ class Parser {
               : simple.maxArgs === Number.POSITIVE_INFINITY
                 ? `at least ${String(simple.minArgs)}`
                 : `${String(simple.minArgs)} to ${String(simple.maxArgs)}`;
-          throw new TypeError(`${name} takes ${range} argument${simple.maxArgs === 1 ? "" : "s"}`);
+          throw new TypeError(`${upper} takes ${range} argument${simple.maxArgs === 1 ? "" : "s"}`);
         }
         if (args.some((argument) => argument.kind === "wildcard")) {
           throw new TypeError(`${name} takes scalar arguments`);
@@ -11126,7 +11208,7 @@ class Parser {
 
   /**
    * JSON_OBJECT (T811) in both spellings: the standard's `KEY 'k' VALUE v` (with KEY optional)
-   * and the flat `'k', v` pair list. Both become one call whose arguments alternate key and
+   * or `'k': v`, and the flat `'k', v` pair list. Both become one call whose arguments alternate key and
    * value, so the evaluator has a single shape to read.
    */
   #jsonObject(source: string): Expression {
@@ -11141,10 +11223,13 @@ class Parser {
     const args: Expression[] = [];
     if (!this.#punctuation(")")) {
       for (;;) {
-        if (this.#isKeyword("KEY")) this.#keyword("KEY");
+        const named = this.#jsonKeyWord();
+        if (named) this.#keyword("KEY");
         args.push(this.#expression());
         if (this.#isKeyword("VALUE")) {
           this.#keyword("VALUE");
+          args.push(this.#expression());
+        } else if (!named && this.#punctuation(":")) {
           args.push(this.#expression());
         } else {
           form = "JSON_OBJECT_ARRAY";
@@ -11158,6 +11243,26 @@ class Parser {
     const call: Expression = { kind: "call", name: "JSON_OBJECT", arguments: args };
     rememberJsonCall(call, form);
     return call;
+  }
+
+  /**
+   * Whether the word KEY of `KEY 'k' VALUE v` is next, and not a column with that name:
+   * `key: v`, `key VALUE v` and `key || 'x' VALUE v` read the column.
+   */
+  #jsonKeyWord(): boolean {
+    if (!this.#isKeyword("KEY")) return false;
+    const starts = (token: Token | undefined): boolean =>
+      token !== undefined &&
+      token.kind !== "eof" &&
+      (token.kind === "operator" || token.kind === "punctuation"
+        ? /^[-+(]$/u.test(token.text)
+        : true);
+    const isValue = (token: Token | undefined): boolean =>
+      token?.kind === "identifier" && token.quoted !== true && /^value$/iu.test(token.text);
+    const [first, second, third] = this.tokens.slice(this.#index + 1, this.#index + 4);
+    if (!isValue(first)) return starts(first);
+    // `KEY value VALUE v` has a column named value; in `key VALUE value` it is the last word.
+    return !starts(second) || (isValue(second) && starts(third));
   }
 
   /**
@@ -16251,9 +16356,11 @@ function tokenize(sql: string): Token[] {
           // PostgreSQL's postfix cast, `expression::type`.
           push({ kind: "operator", text: "::", start: index, end: index + 2 });
           index += 2;
-          continue;
+        } else {
+          push({ kind: "punctuation", text: ":", start: index, end: index + 1 });
+          index += 1;
         }
-        break;
+        continue;
       default:
         break;
     }

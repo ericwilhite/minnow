@@ -1,5 +1,25 @@
 [
   {
+    "file": "alias-scopes.ts",
+    "message": "column reference \"X\" is ambiguous",
+    "state": "42702"
+  },
+  {
+    "file": "alias-scopes.ts",
+    "message": "column \"X\" does not exist",
+    "state": "42703"
+  },
+  {
+    "file": "alias-scopes.ts",
+    "message": "A CTE inside an expression that reads the outer column \"X\" without a table name is not supported here",
+    "state": "0A000"
+  },
+  {
+    "file": "alias-scopes.ts",
+    "message": "missing FROM-clause entry for table \"X\"",
+    "state": "42P01"
+  },
+  {
     "file": "correlated-sources.ts",
     "message": "Correlated subqueries with outer-level aggregates are not supported",
     "state": "0A000"
@@ -756,6 +776,21 @@
   },
   {
     "file": "query.ts",
+    "message": "UNNEST supports only one ARRAY constructor",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "UNNEST supports only an ARRAY constructor",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "UNNEST of members that refer to table rows is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "JSON_TABLE currently requires a constant document",
     "state": "0A000"
   },
@@ -838,6 +873,11 @@
     "file": "query.ts",
     "message": "Unsupported function: X",
     "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X is only supported in FROM",
+    "state": "0A000"
   },
   {
     "file": "query.ts",

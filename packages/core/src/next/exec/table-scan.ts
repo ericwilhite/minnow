@@ -592,7 +592,7 @@ function hasLargeRegion(pages: ChunkPages): boolean {
  * Whether memory was refused to a step of the scan, in whichever account the step reached: its
  * reads', its own buffers', a fallback predicate's, or its progress lane.
  */
-function stepRefused(error: unknown): boolean {
+export function stepRefused(error: unknown): error is Error & { readonly bytes: number | null } {
   return (
     readRefused(error) ||
     error instanceof MemoryAdmissionError ||

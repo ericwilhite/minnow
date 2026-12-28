@@ -27,7 +27,16 @@ import {
   requireTag,
   requireValueHeader,
 } from "../durable-value-format.js";
-import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, type PhysicalType } from "../types.js";
+import {
+  INT32_MAX,
+  INT32_MIN,
+  INT64_MAX,
+  INT64_MIN,
+  MICROS_PER_DAY,
+  NUMERIC_MAX_SCALE,
+  NUMERIC_MAX_WEIGHT_DIGITS,
+  type PhysicalType,
+} from "../types.js";
 
 export type ArrayElement =
   | boolean
@@ -60,41 +69,18 @@ export class MalformedArrayError extends Error {
 
 /** The element tag of a supported element type (throws for JSON, arrays, locators). */
 export function arrayElementTag(type: PhysicalType): number {
+  const tags = VALUE_CODECS.arrayElement;
   switch (type.kind) {
-    case "bool":
-      return VALUE_CODECS.arrayElement.bool;
     case "int32":
-      return type.bits === 16 ? VALUE_CODECS.arrayElement.int16 : VALUE_CODECS.arrayElement.int32;
-    case "int64":
-      return VALUE_CODECS.arrayElement.int64;
-    case "float32":
-      return VALUE_CODECS.arrayElement.float32;
-    case "float64":
-      return VALUE_CODECS.arrayElement.float64;
-    case "decimal":
-      return VALUE_CODECS.arrayElement.decimal;
-    case "date":
-      return VALUE_CODECS.arrayElement.date;
-    case "time":
-      return VALUE_CODECS.arrayElement.time;
+      return type.bits === 16 ? tags.int16 : tags.int32;
     case "timestamp":
-      return type.zoned
-        ? VALUE_CODECS.arrayElement.timestamptz
-        : VALUE_CODECS.arrayElement.timestamp;
-    case "interval":
-      return VALUE_CODECS.arrayElement.interval;
-    case "text":
-      return VALUE_CODECS.arrayElement.text;
-    case "bytes":
-      return VALUE_CODECS.arrayElement.bytes;
-    case "uuid":
-      return VALUE_CODECS.arrayElement.uuid;
-    case "enum":
-      return VALUE_CODECS.arrayElement.enum;
+      return type.zoned ? tags.timestamptz : tags.timestamp;
     case "json":
     case "array":
     case "locator":
       throw new TypeError(`Arrays of ${type.kind} are not supported`);
+    default:
+      return tags[type.kind];
   }
 }
 
@@ -158,27 +144,32 @@ function twosComplement(value: bigint): Uint8Array {
   return out;
 }
 
+/** Whether the last of the first `length` bytes only repeats the sign of the byte before it. */
+function repeatsSign(bytes: Uint8Array, length: number): boolean {
+  if (length < 2) return false;
+  const last = bytes[length - 1];
+  return last === ((bytes[length - 2] ?? 0) & 0x80 ? 0xff : 0);
+}
+/** Refuses a coefficient of more significant bytes than any legal NUMERIC has. */
+function checkCoefficientLength(length: number): void {
+  // log2(10)<4: every legal NUMERIC coefficient fits this conservative bound.
+  if (length > Math.ceil((NUMERIC_MAX_WEIGHT_DIGITS + NUMERIC_MAX_SCALE) / 2) + 1)
+    throw new MalformedArrayError("Array NUMERIC coefficient is out of range");
+}
+
 export function integerFromTwosComplement(bytes: Uint8Array): bigint {
   let length = bytes.length;
-  while (length > 1) {
-    const last = bytes[length - 1],
-      next = bytes[length - 2] ?? 0;
-    if ((last === 0 && (next & 0x80) === 0) || (last === 0xff && (next & 0x80) !== 0)) length--;
-    else break;
-  }
-  // log2(10)<4: every legal NUMERIC coefficient fits this conservative bound.
-  if (length > Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + NUMERIC_MAX_SCALE) / 2) + 1)
-    throw new MalformedArrayError("Array NUMERIC coefficient is out of range");
-  bytes = bytes.subarray(0, length);
-  if (bytes.length === 0) return 0n;
-  const hex = new Uint8Array(2 * bytes.length),
+  while (repeatsSign(bytes, length)) length--;
+  checkCoefficientLength(length);
+  if (length === 0) return 0n;
+  const hex = new Uint8Array(2 * length),
     alphabet = "0123456789abcdef";
-  for (let index = 0; index < bytes.length; index++) {
-    const byte = bytes[bytes.length - index - 1] ?? 0;
+  for (let index = 0; index < length; index++) {
+    const byte = bytes[length - index - 1] ?? 0;
     hex[2 * index] = alphabet.charCodeAt(byte >>> 4);
     hex[2 * index + 1] = alphabet.charCodeAt(byte & 15);
   }
-  return BigInt.asIntN(bytes.length * 8, BigInt(`0x${UTF8_DECODER.decode(hex)}`));
+  return BigInt.asIntN(length * 8, BigInt(`0x${UTF8_DECODER.decode(hex)}`));
 }
 
 /** PostgreSQL's MaxArraySize: the most elements an array may hold. */
@@ -189,9 +180,6 @@ const isInt32 = (value: unknown): value is number =>
 const isInt64 = (value: unknown): value is bigint =>
   typeof value === "bigint" && value >= INT64_MIN && value <= INT64_MAX;
 
-/** PostgreSQL NUMERIC: display scale ≤ 16,383 and ≤ 131,072 digits before the point. */
-const NUMERIC_MAX_SCALE = 16_383;
-const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
 const LOG10_2 = Math.log10(2);
 
 /**
@@ -202,7 +190,7 @@ const LOG10_2 = Math.log10(2);
  */
 export function numericFits(coefficient: bigint, scale: number): boolean {
   if (coefficient === 0n) return true;
-  const limit = NUMERIC_MAX_INTEGER_DIGITS + scale;
+  const limit = NUMERIC_MAX_WEIGHT_DIGITS + scale;
   // 10^limit <= 1000^ceil(limit/3) < 2^(10*ceil(limit/3)). Every legal
   // coefficient therefore fits this signed width. Refuse larger values before
   // copying a negative magnitude or converting the entire coefficient to text.
@@ -216,64 +204,80 @@ export function numericFits(coefficient: bigint, scale: number): boolean {
   return magnitude.toString().length <= limit;
 }
 
+const outOfRange = (element: PhysicalType, what: string): MalformedArrayError =>
+  new MalformedArrayError(`Array element out of range for ${element.kind}: ${what}`);
+
+/** What an element's stored form can hold but its type cannot: all that decoding must check. */
+function checkRange(element: PhysicalType, tag: number, item: ArrayElement): void {
+  if (tag === 2 && (Number(item) < -32_768 || Number(item) > 32_767))
+    throw outOfRange(element, "not a SMALLINT");
+  if (tag === 9 && ((item as bigint) < 0n || (item as bigint) > MICROS_PER_DAY))
+    throw outOfRange(element, "not a TIME");
+  if (tag === 7) {
+    const { special, scale, coefficient } = item as Extract<ArrayElement, { scale: number }>;
+    if (special !== undefined) return;
+    if (scale > NUMERIC_MAX_SCALE) throw outOfRange(element, "NUMERIC scale");
+    if (!numericFits(coefficient, scale)) throw outOfRange(element, "NUMERIC value overflows");
+  }
+  if (tag === 16) {
+    const label = UTF8_DECODER.decode(item as Uint8Array);
+    if (element.kind === "enum" && !element.labels.includes(label))
+      throw outOfRange(element, `unknown label "${label}"`);
+  }
+}
+
+/** The whole check of an element to encode: it may be any JavaScript value. */
 function checkElement(element: PhysicalType, tag: number, item: ArrayElement): void {
   const bad = (what: string): never => {
-    throw new MalformedArrayError(`Array element out of range for ${element.kind}: ${what}`);
+    throw outOfRange(element, what);
   };
   switch (tag) {
     case 1:
       if (typeof item !== "boolean") bad("not a boolean");
-      return;
+      break;
     case 2:
-      if (!isInt32(item) || item < -32_768 || item > 32_767) bad("not a SMALLINT");
-      return;
+      if (!isInt32(item)) bad("not a SMALLINT");
+      break;
     case 3:
     case 8:
       if (!isInt32(item)) bad("not an int32");
-      return;
+      break;
     case 4:
     case 10:
     case 11:
       if (!isInt64(item)) bad("not an int64");
-      return;
+      break;
     case 9:
-      if (!isInt64(item) || item < 0n || item > 86_400_000_000n) bad("not a TIME");
-      return;
+      if (!isInt64(item)) bad("not a TIME");
+      break;
     case 5:
       if (typeof item !== "number" || (!Number.isNaN(item) && Math.fround(item) !== item))
         bad("not a REAL");
-      return;
+      break;
     case 6:
       if (typeof item !== "number") bad("not a DOUBLE");
-      return;
-    case 7: {
+      break;
+    case 7:
       if (typeof item !== "object" || !("coefficient" in item)) return bad("not a NUMERIC");
-      if (item.special !== undefined) return;
-      if (typeof item.coefficient !== "bigint") return bad("NUMERIC coefficient");
-      if (!Number.isInteger(item.scale) || item.scale < 0 || item.scale > NUMERIC_MAX_SCALE)
-        bad("NUMERIC scale");
-      if (!numericFits(item.coefficient, item.scale)) bad("NUMERIC value overflows");
-      return;
-    }
-    case 12: {
+      if (item.special !== undefined) break;
+      if (typeof item.coefficient !== "bigint") bad("NUMERIC coefficient");
+      if (!Number.isInteger(item.scale) || item.scale < 0) bad("NUMERIC scale");
+      break;
+    case 12:
       if (typeof item !== "object" || !("months" in item)) return bad("not an INTERVAL");
       if (!isInt32(item.months) || !isInt32(item.days) || !isInt64(item.micros))
         bad("INTERVAL field");
-      return;
-    }
+      break;
     case 15:
       if (!(item instanceof Uint8Array) || item.length !== 16) bad("not 16 bytes");
-      return;
-    case 16: {
-      if (!(item instanceof Uint8Array)) return bad("not a label");
-      const label = UTF8_DECODER.decode(item);
-      if (element.kind === "enum" && !element.labels.includes(label))
-        bad(`unknown label "${label}"`);
-      return;
-    }
+      break;
+    case 16:
+      if (!(item instanceof Uint8Array)) bad("not a label");
+      break;
     default:
       if (!(item instanceof Uint8Array) || item.length > 0xffff_ffff) bad("not bytes");
   }
+  checkRange(element, tag, item);
 }
 
 /**
@@ -490,29 +494,34 @@ export function isArrayDecodeScratch(
   return value !== null && typeof value === "object" && "scratchBytes" in value;
 }
 
-/** O(dimensions) element count read from an encoded array header without decoding elements. */
-export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): number {
+/** The header of an encoded array: everything before its first element, checked. */
+interface ArrayHeader {
+  readonly tag: number;
+  readonly shape: Pick<ArrayValue, "dimensions" | "lowerBounds">;
+  readonly count: number;
+  /** Its null bitmap, or null when no element is null. */
+  readonly nulls: Uint8Array | null;
+  /** The next `size` bytes: where they start. Moves past them. */
+  readonly need: (size: number) => number;
+  readonly view: DataView;
+}
+function readHeader(element: PhysicalType, bytes: Uint8Array): ArrayHeader {
   const tag = arrayElementTag(element);
+  // Refuses an unknown version, element tag or flag, and more dimensions than an array may have.
   requireValueHeader("arrayValue", bytes, MalformedArrayError);
+  if (bytes[1] !== tag) throw new MalformedArrayError("Array element type mismatch");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let at = 0;
+  let at = 4;
   const need = (size: number) => {
     if (at + size > bytes.length) throw new MalformedArrayError("Array value is truncated");
     const start = at;
     at += size;
     return start;
   };
-  if (view.getUint8(need(1)) !== VALUE_FORMATS.arrayValue.version)
-    throw new MalformedArrayError("Unknown array version");
-  if (view.getUint8(need(1)) !== tag) throw new MalformedArrayError("Array element type mismatch");
-  const ndims = view.getUint8(need(1));
-  const flags = view.getUint8(need(1));
-  if (ndims > MAX_ARRAY_DIMENSIONS || (flags & ~1) !== 0)
-    throw new MalformedArrayError("Bad array header");
   const dimensions: number[] = [];
   const lowerBounds: number[] = [];
-  let count = ndims === 0 ? 0 : 1;
-  for (let d = 0; d < ndims; d++) {
+  let count = bytes[2] === 0 ? 0 : 1;
+  for (let d = bytes[2] ?? 0; d > 0; d--) {
     const length = view.getInt32(need(4), true);
     lowerBounds.push(view.getInt32(need(4), true));
     if (length < 0) throw new MalformedArrayError("Negative array dimension");
@@ -520,138 +529,103 @@ export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): numbe
     count *= length;
   }
   if (count > bytes.length * 8) throw new MalformedArrayError("Array dimensions exceed the value");
-  if (arraySize(dimensions, lowerBounds) !== count)
-    throw new MalformedArrayError("Invalid array dimensions");
-  return count;
+  const nulls = bytes[3] === 1 ? bytes.subarray(need(Math.ceil(count / 8)), at) : null;
+  if (nulls !== null && (count & 7) !== 0 && (nulls[nulls.length - 1] ?? 0) >>> (count & 7) !== 0)
+    throw new MalformedArrayError("Nonzero array null bitmap padding");
+  arraySize(dimensions, lowerBounds);
+  return { tag, shape: { dimensions, lowerBounds }, count, nulls, need, view };
+}
+
+/** O(dimensions) element count read from an encoded array header without decoding elements. */
+export function arrayValueCount(element: PhysicalType, bytes: Uint8Array): number {
+  return readHeader(element, bytes).count;
 }
 export function* arrayValueElements(
   element: PhysicalType,
   bytes: Uint8Array,
   visitor: Pick<ArrayValueVisitor, "begin" | "beforeBytes">,
 ): Generator<ArrayElement | null | ArrayDecodeScratch, void> {
-  const tag = arrayElementTag(element);
-  requireValueHeader("arrayValue", bytes, MalformedArrayError);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let at = 0;
-  const need = (size: number) => {
-    if (at + size > bytes.length) throw new MalformedArrayError("Array value is truncated");
-    const start = at;
-    at += size;
-    return start;
-  };
-  if (view.getUint8(need(1)) !== VALUE_FORMATS.arrayValue.version)
-    throw new MalformedArrayError("Unknown array version");
-  if (view.getUint8(need(1)) !== tag) throw new MalformedArrayError("Array element type mismatch");
-  const ndims = view.getUint8(need(1));
-  const flags = view.getUint8(need(1));
-  if (ndims > MAX_ARRAY_DIMENSIONS || (flags & ~1) !== 0)
-    throw new MalformedArrayError("Bad array header");
-  const dimensions: number[] = [];
-  const lowerBounds: number[] = [];
-  let count = ndims === 0 ? 0 : 1;
-  for (let d = 0; d < ndims; d++) {
-    const length = view.getInt32(need(4), true);
-    lowerBounds.push(view.getInt32(need(4), true));
-    if (length < 0) throw new MalformedArrayError("Negative array dimension");
-    dimensions.push(length);
-    count *= length;
-  }
-  if (count > bytes.length * 8) throw new MalformedArrayError("Array dimensions exceed the value");
-  const nulls = (flags & 1) === 1 ? bytes.subarray(need(Math.ceil(count / 8)), at) : null;
-  if (nulls !== null && (count & 7) !== 0 && (nulls[nulls.length - 1] ?? 0) >>> (count & 7) !== 0)
-    throw new MalformedArrayError("Nonzero array null bitmap padding");
-  if (arraySize(dimensions, lowerBounds) !== count)
-    throw new MalformedArrayError("Invalid array dimensions");
-  visitor.begin({ dimensions, lowerBounds }, count);
-  const checked = (value: ArrayElement | null, bytesChecked = false): ArrayElement | null => {
-    if (!bytesChecked && value instanceof Uint8Array) visitor.beforeBytes?.(value);
-    if (value !== null) checkElement(element, tag, value);
-    return value;
+  const { tag, shape, count, nulls, need, view } = readHeader(element, bytes);
+  visitor.begin(shape, count);
+  const take = (size: number): Uint8Array => {
+    const start = need(size);
+    return bytes.subarray(start, start + size);
   };
   for (let index = 0; index < count; index++) {
     if (nulls !== null && ((nulls[index >>> 3] ?? 0) & (1 << (index & 7))) !== 0) {
-      yield checked(null);
+      yield null;
       continue;
     }
+    let value: ArrayElement;
     switch (tag) {
       case 1: {
-        const value = view.getUint8(need(1));
-        requireTag(value, VALUE_CODECS.boolean, "array boolean", MalformedArrayError);
-        yield checked(value === 1);
+        const byte = view.getUint8(need(1));
+        requireTag(byte, VALUE_CODECS.boolean, "array boolean", MalformedArrayError);
+        value = byte === 1;
         break;
       }
       case 2:
       case 3:
       case 8:
-        yield checked(view.getInt32(need(4), true));
+        value = view.getInt32(need(4), true);
         break;
       case 4:
       case 9:
       case 10:
       case 11:
-        yield checked(view.getBigInt64(need(8), true));
+        value = view.getBigInt64(need(8), true);
         break;
       case 5:
-        yield checked(view.getFloat32(need(4), true));
+        value = view.getFloat32(need(4), true);
         break;
       case 6:
-        yield checked(view.getFloat64(need(8), true));
+        value = view.getFloat64(need(8), true);
         break;
       case 7: {
         const special = view.getUint8(need(1));
         if (special > 3) throw new MalformedArrayError("Bad NUMERIC special");
         if (special !== 0) {
-          yield checked({
+          value = {
             coefficient: 0n,
             scale: 0,
             special: special === 1 ? "NaN" : special === 2 ? "Infinity" : "-Infinity",
-          });
+          };
           break;
         }
         const scale = view.getUint16(need(2), true);
-        const length = view.getUint32(need(4), true);
-        const encoded = bytes.subarray(need(length), at);
+        const encoded = take(view.getUint32(need(4), true));
         // Strip redundant sign extension before sizing, preserving the old decoder's
         // accepted values. Long extension-only input must still obey the task clock.
         let significant = encoded.length;
-        while (significant > 1) {
-          const last = encoded[significant - 1],
-            next = encoded[significant - 2] ?? 0;
-          if ((last === 0 && (next & 128) === 0) || (last === 255 && (next & 128) !== 0))
-            significant--;
-          else break;
+        while (repeatsSign(encoded, significant)) {
+          significant--;
           if ((significant & 8191) === 0) yield { scratchBytes: 0 };
         }
-        if (significant > Math.ceil((NUMERIC_MAX_INTEGER_DIGITS + NUMERIC_MAX_SCALE) / 2) + 1)
-          throw new MalformedArrayError("Array NUMERIC coefficient is out of range");
+        checkCoefficientLength(significant);
         yield { scratchBytes: 4096 + 16 * significant };
-        yield checked({
+        value = {
           coefficient: integerFromTwosComplement(encoded.subarray(0, significant)),
           scale,
-        });
+        };
         break;
       }
-      case 12: {
-        const months = view.getInt32(need(4), true);
-        const days = view.getInt32(need(4), true);
-        yield checked({ months, days, micros: view.getBigInt64(need(8), true) });
+      case 12:
+        value = {
+          months: view.getInt32(need(4), true),
+          days: view.getInt32(need(4), true),
+          micros: view.getBigInt64(need(8), true),
+        };
         break;
-      }
-      case 15:
-        yield checked(bytes.subarray(need(16), at));
-        break;
-      default: {
-        const length = view.getUint32(need(4), true);
-        const payload = bytes.subarray(need(length), at);
-        if (tag === 16) {
-          visitor.beforeBytes?.(payload);
-          yield { scratchBytes: 2048 + 2 * payload.length };
-        }
-        yield checked(payload, tag === 16);
-      }
+      default:
+        value = take(tag === 15 ? 16 : view.getUint32(need(4), true));
+        visitor.beforeBytes?.(value);
+        if (tag === 16) yield { scratchBytes: 2048 + 2 * value.length };
     }
+    checkRange(element, tag, value);
+    yield value;
   }
-  if (at !== bytes.length) throw new MalformedArrayError("Trailing bytes after the array value");
+  if (need(0) !== bytes.length)
+    throw new MalformedArrayError("Trailing bytes after the array value");
 }
 
 export function visitArrayValue(

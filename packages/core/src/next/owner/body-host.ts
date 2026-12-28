@@ -6,6 +6,7 @@ import type { CommandToken, NativeRowHooks, RowImageRef } from "../access/statem
 import type { PhysicalPlan } from "../ir/ir.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import type { BoundParameters, ExecuteRequest } from "../exec/executor.js";
 import { PlanStaleError, UnsupportedPlanError, type ExecutionError } from "../exec/errors.js";
 import type { TriggerBodyHost, TriggerBodyInput } from "../exec/trigger-body.js";
@@ -22,6 +23,7 @@ import type { RegistryTargets } from "./registry-targets.js";
 import { PrepaidQueryGovernor, type PrepaidQueryScope } from "./prepaid-query.js";
 import { nativePlanCatalogCompatible } from "./native-input.js";
 import { rowsMeetSequences, SHARED_SEQUENCE } from "./sequence-order.js";
+import { clauseAt, mergeClauses, type MergeClause } from "./native-merge.js";
 import type { NativeBodyPrograms, NativeBodyProgram } from "./body-programs.js";
 const INPUT = 12,
   ROW = 13;
@@ -41,6 +43,8 @@ interface Frame {
   schemaVersion: number;
   from: number;
   count: number;
+  /** The command has recorded a row this input changes: it would refuse the same row again. */
+  targeted: boolean;
   terminal: ExecutionError | CardinalityViolationError | null;
   readonly old: RegistryImageLink[];
   readonly next: RegistryImageLink[];
@@ -96,6 +100,16 @@ function sourceReference(vector: Vector, row: number): { flat: FlatVector | null
   sourceSlot(vector, row, slot);
   return slot;
 }
+/** What the rows of a program write. Only MERGE has several clauses. */
+function clausesOf(program: NativeBodyProgram | null): readonly MergeClause[] {
+  const { plan } = program ?? invalid(),
+    { root } = plan;
+  if (root.op !== "modify") invalid();
+  const { kind } = root;
+  if (kind === "insert") return [{ kind, columnIds: [], start: 0 }];
+  if (kind === "update" || kind === "delete") return [{ kind, columnIds: root.assigned, start: 1 }];
+  return mergeClauses(plan) ?? invalid();
+}
 export class NativeBodyHost implements TriggerBodyHost {
   #scope: NativeBodyHostScope | null;
   #record: Uint8Array | null = null;
@@ -129,6 +143,7 @@ export class NativeBodyHost implements TriggerBodyHost {
         schemaVersion: 0,
         from: 0,
         count: 0,
+        targeted: false,
         terminal: null,
         old: [],
         next: [],
@@ -213,6 +228,7 @@ export class NativeBodyHost implements TriggerBodyHost {
       pin = frame.view ?? invalid();
     if (root.op !== "modify") invalid();
     const rowId = this.#rowId(frame, vector, row);
+    frame.targeted = true;
     const repeated = await this.scope.commands.testAndSetTarget(
       command,
       root.tableId,
@@ -227,7 +243,12 @@ export class NativeBodyHost implements TriggerBodyHost {
     }
     return true;
   }
-  async #putRow(frame: Frame, raw: RowImageRef, rowId: number | null): Promise<void> {
+  async #putRow(
+    frame: Frame,
+    raw: RowImageRef,
+    rowId: number | null,
+    clause: number,
+  ): Promise<void> {
     const p = frame.program ?? invalid(),
       root = p.plan.root,
       command = frame.command ?? invalid(),
@@ -242,6 +263,7 @@ export class NativeBodyHost implements TriggerBodyHost {
     view.setFloat64(24, root.tableId, true);
     view.setFloat64(32, rowId ?? -1, true);
     view.setFloat64(40, raw.row, true);
+    view.setFloat64(56, clause, true);
     await this.scope.directory.put(ROW, id, record);
     this.#check();
     this.#nextRow = id;
@@ -250,7 +272,12 @@ export class NativeBodyHost implements TriggerBodyHost {
   async #readRow(
     frame: Frame,
     offset: number,
-  ): Promise<{ id: number | null; raw: RowImageRef; images: RowImageRef | null }> {
+  ): Promise<{
+    id: number | null;
+    raw: RowImageRef;
+    images: RowImageRef | null;
+    write: MergeClause;
+  }> {
     const record = this.#record ?? invalid();
     integer(offset);
     if (offset >= frame.count) invalid();
@@ -275,6 +302,7 @@ export class NativeBodyHost implements TriggerBodyHost {
       id: id === -1 ? null : id,
       raw: { spoolId: this.scope.rootId, row: raw },
       images: images === 0 ? null : { spoolId: this.scope.rootId, row: images },
+      write: clausesOf(frame.program)[v.getFloat64(56, true)] ?? invalid(),
     };
   }
   async #completeRow(frame: Frame, offset: number, signal: AbortSignal): Promise<void> {
@@ -282,7 +310,8 @@ export class NativeBodyHost implements TriggerBodyHost {
       root = p.plan.root;
     if (root.op !== "modify") invalid();
     const table = this.scope.statement.catalog.table(root.tableId) ?? invalid(),
-      row = await this.#readRow(frame, offset);
+      row = await this.#readRow(frame, offset),
+      { kind, columnIds, start } = row.write;
     const link = (columnId: number): RegistryImageLink => ({
       image: row.raw,
       side: "new",
@@ -291,21 +320,21 @@ export class NativeBodyHost implements TriggerBodyHost {
     let images: RowImageRef;
     frame.old.length = frame.next.length = frame.patches.length = 0;
     try {
-      if (root.kind === "insert") {
-        for (let i = 0; i < table.columns.length; i++) frame.next.push(link(i + 1));
+      if (kind === "insert") {
+        for (let i = 0; i < table.columns.length; i++) frame.next.push(link(start + i + 1));
         images = await this.scope.images.compose(table.id, null, frame.next, signal);
       } else {
         if (row.id === null) invalid();
         let old: RowImageRef;
         if (root.oldRow) {
-          const start = 1 + (root.kind === "update" ? root.assigned.length : 0);
-          for (let i = 0; i < table.columns.length; i++) frame.old.push(link(start + i + 1));
+          const first = start + columnIds.length;
+          for (let i = 0; i < table.columns.length; i++) frame.old.push(link(first + i + 1));
           old = await this.scope.images.compose(table.id, frame.old, null, signal);
         } else old = await this.scope.prefix.capture(table.id, row.id, signal);
-        if (root.kind === "delete") images = old;
+        if (kind === "delete") images = old;
         else {
-          for (const [i, columnId] of root.assigned.entries())
-            frame.patches.push({ columnId, value: link(i + 2) });
+          for (const [i, columnId] of columnIds.entries())
+            frame.patches.push({ columnId, value: link(start + i + 1) });
           images = await this.scope.images.derive(old, "old", frame.patches, signal);
         }
       }
@@ -352,6 +381,95 @@ export class NativeBodyHost implements TriggerBodyHost {
   ): Promise<TriggerBodyInput> {
     return this.#spool({ ...request, body: null });
   }
+  /**
+   * Runs the query of `request` and spools its rows, none of which is applied yet. So a query that
+   * was refused memory can run again, once all it held is given back and what it needed is waited
+   * for (`#spool`).
+   */
+  async #produce(
+    request: Request & { parameters: BoundParameters },
+    frame: Frame,
+    program: NativeBodyProgram,
+    pin: SnapshotImpl,
+    query: PrepaidQueryGovernor,
+  ): Promise<Frame["terminal"]> {
+    const root = request.plan.root;
+    if (root.op !== "modify") invalid();
+    const clauses = clausesOf(program);
+    const preTargets = root.kind === "update" && root.onRepeat === "error" && !root.uniqueTargets;
+    return program.input.run(
+      {
+        inputView: pin,
+        parameters: request.parameters,
+        signal: request.signal,
+        metadata: this.scope.charge,
+        execution: { ...this.scope.execution, governor: query },
+        allowInvalidatedCatalog: true,
+        ...(preTargets
+          ? {
+              targets: {
+                charge: this.scope.charge,
+                visit: (v: Vector, row: number) => this.#target(frame, v, row),
+              },
+            }
+          : {
+              rows: () =>
+                this.scope.programs.rows(program, request.parameters.slots, pin, {
+                  ...this.scope.execution,
+                  signal: request.signal,
+                }),
+            }),
+      },
+      (capture) => {
+        let pending: Promise<void> | null = null;
+        return {
+          push: (batch, transfer) => {
+            pending = (async () => {
+              try {
+                for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+                  this.#identity(request, frame);
+                  pin.checkRead();
+                  const row = batch.selection?.rows[k] ?? k,
+                    locator = batch.columns[0],
+                    clause = root.kind === "merge" ? clauseAt(batch.columns, row) : 0;
+                  if (clause === null) continue;
+                  const { kind } = clauses[clause] ?? invalid();
+                  if (kind === "nothing") continue;
+                  let rowId: number | null = null;
+                  if (kind !== "insert") {
+                    if (!locator) invalid();
+                    if (
+                      !preTargets &&
+                      !root.uniqueTargets &&
+                      !(await this.#target(frame, locator, row))
+                    )
+                      continue;
+                    rowId = this.#rowId(frame, locator, row);
+                  }
+                  const image = await this.scope.images.append(
+                    program.schema.id,
+                    null,
+                    { batch, row },
+                    capture,
+                  );
+                  this.#identity(request, frame);
+                  pin.checkRead();
+                  await this.#putRow(frame, image, rowId, clause);
+                  pin.checkRead();
+                }
+              } finally {
+                transfer?.release();
+              }
+            })();
+            return "blocked";
+          },
+          ready: () => pending ?? Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        };
+      },
+    );
+  }
   #spool(request: Request & { parameters: BoundParameters }): Promise<TriggerBodyInput> {
     const frame = this.#frame(request.command, true);
     if (frame.phase !== "idle" || this.#producer) invalid();
@@ -365,6 +483,7 @@ export class NativeBodyHost implements TriggerBodyHost {
     frame.view = pin;
     frame.from = this.#nextRow + 1;
     frame.count = 0;
+    frame.targeted = false;
     frame.phase = "source";
     const table =
       this.scope.statement.catalog.table(
@@ -376,79 +495,34 @@ export class NativeBodyHost implements TriggerBodyHost {
       let query: PrepaidQueryGovernor | null = null;
       try {
         this.#identity(request, frame);
-        query = new PrepaidQueryGovernor(this.scope.query);
         const root = request.plan.root;
         if (root.op !== "modify") invalid();
-        const preTargets =
-          root.kind === "update" && root.onRepeat === "error" && !root.uniqueTargets;
-        frame.terminal = await program.input.run(
-          {
-            inputView: pin,
-            parameters: request.parameters,
-            signal: request.signal,
-            metadata: this.scope.charge,
-            execution: { ...this.scope.execution, governor: query },
-            allowInvalidatedCatalog: true,
-            ...(preTargets
-              ? {
-                  targets: {
-                    charge: this.scope.charge,
-                    visit: (v: Vector, row: number) => this.#target(frame, v, row),
-                  },
-                }
-              : {
-                  rows: () =>
-                    this.scope.programs.rows(program, request.parameters.slots, pin, {
-                      ...this.scope.execution,
-                      signal: request.signal,
-                    }),
-                }),
-          },
-          (capture) => {
-            let pending: Promise<void> | null = null;
-            return {
-              push: (batch, transfer) => {
-                pending = (async () => {
-                  try {
-                    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
-                      this.#identity(request, frame);
-                      pin.checkRead();
-                      const row = batch.selection?.rows[k] ?? k,
-                        locator = batch.columns[0];
-                      let rowId: number | null = null;
-                      if (root.kind !== "insert") {
-                        if (!locator) invalid();
-                        if (
-                          !preTargets &&
-                          !root.uniqueTargets &&
-                          !(await this.#target(frame, locator, row))
-                        )
-                          continue;
-                        rowId = this.#rowId(frame, locator, row);
-                      }
-                      const image = await this.scope.images.append(
-                        program.schema.id,
-                        null,
-                        { batch, row },
-                        capture,
-                      );
-                      this.#identity(request, frame);
-                      pin.checkRead();
-                      await this.#putRow(frame, image, rowId);
-                      pin.checkRead();
-                    }
-                  } finally {
-                    transfer?.release();
-                  }
-                })();
-                return "blocked";
-              },
-              ready: () => pending ?? Promise.resolve(),
-              finish: () => undefined,
-              abort: () => undefined,
-            };
-          },
-        );
+        const clauses = clausesOf(program);
+        for (let floor = 0; ;) {
+          query = new PrepaidQueryGovernor(this.scope.query, floor);
+          try {
+            frame.terminal = await this.#produce(request, frame, program, pin, query);
+            break;
+          } catch (error) {
+            const needed = query.refusedBytes;
+            await query.close();
+            query = null;
+            // A second run would call a volatile function again, or meet its own targets.
+            if (
+              !(error instanceof MemoryAdmissionError) ||
+              needed <= floor ||
+              request.plan.volatile ||
+              frame.targeted
+            )
+              throw error;
+            // Twice as much each time, as far as a query may size itself, so that a value which
+            // grows step by step is not computed again for each of its steps.
+            floor = Math.max(needed, Math.min(2 * floor, this.scope.query.sizingBytes?.() ?? 0));
+            // The rows of the refused run stay in the spool; nothing reads them.
+            frame.from = this.#nextRow + 1;
+            frame.count = 0;
+          }
+        }
         await query.close();
         query = null;
         this.scope.releaseIdleStep();
@@ -457,9 +531,11 @@ export class NativeBodyHost implements TriggerBodyHost {
         // order anyway; more are not when both sides take values from one sequence.
         if (
           frame.count > 1 &&
-          (root.kind === "insert" || root.kind === "update" || root.kind === "delete") &&
-          rowsMeetSequences(request.plan, [root.kind], this.scope.statement.catalog, (body) =>
-            this.scope.programs.planOf(body),
+          rowsMeetSequences(
+            request.plan,
+            clauses.flatMap(({ kind }) => (kind === "nothing" ? [] : [kind])),
+            this.scope.statement.catalog,
+            (body) => this.scope.programs.planOf(body),
           )
         )
           throw new UnsupportedPlanError(SHARED_SEQUENCE);
@@ -503,13 +579,13 @@ export class NativeBodyHost implements TriggerBodyHost {
     frame.phase = "apply";
     return this.#work(request.command, async () => {
       const root = request.plan.root;
-      if (root.op !== "modify" || !(["insert", "update", "delete"] as string[]).includes(root.kind))
-        invalid();
+      if (root.op !== "modify") invalid();
       for (let offset = 0; offset < frame.count; offset++) {
         await this.scope.checkpoint();
         this.#identity(request, frame);
         const row = await this.#readRow(frame, offset);
-        if (!row.images) invalid();
+        const { kind } = row.write;
+        if (!row.images || kind === "nothing") invalid();
         if (row.id !== null) {
           const current = await this.scope.targets.resolve(root.tableId, row.id);
           if (current?.rowId !== row.id)
@@ -519,7 +595,7 @@ export class NativeBodyHost implements TriggerBodyHost {
         await this.scope.rows.write(
           request.command,
           root.tableId,
-          root.kind as "insert" | "update" | "delete",
+          kind,
           row.images,
           row.id,
           request.hooks,

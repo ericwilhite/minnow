@@ -17,7 +17,7 @@ let armed = false;
 let held: Array<() => void> | null = null;
 let sentBeforeReset: string[] = [];
 
-vi.mock(import("../owner/local-port.js"), async (original) => {
+vi.mock(import("../owner/local-channel.js"), async (original) => {
   const real = await original();
   return {
     ...real,

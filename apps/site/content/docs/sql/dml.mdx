@@ -48,7 +48,8 @@ RETURNING product_id, name, unit_price
 ```
 
 Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows. The assignments and the condition of
-`DO UPDATE` cannot contain a subquery.
+`DO UPDATE` cannot contain a subquery, and cannot set a column of the conflict key or of the primary
+key (`0A000`): change a key with an `UPDATE`.
 
 ## Update
 
@@ -113,6 +114,9 @@ WHERE o.customer_id = c.id
 RETURNING o.order_id, customer_name
 ```
 
+A subquery in `RETURNING` cannot read a column of the changed row. Run a `SELECT` after the statement, in
+the same transaction.
+
 ## Merge & truncate
 
 Synchronize a target table from a source query in one statement with `MERGE INTO`, or clear a table with `TRUNCATE TABLE`:
@@ -127,7 +131,12 @@ WHEN NOT MATCHED THEN INSERT (product_id, sku, name, category, unit_price)
   VALUES (s.product_id, s.sku, s.name, s.category, s.unit_price)
 ```
 
+A subquery in `ON`, `WHEN`, or an action cannot read a column of the target or the source. Compute
+the value in the source query instead, as one more column.
+
 The source is a table, a view, or a query. Name its columns after the alias when it is a list of rows, as in `USING (VALUES ('TEA-1', 4.5)) AS s(sku, unit_price)`.
+
+One case fails with SQLSTATE `0A000` and changes nothing: a `MERGE` that deletes a row and gives its key to another row, while child rows still reference the deleted row through `ON DELETE CASCADE`, `SET NULL`, or `SET DEFAULT`. Delete the row in a statement of its own first, in the same transaction.
 
 ```sql
 TRUNCATE TABLE staged_products
@@ -145,7 +154,15 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. Generated columns are computed again, and `CHECK`s are checked again, in the parent and in every child. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+
+To find the child rows, Minnow uses an index that starts with the referencing column. An enforced foreign key always has one. A `NOT ENFORCED` key does not get one by itself: without it, each `UPDATE` of a key reads that column of the child table and skips the parts that cannot hold the old key. For a child table with hundreds of thousands of rows, create the index:
+
+```sql
+CREATE INDEX shipments_order ON shipments (order_id)
+```
+
+A `NOT ENFORCED` key does not stop another tab from adding a child row with the old key after the `UPDATE`. That row keeps the old key, and there is no error.
 
 After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
 

@@ -52,6 +52,7 @@ import {
   comparisonType,
   listCommonType,
   nameOf,
+  noSuchCall,
   operandName,
   rememberOrderCastTag,
   rememberOrderOrigin,
@@ -62,6 +63,7 @@ import {
   type Typed,
   arrayElementType,
   typedAs,
+  type Callee,
 } from "./coerce.js";
 import {
   asColumn,
@@ -312,6 +314,18 @@ const BINARY_FUNCTIONS: Readonly<Record<string, string>> = {
   "*": "mul",
   "/": "div",
   "%": "mod",
+};
+
+const CONCATENATION: Callee = { kind: "operator", name: "||" };
+
+/**
+ * PostgreSQL's names of functions the table has under others. TRIM and EXTRACT have a grammar of
+ * their own, which PostgreSQL makes a call of the function in its own schema.
+ */
+const POSTGRES_NAMES: Readonly<Record<string, string>> = {
+  DIV: "div",
+  TRIM: "pg_catalog.btrim",
+  EXTRACT: "pg_catalog.extract",
 };
 
 /** The type a CAST target literal names (`"number-integer"` + `declaredTypeName`, …). */
@@ -576,9 +590,10 @@ export function callFunction(
   args: readonly Typed[],
   state: ExpressionState,
   nullable?: boolean,
+  callee?: Callee,
 ): Typed {
   if (fn === "nullif") return nullIf(args, state);
-  const resolved = resolveFunction(fn, args, state.parameters);
+  const resolved = resolveFunction(fn, args, state.parameters, callee);
   const coerced = args.map((arg, index) =>
     coerce(arg, resolved.args[index] ?? resolved.result, "implicit", state.parameters),
   );
@@ -1743,24 +1758,27 @@ function lowerCall(
   if (arrayCall !== undefined) return arrayCall;
   const document = lowerDocumentCall(name, lowered, state.parameters, callIn(state));
   if (document !== undefined) return document;
+  if (name === "MINNOW_DATE_ADD") return dateArithmetic("date_add", lowered, state);
+  if (name === "DATE_SUBTRACT") return dateArithmetic("date_subtract", lowered, state);
   const fn = isDatePart(expression) ? "date_part" : FUNCTION_NAMES[name];
   if (fn === undefined) throw unsupported("function", name.toLowerCase());
+  const callee: Callee = {
+    kind: "function",
+    name: fn === "date_part" ? fn : (POSTGRES_NAMES[name] ?? fn),
+  };
   if (fn === "date_trunc" || fn === "extract") {
-    // The unit or field is text; PostgreSQL types the constant as text.
-    const [unit, ...rest] = lowered;
-    if (unit === undefined) throw new PlanningError(`${fn} needs a field`, "42601");
-    return callFunction(
-      fn,
-      [coerce(unit, { kind: "text" }, "implicit", state.parameters), ...rest],
-      state,
-    );
+    if (lowered.length === 0) throw new PlanningError(`${fn} needs a field`, "42601");
+    return callFunction(fn, lowered, state, undefined, callee);
   }
   if (fn === "concat_ws" || fn === "format") {
     const [first, ...rest] = lowered;
     if (first === undefined) throw new PlanningError(`${fn} needs an argument`, "42601");
+    const text: PhysicalType = { kind: "text" };
+    if (first.pending === undefined && !canImplicitlyCast(first.expr.type, text))
+      throw noSuchCall({ kind: "function", name: fn }, lowered, state.parameters);
     return callFunction(
       fn,
-      [coerce(first, { kind: "text" }, "implicit", state.parameters), ...rest],
+      [coerce(first, text, "implicit", state.parameters), ...rest],
       state,
       first.nullable,
     );
@@ -1789,7 +1807,37 @@ function lowerCall(
     return callFunction(fn, lowered, state, false);
   if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
     return { ...callFunction(fn, lowered, state), nullable: true };
-  return callFunction(caseFunction(fn, lowered[0]), lowered, state);
+  return callFunction(caseFunction(fn, lowered[0]), lowered, state, undefined, callee);
+}
+
+/**
+ * `date_add(value, interval)` and `date_subtract(value, interval)`: `value ± interval`, with the
+ * value as a TIMESTAMPTZ whatever datetime it is, as PostgreSQL's implicit casts make it.
+ */
+function dateArithmetic(
+  fn: "date_add" | "date_subtract",
+  args: readonly Typed[],
+  state: ExpressionState,
+): Typed {
+  const [value, interval, zone] = args;
+  const takes = (arg: Typed | undefined, type: PhysicalType): arg is Typed =>
+    arg !== undefined && (arg.pending !== undefined || canImplicitlyCast(arg.expr.type, type));
+  const instant: PhysicalType = { kind: "timestamp", zoned: true };
+  if (!takes(value, instant) || !takes(interval, { kind: "interval" }))
+    throw noSuchCall({ kind: "function", name: fn }, args, state.parameters);
+  if (zone !== undefined)
+    throw new PlanningError(
+      `${fn} with a time zone is not supported: every datetime is an instant in UTC`,
+      "0A000",
+    );
+  return callFunction(
+    fn === "date_add" ? "add" : "sub",
+    [
+      coerce(value, instant, "implicit", state.parameters),
+      coerce(interval, { kind: "interval" }, "implicit", state.parameters),
+    ],
+    state,
+  );
 }
 
 /** One front-end expression as a typed IR expression (pending values stay pending). */
@@ -1844,7 +1892,13 @@ function lowerOperator(
           : leftArray
             ? "array_append"
             : "array_prepend";
-      return callFunction(fn, [left, right], state);
+      try {
+        return callFunction(fn, [left, right], state);
+      } catch (error) {
+        // An element of another type: these are PostgreSQL's operators over anycompatible.
+        if (!(error instanceof PlanningError) || error.sqlState !== "42804") throw error;
+        throw noSuchCall(CONCATENATION, [left, right], state.parameters);
+      }
     }
     // text || anynonarray requires a text/unknown operand. An unknown next
     // to JSONB/BYTEA selects that type's exact || overload, not textcat.
@@ -1861,11 +1915,7 @@ function lowerOperator(
         (right.expr.type.kind === "bytes" && left.pending !== undefined)
       )
         throw unsupported("function", "BYTEA concatenation");
-      if (!unknownOperand)
-        throw new PlanningError(
-          "operator does not exist for non-text concatenation operands",
-          "42883",
-        );
+      if (!unknownOperand) throw noSuchCall(CONCATENATION, [left, right], state.parameters);
     }
     const text: PhysicalType = { kind: "text" };
     const asText = (value: Typed) =>
@@ -1878,7 +1928,7 @@ function lowerOperator(
   }
   const fn = BINARY_FUNCTIONS[operator];
   if (fn === undefined) throw unsupported("function", `the ${operator} operator`);
-  return callFunction(fn, [left, right], state);
+  return callFunction(fn, [left, right], state, undefined, { kind: "operator", name: operator });
 }
 
 /** Steps lowered before a chain is folded: fewer would copy a long chain more often. */

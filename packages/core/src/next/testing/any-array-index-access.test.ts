@@ -736,6 +736,11 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       ): Promise<{ readonly idxMs: number; readonly scanMs: number }> => {
         const idxSamples: number[] = [];
         const scanSamples: number[] = [];
+        // Neither side is timed on code that has not run yet.
+        for (let r = 0; r < 2; r++) {
+          await runPrepared(idx, params);
+          await runPrepared(scan, params);
+        }
         for (let r = 0; r < rounds; r++) {
           if (r % 2 === 0) {
             const t0 = performance.now();

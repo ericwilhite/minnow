@@ -121,6 +121,17 @@ export function allocatableFree(grant: Grant): number {
   return Math.max(0, target.held - target.allocated);
 }
 
+/** Room in `pool` for `bytes` more when it takes no loan and no waiting; else false. */
+export async function offerPoolRoom(pool: Pool, grant: Grant, bytes: number): Promise<boolean> {
+  pool.settle();
+  const missing = bytes - pool.room;
+  if (missing <= 0) return true;
+  const free = allocatableFree(grant);
+  if (missing > free && !grant.tryGrow(missing - free)) return false;
+  await pool.need(bytes, grant);
+  return true;
+}
+
 /**
  * Ensures `pool` has room for `bytes` more, first trying non-blocking grant growth under the
  * cap and otherwise falling back to `pool.need` (private step loan). Surfaces typed
@@ -246,6 +257,44 @@ const rowHosts = new WeakMap<OutputArena, RowExpressionHost>();
 /** Returns the `RowExpressionHost` installed on `arena`, if any. */
 export function rowExpressionHostOf(arena: OutputArena): RowExpressionHost | undefined {
   return rowHosts.get(arena);
+}
+
+/**
+ * The charge of an arena whose steps grow a grant of their own: what `base` refuses is taken there.
+ * Without it such a step would ask again and again for room that its output can never use.
+ */
+export class KeyStepCharge implements ByteCharge {
+  #grant: Grant | null = null;
+  #base = 0;
+  #own = 0;
+  constructor(readonly base: ByteCharge) {}
+
+  useGrant(grant: Grant): void {
+    this.#grant = grant;
+  }
+
+  get allocated(): number {
+    return this.#base + (this.#grant?.allocated ?? 0);
+  }
+
+  allocate(bytes: number): boolean {
+    if (this.base.allocate(bytes)) {
+      this.#base += bytes;
+      return true;
+    }
+    if (this.#grant?.allocate(bytes) !== true) return false;
+    this.#own += bytes;
+    return true;
+  }
+
+  /** The step's grant first: its loan is repaid when the step ends. */
+  free(bytes: number): void {
+    const own = Math.min(bytes, this.#own);
+    if (own > 0) this.#grant?.free(own);
+    this.#own -= own;
+    if (bytes > own) this.base.free(bytes - own);
+    this.#base -= bytes - own;
+  }
 }
 
 /** Returns the existing `RowExpressionHost` on `arena`, or installs a new one. */

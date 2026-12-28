@@ -1,7 +1,14 @@
 /** Native, non-ending command checks over immutable accepted images and bounded index cursors.
  * Root funds the shared cursor step; image leases end before its progress callback. */
 import { linkSignals, ownedController, ownedSignal, withLinkedSignal } from "../signals.js";
-import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import {
+  supportIndexOf,
+  type CatalogView,
+  type ColumnDef,
+  type ForeignKeyDef,
+  type IndexDef,
+  type TableDef,
+} from "../access/catalog.js";
 import type { IndexCursor, IndexRangePlan } from "../access/key-index.js";
 import {
   ForeignKeyViolationError,
@@ -303,7 +310,7 @@ export class NativeCommandChecks {
       )
         invalid();
       const index = def.indexes.find((candidate) => candidate.id === fk.parentIndexId),
-        support = child.indexes.find((candidate) => candidate.id === fk.supportIndexId);
+        support = supportIndexOf(child, fk);
       if (!index) invalid();
       if (
         (!support && !fk.enforced) ||
@@ -554,20 +561,40 @@ export class NativeCommandChecks {
     indexId: number,
     signal: AbortSignal,
   ): Promise<boolean> {
-    return this.#work(signal, async (stop) => {
+    return this.#work(signal, (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
-        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        old = await this.#key(row, index, index.columnIds, stop, "old"),
-        previous = this.#previous ?? invalid();
-      if (!old) return false;
-      if (old.length > previous.length) invalid();
-      previous.set(old);
-      const length = old.length,
-        next = await this.#key(row, index, index.columnIds, stop, "new");
-      if (next?.length !== length) return true;
-      for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
-      return false;
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid();
+      return this.#keyChanges(row, index, index.columnIds, stop);
     });
+  }
+  /** Whether writing `row`, a child, changes its reference. */
+  referenceChanges(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    fk: ForeignKeyDef,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, (stop) => {
+      const parent = tableOf(this.scope.statement.catalog, fk.parentTableId),
+        index = parent.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid();
+      return this.#keyChanges(row, index, fk.columnIds, stop);
+    });
+  }
+  async #keyChanges(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    index: IndexDef,
+    ids: readonly number[],
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const old = await this.#key(row, index, ids, signal, "old"),
+      previous = this.#previous ?? invalid();
+    if (!old) return false;
+    if (old.length > previous.length) invalid();
+    previous.set(old);
+    const length = old.length,
+      next = await this.#key(row, index, ids, signal, "new");
+    if (next?.length !== length) return true;
+    for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
+    return false;
   }
   /** A NULL NEW reference has no child check. Unlike parent actions, NULL OLD to
    * non-NULL NEW is a change and must not be silently skipped. */
@@ -654,6 +681,21 @@ export class NativeCommandChecks {
         key = await this.#key(row, index, index.columnIds, stop, "old");
       if (key === null || (await this.#matches(table.id, index, key, 1, stop)) === 0) return null;
       return this.#out?.[0] ?? invalid();
+    });
+  }
+  /** The refusal (23505) of a statement where another row took the key of `row` before it left it. */
+  takenKeyRefusal(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    signal: AbortSignal,
+  ): Promise<Error> {
+    return this.#work(signal, async (stop) => {
+      const { catalog } = this.scope.statement,
+        table = tableOf(catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
+      const names = uniqueViolationNames(catalog, table.id, indexId);
+      return new UniqueViolationError(table.id, indexId, key.slice(), names);
     });
   }
   /** Whether two rows of one parent table left the same key. */

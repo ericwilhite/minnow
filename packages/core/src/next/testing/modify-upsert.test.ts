@@ -146,7 +146,7 @@ it.each(seedsFor("next-modify-upsert", [0xb5bd, 0xb5be]))(
             const primaryThroughUnique =
               "INSERT INTO ups VALUES (1,'e1',1,2,1) ON CONFLICT(email) DO UPDATE SET id=EXCLUDED.id";
             await expect(core.execute(primaryThroughUnique)).rejects.toThrow(
-              /cannot reassign the conflict key/,
+              /sets a column of the primary key or of the conflict key: change the key with an UPDATE/,
             );
             await all("CREATE TABLE fk_parent (id INTEGER PRIMARY KEY,code INTEGER UNIQUE)");
             await all(

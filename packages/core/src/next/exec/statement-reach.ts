@@ -1,11 +1,15 @@
 /** Immutable catalog reach for one admitted command. No stored SQL is parsed here. */
-import type { CatalogView } from "../access/catalog.js";
+import { followsOnly, type CatalogView } from "../access/catalog.js";
 import type { TriggerEvent } from "../access/trigger-def.js";
 import type { Rel } from "../ir/ir.js";
 export interface RuleReach {
   readonly tables: readonly number[];
   readonly triggers: boolean;
-  /** New action descriptors must not fall through to legacy follow/delete behavior. */
+  /**
+   * An action in reach that the ordinary writer does not run by itself. ON UPDATE CASCADE is one
+   * only beside another of them: which of the two writes a row first may show. Alone it does what
+   * a key without the clause does.
+   */
   readonly unsupportedReferentialActions: boolean;
 }
 interface Work {
@@ -39,7 +43,8 @@ export function statementRuleReach(
   if (kind === "merge") {
     const actions = modify?.merge?.actions ?? [];
     if (actions.some((a) => a.action.kind === "insert")) enqueue(tableId, "insert", budget, null);
-    if (actions.some((a) => a.action.kind === "update")) enqueue(tableId, "update", budget, null);
+    for (const { action } of actions)
+      if (action.kind === "update") enqueue(tableId, "update", budget, action.assigned);
     if (actions.some((a) => a.action.kind === "delete")) enqueue(tableId, "delete", budget, null);
   }
   if (kind === "insert" || kind === "upsert") enqueue(tableId, "insert", budget, null);
@@ -99,11 +104,10 @@ export function statementRuleReach(
         } else {
           const index = own.indexes.find((i) => i.id === fk.parentIndexId);
           if (assigned !== null && !index?.columnIds.some((id) => assigned.has(id))) continue;
-          // The existing executor implements enforced, omitted-update follow only.
-          // Explicit modes and informational follow need the bounded RI driver.
-          if (fk.onUpdate !== "follow" || !fk.enforced) unsupportedReferentialActions = true;
+          if (!fk.enforced && !followsOnly(fk)) continue;
+          if (fk.onUpdate !== "follow" && fk.onUpdate !== "cascade")
+            unsupportedReferentialActions = true;
           // Conservative reach until the RI driver consumes exact action descriptors.
-          // Informational follow references also need their child's row rules.
           const columns = [
             ...fk.columnIds,
             ...child.columns.filter((c) => c.generatedSql !== null).map((c) => c.id),

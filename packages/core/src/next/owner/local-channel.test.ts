@@ -3,7 +3,8 @@ import { StoreQuotaError } from "../storage-errors.js";
 import { classifyError } from "./classify-error.js";
 import { ProtocolClient } from "./client.js";
 import { OutcomeUnknownError, OwnerUnreachableError, OwnerUnresponsiveError } from "./errors.js";
-import { LOCAL_BURST_MS, createLocalChannel, postOwnedMessage } from "./local-port.js";
+import { LOCAL_BURST_MS, createLocalChannel } from "./local-channel.js";
+import { postOwnedMessage } from "./local-port.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 
 /** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */

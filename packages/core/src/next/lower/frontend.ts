@@ -53,7 +53,7 @@ import {
   transparentProjectionSource,
 } from "../../engine/query.js";
 import { groupFloatKeysAsFloats } from "../../engine/float-keys.js";
-import { separateAliases } from "../../engine/alias-scopes.js";
+import { bindCteScopes, separateAliases } from "../../engine/alias-scopes.js";
 import { rejectRepeatedColumnReferences } from "../../engine/repeated-columns.js";
 import {
   blockReferencesOutside,
@@ -400,20 +400,32 @@ export function prepareNestedQuery(
   return prepared;
 }
 
-/**
- * Bind quoted names by their original parts before string-based qualification. `outerSources` are
- * the entries of the queries around `plan`, the nearest query's first.
- */
+/** The entries of the queries around a block: those of the nearest, then what is around it. */
+interface OuterEntries {
+  readonly entries: ReadonlyArray<CompiledQuery["base"]>;
+  readonly outer: OuterEntries | null;
+}
+
+/** The nearest outer entry that `matches`. */
+function nearestEntry(
+  outer: OuterEntries | null,
+  matches: (entry: CompiledQuery["base"]) => boolean,
+): CompiledQuery["base"] | undefined {
+  for (let at = outer; at !== null; at = at.outer) {
+    const entry = at.entries.find(matches);
+    if (entry !== undefined) return entry;
+  }
+  return undefined;
+}
+
+/** Bind quoted names by their original parts before string-based qualification. */
 function bindQuotedIdentifiers(
   plan: CompiledQuery,
   columnsOf: (name: string) => readonly string[] | undefined,
-  outerSources: ReadonlyArray<typeof plan.base> = [],
+  outer: OuterEntries | null = null,
   allowUnresolvedOuter = false,
 ): void {
-  const bindSource = (
-    src: typeof plan.base,
-    inheritedOuter: ReadonlyArray<typeof plan.base>,
-  ): void => {
+  const bindSource = (src: typeof plan.base, inheritedOuter: OuterEntries | null): void => {
     if (src.derived !== undefined)
       bindQuotedIdentifiers(src.derived, columnsOf, inheritedOuter, allowUnresolvedOuter);
     if (src.union !== undefined) {
@@ -428,14 +440,12 @@ function bindQuotedIdentifiers(
       bindQuotedIdentifiers(src.recursive.step, columnsOf, inheritedOuter, allowUnresolvedOuter);
     }
   };
-  bindSource(plan.base, outerSources);
+  bindSource(plan.base, outer);
   for (let i = 0; i < plan.joins.length; i++) {
     const join = plan.joins[i];
     if (join === undefined) continue;
     const inherited =
-      join.lateral === true
-        ? [plan.base, ...plan.joins.slice(0, i), ...outerSources]
-        : outerSources;
+      join.lateral === true ? { entries: [plan.base, ...plan.joins.slice(0, i)], outer } : outer;
     bindSource(join, inherited);
   }
   const sources = [plan.base, ...plan.joins];
@@ -469,6 +479,12 @@ function bindQuotedIdentifiers(
     const sep = item.alias.indexOf(NUL);
     outputAliases.add(sep > 0 ? item.alias.slice(0, sep) : item.alias);
   }
+  /** The columns of the select list's `*` and `t.*`. */
+  let stars: readonly string[] | undefined;
+  const starOutputs = (): readonly string[] =>
+    (stars ??= plan.select.some((item) => item.expression.kind === "wildcard")
+      ? (blockOutputColumns(plan, columnsOf) ?? [])
+      : []);
   const visit = (
     expression: Expression,
     aliasMode: "none" | "fallback" | "prefer" = "none",
@@ -477,7 +493,7 @@ function bindQuotedIdentifiers(
       bindQuotedIdentifiers(
         expression.block,
         columnsOf,
-        [...sources, ...outerSources],
+        { entries: sources, outer },
         allowUnresolvedOuter,
       );
       return;
@@ -492,7 +508,11 @@ function bindQuotedIdentifiers(
         return;
       }
       const name = source.parts.at(-1) ?? "";
-      if (aliasMode === "prefer" && source.parts.length === 1 && outputAliases.has(name)) {
+      if (
+        aliasMode === "prefer" &&
+        source.parts.length === 1 &&
+        (outputAliases.has(name) || starOutputs().includes(name))
+      ) {
         return;
       }
       const matchAlias = (entry: typeof plan.base): boolean =>
@@ -515,9 +535,9 @@ function bindQuotedIdentifiers(
         return found;
       };
       if (candidates.length === 0) {
-        if (source.parts.length >= 2 && outerSources.length > 0) {
+        if (source.parts.length >= 2) {
           // The nearest query with an entry of that name hides the ones around it.
-          const entry = outerSources.find(matchAlias);
+          const entry = nearestEntry(outer, matchAlias);
           if (entry !== undefined) {
             const columns = names(entry);
             const found = findColumnOrdinals(columns, name).length;
@@ -560,7 +580,8 @@ function bindQuotedIdentifiers(
       // The column of an outer query, which comes before a row of this one's sources.
       const outerColumn = (): boolean =>
         source.parts.length === 1 &&
-        outerSources.some((entry) => findColumnOrdinals(names(entry), name).length > 0);
+        nearestEntry(outer, (entry) => findColumnOrdinals(names(entry), name).length > 0) !==
+          undefined;
       const match = matches[0];
       if (match !== undefined) {
         if (!hasMergedWildcardSource(match.entry) || name.includes(".")) {
@@ -632,6 +653,7 @@ function createViewBodyResolver(
       body = foldIdentifierCase(parsed, front.columns);
       if (view) bindViewSources(body, view, catalog);
       completeColumnLists(body, columnsOf, blockOutputColumns);
+      body = bindCteScopes(body, columnsOf);
       if (projection) {
         // Bind before projecting the historical prefix. Alias lists would make later
         // projection pruning look like a schema-width change to the shared front end.
@@ -670,6 +692,7 @@ function prepareTypedQuery(
   let front = statementCatalog(catalog, ctes);
   let columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
   completeColumnLists(parsed, columnsOf, blockOutputColumns);
+  parsed = bindCteScopes(parsed, columnsOf);
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
@@ -829,7 +852,8 @@ function prepareNestedBlock(
   onPrepared?: (block: CompiledQuery) => void,
 ): CompiledQuery {
   completeColumnLists(origBlock, columnsOf, blockOutputColumns);
-  bindQuotedIdentifiers(origBlock, columnsOf, [], true);
+  origBlock = bindCteScopes(origBlock, columnsOf, named);
+  bindQuotedIdentifiers(origBlock, columnsOf, null, true);
   let b = foldIdentifierCase(origBlock, front.columns, named);
   b = expandRowReferences(b, columnsOf, named);
   const expandViewsDeep = (blk: CompiledQuery): CompiledQuery => {
@@ -862,7 +886,7 @@ function prepareNestedBlock(
     return expanded;
   };
   if (front.views.size > 0) b = expandViewsDeep(b);
-  bindQuotedIdentifiers(b, columnsOf, [], true);
+  bindQuotedIdentifiers(b, columnsOf, null, true);
   rejectRepeatedColumnReferences(b, columnsOf);
   if (front.keys.size > 0) {
     b = extendGroupByWithKeyDependents(

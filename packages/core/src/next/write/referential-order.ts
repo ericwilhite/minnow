@@ -6,7 +6,8 @@
  * parent rows together is much faster, and ends the same unless one action changes what another one
  * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
-import type { ForeignKeyDef, TableDef } from "../access/catalog.js";
+import { followsOnly, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
+import { UnsupportedPlanError } from "../errors.js";
 import type { Catalog } from "./catalog.js";
 
 export interface ActionPlan {
@@ -23,6 +24,8 @@ export interface ActionPlan {
   readonly refusing: ReadonlySet<number>;
   /** There are such keys, and each only asks about the rows the statement itself deleted. */
   readonly asksFirst: boolean;
+  /** A changed key comes back to itself through foreign keys: what follows it changes it again. */
+  readonly circles: boolean;
 }
 
 /** What one foreign key does to its table when a parent row left or a parent key changed. */
@@ -72,14 +75,26 @@ export function actionPlan(
   return plan;
 }
 
+/**
+ * One statement deletes a row of `parent`, gives its key to another row, and rows of `child` still
+ * reference it (transaction.ts `#refuseReusedKeys`, registry-following.ts `prepare`).
+ */
+export const reusedKeyRefusal = (parent: TableDef, child: TableDef): UnsupportedPlanError =>
+  new UnsupportedPlanError(
+    `a statement that deletes a row of table "${parent.name}" and gives its key to another row while table "${child.name}" references the deleted row: delete it in a statement of its own first`,
+  );
+
 interface KeyOfParent {
   readonly child: TableDef;
   readonly fk: ForeignKeyDef;
 }
 const parentKeys = new WeakMap<Catalog, Map<number, readonly KeyOfParent[]>>();
 
-/** The enforced foreign keys that reference `parentId`, in the order they were made. */
-export function keysOfParent(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
+/**
+ * The foreign keys that act when a key of `parentId` changes, in the order they were made: the
+ * enforced ones, and those NOT ENFORCED that follow it (`followsOnly`).
+ */
+export function followersOf(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
   let known = parentKeys.get(catalog);
   if (known === undefined)
     parentKeys.set(catalog, (known = new Map<number, readonly KeyOfParent[]>()));
@@ -87,12 +102,24 @@ export function keysOfParent(catalog: Catalog, parentId: number): readonly KeyOf
   if (keys === undefined) {
     keys = catalog.tables
       .flatMap((child) => child.foreignKeys.map((fk) => ({ child, fk })))
-      .filter(
-        ({ fk }) => fk.enforced && fk.parentTableId === parentId && fk.supportIndexId !== null,
-      )
+      .filter(({ fk }) => fk.parentTableId === parentId && (fk.enforced || followsOnly(fk)))
       .sort((a, b) => a.fk.id - b.fk.id);
     known.set(parentId, keys);
   }
+  return keys;
+}
+
+const enforcedKeys = new WeakMap<readonly KeyOfParent[], readonly KeyOfParent[]>();
+
+/** The enforced ones of them: only these act when a row of `parentId` leaves. */
+export function keysOfParent(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
+  const all = followersOf(catalog, parentId);
+  let keys = enforcedKeys.get(all);
+  if (keys === undefined)
+    enforcedKeys.set(
+      all,
+      (keys = all.filter(({ fk }) => fk.enforced && fk.supportIndexId !== null)),
+    );
   return keys;
 }
 
@@ -149,7 +176,7 @@ function planOf(
     assigned: ReadonlySet<number>,
     filled: ReadonlySet<number>,
   ): Step[] =>
-    keysOfParent(catalog, parent.id).flatMap((key) => {
+    followersOf(catalog, parent.id).flatMap((key) => {
       const columns = parent.indexes.find(({ id }) => id === key.fk.parentIndexId)?.columnIds ?? [];
       return columns.some((id) => assigned.has(id))
         ? [
@@ -166,7 +193,7 @@ function planOf(
   for (const { id, indexes } of catalog.tables)
     if (indexes.some((index) => moved.has(index.id))) {
       updated.add(id);
-      for (const key of keysOfParent(catalog, id))
+      for (const key of followersOf(catalog, id))
         if (moved.has(key.fk.parentIndexId)) follows(key, true);
     }
 
@@ -193,10 +220,19 @@ function planOf(
     refusals: all.reduce((sum, step) => sum + refusalsOf(step), 0),
     refusing: new Set([...refusing].map(({ key }) => key.id)),
     asksFirst: refusing.size > 0 && [...refusing].every(({ does }) => does === "asks"),
+    circles: all.some(isInCircle),
   };
 }
 
 const NOTHING: ReadonlySet<number> = new Set();
+
+/** Whether the values `step` writes lead to the same step again. */
+function isInCircle(step: Step): boolean {
+  const met = new Set(step.next);
+  // (The walk meets what it adds.)
+  for (const { does, next } of met) if (does === "assigns") for (const one of next) met.add(one);
+  return step.does === "assigns" && met.has(step);
+}
 
 const isGenerated = ({ columns }: TableDef, columnId: number): boolean =>
   columns.some(({ id, generatedSql }) => id === columnId && generatedSql !== null);
