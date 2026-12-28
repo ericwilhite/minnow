@@ -76,6 +76,7 @@ const reach = createReach("live memory", [
   "text of a joined row",
   "columns named by integers",
   "a column named __proto__",
+  "NUMERIC of 300 digits",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -241,6 +242,11 @@ const SHAPES = {
   // V8 keeps such fields in an array as long as the largest name, or in a hash table.
   "columns named by integers": {
     sql: `SELECT id, n AS "10", n AS "300", n AS "1200", n AS "2020", n AS "2021" FROM t ORDER BY id`,
+    patches: 6,
+  },
+  "NUMERIC of 300 digits": {
+    sql: `SELECT id, n * 1${"234567890".repeat(33)}.5 AS v, ARRAY[n / 7.0, n * 1${"234567890".repeat(33)}] AS a
+      FROM t ORDER BY id`,
     patches: 6,
   },
   "a column named __proto__": {

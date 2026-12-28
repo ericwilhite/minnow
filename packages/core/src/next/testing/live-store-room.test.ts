@@ -10,8 +10,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { ProtocolClient, type ClientLiveOptions, type ClientResult } from "../owner/client.js";
-import { liveResultBytes } from "../owner/live-bytes.js";
+import { liveResultBytes, type LiveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
+import { guardTurns } from "./live-spin.test-support.js";
 import { SUMMARY, encodeRows, encodedColumn } from "./live-encoded-rows.test.fixture.js";
 
 class ReplayClient extends ProtocolClient {
@@ -51,9 +52,9 @@ function page(liveMemoryBytes: number) {
     return {
       store,
       /** Delivers as the client does: a refusal comes back as the query's error. */
-      deliver: (count: number, one?: number) => {
+      deliver: (count: number, one?: number, counted: Partial<LiveResultBytes> = {}) => {
         const rows = result(count, one);
-        const size = liveResultBytes(rows.columns, rows.frames);
+        const size = { ...liveResultBytes(rows.columns, rows.frames), ...counted };
         const delivery = { reset: version++ === 0, keyChanges: [], size };
         void Promise.resolve(options?.onResult(rows, version, 1, delivery)).catch(
           (error: unknown) => options?.onError(error as Error),
@@ -95,6 +96,23 @@ for (const keyed of [true, false]) {
       expect(failure(store).overCap, `${String(share)} of the room`).toBe(true);
       await store.close();
     }
+  });
+
+  it(`a size that is no number of bytes ends the query, not the page (${name})`, async () => {
+    for (const part of ["frames", "values", "text", "row", "work"] as const)
+      for (const bytes of [1000.5, Number.NaN, Infinity, -1e9, 2 ** 60])
+        for (const shown of [false, true]) {
+          const what = `${part} ${String(bytes)}, ${shown ? "next" : "first"} result`;
+          const turns = guardTurns();
+          const { client, open } = page(1 << 30);
+          const { store, deliver } = open(keyed);
+          if (shown) await deliver(20);
+          await deliver(20, 7, { [part]: bytes });
+          turns.ended();
+          expect(failure(store).overCap, what).toBe(true);
+          await store.close();
+          expect(LiveStore.clientUsedBytes(client), what).toBe(0);
+        }
   });
 
   it(`a change of one row fits wherever the result did (${name})`, async () => {

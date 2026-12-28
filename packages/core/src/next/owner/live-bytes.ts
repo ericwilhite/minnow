@@ -12,7 +12,7 @@ import type { PhysicalType } from "../types.js";
 import type { Validity, VectorData } from "../vector/vector.js";
 import { smallCoefficient, scaleAt } from "../vector/vector.js";
 
-/** Bytes for one live result. */
+/** Bytes for one live result: whole numbers, or the page refuses it for good. */
 export interface LiveResultBytes {
   /** The frames with their metadata: kept for the snapshot's `result`. */
   readonly frames: number;
@@ -158,8 +158,9 @@ function addValues(
         if (scale < SHORT_TEXT - 3 && small < 1e9) into.rows += STRING;
         else {
           const wide = data.coefficients.repr === "wide" ? data.coefficients.values[row] : null;
-          const digits = wide === null || wide === undefined ? 40 : wide.toString(16).length * 1.25;
-          into.rows += LONG_DECIMAL + 4 * (scale + digits);
+          // At most five decimal digits for four hexadecimal ones, four bytes for each.
+          const digits = wide === null || wide === undefined ? 160 : 5 * wide.toString(16).length;
+          into.rows += LONG_DECIMAL + 4 * scale + digits;
         }
       }
       return;
@@ -217,7 +218,7 @@ function frameBytes(frame: FramePayload): number {
         if (data.coefficients.repr === "int128") add(data.coefficients.limbs);
         else if (data.coefficients.repr === "wide")
           for (const value of data.coefficients.values)
-            bytes += BIGINT + value.toString(16).length / 2;
+            bytes += BIGINT + Math.ceil(value.toString(16).length / 2);
         else add(data.coefficients.values);
         return;
       default:

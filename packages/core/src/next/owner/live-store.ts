@@ -40,6 +40,7 @@ import {
 import { ClientClosedError, DatabaseReplacedError, errorClasses, fromWireError } from "./errors.js";
 /** What one live query keeps before it has a result: itself, its state and its subscription. */
 const STORE_BYTES = 6144;
+const isByteCount = (bytes: number): boolean => Number.isSafeInteger(bytes) && bytes >= 0;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 // Shared pre-built abort reason so aborting from inside `LiveStore.#stop()` / `#loading()` never
 // captures a V8 stack frame whose receiver strongly retains the `LiveStore` via `#gcToken.abort`.
@@ -265,9 +266,19 @@ export class LiveStore<R extends object = Row> {
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
   }
-  /** The refusal of `bytes` more. Permanent when this live query could not have them alone. */
-  /** `reserve`: room that has to stay free beside them. */
+  /**
+   * The refusal of `bytes` more, with room for `reserve` that has to stay free beside them.
+   * Permanent when this live query could not have them alone. Only a refusal that ends when others
+   * free memory is `#crowded`: a delivery waits for that one, so any other would wait without end.
+   */
   #refusal(label: string, bytes: number, reserve = 0): MemoryAdmissionError {
+    if (!isByteCount(bytes))
+      return deterministicAdmissionError(
+        label,
+        bytes,
+        this.#cap,
+        "has a size that is not a whole number of bytes, so it cannot be kept: please report this",
+      );
     this.#refused = this.#used + bytes;
     if (this.#refused > this.#cap)
       return deterministicAdmissionError(
@@ -288,7 +299,7 @@ export class LiveStore<R extends object = Row> {
     ));
   }
   #allocate(bytes: number, always = false): boolean {
-    if (this.#closed || !Number.isSafeInteger(bytes) || bytes < 0) return false;
+    if (this.#closed || !isByteCount(bytes)) return false;
     if (!always && (bytes > this.#cap - this.#used || bytes > this.#limit - this.#account.used))
       return false;
     this.#used += bytes;
@@ -561,6 +572,8 @@ export class LiveStore<R extends object = Row> {
     const keyChanges = keyChangeBytes(delivery.keyChanges, this.#options.table);
     // The frames are kept for the snapshot's `result`, the rows apart from them.
     const count = delivery.size;
+    for (const bytes of Object.values(count) as number[])
+      if (!isByteCount(bytes)) throw this.#refusal("live query result", bytes);
     const kept =
       STORE_RESULT_BYTES + liveMetadataBytes(input.columns) + keyChanges.kept + count.frames;
     // A transform gets a copy of the frames of its own, and rows of it.
