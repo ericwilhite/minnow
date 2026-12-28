@@ -48,6 +48,8 @@ export interface FullStorageWorldOptions {
 /** Connection options; `protocolOptions` also sets the versions that the page claims to have. */
 export interface TabOptions extends Partial<Omit<ClientConnectionOptions, "protocolOptions">> {
   readonly protocolOptions?: ProtocolClientOptions;
+  /** The page's end of its broker port. Its worker, which runs on its own, has a port as it is. */
+  readonly pagePort?: (port: MessagePort) => MessagePort;
 }
 
 /** A tab, and the owners it has hosted so far. */
@@ -56,6 +58,8 @@ export interface Tab {
   readonly hosts: OwnerHost[];
   /** Owner starts this tab asked for, also those that failed. */
   starts: number;
+  /** Ends the worker of this tab, started or starting, without a word to the page. */
+  kill: () => void;
   /** The server has this tab's worker file no more: each start from now on fails to load it. */
   unloaded: boolean;
 }
@@ -127,17 +131,30 @@ export class FullStorageWorld {
       db: null as never,
       hosts: [],
       starts: 0,
+      kill: () => undefined,
       unloaded: false,
+    };
+    const { pagePort, ...connection } = options;
+    const openBroker = () => {
+      const { port1, port2 } = new MessageChannel();
+      this.broker.accept(port1);
+      return port2;
+    };
+    const start = this.#host(tab, locks);
+    const ownPort = (port: MessagePort) => {
+      port.close();
+      return openBroker();
     };
     tab.db = connectClient({
       database: "db",
       locks,
-      openBroker: () => {
-        const { port1, port2 } = new MessageChannel();
-        this.broker.accept(port1);
-        return port2;
+      openBroker: () => pagePort?.(openBroker()) ?? openBroker(),
+      startOwner: (init) => {
+        if (pagePort === undefined) return start(init);
+        const { brokerPort } = init;
+        const handle = start({ ...init, brokerPort: brokerPort && ownPort(brokerPort) });
+        return { ...handle, reattachBroker: (port) => handle.reattachBroker?.(ownPort(port)) };
       },
-      startOwner: this.#host(tab, locks),
       announcements: false,
       lifecycleTarget: null,
       context: () => ({
@@ -146,7 +163,7 @@ export class FullStorageWorld {
         platform: { mobile: false },
         superseded: false,
       }),
-      ...options,
+      ...connection,
     });
     return tab;
   }
@@ -198,6 +215,7 @@ export class FullStorageWorld {
         void host.then((owner) => owner.stop("closing", false)).catch(() => undefined);
       },
     };
+    tab.kill = worker.terminate;
     return worker as unknown as Worker;
   }
 

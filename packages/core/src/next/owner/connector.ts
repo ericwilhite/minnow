@@ -7,15 +7,14 @@ import { validateStoreName } from "../store-name.js";
  * ## Connecting
  * 1. Ask the broker for a port. `port`: connect (the first time) or reconnect (resending what is
  *    unanswered).
- * 2. `noOwner`: if this context may host (`canHost`), queue for the host lock; on the grant, start
- *    an owner (a page spawns the owner worker; a dedicated worker hosts in place) and connect to it
- *    over a MessageChannel. A `registered` announcement from the broker, or the owner's own on the
- *    BroadcastChannel (its broker may be another), while queued means another context won: the
- *    queued request is aborted and step 1 runs again. A context that may not host waits for
- *    `registered`. With no broker, step 1 asks the owner itself, over a
- *    BroadcastChannel (`#askOwner`), and its `owner` announcement stands for `registered`. A
- *    context that holds the host lock and does not answer is waited for `NO_BROKER_HOST_WAIT_MS`,
- *    then `OwnerUnreachableError`.
+ * 2. `noOwner`: if this context may host (`canHost`), take the host lock if it is free, start an
+ *    owner (a page spawns the owner worker; a dedicated worker hosts in place) and connect to it
+ *    over a MessageChannel. If another context has the lock, wait for its end, for a `registered`
+ *    announcement from the broker, or for the owner's own on the BroadcastChannel (its broker may
+ *    be another), and go to step 1. A context that may not host waits for `registered`. With no
+ *    broker, step 1 asks the owner itself, over a BroadcastChannel (`#askOwner`), and its `owner`
+ *    announcement stands for `registered`. A context that holds the host lock and does not answer
+ *    is waited for `NO_BROKER_HOST_WAIT_MS`, then `OwnerUnreachableError`.
  * 3. `unreachable` (a live host registered with another broker, or still starting): ask on the
  *    skew channel who owns, supersede it if it is older. An owner that names another broker than
  *    ours is asked for a connection itself, as in step 2 without a broker. Else retry.
@@ -25,19 +24,19 @@ import { validateStoreName } from "../store-name.js";
  *    it, is superseded (`onSuperseded`) and stops. See election.ts "Version skew".
  *
  * ## The handshake
- * Bounded and watched: it is abandoned when the host lock is granted to a watch (the owner died
+ * Bounded and watched: it is abandoned when the owner's own lock is granted to a watch (it died
  * before it answered) or after `HANDSHAKE_TIMEOUT_MS`, and the connector starts again from step 1.
  * A welcomed connection re-announces the liveness lock before its resends (client.ts).
  *
  * ## Losing the owner
- * - While requests are in flight it watches the host lock, which the owner itself holds: a grant
+ * - While requests are in flight it watches the owner's own lock (web-locks.ts `watchHost`): a grant
  *   means the owner died (a closed tab, a terminated or crashed worker, this page's own worker
  *   included). The connector reconnects, electing itself if it may, and the client resends.
  * - `stepDown` from the owner: reconnect, or stop when superseded by a build this one cannot
  *   talk to.
  * - A watch only sees an owner's absence, not its replacement: a client whose owner died while
- *   it was idle (no watch) keeps a dead port, and its next request's watch queues behind the
- *   successor's live host lock. So a new owner announces itself, with its fence epoch, on the
+ *   it was idle (no watch) keeps a dead port, and its next request's watch waits for the
+ *   successor's end. So a new owner announces itself, with its fence epoch, on the
  *   database's BroadcastChannel. A connected client acts on an epoch above its owner's, once the
  *   host lock confirms its owner no longer holds it, and reconnects at once, idle or not.
  * - Rediscovery that finds the very owner it is still connected to resumes that connection: a
@@ -90,6 +89,7 @@ import {
   NO_BROKER_HOST_WAIT_MS,
   OTHER_BROKER_WAIT_MS,
   STEP_DOWN_BOUND_MS,
+  WORKER_STARTED,
   brokerMismatchReason,
   canHost,
   clientLockName,
@@ -97,6 +97,7 @@ import {
   compareProtocolRanges,
   hostLockName,
   openChannel,
+  ownerAliveLockName,
   randomId,
   sharedWorkerHarmful,
   sharedWorkerMissing,
@@ -134,8 +135,8 @@ import {
   type StepDown,
   type Welcome,
 } from "./protocol.js";
-import { watchLock } from "./web-locks.js";
-import { webLocks, type WebLockManager } from "../web-locks.js";
+import { ownLocks, watchHost, watchLock } from "./web-locks.js";
+import { LockTakenError, webLocks, type WebLockManager } from "../web-locks.js";
 
 /** A started owner, as the connector controls it. */
 export interface OwnerHandle {
@@ -253,7 +254,6 @@ export type ConnectorStatus = "connecting" | "connected" | "unreachable" | "supe
 
 /** An owner this context is starting: the host-lock wait, then the lock and the handle. */
 interface Starting {
-  readonly waiting: AbortController;
   handle: OwnerHandle | null;
   lock: HeldLock | null;
 }
@@ -282,6 +282,10 @@ export const loadTiming = {
   olderTabsMs: 5_000,
   longestMs: 60_000,
 };
+/** `OwnerConnector.#holderStopped`. Shorter in tests. */
+export const stoppedHostTiming = { ms: 5_000 };
+/** How long after its lock is free an owner worker may take to say why it ended. */
+const LAST_WORD_MS = 250;
 /** Attempts of a request to a broker that never said a word, before the page goes on without it. */
 const SILENT_BROKER_TRIES = 2;
 /** The longest pause between two starts of this page's own owner. */
@@ -357,7 +361,8 @@ export class OwnerConnector {
   #registered: Array<() => void> = [];
   /** Incremented on every broker `registered` or replacement `instance` announcement. */
   #registeredEpoch = 0;
-  #hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock } | null = null;
+  #hosting: { readonly id: string; readonly handle: OwnerHandle; readonly lock: HeldLock } | null =
+    null;
   #silenceTimer: ReturnType<typeof setTimeout> | null = null;
   /** The unresponsive deadline, armed when connecting first gives up, until a connection. */
   #unresponsiveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -383,7 +388,7 @@ export class OwnerConnector {
   #terminatedOwner: { readonly id: string; readonly at: number } | null = null;
   /** Owner announcements on the database's channel (host.ts), or null without BroadcastChannel. */
   readonly #announcements: BroadcastChannel | null;
-  /** An owner this context is starting (not yet ready), or the host-lock wait before it. */
+  /** An owner this context is starting (not yet ready), or its host lock request before that. */
   #starting: Starting | null = null;
   /** The last older owner this context asked to step aside: one that stays is used as it is. */
   #askedToLeave: string | null = null;
@@ -404,7 +409,10 @@ export class OwnerConnector {
   #successorId: string | null = null;
   /** Until when it leaves the election to that client (`performance.now()`), if that one lives. */
   #yieldUntil = 0;
-  #yieldWatch: ReturnType<typeof watchLock> | null = null;
+  /** The host lock's holder without a worker, and since when (`#holderStopped`). */
+  #idleHolder: { readonly id: string; readonly at: number } | null = null;
+  /** The next `#host` takes the lock from that one. */
+  #steals = false;
   #connecting: Promise<void> | null = null;
   #attempt: AbortController | null = null;
   #attemptWait: Promise<never> | null = null;
@@ -544,7 +552,6 @@ export class OwnerConnector {
         const starting = this.#starting;
         this.#starting = null;
         if (starting !== null) {
-          starting.waiting.abort();
           if (starting.handle !== null && starting.lock !== null)
             this.#stepDown({ handle: starting.handle, lock: starting.lock }, "closing");
           else starting.lock?.release();
@@ -791,10 +798,9 @@ export class OwnerConnector {
       // pending election synchronously, then let that worker release before terminating it.
       const starting = this.#starting;
       this.#starting = null;
-      starting?.waiting.abort();
       if (starting !== null)
         this.#attempt?.abort(new OwnerUnreachableError(`owner startup interrupted by ${event}`));
-      let hosting = this.#hosting;
+      let hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock } | null = this.#hosting;
       if (hosting === null && starting !== null) {
         const { handle, lock } = starting;
         if (handle !== null && lock !== null) hosting = { handle, lock };
@@ -815,15 +821,20 @@ export class OwnerConnector {
       if (event === "visible") this.#hidden = false;
       const wasSuspended = this.#suspended;
       this.#suspended = false;
-      if (
-        (wasSuspended || (event === "visible" && this.#connecting === null)) &&
-        this.#status !== "closed" &&
-        this.#status !== "superseded" &&
-        this.#status !== "connected" &&
-        !this.#terminalStartup
-      )
-        void this.start().catch(() => undefined);
-      else this.#retryForLive();
+      const connect = () => {
+        if (
+          (wasSuspended || (event === "visible" && this.#connecting === null)) &&
+          !this.#suspended &&
+          this.#status !== "closed" &&
+          this.#status !== "superseded" &&
+          this.#status !== "connected" &&
+          !this.#terminalStartup
+        )
+          void this.start().catch(() => undefined);
+        else this.#retryForLive();
+      };
+      if (wasSuspended && this.#liveness.lock !== null) void this.#checkLiveness().then(connect);
+      else connect();
     }
     const hosting = this.#hosting;
     if (hosting === null) return;
@@ -851,6 +862,24 @@ export class OwnerConnector {
         hosting.lock.release();
       }),
     );
+  }
+
+  /**
+   * The owner worker of this context is gone, maybe without a word: then nobody else says that it
+   * stopped. One that let go of its locks itself says a moment later what it lost.
+   */
+  #endHosted(): void {
+    const hosting = this.#hosting;
+    if (hosting === null) return;
+    this.#hosting = null;
+    this.#hostingBrokerInstance = null;
+    hosting.lock.release();
+    const timer = setTimeout(() => {
+      hosting.handle.terminate();
+    }, LAST_WORD_MS);
+    void hosting.handle.stopped.then(() => {
+      clearTimeout(timer);
+    });
   }
 
   /** An owner of this context ends, or has: `ending` rejects if it lost commits (`released`). */
@@ -887,7 +916,6 @@ export class OwnerConnector {
     const starting = this.#starting;
     this.#starting = null;
     if (starting !== null) {
-      starting.waiting.abort();
       if (starting.handle !== null && starting.lock !== null)
         this.#stepDown({ handle: starting.handle, lock: starting.lock }, "closing");
       else starting.lock?.release();
@@ -919,6 +947,10 @@ export class OwnerConnector {
       this.#closedWait,
       ...(this.#attemptWait === null ? [] : [this.#attemptWait]),
     ]);
+  }
+
+  #mayHost(): boolean {
+    return this.#options.startOwner !== null && canHost(this.#options.context());
   }
 
   #throwIfClosed(): void {
@@ -962,8 +994,12 @@ export class OwnerConnector {
         this.#deadOwnerId = null;
         this.#deadOwnerSince = null;
         if (this.#registeredEpoch !== registeredEpoch) continue;
+        if (this.#mayHost() && (await this.#untilClosed(this.#holderStopped()))) {
+          if (await this.#host()) return;
+          continue;
+        }
         // Whoever has the host lock may let go of it: then there is nothing to wait for.
-        const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
+        const watch = watchHost(this.#options.locks, this.#options.database);
         let elsewhere: boolean;
         try {
           const owner = await this.#untilClosed(this.#settleSkew(watch.gone));
@@ -1008,6 +1044,7 @@ export class OwnerConnector {
           this.#activity();
           return;
         }
+        if (this.#hosting?.id !== answer.ownerId) this.#endHosted();
         const dead = this.#deadOwnerId !== null && answer.ownerId === this.#deadOwnerId;
         if (!dead) {
           this.#deadOwnerId = null;
@@ -1030,16 +1067,17 @@ export class OwnerConnector {
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
       if (this.#registeredEpoch !== registeredEpoch) continue;
-      if (this.#options.startOwner === null || !canHost(this.#options.context())) {
+      if (!this.#mayHost()) {
         if (this.#openBroker === null)
           throw new OwnerUnreachableError("this context cannot host and has no broker");
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
-      if (this.#ownerMakesWay && !this.#asked) this.#yield();
+      if (this.#ownerMakesWay && !this.#asked)
+        this.#yieldUntil = performance.now() + HANDOVER_YIELD_MS;
       this.#ownerMakesWay = false;
       const yields = this.#yieldUntil - performance.now();
-      if (yields > 0) {
+      if (yields > 0 && (await this.#untilClosed(this.#successorLives()))) {
         await this.#untilClosed(this.#nextRegistration(Math.min(yields, HANDOVER_RETRY_MS)));
         continue;
       }
@@ -1047,25 +1085,15 @@ export class OwnerConnector {
     }
   }
 
-  /** Leaves the election to the client that asked the owner to leave, for as long as it lives. */
-  #yield(): void {
-    this.#endYield();
-    this.#yieldUntil = performance.now() + HANDOVER_YIELD_MS;
-    if (this.#successorId === null) return;
+  /**
+   * Whether the client that asked the owner to leave still holds its liveness lock: the election is
+   * left to it. Looked up, never waited for: that client needs the lock again.
+   */
+  async #successorLives(): Promise<boolean> {
+    if (this.#successorId === null) return true;
     const name = clientLockName(this.#options.database, this.#successorId);
-    const watch = watchLock(this.#options.locks, name);
-    this.#yieldWatch = watch;
-    watch.gone.addEventListener("abort", () => {
-      if (this.#yieldWatch !== watch) return;
-      this.#endYield();
-      this.#wakeRegistered();
-    });
-  }
-
-  #endYield(): void {
-    this.#yieldUntil = 0;
-    this.#yieldWatch?.stop();
-    this.#yieldWatch = null;
+    const held = await ownLocks(this.#options.locks);
+    return held?.some((lock) => lock.name === name) ?? true;
   }
 
   /**
@@ -1093,11 +1121,11 @@ export class OwnerConnector {
     abortOnRegistration = false,
   ): Promise<boolean> {
     // An owner may make way for this hello (`minAppVersion`), and the other tabs then wait for this
-    // client only while it holds its liveness lock (`#yield`).
+    // client only while it holds its liveness lock (`#successorLives`).
     if (this.#client.minAppVersion > 0 && !this.#client.waits) await this.#acquireLiveness();
-    // The owner holds the host lock: a grant to this watch means it died mid-handshake.
+    // Its end means that the owner died mid-handshake.
     const abandon = ownedController();
-    const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
+    const watch = watchHost(this.#options.locks, this.#options.database);
     let registeredWake = false;
     const onGone = () => {
       abandon.abort();
@@ -1133,7 +1161,7 @@ export class OwnerConnector {
       this.#everConnected = true;
       this.#asked = false;
       this.#ownerMakesWay = false;
-      this.#endYield();
+      this.#yieldUntil = 0;
       this.#handoverSince = null;
       this.#ownFailures = 0;
       this.#unloadedSince = null;
@@ -1202,9 +1230,9 @@ export class OwnerConnector {
    * ends without touching one.
    */
   async #loads(): Promise<boolean> {
-    const { startOwner, context } = this.#options;
+    const { startOwner } = this.#options;
     if (this.#startsBadly || performance.now() < this.#loadAt) return false;
-    if (startOwner === null || !canHost(context())) return false;
+    if (startOwner === null || !this.#mayHost()) return false;
     const { port1, port2 } = new MessageChannel();
     let handle: OwnerHandle | null = null;
     let loaded = false;
@@ -1246,7 +1274,46 @@ export class OwnerConnector {
     return false;
   }
 
-  /** Queues for the host lock; on the grant starts an owner and connects. False: someone else won. */
+  /**
+   * Waits for whoever has the host lock to end, or an owner to announce itself. Without a broker a
+   * holder that did not answer (`#askOwner`) is waited for only as long as an owner that steps down
+   * takes to let go.
+   */
+  async #untilHostEnds(): Promise<void> {
+    const brokered = this.#openBroker !== null;
+    const registeredEpoch = this.#registeredEpoch;
+    const watch = watchHost(this.#options.locks, this.#options.database);
+    await this.#untilClosed(
+      this.#nextRegistration(
+        brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
+        [watch.gone],
+        watch.stop,
+      ),
+    );
+    if (brokered || watch.gone.aborted || this.#registeredEpoch !== registeredEpoch) return;
+    if (!(await this.#untilClosed(this.#holderStopped())))
+      throw noBrokerError(this.#options.openBroker !== null);
+  }
+
+  /**
+   * Whether the page that has the host lock does nothing with it: for `stoppedHostTiming.ms` no owner
+   * worker of it has begun. The page stopped (an open `alert()`) just as it was granted the lock, so
+   * the next `#host` takes the lock from it. If it goes on, its worker finds the storage taken.
+   */
+  async #holderStopped(): Promise<boolean> {
+    const name = hostLockName(this.#options.database);
+    const held = (await ownLocks(this.#options.locks)) ?? [];
+    const holder = held.find((lock) => lock.name === name)?.clientId;
+    if (holder === undefined || held.some((lock) => lock.name?.startsWith(`${name}:`))) {
+      this.#idleHolder = null;
+      return false;
+    }
+    if (this.#idleHolder?.id !== holder) this.#idleHolder = { id: holder, at: performance.now() };
+    this.#steals = performance.now() - this.#idleHolder.at >= stoppedHostTiming.ms;
+    return this.#steals;
+  }
+
+  /** Takes the host lock if it is free, starts an owner and connects. False: someone else has it. */
   async #host(): Promise<boolean> {
     const database = this.#options.database;
     if (this.#status === "closed") return false;
@@ -1255,53 +1322,27 @@ export class OwnerConnector {
       await this.#untilClosed(this.#nextRegistration(pause));
       return false;
     }
-    const waiting = ownedController();
-    const starting: Starting = {
-      waiting,
-      handle: null,
-      lock: null,
-    };
+    const starting: Starting = { handle: null, lock: null };
     this.#starting = starting;
-    const onRegistered = () => {
-      waiting.abort();
-    };
-    this.#registered.push(onRegistered);
-    const signal = this.#attempt?.signal;
-    ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
-    if (signal?.aborted) onRegistered();
-    // Without a broker, a host lock someone else keeps belongs to an owner that did not answer
-    // (`#askOwner`), or one that starts, whose announcement ends this wait: wait only as long as a
-    // stepping-down owner takes to let go. This bounds the lock wait alone; startup after the
-    // grant keeps the whole-attempt budget.
-    const unreachable = noBrokerError(this.#options.openBroker !== null);
-    const hostWait =
-      this.#openBroker === null
-        ? setTimeout(() => {
-            waiting.abort(unreachable);
-          }, this.#noBrokerWaitMs())
-        : undefined;
     let lock: HeldLock;
     try {
-      lock = await webLocks(this.#options.locks).request(hostLockName(database), {
-        signal: waiting.signal,
-      });
+      const steal = this.#steals && (await this.#holderStopped());
+      this.#steals = false;
+      lock = await webLocks(this.#options.locks).request(
+        hostLockName(database),
+        steal ? { steal } : { ifAvailable: true },
+      );
     } catch (error) {
       if (this.#starting === starting) this.#starting = null;
-      if (waiting.signal.reason === unreachable) {
-        this.#throwIfClosed();
-        throw unreachable;
-      }
       this.#throwIfClosed();
-      if (!waiting.signal.aborted) {
-        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-        throw new OwnerUnreachableError(`host lock request failed (${detail})`);
+      if (error instanceof LockTakenError) {
+        await this.#untilHostEnds();
+        return false;
       }
-      return false; // another context registered while we queued, or closed
-    } finally {
-      clearTimeout(hostWait);
-      this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
-      ownedOrNone(signal)?.removeEventListener("abort", onRegistered);
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw new OwnerUnreachableError(`host lock request failed (${detail})`);
     }
+    const signal = this.#attempt?.signal;
     const start = this.#options.startOwner;
     if (start === null || this.#starting !== starting || signal?.aborted) {
       lock.release();
@@ -1309,11 +1350,14 @@ export class OwnerConnector {
       return false;
     }
     starting.lock = lock;
+    // Its owner would have had the lock.
+    this.#endHosted();
     const channel = new MessageChannel();
     let handle: OwnerHandle;
     // From here until ready or failure, startup is bounded by its progress (`ConnectorStatus`).
     const own = this.#awaitOwnStartup();
     let brokerPort: MessagePort | null = null;
+    const ownerId = randomId();
     try {
       brokerPort = this.#openBroker?.() ?? null;
       this.#pace.started();
@@ -1331,6 +1375,7 @@ export class OwnerConnector {
           minProtocol: this.#client.minProtocol,
           appVersion: this.#client.appVersion,
           minAppVersion: this.#client.minAppVersion,
+          ownerId,
           progressBoundMs: this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS,
           serveForMs: this.#pace.leastMs,
         },
@@ -1346,8 +1391,19 @@ export class OwnerConnector {
     starting.handle = handle;
     this.#hostingBrokerInstance = null;
     // Only this startup's progress counts: a failed owner's late report must not renew the next.
+    let watch = null as ReturnType<typeof watchLock> | null;
     handle.progress?.((phase) => {
-      if (this.#starting === starting) own.progressed(phase);
+      if (this.#starting !== starting) return;
+      own.progressed(phase);
+      if (phase === WORKER_STARTED || watch !== null) return;
+      // It has its own lock by now. If that is free the worker ended, without a word if the browser
+      // took it: then it is ended here too, so that `ready` fails.
+      watch = watchLock(this.#options.locks, ownerAliveLockName(database, ownerId));
+      watch.gone.addEventListener("abort", () => {
+        setTimeout(() => {
+          if (this.#starting === starting) handle.terminate();
+        }, LAST_WORD_MS);
+      });
     });
     handle.onReattachBroker?.((nextInstance) => {
       if (this.#status === "closed") return;
@@ -1357,9 +1413,10 @@ export class OwnerConnector {
       this.#pushFreshOwnerBroker(handle);
     });
     let readyAt: number;
+    let id: string;
     try {
       // Raced with close(): an owner that never reports ready must not keep start() pending.
-      await this.#untilClosed(handle.ready);
+      id = await this.#untilClosed(handle.ready);
       readyAt = performance.now();
       // Ready: the clock stays paused while the page connects to it (#attach has its own
       // bounds: the handshake timeout and the host-lock watch).
@@ -1391,11 +1448,13 @@ export class OwnerConnector {
       channel.port1.close();
       this.#throwIfClosed();
       return false;
+    } finally {
+      watch?.stop();
     }
     // Closed while it started: `close()` already terminated it and released the lock.
     if (this.#starting !== starting) return false;
     this.#starting = null;
-    this.#hosting = { handle, lock };
+    this.#hosting = { id, handle, lock };
     void handle.stopped.then((reason) => {
       this.#ends(handle.stepDown?.(reason) ?? Promise.resolve());
       if (this.#hosting?.handle !== handle) return;
@@ -1469,12 +1528,13 @@ export class OwnerConnector {
     const { database, locks } = this.#options;
     if (this.#announcements === null || (await this.#hostHolder()) === null)
       return { t: "noOwner" };
+    void this.#holderStopped();
     const signal = this.#attempt?.signal;
     const link = `${skewChannelName(database)}:${randomId()}`;
     const channel = signal?.aborted === true ? null : openChannel(link);
     if (channel === null) return { t: "noOwner" };
     const port = new ChannelPort(channel);
-    const watch = watchLock(locks, hostLockName(database));
+    const watch = watchHost(locks, database);
     const answered = ownedController();
     let answer = null as LinkAnswer | null;
     port.onmessage = (event: MessageEvent) => {
@@ -1507,7 +1567,8 @@ export class OwnerConnector {
           "the owner refused this build's connection request",
       );
     }
-    if (silent && !brokered) throw noBrokerError(this.#options.openBroker !== null);
+    if (silent && !brokered && !(this.#mayHost() && (await this.#holderStopped())))
+      throw noBrokerError(this.#options.openBroker !== null);
     return { t: "noOwner" };
   }
 
@@ -1789,8 +1850,7 @@ export class OwnerConnector {
       this.#announcements === null ||
       this.#hosting !== null ||
       this.#client.asksNobody ||
-      this.#options.startOwner === null ||
-      !canHost(this.#options.context())
+      !this.#mayHost()
     )
       return false;
     this.#askedToLeave = welcome.ownerId;
@@ -1802,7 +1862,7 @@ export class OwnerConnector {
     if (this.#client.asksNobody) throw new SupersededError("workerUnavailable");
     this.#asked = true;
     this.#renewAttemptClock();
-    // The others wait for this client only while it holds its liveness lock (`#yield`).
+    // The others wait for this client only while it holds its liveness lock (`#successorLives`).
     void this.#acquireLiveness().then(() => {
       if (this.#status === "closed" || this.#status === "superseded") return;
       const channel = openChannel(skewChannelName(this.#options.database));
@@ -2007,7 +2067,7 @@ export class OwnerConnector {
     if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
     if (signal.t === "cannotHost") {
       this.#ownerMakesWay = false;
-      this.#endYield();
+      this.#yieldUntil = 0;
       this.#wakeRegistered();
     }
     // A context that waits for an owner may have no broker, or another one than the owner's: then
@@ -2185,8 +2245,8 @@ export class OwnerConnector {
   }
 
   /**
-   * Watch the host lock while requests are in flight. The owner holds it, so a grant means the
-   * owner died: another context's, or this page's own worker.
+   * Watch for the owner's end while requests are in flight: another context's, or this page's own
+   * worker.
    */
   #updateWatch(): void {
     const needs =
@@ -2195,20 +2255,14 @@ export class OwnerConnector {
       if (this.#watchIdle !== null) clearTimeout(this.#watchIdle);
       this.#watchIdle = null;
       if (this.#watch !== null) return;
-      const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
+      const watch = watchHost(this.#options.locks, this.#options.database);
       this.#watch = watch;
       watch.gone.addEventListener(
         "abort",
         () => {
           if (this.#watch !== watch) return;
           this.#watch = null;
-          const hosting = this.#hosting;
-          if (hosting !== null) {
-            this.#hosting = null;
-            this.#hostingBrokerInstance = null;
-            hosting.handle.terminate();
-            hosting.lock.release();
-          }
+          this.#endHosted();
           this.#ownerLeft("closing");
         },
         { once: true },
@@ -2257,6 +2311,21 @@ export class OwnerConnector {
       );
     state.acquiring = acquiring;
     return acquiring;
+  }
+
+  /**
+   * WebKit drops the locks of a page that it keeps for the back button, and does not say so. The
+   * owner took such a page for gone and ended its connection: once the page is back it needs a new
+   * one, and its liveness lock again before that.
+   */
+  async #checkLiveness(): Promise<void> {
+    const { locks, database } = this.#options;
+    const name = clientLockName(database, this.#client.clientId);
+    const held = await ownLocks(locks);
+    if (held?.some((lock) => lock.name === name) ?? true) return;
+    this.#fresh = true;
+    this.#releaseLiveness();
+    await this.#acquireLiveness();
   }
 
   #updateLiveness(): void {

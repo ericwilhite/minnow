@@ -179,6 +179,10 @@ export function deleteHostLockName(name: string): string {
   return `minnow:${name}:host`;
 }
 
+/** Like an owner's own lock (`owner/election.ts:ownerAliveLockName`): the host lock is in use. */
+const deleteAliveLockName = (name: string): string =>
+  `${deleteHostLockName(name)}:${crypto.randomUUID()}`;
+
 /** Whether any held Web Lock indicates an active storage fence, backend lease, or client liveness lock for `name`. */
 export function isStorageFenceHeld(name: string, heldNames: readonly string[]): boolean {
   const fencePrefix = `minnow-owner:${String(name.length)}:${name}:`;
@@ -269,15 +273,19 @@ export async function withExclusiveDeleteLock<T>(
   }
 
   const hostLock = deleteHostLockName(name);
-  const deadline = Date.now() + inUseTimeoutMs;
-
-  if (inUseTimeoutMs === 0) {
-    let result!: T;
-    await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
-      if (lock === null) throw inUseDeleteError(name, inUseTimeoutMs);
+  let result!: T;
+  const exclusive = () =>
+    locks.request(deleteAliveLockName(name), {}, async () => {
       await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
       signal?.throwIfAborted();
       result = await run();
+    });
+  const deadline = Date.now() + inUseTimeoutMs;
+
+  if (inUseTimeoutMs === 0) {
+    await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
+      if (lock === null) throw inUseDeleteError(name, inUseTimeoutMs);
+      await exclusive();
     });
     return result;
   }
@@ -296,14 +304,11 @@ export async function withExclusiveDeleteLock<T>(
   }, inUseTimeoutMs);
 
   try {
-    let result!: T;
     await locks.request(hostLock, { signal: lockAbort.signal }, async () => {
       state.entered = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onCallerAbort);
-      await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
-      signal?.throwIfAborted();
-      result = await run();
+      await exclusive();
     });
     return result;
   } catch (error) {

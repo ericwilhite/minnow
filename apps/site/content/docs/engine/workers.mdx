@@ -20,6 +20,8 @@ See [Installation](/docs/installation#standard-browser-setup-recommended) for th
 
 `connectWorkerClient` automatically attaches page lifecycle listeners (`pagehide`, `freeze`, `visibilitychange`) on `window` in browser pages so a closing, freezing, or backgrounded mobile tab flushes pending writes or steps down gracefully instead of waiting for a silence timeout. A backgrounded mobile tab keeps running the database while [full storage](/docs/storage#when-storage-is-full) keeps relaxed commits from being stored. (Pass `lifecycleTarget: null` if you manage lifecycle forwarding yourself, or call `db.close()` during explicit teardown.)
 
+A tab that stops without such an event, for example while an `alert()` or a print dialog is open, does not hold up the other tabs. If it runs the database, its worker goes on (not in Safari, which stops the worker too: the other tabs wait until the dialog is closed). If the tab that runs the database closes meanwhile, another tab takes over, and the stopped tab connects to it when it goes on. A page that comes back from the back/forward cache connects again before its next query.
+
 ## Connection status & app upgrades
 
 Inspect `db.status` at any time:

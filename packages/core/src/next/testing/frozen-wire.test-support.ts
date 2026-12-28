@@ -16,6 +16,8 @@ export const FROZEN_NAMES = {
   /** Web Locks of database `db`; a client's id is 32 hex digits. */
   ownerLock: "minnow:db",
   hostLock: "minnow:db:host",
+  /** The owner's own, by its random id: whoever waits for the owner's end waits for this one. */
+  aliveLock: "minnow:db:host:8899aabbccddeeff",
   clientLock: "minnow:db:client:00112233445566778899aabbccddeeff",
   /** The BroadcastChannel on which tabs find the owner. */
   channel: "minnow:db",
@@ -24,13 +26,17 @@ export const FROZEN_NAMES = {
 } as const;
 
 /**
- * How each lock is asked for: always exclusive, and only the owner that has the engine open steals
- * one, the host lock, from the page that started it.
+ * How each lock is asked for. `free`: only if nobody has it. A page never waits for a lock that
+ * another one needs, as it can stop (an open `alert()`) and then keeps what it is granted; the locks
+ * that are waited for are of one owner or one client, and the waiting is `shared`. The host lock is
+ * stolen by the owner that has the engine open, from the page that started it, and by a page from
+ * one that has it for 5 s without a lock `minnow:db:host:*`: that page stopped.
  */
 export const FROZEN_LOCKS = {
   [FROZEN_NAMES.ownerLock]: ["wait"],
-  [FROZEN_NAMES.hostLock]: ["steal", "wait"],
-  "minnow:db:client:*": ["wait"],
+  [FROZEN_NAMES.hostLock]: ["free", "steal"],
+  "minnow:db:host:*": ["wait", "wait shared"],
+  "minnow:db:client:*": ["wait", "wait shared"],
 } as const;
 
 /**
@@ -126,6 +132,7 @@ export const FROZEN_WORKER = {
       minProtocol: 12,
       appVersion: 0,
       minAppVersion: 0,
+      ownerId: "8899aabbccddeeff",
       progressBoundMs: 15_000,
       serveForMs: 0,
     },

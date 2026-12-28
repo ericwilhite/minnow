@@ -263,7 +263,7 @@ it("a tab that asks for a later version of the app, and closes: the others wait 
   const left = performance.now();
   await b.db.execute("UPDATE t SET n = n + 1 WHERE id = 1");
   expect(performance.now() - left).toBeLessThan(HANDOVER_YIELD_MS / 2);
-  expect([b.starts, c.starts]).toEqual([1, 0]);
+  expect([b.hosts.length, c.hosts.length]).toEqual([1, 0]);
 });
 
 it("an owner that makes way says no more that it owns the database", async () => {

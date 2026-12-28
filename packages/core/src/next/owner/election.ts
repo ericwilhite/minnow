@@ -2,11 +2,12 @@
  * Who owns a database, how clients reach the owner, when the owner steps down, and how builds of
  * different protocol versions settle who stays.
  *
- * ## Locks (all Web Locks, exclusive)
+ * ## Locks (all Web Locks)
  * | Name                         | Held by                                     | While                        |
  * | ---------------------------- | ------------------------------------------- | ---------------------------- |
  * | `minnow:<db>`                | the owner worker (`storage/fence.ts`)       | it holds the store's handles |
  * | `minnow:<db>:host`           | the owner (stolen from the page that won)    | the owner runs               |
+ * | `minnow:<db>:host:<ownerId>` | the owner                                   | it has the host lock         |
  * | `minnow:<db>:client:<id>`    | a client                                    | it has pins or `live` requests |
  *
  * - Hosts (`canHost`): a page, which starts a dedicated owner worker (the package's owner entry),
@@ -16,19 +17,39 @@
  *   not the lock, is the fence: the lock frees 2 ms–2 s before the handle, so the successor opens
  *   with bounded retry (`acquireFenced`), and a frozen owner blocks takeover until it thaws or is
  *   discarded (`OwnerUnresponsiveError`).
- * - The host lock is the election. It is requested (queued, never `ifAvailable`) only by a client
- *   that is eligible to host (`canHost`) and currently needs an owner: it has requests in flight or
- *   is connecting. So the queue is empty when no one is waiting (pages keep bfcache), a dead host
- *   is replaced by the first waiter at once (no silence deadline), and a live host's lock blocks a
- *   waiting page, which exempts it from Chrome's Energy Saver freezing exactly when it matters.
- *   A waiter whose work completes aborts its request.
+ * - The host lock is the election. It is requested only by a client that is eligible to host
+ *   (`canHost`) and currently needs an owner, and only if it is free (`ifAvailable`). Whoever finds
+ *   it taken waits for the owner's own lock instead (`:host:<ownerId>`), while it has requests in
+ *   flight or is connecting. So nobody waits when there is nothing to do (pages keep bfcache), a
+ *   dead host is replaced at once (no silence deadline), and a live host's lock blocks a waiting
+ *   page, which exempts it from Chrome's Energy Saver freezing exactly when it matters.
  * - The liveness lock is held only while the client has snapshot pins (cursors, transactions) or
  *   requests sent with `live: true`, plus `LIVENESS_IDLE_RELEASE_MS` of idle hysteresis so a
  *   request loop does not pay a lock round trip per request. A permanent lock would cost Firefox
  *   bfcache, and Safari drops locks on bfcache suspension anyway. The owner watches a client's
  *   lock (a queued request) only while it holds that client's pins or live requests; the grant
  *   means the client is gone: the owner releases at once, cancels its live requests and drops its
- *   pins. A client back from bfcache expects `SessionLostError` and reconnects.
+ *   pins. A client back from bfcache looks whether it still has the lock before it does anything
+ *   else, and starts a new session if not (connector.ts `#checkLiveness`).
+ *
+ * ### A page that stops
+ * An open `alert()`, a debugger or a long task stops a page without a word, for as long as it takes.
+ * A lock that it waits for is granted to it all the same, and stays with it. So a page waits for no
+ * lock that anyone else needs. Its workers run on, except in WebKit: an owner there is frozen.
+ *
+ * | Lock                          | Asked for by                             | A grant to a page that stops |
+ * | ----------------------------- | ---------------------------------------- | ---------------------------- |
+ * | `minnow:<db>`, `minnow-owner:…`, `minnow-gate:…` | the owner, as it opens the store | keeps everyone out; only a page that opens the database without a worker (`MinnowDatabase.open`) can |
+ * | `minnow:<db>:host`            | a page, if it is free                    | others take it from the page when no owner has begun for `stoppedHostTiming.ms` |
+ * | `minnow:<db>:host`            | the owner worker, from its page (`steal`) | a worker: it runs on        |
+ * | `minnow:<db>:host`            | a deletion (queued, bounded)             | taken from it like a page's; it then finds the store in use |
+ * | `minnow:<db>:host:<ownerId>`  | that owner, alone                        | a worker: it runs on         |
+ * | `minnow:<db>:host:<ownerId>`  | whoever waits for its end (`shared`)     | nobody: the next owner has another id |
+ * | `minnow:<db>:client:<id>`     | that client, alone                       | nobody                       |
+ * | `minnow:<db>:client:<id>`     | the owner worker (`shared`)              | a worker: it runs on         |
+ *
+ * A shared grant is no sign of life: whoever looks at the locks skips those (web-locks.ts
+ * `ownLocks`). A page that stops in the middle of a deletion keeps the others out until it goes on.
  *
  * ## Reaching the owner: the broker
  * - BroadcastChannel cannot carry a MessagePort (probe), so a SharedWorker brokers ports
@@ -93,8 +114,9 @@
  *   event, follows the same release protocol. Abrupt destruction may leave no time for it; relaxed
  *   commits acknowledged since the last flush may then be lost, as on power loss. Clients resend
  *   unanswered requests to the next owner (exactly-once through the ledger).
- * - A host returning (`pageshow`, `resume`, `visible`) does nothing: it is a client again and
- *   elects lazily on its next request.
+ * - A host returning (`pageshow`, `resume`, `visible`) is a client again, and elects lazily on its
+ *   next request. An owner that lost its locks without a word (WebKit) writes nothing more: the
+ *   store checks the epoch in each publication (IndexedDB), or its handles are exclusive (OPFS).
  *
  * ## Version skew (`compareProtocolRanges`)
  * - The owner refuses a `hello` whose protocol range shares no version with its own
@@ -228,9 +250,15 @@ export const LIVENESS_IDLE_RELEASE_MS = 1_000;
 /** A live subscription whose update is unacknowledged this long is dropped (`liveEnded`). */
 export { LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 
+/** The phase that an owner worker reports first, before it has its own lock. */
+export const WORKER_STARTED = "worker started";
+
 /** Lock and channel names. `db` is the database name the app opened. */
 export const ownerLockName = (db: string): string => `minnow:${db}`;
 export const hostLockName = (db: string): string => `minnow:${db}:host`;
+/** Held by one owner for as long as it lives, and asked for by those who wait for its end. */
+export const ownerAliveLockName = (db: string, ownerId: string): string =>
+  `${hostLockName(db)}:${ownerId}`;
 export const clientLockName = (db: string, clientId: string): string =>
   `minnow:${db}:client:${clientId}`;
 export const skewChannelName = (db: string): string => `minnow:${db}`;
