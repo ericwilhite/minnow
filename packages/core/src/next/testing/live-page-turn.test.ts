@@ -5,7 +5,7 @@
  * several live queries renders once for them. A renderer collects the changes of one turn and
  * renders in a microtask after it, as React does for `useSyncExternalStore`.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { liveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
@@ -40,6 +40,9 @@ it.each([2, 14, 40])("%i queries that one commit changed render once", async (co
       });
     }
     await until(() => shown().every((n) => n === 0));
+    // Results share a turn if they are ready soon after the first (`LIVE_TOGETHER_MS`). A clock that
+    // stands still makes that true on a machine of any speed; live-rounds.test.ts has the window.
+    vi.useFakeTimers({ toFake: ["performance"] });
     for (let n = 1; n <= 3; n++) {
       renders.length = 0;
       await active.client.query("UPDATE t SET n = n + 1 WHERE id = 1");
@@ -48,6 +51,7 @@ it.each([2, 14, 40])("%i queries that one commit changed render once", async (co
       expect(renders).toEqual([stores.map(() => n)]);
     }
   } finally {
+    vi.useRealTimers();
     for (const store of stores) await store.close();
     await active.close();
   }
