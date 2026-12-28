@@ -7143,8 +7143,14 @@ export class TableWriterImpl implements TableWriter {
           if (failure) throw failure;
         }
         const plan: RowPlan = { rows, from: 0, count: rows.length };
+        const noNulls = indexes.map((index) =>
+          index.columnIds.every((id) => {
+            const vector = batch.columns[this.#columnIndex(id)];
+            return vector?.form === "flat" && vector.validity === null;
+          }),
+        );
         const step = {};
-        let keyed: Uint8Array[][] = [];
+        let keyed: EncodedArbiterKeys[] = [];
         // The arbiters' keys are encoded and copied in a step of their own, admitted before the
         // first (LIVE_KEY_WRITER_UNSTEPPED): the key batch grew on the row account on demand, and
         // was refused 53200 beside a finite holder instead of waiting for it.
@@ -7158,14 +7164,31 @@ export class TableWriterImpl implements TableWriter {
           ),
           () =>
             this.#stored(step, () => {
-              keyed = indexes.map(() => []);
+              keyed = indexes.map((): EncodedArbiterKeys => ({
+                slabs: [],
+                slabOf: new Uint16Array(rows.length),
+                starts: new Int32Array(rows.length),
+                ends: new Int32Array(rows.length),
+                minSlab: 0,
+                minStart: 0,
+                minEnd: 0,
+                maxSlab: 0,
+                maxStart: 0,
+                maxEnd: 0,
+                hasKey: false,
+                strictlyAscending: true,
+                prevSlab: 0,
+                prevStart: 0,
+                prevEnd: 0,
+              }));
               let idx = 0;
               let iter: Iterator<{ keys: KeyBatch; offset: number; count: number }> | null = null;
               const encodeMore = (): MaybePromise<void> =>
                 this.statement.guard(() => {
                   while (idx < indexes.length) {
                     const index = need(indexes[idx]);
-                    const copied = need(keyed[idx]);
+                    const enc = need(keyed[idx]);
+                    const indexNoNulls = noNulls[idx] === true;
                     iter ??= this.#encode(index, batch.columns, rows, batch.length)[
                       Symbol.iterator
                     ]();
@@ -7176,12 +7199,97 @@ export class TableWriterImpl implements TableWriter {
                         idx++;
                         break;
                       }
-                      const { keys, count } = nextChunk.value;
+                      const { keys, offset, count } = nextChunk.value;
                       const offsets = keys.offsets;
                       const totalBytes = offsets[count] ?? 0;
                       const slab = keys.writer.bytes.subarray(0, totalBytes).slice();
-                      for (let k = 0; k < count; k++)
-                        copied.push(slab.subarray(offsets[k] ?? 0, offsets[k + 1] ?? 0));
+                      const slabIdx = enc.slabs.length;
+                      enc.slabs.push(slab);
+                      const slabOf = enc.slabOf;
+                      const starts = enc.starts;
+                      const ends = enc.ends;
+                      for (let k = 0; k < count; k++) {
+                        const at = offset + k;
+                        const row = rows[at] ?? 0;
+                        if (!indexNoNulls && this.#hasNullKey(index, batch.columns, row)) {
+                          ends[at] = -1;
+                          continue;
+                        }
+                        const s = offsets[k] ?? 0;
+                        const e = offsets[k + 1] ?? 0;
+                        slabOf[at] = slabIdx;
+                        starts[at] = s;
+                        ends[at] = e;
+                        if (!enc.hasKey) {
+                          enc.hasKey = true;
+                          enc.minSlab = enc.maxSlab = enc.prevSlab = slabIdx;
+                          enc.minStart = enc.maxStart = enc.prevStart = s;
+                          enc.minEnd = enc.maxEnd = enc.prevEnd = e;
+                        } else {
+                          const prevSlab = need(enc.slabs[enc.prevSlab]);
+                          const cmpPrev = compareBytes(
+                            prevSlab,
+                            enc.prevStart,
+                            enc.prevEnd,
+                            slab,
+                            s,
+                            e,
+                          );
+                          if (cmpPrev < 0) {
+                            if (enc.strictlyAscending) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            } else if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.maxSlab]),
+                                enc.maxStart,
+                                enc.maxEnd,
+                              ) > 0
+                            ) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            }
+                          } else {
+                            enc.strictlyAscending = false;
+                            if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.minSlab]),
+                                enc.minStart,
+                                enc.minEnd,
+                              ) < 0
+                            ) {
+                              enc.minSlab = slabIdx;
+                              enc.minStart = s;
+                              enc.minEnd = e;
+                            }
+                            if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.maxSlab]),
+                                enc.maxStart,
+                                enc.maxEnd,
+                              ) > 0
+                            ) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            }
+                          }
+                          enc.prevSlab = slabIdx;
+                          enc.prevStart = s;
+                          enc.prevEnd = e;
+                        }
+                      }
                       if (taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(encodeMore);
                     }
                   }
@@ -7191,7 +7299,7 @@ export class TableWriterImpl implements TableWriter {
             }),
         );
         return this.statement.after(encoded, () =>
-          settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
+          settle(this.#decideConflicts(indexes, rows, keyed, out), () =>
             this.#writeSliceDue(rows.length) ? yieldTask() : undefined,
           ),
         );
@@ -7201,62 +7309,92 @@ export class TableWriterImpl implements TableWriter {
 
   /** `conflicts`' decisions over the arbiter keys its step encoded (`keyed`). */
   #decideConflicts(
-    batch: Batch,
     indexes: readonly IndexDef[],
     rows: Uint16Array,
-    keyed: readonly Uint8Array[][],
+    keyed: readonly EncodedArbiterKeys[],
     out: ConflictOutput,
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
     const view = this.statement.view.internalTable(this.tableId);
     const viewIndexes = indexes.map((index) => this.statement.keyIndex(index, table));
-    const noNulls = indexes.map((index) =>
-      index.columnIds.every((id) => {
-        const vector = batch.columns[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
-      }),
-    );
     const multiRow = rows.length > 1;
-    const seen = multiRow ? indexes.map(() => new Map<number | string, number>()) : null;
-    const rowKeys = multiRow ? new Array<number | string | undefined>(indexes.length) : null;
-    const found: number[] = [];
     const indexCount = indexes.length;
+    const overlaps = new Array<boolean>(indexCount);
+    const needsDupCheck = new Array<boolean>(indexCount);
+    let anyOverlap = false;
+    let anyDupCheck = false;
+    for (let i = 0; i < indexCount; i++) {
+      const enc = need(keyed[i]);
+      if (!enc.hasKey) {
+        overlaps[i] = false;
+        needsDupCheck[i] = false;
+        continue;
+      }
+      const minKey = need(enc.slabs[enc.minSlab]).subarray(enc.minStart, enc.minEnd);
+      const maxKey = need(enc.slabs[enc.maxSlab]).subarray(enc.maxStart, enc.maxEnd);
+      const reader = need(viewIndexes[i]);
+      const ov = reader.othersOverlap(minKey, maxKey, null);
+      const dup = multiRow && !enc.strictlyAscending;
+      overlaps[i] = ov;
+      needsDupCheck[i] = dup;
+      if (ov) {
+        anyOverlap = true;
+        reader.skipRunsOutside(minKey, maxKey);
+      }
+      if (dup) anyDupCheck = true;
+    }
+    // Fast path: when no arbiter key range overlaps any stored/in-memory layer and every arbiter
+    // is strictly ascending within the batch, no row can conflict with stored or earlier batch rows.
+    if (!anyOverlap && !anyDupCheck) {
+      for (const row of rows) out.kinds[row] = ConflictKind.none;
+      return undefined;
+    }
+    const seen = anyDupCheck
+      ? needsDupCheck.map((needed) => (needed ? new Map<number | string, number>() : null))
+      : null;
+    const rowKeys = anyDupCheck ? new Array<number | string | undefined>(indexCount) : null;
+    const found: number[] = [];
     const decide = (k: number, from = 0, resolved = false): MaybePromise<void> => {
       for (; k < rows.length; k++) {
         const row = rows[k] ?? 0;
         if (from === 0) out.kinds[row] = ConflictKind.none;
         for (let i = from; i < indexCount; i++) {
-          const index = need(indexes[i]);
-          if (!noNulls[i] && this.#hasNullKey(index, batch.columns, row)) {
+          const enc = need(keyed[i]);
+          const end = enc.ends[k] ?? -1;
+          if (end < 0) {
             if (rowKeys !== null) rowKeys[i] = undefined;
             continue;
           }
-          const key = need(keyed[i]?.[k]);
-          if (!resolved) {
-            const result = need(viewIndexes[i]).resolve(key, found);
-            // Completion already filled `found`, even when optional cache admission failed.
-            if (result instanceof Promise) return result.then(() => decide(k, i, true));
+          const slab = need(enc.slabs[enc.slabOf[k] ?? 0]);
+          const start = enc.starts[k] ?? 0;
+          if (overlaps[i] === true) {
+            if (!resolved) {
+              const result = need(viewIndexes[i]).resolveRange(slab, start, end, found);
+              // Completion already filled `found`, even when optional cache admission failed.
+              if (result instanceof Promise) return result.then(() => decide(k, i, true));
+            }
+            resolved = false;
+            if (found.length > 0) {
+              const rowId = need(found[0]);
+              // A row this statement wrote is not in the statement's view (it may lie in a
+              // memtable the view never had): it has no locator, and its kind decides alone.
+              const statement = this.statement.inserted(this.tableId, rowId);
+              out.kinds[row] = statement ? ConflictKind.statement : ConflictKind.existing;
+              out.locators[row] = statement ? -1 : view.locator(rowId);
+              out.indexIds[row] = need(indexes[i]).id;
+              break;
+            }
           }
-          resolved = false;
-          if (found.length > 0) {
-            const rowId = need(found[0]);
-            // A row this statement wrote is not in the statement's view (it may lie in a
-            // memtable the view never had): it has no locator, and its kind decides alone.
-            const statement = this.statement.inserted(this.tableId, rowId);
-            out.kinds[row] = statement ? ConflictKind.statement : ConflictKind.existing;
-            out.locators[row] = statement ? -1 : view.locator(rowId);
-            out.indexIds[row] = index.id;
-            break;
-          }
-          if (seen !== null && rowKeys !== null) {
-            const mapKey = shortKeyOrString(key);
+          const map = seen?.[i] ?? null;
+          if (map !== null && rowKeys !== null) {
+            const mapKey = shortKeyOrStringRange(slab, start, end);
             rowKeys[i] = mapKey;
-            const earlier = seen[i]?.get(mapKey);
+            const earlier = map.get(mapKey);
             if (earlier !== undefined) {
               out.kinds[row] = ConflictKind.batch;
               out.earlier[row] = earlier;
-              out.indexIds[row] = index.id;
+              out.indexIds[row] = need(indexes[i]).id;
               break;
             }
           }
@@ -7265,7 +7403,8 @@ export class TableWriterImpl implements TableWriter {
           for (let i = 0; i < indexCount; i++) {
             const mapKey = rowKeys[i];
             const map = seen[i];
-            if (mapKey !== undefined && map !== undefined && !map.has(mapKey)) map.set(mapKey, row);
+            if (mapKey !== undefined && map !== null && map !== undefined && !map.has(mapKey))
+              map.set(mapKey, row);
           }
         }
         from = 0;
@@ -7274,19 +7413,51 @@ export class TableWriterImpl implements TableWriter {
       }
       return undefined;
     };
-    return decide(0);
+    const clearSkips = (): void => {
+      if (!anyOverlap) return;
+      for (let i = 0; i < indexCount; i++) {
+        if (overlaps[i] === true) viewIndexes[i]?.skipRunsOutside(null, null);
+      }
+    };
+    try {
+      const done = decide(0);
+      if (done instanceof Promise) return done.finally(clearSkips);
+      clearSkips();
+      return done;
+    } catch (error) {
+      clearSkips();
+      throw error;
+    }
   }
 }
 
+interface EncodedArbiterKeys {
+  readonly slabs: Uint8Array[];
+  readonly slabOf: Uint16Array;
+  readonly starts: Int32Array;
+  readonly ends: Int32Array;
+  minSlab: number;
+  minStart: number;
+  minEnd: number;
+  maxSlab: number;
+  maxStart: number;
+  maxEnd: number;
+  hasKey: boolean;
+  strictlyAscending: boolean;
+  prevSlab: number;
+  prevStart: number;
+  prevEnd: number;
+}
+
 /** Packs keys of <= 6 bytes into a unique safe integer (length + bytes <= 51 bits) to avoid string allocs. */
-function shortKeyOrString(key: Uint8Array): number | string {
-  const len = key.length;
+function shortKeyOrStringRange(slab: Uint8Array, start: number, end: number): number | string {
+  const len = end - start;
   if (len <= 6) {
     let acc = len;
-    for (let b = 0; b < len; b++) acc = acc * 256 + (key[b] ?? 0);
+    for (let b = start; b < end; b++) acc = acc * 256 + (slab[b] ?? 0);
     return acc;
   }
-  return byteString(key);
+  return byteString(slab.subarray(start, end));
 }
 
 /** A one-row vector of `type` whose only value is NULL. */
