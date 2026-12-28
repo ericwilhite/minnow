@@ -2,7 +2,7 @@
  * Full OLD inputs are sealed before any mutation;
  * child BEFORE runs inline, while child AFTER appends through the caller's hooks. */
 import type { StatementImpl } from "../write/transaction.js";
-import type { CatalogView } from "../access/catalog.js";
+import { followsOnly, updateActionOf, type CatalogView } from "../access/catalog.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -125,11 +125,11 @@ export class NativeReferentialMutations {
         for (const fk of table.foreignKeys) {
           if (fk.id !== entry.fkId || fk.parentTableId !== parent.tableId) continue;
           if (
-            (!fk.enforced && !(entry.kind === "follow" && entry.event === "parentUpdate")) ||
+            (!fk.enforced && !(entry.event === "parentUpdate" && followsOnly(fk))) ||
             (entry.event === "parentDelete"
               ? fk.onDelete
               : entry.event === "parentUpdate"
-                ? fk.onUpdate
+                ? updateActionOf(table, fk)
                 : null) !== entry.kind
           )
             throw new TypeError("RI mode differs from catalog");

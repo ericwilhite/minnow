@@ -118,6 +118,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/shared-column-pglite.test.ts",
   },
   {
+    name: "next-linked-keys",
+    file: "packages/core/src/next/testing/linked-keys-pglite.test.ts",
+  },
+  {
     name: "next-constraint-names",
     file: "packages/core/src/next/testing/constraint-names-pglite.test.ts",
   },

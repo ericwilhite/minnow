@@ -596,7 +596,10 @@ written by 0.x or a beta are refused and left unchanged.
   now fails with `23505`, as in PostgreSQL; before, it never ended. With two foreign keys over one
   column, one with `ON UPDATE NO ACTION`, `RESTRICT`, `SET NULL`, or `SET DEFAULT` and a later one that
   follows, an `UPDATE` of several rows could move child rows that the first key refuses or clears; the
-  keys now act in the order they were made. A `MERGE` could delete or clear a child row that
+  keys now act in the order they were made, also when only a third key links them, as `(x, y)` links `(x)`
+  and `(y)`. Where such keys reference different columns of the parent, or two parent tables, and
+  one row takes the key of another, a child row could get the wrong value; the statement now fails with `23505` if the row that
+  takes the key is changed first. A `MERGE` could delete or clear a child row that
   `ON UPDATE SET DEFAULT` had just given the key of a deleted row; it now fails with `23503`, or the
   child row stays with the row that took the key. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
@@ -608,7 +611,9 @@ written by 0.x or a beta are refused and left unchanged.
   before, it failed with `42710`. A constraint without a name now gets PostgreSQL's in more cases:
   `CHECK (x > 0)` on its own is `t_x_check` and no longer `t_check_1`, and `x INT CONSTRAINT u UNIQUE`
   is `u`. A second `UNIQUE` over the same columns, or one over the primary key, adds no index. Tables
-  that exist keep their names.
+  that exist keep their names. If a schema for `migrate()` lists `t_check_1` for a table that SQL creates
+  with such a `CHECK`, it no longer matches a new database: give the `CHECK` a name in the SQL and in the
+  schema.
 - **Opening after a crash or a power loss (`@minnowdb/core`).** Several exact moments could leave a
   database that did not open (`LogCorruptionError`, "A logged delete names unknown row"), an index with
   missing or deleted rows, or a table that came back without its rows after an undone `DROP`. Opening a database now first

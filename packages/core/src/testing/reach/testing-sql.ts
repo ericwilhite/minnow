@@ -641,6 +641,39 @@ export const SHARED_COLUMN_REACH = [
   "a trigger, native commands",
 ] as const;
 
+/** next/testing/linked-keys-pglite.test.ts: foreign keys linked by the columns they share. */
+export const LINKED_KEYS_REACH = [
+  "UPDATE",
+  "UPDATE ... FROM",
+  "MERGE",
+  "2 keys",
+  "3 keys",
+  "4 keys",
+  "CASCADE beside a key that follows",
+  "SET NULL beside a key that follows",
+  "SET DEFAULT beside a key that follows",
+  "RESTRICT beside a key that follows",
+  "NO ACTION beside a key that follows",
+  "CASCADE, UNIQUE, a key is passed along",
+  "SET NULL, UNIQUE, a key is passed along",
+  "SET DEFAULT, UNIQUE, a key is passed along",
+  "NO ACTION, UNIQUE, a key is passed along",
+  "linked only through a third key",
+  "all linked keys move the children",
+  "a key is passed along",
+  "a key is passed along, refused for the order of the rows",
+  "two parent tables, a key is passed along",
+  "two parent tables, one source, a key is passed along",
+  "two parent tables, refused for the order of the rows",
+  "a key that is not enforced",
+  "refused with 23001",
+  "refused with 23503",
+  "refused with 23505",
+  "a trigger, as it chooses",
+  "a trigger, row by row",
+  "a trigger, native commands",
+] as const;
+
 /** next/testing/constraint-names-pglite.test.ts: the names of a table's constraints. */
 export const CONSTRAINT_NAMES_REACH = [
   "a CHECK of one column",

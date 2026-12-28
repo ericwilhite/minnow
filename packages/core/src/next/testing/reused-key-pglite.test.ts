@@ -23,6 +23,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, REUSED_KEY_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { NativeCommandChecks } from "../owner/command-checks.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import {
   inMinnow,
@@ -344,6 +345,20 @@ describe.each(WAYS)("%s", (way) => {
     expect(rows).toEqual(before);
   });
 
+  it("acts on a child that a default gave the key of a row that a DELETE deletes later", async () => {
+    const setup = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 20, FOREIGN KEY (x) REFERENCES p (u) ON DELETE SET DEFAULT, FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE ON UPDATE SET DEFAULT)",
+      "INSERT INTO p VALUES (1, 11, 10), (2, 20, 21), (3, 10, 20)",
+      "INSERT INTO c VALUES (1, 10)",
+    ];
+    // A DELETE has an order of rows, that of the table. A MERGE has none.
+    const sql = "DELETE FROM p WHERE id < 3";
+    const expected = await postgres(setup, sql, ["p", "c"]);
+    expect(expected).toEqual({ state: "ok", rows: [[[3, 10, 20]], []] });
+    expect(await minnow(way, setup, sql, ["p", "c"])).toMatchObject(expected);
+  });
+
   it("clears such a child where the actions delete the row, in their order", async () => {
     const setup = [
       "CREATE TABLE p (id INT PRIMARY KEY)",
@@ -580,5 +595,27 @@ it("MERGE takes values from one sequence in two places only where rows are writt
     const accepted = await minnow(way, setup(...nests), one, ["p"]);
     expect(accepted.state).toBe("ok");
     expect(keys(accepted.rows)).toEqual([100, 101, 30]);
+  }
+});
+
+/** To look for children that a default may give the key of a deleted row costs a search for each row. */
+it("looks for the children of a deleted row once where only another column gets a default", async () => {
+  const searches = vi.spyOn(NativeCommandChecks.prototype, "captureChildren");
+  const count = async (column: "x" | "y"): Promise<number> => {
+    const setup = [
+      ...PARENTS,
+      `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 30, y INT DEFAULT 30, FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE, FOREIGN KEY (${column}) REFERENCES p (k) ON UPDATE SET DEFAULT)`,
+      "INSERT INTO c VALUES (1, 10, 30), (2, 20, 30)",
+    ];
+    searches.mockClear();
+    const sql =
+      "MERGE INTO p USING (VALUES (1), (2)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = 21";
+    await minnow("native commands", setup, sql, ["p"]);
+    return searches.mock.calls.length;
+  };
+  try {
+    expect((await count("x")) - (await count("y"))).toBe(1);
+  } finally {
+    searches.mockRestore();
   }
 });

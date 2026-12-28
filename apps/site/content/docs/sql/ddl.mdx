@@ -34,7 +34,9 @@ CREATE TABLE order_items (
 
 `UNIQUE` follows PostgreSQL: the column takes any number of `NULL`s unless it is also `NOT NULL`. In a table with no `PRIMARY KEY`, the first `UNIQUE` constraint on one `NOT NULL` column is the row key that batch writes such as `db.upsert()` use.
 
-A constraint without a name gets the one PostgreSQL gives it, and errors report it: `order_items_quantity_check`, `order_items_order_id_line_no_key`, or `order_items_order_id_fkey`. A `CHECK` that does not read exactly one column is named after the table alone: `order_items_check`. When another constraint of the table has the name, a number follows, as in `order_items_order_id_fkey1`. Unlike in PostgreSQL, constraints of two tables can have the same name.
+A constraint without a name gets the one PostgreSQL gives it, and errors report it: `order_items_quantity_check`, `order_items_order_id_line_no_key`, or `order_items_order_id_fkey`. A `CHECK` that does not read exactly one column is named after the table alone: `order_items_check`. When another constraint of the table has the name, a number follows, as in `order_items_order_id_fkey1`. Unlike in PostgreSQL, constraints of two tables can have the same name, and names longer than 63 bytes are not shortened.
+
+Errors for the row key always report `order_items_pkey`. That includes a `UNIQUE`, even one with a name of its own, that covers the same column as the `PRIMARY KEY` or is the row key itself.
 
 ## Data types & JavaScript mapping
 
