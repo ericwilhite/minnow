@@ -154,10 +154,15 @@ export class KeyModel {
     const swapped = keyOf(this.#currentReferences(table, withKey({}, table.key, key)), table.key);
     return swapped === null || token(swapped) === token(key) ? key : this.current(name, swapped);
   }
-  /** `row` as it is stored: each reference it holds names the current key. */
-  #currentReferences(table: Table, row: Row): Row {
+  /** `row` as it is stored: each reference that `writes` a column of names the current key. */
+  #currentReferences(
+    table: Table,
+    row: Row,
+    writes: (column: string) => boolean = () => true,
+  ): Row {
     let next = row;
     for (const { columns, to } of table.references) {
+      if (!columns.some(writes)) continue;
       const key = keyOf(next, columns);
       if (key !== null) next = withKey(next, columns, this.current(to, key));
     }
@@ -298,8 +303,16 @@ export class KeyModel {
     );
   }
 
-  /** `next` gives the row to store, with old keys where the statement wrote old keys. */
-  update(name: string, picked: readonly Row[], next: (row: Row) => Row): Outcome {
+  /**
+   * `next` gives the row to store, with old keys where the statement wrote old keys. `sets` names
+   * the columns it writes, also with the value they had.
+   */
+  update(
+    name: string,
+    picked: readonly Row[],
+    next: (row: Row) => Row,
+    sets: readonly string[] = [],
+  ): Outcome {
     const table = this.table(name);
     return this.#statement(() => {
       this.#update(
@@ -307,7 +320,11 @@ export class KeyModel {
         picked.map((row) => {
           const given = next(row);
           const asGiven = sure(keyOf(given, table.key));
-          const stored = this.#currentReferences(table, given);
+          const stored = this.#currentReferences(
+            table,
+            given,
+            (column) => sets.includes(column) || given[column] !== row[column],
+          );
           const key = sure(keyOf(stored, table.key));
           if (token(asGiven) !== token(sure(keyOf(row, table.key))))
             if (this.retired(name, asGiven) !== null || this.retired(name, key) !== null)
