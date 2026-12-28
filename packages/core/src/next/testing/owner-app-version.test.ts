@@ -7,7 +7,9 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { sleep, until } from "../async.test-support.js";
 import { loadTiming } from "../owner/connector.js";
+import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { SupersededError } from "../owner/errors.js";
+import { PROTOCOL_VERSION } from "../owner/protocol.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 let world: FullStorageWorld;
@@ -199,6 +201,89 @@ it("a tab that waits works once the older tabs are gone, and asks the server eve
   await until(() => next.db.status === "ready");
   await superseded(open({ appVersion: 1 }));
 });
+
+/** What makes a tab one that the older ones cannot work beside. */
+const later = { protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION + 1 };
+const INCOMPATIBLE: ReadonlyArray<readonly [string, TabOptions]> = [
+  ["the app's version", { appVersion: 2, minAppVersion: 2 }],
+  [
+    "the protocol",
+    {
+      protocolOptions: { engine: ENGINE_VERSION + 1, ...later },
+      settings: { engine: ENGINE_VERSION + 1 },
+    },
+  ],
+];
+const BESIDE: ReadonlyArray<readonly [string, TabOptions]> = [
+  ["a broker", {}],
+  ["no broker", { openBroker: null }],
+];
+const pairs = INCOMPATIBLE.flatMap(([what, options]) =>
+  BESIDE.map(([broker, more]) => [what, broker, { ...options, ...more }] as const),
+);
+
+/** An older tab that writes all the time, and stays where it is when it is superseded. */
+async function inUse(options: TabOptions) {
+  const events: unknown[] = [];
+  const old = open({
+    ...options,
+    appVersion: 1,
+    whenSuperseded: "prompt",
+    onSuperseded: (event) => events.push(event),
+  });
+  await old.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  const works = async (from: number, ms: number) => {
+    let id = from;
+    for (const end = performance.now() + ms; performance.now() < end; id++)
+      await old.db.execute("INSERT INTO t VALUES ($1)", [id]);
+    const stored = await old.db.query("SELECT id FROM t WHERE id >= $1", [from]);
+    expect(stored.rows()).toHaveLength(id - from);
+    expect(events).toEqual([]);
+  };
+  return { old, events, works };
+}
+
+it.each(pairs)(
+  "it differs in %s, with %s: an older tab goes on beside a new one whose worker file is missing, until that is back",
+  async (what, _, options) => {
+    Object.assign(loadTiming, { olderTabsMs: 50 });
+    const { openBroker } = options;
+    const { old, events, works } = await inUse(openBroker === null ? { openBroker } : {});
+    const next = open(options);
+    next.unloaded = true;
+    const failed = expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+    await works(0, 500);
+    await failed;
+    expect([old.starts, old.db.status]).toEqual([1, "ready"]);
+    next.unloaded = false;
+    await until(() => next.hosts.length === 1);
+    if (what === "the protocol") return; // The worker of these tests speaks this build's.
+    await until(() => next.db.status === "ready");
+    await expect(old.db.query("SELECT 1")).rejects.toBeInstanceOf(SupersededError);
+    expect(events).toHaveLength(1);
+  },
+);
+
+it.each(pairs)(
+  "it differs in %s, with %s: an older tab takes the database back from a new one that cannot start, and keeps it",
+  async (_, __, options) => {
+    Object.assign(loadTiming, { olderTabsMs: 50 });
+    const { openBroker } = options;
+    const { old, works } = await inUse(openBroker === null ? { openBroker } : {});
+    const next = open(options);
+    next.fails = true;
+    const failed = expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
+    await works(0, 1_000);
+    await failed;
+    const { starts } = old;
+    await works(100_000, 500);
+    // One start to see that the file loads, one for which the older tab left, and no more.
+    expect([old.starts, next.starts]).toEqual([starts, 2]);
+    next.fails = false;
+    await old.db.close();
+    await until(() => next.hosts.length === 1);
+  },
+);
 
 it("a tab that cannot run the database never makes the older ones leave", async () => {
   const old = open({ appVersion: 1 });

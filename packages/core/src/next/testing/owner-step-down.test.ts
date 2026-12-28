@@ -22,12 +22,14 @@ import { LEASE_RELEASE_FAILURE_CONTEXT } from "../owner/protocol.js";
 import {
   STEP_DOWN_BOUND_MS,
   STEP_DOWN_CLOSE_MS,
+  WORKER_STARTED,
   hostLockName,
+  ownerAliveLockName,
   ownerLockName,
 } from "../owner/election.js";
 import { startOwnerHost, type OwnerHostStatus, type OwnerEngineFactory } from "../owner/host.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import { flushUntil, raw } from "./owner-harness.js";
+import { flushUntil, harness, raw } from "./owner-harness.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { StandinExecutor, StandinWritePath, withTestStatements } from "./owner-standins.js";
 
@@ -116,6 +118,45 @@ describe("the page steps its owner worker down before terminating it", () => {
     expect(fake.terminated()).toBe(1);
   });
 
+  it.each(["strict", "relaxed"] as const)(
+    "a worker that the browser ended keeps close() waiting for no longer than its last word may take (%s)",
+    async (durability) => {
+      const fake = fakeWorker("silent", true, durability);
+      const registry = new FakeLockRegistry();
+      const worker = registry.context();
+      const start = workerOwner(() => fake.worker, { mobile: false });
+      const { server } = harness();
+      const held = () => new Promise<void>(() => undefined);
+      worker.request(ownerAliveLockName("ended", "o"), {}, held).catch(() => undefined);
+      const connector = new OwnerConnector({
+        database: "ended",
+        client: new ProtocolClient(),
+        locks: registry.context(),
+        openBroker: null,
+        startOwner(init) {
+          server.accept(init.clientPort);
+          const { port2 } = new MessageChannel();
+          return start({ ...init, clientPort: port2 });
+        },
+        context: () => ({
+          kind: "page",
+          visible: true,
+          superseded: false,
+          platform: { mobile: false },
+        }),
+      });
+      await connector.start();
+      worker.kill();
+      const began = performance.now();
+      connector.close();
+      const lost = await connector.released;
+      expect(performance.now() - began).toBeLessThan(1_000);
+      // It cannot say any more whether it stored the last relaxed commits.
+      expect(lost?.name).toBe(durability === "strict" ? undefined : "OutcomeUnknownError");
+      expect(fake.terminated()).toBe(1);
+    },
+  );
+
   it.each(["pagehide", "freeze", "deadline"] as const)(
     "%s during startup requests release before terminating the worker",
     async (event) => {
@@ -143,6 +184,8 @@ describe("the page steps its owner worker down before terminating it", () => {
       const starting = connector.start().catch((error: unknown) => (error as Error).name);
       try {
         await spawned.promise;
+        // From its first word on it may hold the storage.
+        fake.status({ t: "minnow:progress", phase: WORKER_STARTED });
         if (event !== "deadline") connector.lifecycle(event);
         expect(await starting).toBe("OwnerUnreachableError");
         expect(fake.terminated()).toBe(0);

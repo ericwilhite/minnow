@@ -263,7 +263,9 @@ it("a tab that asks for a later version of the app, and closes: the others wait 
   const left = performance.now();
   await b.db.execute("UPDATE t SET n = n + 1 WHERE id = 1");
   expect(performance.now() - left).toBeLessThan(HANDOVER_YIELD_MS / 2);
-  expect([b.hosts.length, c.hosts.length]).toEqual([1, 0]);
+  // Whichever of the two is first has the database again: nobody refuses the older one.
+  expect([a.hosts.length + b.hosts.length, c.hosts.length]).toEqual([2, 0]);
+  await a.db.execute("UPDATE t SET n = n + 1 WHERE id = 1");
 });
 
 it("an owner that makes way says no more that it owns the database", async () => {
@@ -284,7 +286,7 @@ it("an owner that makes way says no more that it owns the database", async () =>
   expect(await ask()).toEqual(["owner"]);
   channel.postMessage(supersede);
   await until(() => a.hosts[0]?.server.successor != null);
-  expect(await ask()).toEqual([]);
+  expect(await ask()).toEqual(["makesWay"]);
   release.resolve();
   await busy;
   channel.close();
@@ -325,19 +327,20 @@ it("a tab alone, or one whose broker knows the owner, asks nobody else for it", 
 });
 
 it("a newer tab whose worker does not load leaves an owner that it cannot talk to alone", async () => {
-  await older();
+  const a = await older();
   const range = { protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION + 1 };
   const b = open(1, { protocolOptions: { engine: ENGINE_VERSION + 1, ...range } });
   b.unloaded = true;
   const ready = expect(b.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
   await until(() => b.starts > 0);
-  // A tab of the older build comes back and hosts: it keeps the database.
+  // The tabs of the older build go on, also one that opens now.
   const c = open(0);
   expect(await n(c, 1)).toBe(0);
   await ready;
   await sleep(300);
   expect(await n(c, 1)).toBe(0);
-  expect([c.starts, c.db.status]).toEqual([1, "ready"]);
+  expect(await n(a, 1)).toBe(0);
+  expect([a.starts, c.starts, a.db.status, c.db.status]).toEqual([1, 0, "ready", "ready"]);
 });
 
 it("a tab of the same or an older build that comes later joins: it neither asks nor takes over", async () => {

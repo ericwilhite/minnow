@@ -329,7 +329,11 @@ it("ignores messages of another shape, and says so to a client whose format it c
     channel.postMessage({ t: "connect", v: 2, link: "db-odd", later: true });
     await until(() => heard.length === 1);
     expect(heard).toEqual([
-      { n: 0, message: { t: "versionMismatch", v: 1, supportedMin: 1, supportedMax: 1 } },
+      {
+        n: 0,
+        owner: expect.any(String) as string,
+        message: { t: "versionMismatch", v: 1, supportedMin: 1, supportedMax: 1 },
+      },
     ]);
     // On a link that is served, a frame of another shape is answered as on a port, or ignored.
     channel.postMessage({ t: "connect", v: 1, link: "db-odd", later: true });
@@ -384,4 +388,37 @@ it.each([
   expect((error as Error).message).toContain(text);
   expect(tab.starts).toBe(0);
   await tab.db.close();
+});
+
+it("another owner that answers the same page, as one that lost the database without a word, disturbs nobody", async () => {
+  const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const first = world.tab({ openBroker: null, announcements: true });
+  await first.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  const signals = new BroadcastChannel(skewChannelName("db"));
+  const links: BroadcastChannel[] = [];
+  const heard: Array<{ readonly owner?: string; readonly message: { readonly t: string } }> = [];
+  signals.onmessage = ({ data }: MessageEvent<{ t: string; link: string }>) => {
+    if (data.t !== "connect") return;
+    const link = new BroadcastChannel(data.link);
+    links.push(link);
+    link.onmessage = ({ data: frame }: MessageEvent<(typeof heard)[number]>) => {
+      heard.push(frame);
+      // After the answer of the owner that has the database.
+      if (heard.length > 1) return;
+      const other = { owner: "0123456789abcdef" };
+      link.postMessage({ n: 0, ...other, message: { t: "linked", v: 1, ownerId: other.owner } });
+      link.postMessage({ n: 1, ...other, message: { t: "refused", reason: "protocol" } });
+    };
+  };
+  const second = world.tab({ openBroker: null, announcements: true });
+  try {
+    await second.db.execute("INSERT INTO t VALUES (1)");
+    expect((await second.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
+    expect(links).toHaveLength(1);
+    expect(new Set(heard.map(({ owner }) => owner)).size).toBe(1);
+    expect(heard.filter(({ message }) => message.t === "diagnostic")).toEqual([]);
+  } finally {
+    for (const channel of [signals, ...links]) channel.close();
+    await Promise.allSettled([second.db.close(), first.db.close()]);
+  }
 });

@@ -30,8 +30,10 @@ export const FROZEN_NAMES = {
  * another one needs, as it can stop (an open `alert()`) and then keeps what it is granted; the locks
  * that are waited for are of one owner or one client, and the waiting is `shared`. The host lock is
  * stolen by the owner that has the engine open, from the page that started it, and by a page from
- * one that has it for 5 s without a lock `minnow:db:host:*`: that page stopped. While the worker file
- * loads, the page has a lock `minnow:db:start:*` instead, which gives it 15 s more.
+ * one that has it for 5 s without a lock `minnow:db:host:*`: that page stopped. While the worker
+ * starts, the page has a lock `minnow:db:start:<ms>:<ownerId>:<n>` instead, where `n` grows every
+ * second as long as the page runs: the 5 s count from the last new name. `ms` is how long the worker
+ * has for its first word.
  */
 export const FROZEN_LOCKS = {
   [FROZEN_NAMES.ownerLock]: ["wait"],
@@ -71,6 +73,7 @@ export const FROZEN_SIGNALS = {
     answer: true,
   },
   supersede: { t: "supersede", ...SUCCESSOR },
+  makesWay: { t: "makesWay", clientId: SUCCESSOR.clientId },
   connect: { t: "connect", v: 1, link: "minnow:db:0123456789abcdef" },
   terminated: { t: "terminated", ownerId: "8899aabbccddeeff" },
   cannotHost: { t: "cannotHost" },
@@ -78,7 +81,7 @@ export const FROZEN_SIGNALS = {
 
 /**
  * On the channel that `connect` names, where every message is in a frame, and each side numbers its
- * own from 0. The owner's first is `linked` or `versionMismatch`; the client's first is `hello`.
+ * own from 0. A frame may also have `owner`, the id of the connection's owner. The owner's first is `linked` or `versionMismatch`; the client's first is `hello`.
  */
 export const FROZEN_LINK = {
   linked: { t: "linked", v: 1, ownerId: "8899aabbccddeeff" },

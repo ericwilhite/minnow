@@ -45,6 +45,7 @@
  * | `minnow:<db>:host`            | a deletion (queued, bounded)             | taken from it like a page's; it then finds the store in use |
  * | `minnow:<db>:host:<ownerId>`  | that owner, alone                        | a worker: it runs on         |
  * | `minnow:<db>:host:<ownerId>`  | whoever waits for its end (`shared`)     | nobody: the next owner has another id |
+ * | `minnow:<db>:start:…`         | the page whose owner worker starts, a new name every second | nobody: the others see that the name stays, and count its time from then |
  * | `minnow:<db>:client:<id>`     | that client, alone                       | nobody                       |
  * | `minnow:<db>:client:<id>`     | the owner worker (`shared`)              | a worker: it runs on         |
  *
@@ -128,11 +129,15 @@
  * - The asked owner finishes what it started (server.ts `handOver`), holds everything else for the
  *   next owner, and steps down with reason `superseded`, naming its `Successor`. A client that
  *   shares a protocol with the successor connects again, and leaves the election to the client
- *   that asked for `HANDOVER_YIELD_MS`. One that does not is superseded and never hosts again in that page.
+ *   that asked for `HANDOVER_YIELD_MS`. One that does not waits too: the next owner refuses it, and
+ *   only then it is superseded and never hosts again in that page. If the client that asked cannot
+ *   host after all (`cannotHost`), the older tabs take the database back.
+ * - A client that would end older tabs (they share no protocol, or `minAppVersion`) asks only once
+ *   its own worker file has loaded and run (connector.ts `#mayReplace`).
  * - When the newest build's last tab closes, an older one hosts again.
  * - The app's own versions work the same way (server.ts `tooOldFor`): a `hello` whose
  *   `minAppVersion` the host page or a connected tab does not meet makes the owner hand over, and
- *   the tabs below it are superseded. Nothing an old version of the app started is left running
+ *   the next owner refuses the tabs below it. Nothing an old version of the app started is left running
  *   when the new one's first statement runs. The number is not stored: once every tab that sends
  *   it has closed, an old one can use the database again.
  * - A newer client whose broker cannot see a live owner (the older build uses another broker
@@ -230,6 +235,11 @@ export const NO_BROKER_HOST_WAIT_MS = STEP_DOWN_BOUND_MS + 3_000;
 export const OTHER_BROKER_WAIT_MS = 200;
 /** How long an owner that steps down lets running tasks go on before it proceeds to lease release. */
 export const STEP_DOWN_DRAIN_MS = 500;
+/**
+ * How long an owner that makes way keeps its locks once it told its clients for whom: one that sees
+ * them free first would host again, and so on for each new owner.
+ */
+export const MAKES_WAY_NOTICE_MS = 20;
 /** How long its engine may then take to close, before it releases the lease all the same. */
 export const STEP_DOWN_CLOSE_MS = 6_000;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
@@ -255,6 +265,12 @@ export { LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 
 /** The phase that an owner worker reports first, before it has its own lock. */
 export const WORKER_STARTED = "worker started";
+/**
+ * Until then a page cannot tell a file that loads slowly from a worker that hangs, or that the
+ * browser ended. To end it is to load the file from its first byte again, so each try gets twice
+ * the time of the one before: from `BROKER_REQUEST_BOUND_MS` up to this many times that.
+ */
+export const LONGEST_FIRST_WORD = 8;
 
 /** Lock and channel names. `db` is the database name the app opened. */
 export const ownerLockName = (db: string): string => `minnow:${db}`;
@@ -263,11 +279,16 @@ export const hostLockName = (db: string): string => `minnow:${db}:host`;
 export const ownerAliveLockName = (db: string, ownerId: string): string =>
   `${hostLockName(db)}:${ownerId}`;
 /**
- * Held by the page that has the host lock while its owner worker starts, which may take long on a
- * slow network. A page that stopped as it was granted the host lock does not have it.
+ * Held by the page that has the host lock while its owner worker starts, `beat` by beat: a page that
+ * stopped has the same one for long. It also names how many ms the worker has for its first word.
  */
-export const startLockName = (db: string, ownerId: string): string =>
-  `minnow:${db}:start:${ownerId}`;
+export const startLockName = (
+  db: string,
+  firstWordMs: number,
+  ownerId: string,
+  beat: number,
+): string => `${startLockPrefix(db)}${String(firstWordMs)}:${ownerId}:${String(beat)}`;
+export const startLockPrefix = (db: string): string => `minnow:${db}:start:`;
 export const clientLockName = (db: string, clientId: string): string =>
   `minnow:${db}:client:${clientId}`;
 export const skewChannelName = (db: string): string => `minnow:${db}`;
@@ -473,6 +494,11 @@ export type SkewSignal =
    * below the client's oldest, steps aside. Any other owner keeps owning.
    */
   | ({ readonly t: "supersede" } & Successor)
+  /**
+   * From an owner that begins to step aside: its locks may be free before its `stepDown` arrives,
+   * and the election is `clientId`'s to win.
+   */
+  | { readonly t: "makesWay"; readonly clientId?: string }
   /**
    * From a client that shares no broker with the owner: the owner answers on the BroadcastChannel
    * `link` (`LinkAnswer`) and serves it there. `v` is the client's `BROKER_PROTOCOL`, which

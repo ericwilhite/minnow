@@ -699,7 +699,7 @@ export interface Refused {
    *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
    * - `superseded`: the owner makes way for `successor`. A client that shares a protocol with it
-   *   connects again; one that does not must reload.
+   *   connects again; one that does not is refused by the next owner, and must reload then.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
    * - `olderTabs`: only for a `hello` that `waits`.

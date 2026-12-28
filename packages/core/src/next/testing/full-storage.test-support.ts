@@ -3,6 +3,7 @@
  * processes that use it (storage locks, Web Locks, broker), and databases opened in it, in the
  * page or as tabs whose owner a "worker" hosts (in this process, over the real host).
  */
+import { sleep } from "../async.test-support.js";
 import { Broker } from "../owner/broker.js";
 import { connectClient, type ClientConnectionOptions } from "../owner/client-connect.js";
 import type { ProtocolClientOptions } from "../owner/client.js";
@@ -43,6 +44,8 @@ export interface FullStorageWorldOptions {
   readonly seed?: number;
   /** A refused file write leaves the part that fits. A refused IndexedDB transaction never does. */
   readonly tear?: boolean;
+  /** The database, "db" if absent. Worlds that live at the same time share its BroadcastChannel. */
+  readonly name?: string;
 }
 
 /** Connection options; `protocolOptions` also sets the versions that the page claims to have. */
@@ -64,6 +67,8 @@ export interface Tab {
   unloaded: boolean;
   /** How long the browser loads the worker file of this tab's next starts. */
   loadMs: number;
+  /** The worker of this tab runs from now on, and says that it cannot start. */
+  fails: boolean;
 }
 
 export class FullStorageWorld {
@@ -73,10 +78,12 @@ export class FullStorageWorld {
   broker = this.#broker();
   /** Wraps every backend opened from now on. */
   wrap: (backend: StorageBackend, terminated: AbortSignal) => StorageBackend = (backend) => backend;
+  readonly name: string;
   readonly #options: FullStorageWorldOptions;
 
   constructor(options: FullStorageWorldOptions) {
     this.#options = options;
+    this.name = options.name ?? "db";
     this.disk = new QuotaDisk({
       seed: options.seed ?? 1,
       ...(options.store === "IndexedDB"
@@ -104,7 +111,7 @@ export class FullStorageWorld {
     return this.wrap(
       this.#options.store === "OPFS"
         ? createOpfsBackend({
-            name: "db",
+            name: this.name,
             locks,
             directory: {
               getFileHandle: async (name) => ({
@@ -113,7 +120,7 @@ export class FullStorageWorld {
             },
           })
         : createIndexedDbBackend({
-            name: "db",
+            name: this.name,
             locks,
             database: async () => simIndexedDb(disk()),
           }),
@@ -136,6 +143,7 @@ export class FullStorageWorld {
       kill: () => undefined,
       unloaded: false,
       loadMs: 0,
+      fails: false,
     };
     const { pagePort, ...connection } = options;
     const openBroker = () => {
@@ -149,7 +157,7 @@ export class FullStorageWorld {
       return openBroker();
     };
     tab.db = connectClient({
-      database: "db",
+      database: this.name,
       locks,
       openBroker: () => pagePort?.(openBroker()) ?? openBroker(),
       startOwner: (init) => {
@@ -193,21 +201,25 @@ export class FullStorageWorld {
     }
     const locks = this.locks;
     const life = new AbortController();
-    const loadedAt = performance.now() + tab.loadMs;
-    const later = (deliver: () => void) =>
-      setTimeout(
-        () => {
+    const loaded = tab.loadMs === 0 ? null : sleep(tab.loadMs);
+    // In the order they were posted, as in a browser, also when several wait for the file.
+    const later = (deliver: () => void) => {
+      const post = () =>
+        setTimeout(() => {
           if (!life.signal.aborted) deliver();
-        },
-        Math.max(0, loadedAt - performance.now()),
-      );
+        }, 0);
+      if (loaded === null) post();
+      else void loaded.then(post);
+    };
     const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (status) => later(() => worker.onmessage?.({ data: status })),
     };
-    const host = installOwnerWorker(scope, () => this.backend(locks, life.signal), this.#settings, {
-      locks: context,
-    }).ready;
+    const backend = () => {
+      if (tab.fails) throw new Error("This worker cannot start");
+      return this.backend(locks, life.signal);
+    };
+    const host = installOwnerWorker(scope, backend, this.#settings, { locks: context }).ready;
     host.then(
       (started) => tab.hosts.push(started),
       () => undefined,
