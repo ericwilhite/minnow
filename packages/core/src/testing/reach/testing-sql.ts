@@ -539,6 +539,32 @@ export const MERGE_CHILDREN_REACH = [
   "MERGE, a trigger on rows that reference themselves",
 ] as const;
 
+/** next/testing/merge-rekey-generated.test.ts: primary keys that a MERGE changes and hands on. */
+export const MERGE_REKEY_REACH = [
+  "as it chooses",
+  "row by row",
+  "native commands",
+  "refused",
+  "refused with 23",
+  "CASCADE, left out",
+  "CASCADE, CASCADE",
+  "SET NULL, left out",
+  "SET NULL, CASCADE",
+  "SET DEFAULT, left out",
+  "SET DEFAULT, CASCADE",
+  "NOT ENFORCED",
+  "reference in the key, left out",
+  "reference in the key, CASCADE",
+  "reference in the key, NOT ENFORCED",
+  "a trigger on the children",
+  "retention 0",
+  "a deleted key goes to a changed row",
+  "a changed key goes to a changed row",
+  "a deleted key goes to a new row",
+  "a changed key goes to a new row",
+  "a later round",
+] as const;
+
 /** next/testing/reused-key-pglite.test.ts: a MERGE that gives a deleted key to another row. */
 export const REUSED_KEY_REACH = [
   "refused, the key goes to an UPDATE",
@@ -3327,8 +3353,8 @@ export const FTS_ARRAY_RENDER_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader16 barrier",
-  "writer16 barrier",
+  "reader17 barrier",
+  "writer17 barrier",
   "manifest19 barrier",
   "commit body10",
   "wide sequence preserved",

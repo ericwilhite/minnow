@@ -124,7 +124,8 @@ It does not follow an old key in these cases:
 - One statement holds its key changes in memory until it commits, with those of the older keys of the same
   rows. With a small `memoryLimitBytes`, change the keys of a large table in batches: with 24 MiB, 1,000
   rows at a time.
-- When rows swap keys in one statement, both keys stay in use, so neither becomes an old key.
+- When rows swap keys in one statement, both keys stay in use, so neither becomes an old key. The same
+  goes for a key that a `MERGE` takes from one row and gives to another: it finds the row that has it now.
 - A trigger body that names an old key, as in `WHERE order_id = -1`, finds the row if the key changed
   before the statement that fires the trigger. A key that this same statement changes is not old yet.
 - When one statement changes the key of a row more than once, for example through a trigger, only the

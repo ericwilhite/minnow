@@ -33,7 +33,7 @@ afterAll(() => {
 });
 const HISTORIES = 5;
 
-for (const seed of seedsFor("next-mutable-keys", [0x4b01, 0x4b02, 0x4b03, 0x4b04, 0x4b05]))
+for (const seed of seedsFor("next-mutable-keys", [0x4b01, 0x4b02, 0x4b03, 0x4b04, 0x4b05, 0x4b06]))
   it(`rows are found by every key they had (seed ${String(seed)})`, async () => {
     for (let k = 0; k < HISTORIES; k++) {
       reach.beginHistory();

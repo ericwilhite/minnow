@@ -175,17 +175,6 @@ export function randomTables(draw: Draw): Shaped[] {
   }));
 }
 
-/**
- * Whether a MERGE may change a key whatever then happens to the rows that refer to it. The engine
- * still refuses it (0A000) beside an ON UPDATE action and beside a trigger on a table that follows.
- */
-const MERGE_FIRES_ACTIONS = false as boolean;
-const merges = (tables: readonly Shaped[]): boolean =>
-  MERGE_FIRES_ACTIONS ||
-  tables.every(({ logged, references }) =>
-    references.every(({ enforced, onUpdate }) => !logged && (!enforced || onUpdate === "FOLLOW")),
-  );
-
 // ── Steps ───────────────────────────────────────────────────────────────────────────────────
 /** What the steps need of the world they run in. */
 export interface Setting {
@@ -371,6 +360,10 @@ export class History {
       "replace",
       "replace",
     ] as const);
+    const unique = table.unique[0];
+    const on = unique !== undefined && conflict !== "refuse" && draw.chance(0.5) ? unique : null;
+    // (Few tables have such a column, so an old key beside it is drawn more often.)
+    const useOld = conflict === "refuse" ? 0.15 : on === null ? 0.45 : 0.75;
     const seen = new Set<string>();
     const guard = conflict === "replace" && draw.chance(0.4) ? 1 + draw.below(5) : null;
     const rows: Row[] = [];
@@ -378,7 +371,7 @@ export class History {
       const old = this.#retired(table);
       const held = this.#live(table);
       const key =
-        old.length > 0 && draw.chance(conflict === "refuse" ? 0.15 : 0.45)
+        old.length > 0 && draw.chance(useOld)
           ? draw.one(old)
           : held.length > 0 && draw.chance(conflict === "refuse" ? 0.05 : 0.3)
             ? draw.one(held)
@@ -389,9 +382,7 @@ export class History {
       seen.add(at);
       rows.push(this.#row(table, key));
     }
-    const on = table.unique[0];
-    if (on === undefined || conflict === "refuse" || !draw.chance(0.5))
-      return this.#insert(table, rows, conflict, guard, this.#way());
+    if (on === null) return this.#insert(table, rows, conflict, guard, this.#way());
     // Every row finds its value, or most do not: a retired key without a conflict refuses them all.
     // As with keys, no two rows for one value where there is a guard.
     const found = draw.chance(0.6);
@@ -801,7 +792,8 @@ export class History {
       "case",
       "case",
       "FROM",
-      ...(merges(this.tables) ? (["MERGE", "MERGE"] as const) : []),
+      "MERGE",
+      "MERGE",
       ...(this.plain ? [] : (["batch"] as const)),
       ...(moves.length === 1 ? (["one", "one", "one"] as const) : []),
     ] as const);

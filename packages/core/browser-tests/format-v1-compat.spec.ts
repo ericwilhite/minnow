@@ -8,8 +8,8 @@
  * suite (`src/next/testing/format-v1-compat.test.ts`) checks the same bytes over the storage
  * shims; this proves them over the platform's real storage.
  *
- * Expected values come from the fixture's manifest and the dataset its generator writes (8
- * tables, 61,481 rows, of which 61,441 are the bulk table's), not from engine output.
+ * Expected values come from the fixture's manifest and the dataset its generator writes (11
+ * tables, 61,493 rows, of which 61,441 are the bulk table's), not from engine output.
  */
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
@@ -62,6 +62,8 @@ for (const kind of ["opfs", "indexeddb"] as const)
     expect(result.bulk).toEqual(BULK);
     expect(result.lookup).toEqual([{ id: 4, tier: 3 }]);
     expect(result.docsMatch).toEqual([{ id: 1 }, { id: 4 }, { id: 7 }]);
+    // 5 was merged into 6, and the old key of 7 has expired.
+    expect(result.keys).toEqual([42, 42, 30, 6, 7]);
     expect(result.integrity).toEqual({ ok: true, checkedTables: 11, checkedIndexes: 12 });
     // New writes survive a close and reopen over the same real storage.
     expect(result.afterWrite).toEqual({
