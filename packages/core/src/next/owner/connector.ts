@@ -635,7 +635,9 @@ export class OwnerConnector {
       const failure = this.#startupFailure;
       attempt.abort(
         new OwnerUnreachableError(
-          failure ?? `no database owner was found or reached within ${String(ms)} ms`,
+          failure ??
+            `no database owner was found or reached within ${String(ms)} ms; a tab with a ` +
+              "different build of this app may hold the database",
         ),
       );
     };
@@ -926,6 +928,7 @@ export class OwnerConnector {
 
   async #connect(): Promise<void> {
     const retryMs = this.#options.retryMs ?? 1_000;
+    let stale = 0;
     for (;;) {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
@@ -979,7 +982,7 @@ export class OwnerConnector {
         if (this.#registeredEpoch !== registeredEpoch) continue;
         if (watch.gone.aborted) {
           // A broker that knows nothing of that says the same again.
-          await this.#untilClosed(this.#nextRegistration(10));
+          await this.#untilClosed(this.#nextRegistration(Math.min(10 * 2 ** stale++, retryMs)));
           continue;
         }
         if (!elsewhere) continue;
