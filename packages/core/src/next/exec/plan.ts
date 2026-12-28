@@ -413,8 +413,10 @@ async function growRequiredStep(
 
 /**
  * A value of variable width in the target of a small table, whose real widths take a read to know.
- * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into a few
- * batches, which costs less than a reservation for wide rows in every plan over small tables.
+ * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into more
+ * batches, down to a row in each, which costs less than a reservation for wide rows in every plan
+ * over small tables. A row wider than the whole target has its room from the read bound
+ * (page/read-bounds.ts), not from here.
  */
 const ROOMY_VALUE_BYTES = 512;
 /** What a small table's scan may hold of `rows` rows: a batch of them all, and beside it each

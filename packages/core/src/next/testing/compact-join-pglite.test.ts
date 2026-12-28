@@ -151,11 +151,19 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
             if (stored) await core.harness.path.quiesce();
             for (const drawn of queries) {
               const sql = sqlOf(drawn);
-              // Rows of one key multiply: a result of many MB takes PostgreSQL too long.
-              const { rows: size } = await pg.query<{ n: number }>(
-                `SELECT count(*)::int n FROM a x0 JOIN b x1 ON x0.${drawn.key}=x1.${drawn.key}`,
+              // Rows of one key multiply: a result of many MB takes PostgreSQL too long, and so do
+              // the rows of `a` that a NOT IN compares with each other under its condition.
+              const itself =
+                drawn.residual && drawn.kinds.some((kind, at) => kind === "NOT IN" && at % 2 === 1);
+              const { rows: sizes } = await pg.query<{ n: number }>(
+                (itself ? ["a", "b"] : ["b"])
+                  .map(
+                    (other) =>
+                      `SELECT count(*)::int n FROM a x0 JOIN ${other} x1 ON x0.${drawn.key}=x1.${drawn.key}`,
+                  )
+                  .join(" UNION ALL "),
               );
-              const pairs = size[0]?.n ?? 0;
+              const pairs = Math.max(...sizes.map(({ n }) => n));
               if (pairs > 20_000 || pairs * Math.max(...widest) > 3e7) continue;
               reach.beginHistory();
               const expected = bag((await pg.query(sql)).rows);

@@ -77,7 +77,8 @@ statement for something its own statement does not need.
   its own statement. The outer plan gives its memory back and starts over with the subquery computed
   first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
-  it needs is part of the step. An admitted execution never asks for memory that another execution
+  it needs is part of the step. A table scan gives back the buffers of its stored rows before it reads
+  the rows in memory, so its step is the longer of the two and never both. An admitted execution never asks for memory that another execution
   keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a
   later phase, the operators of the first close and the later one is an admission of its own. Each
   operator in it keeps the step it had. One over the aggregate takes a longer step where the groups
