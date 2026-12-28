@@ -19,11 +19,11 @@
 /** Shared reference-table envelope; the manifest also carries its logical format version19. */
 export const METADATA_ENVELOPE_VERSION = 1;
 /** Root reader capability; incompatible nested bytes advance this or the exact manifest barrier. */
-export const DURABLE_READER_VERSION = 16;
+export const DURABLE_READER_VERSION = 17;
 export const MANIFEST_FORMAT_VERSION = 19;
 export const ROOT_SLOT_HEADER_BYTES = 16;
 /** Two independently checked u32 capability selectors precede the manifest. */
-export const DURABLE_WRITER_VERSION = 16;
+export const DURABLE_WRITER_VERSION = 17;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
@@ -121,6 +121,17 @@ export const DURABLE_CODECS = {
     large: 128,
   },
   frame: { commit: 1 },
+  /** The table of retired keys (access/key-forwards.ts), which no catalog record describes. */
+  keyForwards: {
+    tableId: 0x7fff_ff00,
+    schemaVersion: 1,
+    columns: ["ordinal", "fromRef", "fromValues", "toRef", "toValues", "noticedTo", "expiresAt"],
+    /** A ref: the table's id (u32, big-endian), its kind, and what the kind says. */
+    refKind: { key: 0, digest: 1, spent: 2 },
+    inlineKeyBytes: 200,
+    digest: "SHA-256",
+    ledgerOrdinal: 0,
+  },
   legacySnapshotPrefix: [0x4d, 0x49, 0x4e, 0x53, 0x4e, 0x41, 0x50, 0x31],
   snapshotValue: { null: 0, define: 1, reference: 2 },
   snapshot: {
@@ -964,6 +975,8 @@ Object.freeze(LARGE_CODEC);
  * profile15 records optional index `managed` ownership and `nulls` placement in index catalog records.
  * profile16 persists `decodedBytes` in `GroupRoot` (MGR1) so compaction planning agrees with the
  * writer across sessions and reopens regardless of dictionary or gzip compression.
+ * profile17 stores retired primary keys in a table that no catalog record describes
+ * (`DURABLE_CODECS.keyForwards`): an earlier build would drop or misread its rows.
  * older development bindings are not supported predecessors (AGENTS.md).
  */
 export const NATIVE_READER_PROFILES: Readonly<
@@ -985,6 +998,7 @@ export const NATIVE_READER_PROFILES: Readonly<
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
   15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
   16: Object.freeze({ manifest: 19, vocabulary: 514166712 }),
+  17: Object.freeze({ manifest: 19, vocabulary: 4201901159 }),
 });
 
 /** Required rewrite capability includes even fields that are optional for reading.
@@ -999,6 +1013,7 @@ export const NATIVE_WRITER_PROFILES: typeof NATIVE_READER_PROFILES = Object.free
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
   15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
   16: Object.freeze({ manifest: 19, vocabulary: 514166712 }),
+  17: Object.freeze({ manifest: 19, vocabulary: 4201901159 }),
 });
 
 function canonicalVocabulary(value: unknown): string {

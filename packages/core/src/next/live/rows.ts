@@ -2,6 +2,7 @@ import { dateMilliseconds } from "../../date-value.js";
 /** Decoder-neutral result reconciliation. The live store binds this to its external store and lossless
  * result decoder. Explicit resets never invent identity continuity across a missing history.
  */
+import type { KeyChange } from "../owner/api.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { liveBinaryCapacity, liveBinaryView } from "./binary.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory-values.js";
@@ -10,14 +11,6 @@ export type LiveKey = string | number | boolean | bigint | Date;
 export type LiveKeyOf<R extends object> = {
   [K in keyof R]-?: R[K] extends LiveKey ? K : never;
 }[keyof R];
-export interface KeyChange {
-  readonly kind?: "update" | "delete";
-  readonly fromRowId?: number;
-  readonly toRowId?: number;
-  readonly table: string;
-  readonly from: LiveKey | readonly LiveKey[];
-  readonly to: LiveKey | readonly LiveKey[];
-}
 export type RowChange<R> =
   | { readonly type: "insert"; readonly row: R; readonly index: number }
   | { readonly type: "delete"; readonly key: LiveKey; readonly previous: R; readonly index: number }
@@ -51,11 +44,14 @@ export interface RowsSnapshot<R> {
   readonly patch: RowsPatch<R>;
   readonly reset: boolean;
   readonly version: number;
+  /** Rekeys and merges of any table committed since the previous result, in commit order. */
   readonly keyChanges: readonly KeyChange[];
 }
 
 const NEG_ZERO = Symbol("-0");
 type KeyToken = string | number | boolean | bigint | symbol;
+const NO_CHANGES: readonly KeyChange[] = Object.freeze([]);
+const NO_ORIGINS: ReadonlyMap<KeyToken, KeyToken> = new Map();
 
 function scalarKeyToken(value: unknown): KeyToken {
   const kind = typeof value;
@@ -318,14 +314,17 @@ export class HeldValues {
     this.#recountAt(apart, rows.length);
   }
   #recountAt(values: number, rows: number): void {
-    this.#recountAbove = 4096 + values * 1.25;
+    this.#recountAbove = 1024 + values * 1.25;
     this.#rows = rows;
   }
 }
 
 interface RowsDelivery {
   readonly reset?: boolean;
+  /** Told with the snapshot, also of a reset. The caller charges them. */
   readonly keyChanges?: readonly KeyChange[];
+  /** More changed keys, which rows are followed by and nobody is told. */
+  readonly rekeys?: readonly KeyChange[];
 }
 type OpenSource = (charge: Charge) => LiveRowSource<object>;
 type ApplySource = (
@@ -389,11 +388,48 @@ export class LiveRows<R extends object> {
     }
     return scalarKeyToken(value);
   }
-  apply(
-    input: readonly R[],
-    version: number,
-    delivery: { readonly reset?: boolean; readonly keyChanges?: readonly KeyChange[] } = {},
-  ): RowsSnapshot<R> {
+  /** Whether it is of the rows' own table, and of a key that a row can show. */
+  #follows({ from, table }: KeyChange): boolean {
+    return table === this.options.table && typeof from !== "object";
+  }
+  /**
+   * The rows of the last result that have a key it did not show: their old key by the new one.
+   * Rows are followed by value: the next change of a row starts at the key the last one gave it.
+   * A change in `keyChanges` onto a key that has a row is a merge: the row that was there first goes
+   * on. (Or that row was deleted. Its old key then names the row that took it, so it goes on as that
+   * one.) `rekeys` list no merges, so there the row before it is gone.
+   */
+  #origins(
+    keyChanges: readonly KeyChange[],
+    rekeys: readonly KeyChange[],
+    shown: ReadonlyMap<KeyToken, number>,
+    token: (key: unknown) => KeyToken,
+    charge: Charge,
+  ): ReadonlyMap<KeyToken, KeyToken> {
+    const lists = [keyChanges, rekeys];
+    let own = 0;
+    for (const list of lists) for (const change of list) if (this.#follows(change)) own++;
+    if (own === 0) return NO_ORIGINS;
+    charge(own * 3 * INDEX_BYTES);
+    const at = new Map<KeyToken, KeyToken>();
+    const left = new Set<KeyToken>();
+    for (const list of lists)
+      for (const change of list) {
+        if (!this.#follows(change)) continue;
+        const { from, to } = change;
+        const key = token(from);
+        const origin = at.get(key) ?? (shown.has(key) && !left.has(key) ? key : undefined);
+        if (origin === undefined) continue;
+        left.add(origin);
+        at.delete(key);
+        const next = token(to);
+        const held = at.has(next) || (shown.has(next) && !left.has(next));
+        if (!held || list === rekeys) at.set(next, origin);
+      }
+    for (const [key, origin] of at) if (key === origin || shown.has(key)) at.delete(key);
+    return at;
+  }
+  apply(input: readonly R[], version: number, delivery: RowsDelivery = {}): RowsSnapshot<R> {
     return this.#apply((charge) => clonedLiveRows(input, this.key, charge), version, delivery);
   }
   #apply(
@@ -402,8 +438,7 @@ export class LiveRows<R extends object> {
     delivery: RowsDelivery,
   ): RowsSnapshot<R> {
     if (this.#closed) throw new Error("Live rows are closed");
-    const keyChanges = delivery.keyChanges ?? [];
-    const keyChangesBytes = keyChanges.length === 0 ? 0 : bytesOf(keyChanges);
+    const { keyChanges = NO_CHANGES, rekeys = NO_CHANGES } = delivery;
     // The old rows stay charged until the new ones are installed: what a delivery charges is only
     // what it adds.
     let bytes = 0;
@@ -417,8 +452,7 @@ export class LiveRows<R extends object> {
       const count = source.length;
       if (this.options.maxRows !== undefined && count > this.options.maxRows)
         throw new RangeError("Live query exceeded its window limit");
-      // Key changes stay in the snapshot as a filtered list of the same notices.
-      const fixed = 1024 + 2 * keyChangesBytes + count * (INDEX_BYTES + 2 * FIELD_BYTES);
+      const fixed = 1024 + count * (INDEX_BYTES + 2 * FIELD_BYTES);
       charge(fixed);
       const prevSnapshot = this.#snapshot;
       const reset = prevSnapshot === null || delivery.reset === true;
@@ -427,6 +461,7 @@ export class LiveRows<R extends object> {
       const index = new Map<KeyToken, number>();
       const rows = new Array<R>(count);
       const changes: Array<RowChange<R>> = [];
+      const rekeyed: Array<RowChange<R>> = [];
       const retained = new Int32Array(count).fill(-1);
       const changedRows: Array<{ index: number; row: R }> = [];
       let nextDateKeys: Map<number, symbol> | null =
@@ -438,94 +473,21 @@ export class LiveRows<R extends object> {
         }
         return scalarKeyToken(value);
       };
-      let movedKeys: Map<KeyToken, KeyToken> | null = null;
-      let retiredOrigins: Set<KeyToken> | null = null;
-      if (!reset && this.options.table !== undefined && keyChanges.length > 0) {
-        let hasRowIds = false;
-        for (const change of keyChanges) {
-          if (change.fromRowId !== undefined) {
-            hasRowIds = true;
-            break;
-          }
-        }
-        movedKeys = new Map<KeyToken, KeyToken>();
-        retiredOrigins = new Set<KeyToken>();
-        if (hasRowIds) {
-          // Native row-ID links distinguish a continuing UPDATE chain from a deleted key that
-          // another row later reused. Value-only notices remain supported for adapter-owned sources.
-          const identities = new Map<number, KeyToken | null>();
-          const owned = new Set<KeyToken>();
-          for (const change of keyChanges) {
-            if (
-              change.table !== this.options.table ||
-              change.fromRowId === undefined ||
-              change.toRowId === undefined ||
-              Array.isArray(change.from) ||
-              Array.isArray(change.to)
-            )
-              continue;
-            const from = resolveToken(change.from);
-            let origin = identities.get(change.fromRowId);
-            if (origin === undefined) {
-              origin = prevIndex.has(from) && !owned.has(from) ? from : null;
-              if (origin !== null) owned.add(origin);
-            }
-            identities.delete(change.fromRowId);
-            if (change.kind === "delete") {
-              if (origin !== null) {
-                movedKeys.delete(origin);
-                retiredOrigins.add(origin);
-              }
-            } else {
-              identities.set(change.toRowId, origin);
-              if (origin !== null) movedKeys.set(origin, resolveToken(change.to));
-            }
-          }
-        } else {
-          for (const change of keyChanges)
-            if (
-              change.table === this.options.table &&
-              !Array.isArray(change.from) &&
-              !Array.isArray(change.to)
-            ) {
-              const from = resolveToken(change.from),
-                to = resolveToken(change.to);
-              // Preserve the origin across a bounded chain (A->B->C), never guess by values.
-              let origin = from;
-              for (const [old, current] of movedKeys)
-                if (current === from) {
-                  origin = old;
-                  movedKeys.delete(old);
-                  break;
-                }
-              if (change.kind === "delete") {
-                movedKeys.delete(origin);
-                retiredOrigins.add(origin);
-              } else movedKeys.set(origin, to);
-            }
-        }
-      }
-      let origins: Map<KeyToken, KeyToken> | null = null;
-      if (movedKeys !== null && movedKeys.size > 0) {
-        origins = new Map<KeyToken, KeyToken>();
-        for (const [from, to] of movedKeys) origins.set(to, from);
-      }
+      const origins = reset
+        ? NO_ORIGINS
+        : this.#origins(keyChanges, rekeys, prevIndex, resolveToken, charge);
+      const moved = new Set(origins.values());
       // Match each previous identity once. A reused value is not its moved/deleted origin.
       const matched = reset ? null : new Uint8Array(prevRows.length);
       const keyProp = this.key;
-      const hasMovesOrRetires =
-        (movedKeys !== null && movedKeys.size > 0) ||
-        (retiredOrigins !== null && retiredOrigins.size > 0);
       let matchedCount = 0;
       for (let at = 0; at < count; at++) {
         const id = resolveToken(source.key(at));
         if (index.has(id)) throw new TypeError("Duplicate live result key");
-        const origin = origins !== null ? origins.get(id) : undefined;
+        const origin = origins.get(id);
         let oldIndex: number | undefined;
         if (matched !== null) {
-          const previousId =
-            origin ??
-            (hasMovesOrRetires && (movedKeys?.has(id) || retiredOrigins?.has(id)) ? undefined : id);
+          const previousId = origin ?? (moved.has(id) ? undefined : id);
           if (previousId !== undefined) {
             const candidate = prevIndex.get(previousId);
             if (candidate !== undefined && matched[candidate] === 0) {
@@ -549,8 +511,8 @@ export class LiveRows<R extends object> {
         if (reset) continue;
         if (oldRow === undefined || oldIndex === undefined)
           changes.push({ type: "insert", row, index: at });
-        else if (origin !== undefined && origin !== id)
-          changes.push({
+        else if (origin !== undefined)
+          rekeyed.push({
             type: "rekey",
             from: oldRow[keyProp] as LiveKey,
             key: row[keyProp] as LiveKey,
@@ -592,14 +554,10 @@ export class LiveRows<R extends object> {
           }
         }
       }
-      const allChanges = deletions.length === 0 ? changes : deletions.concat(changes);
-      const visibleKeyChanges =
-        keyChanges.length === 0
-          ? []
-          : keyChanges.filter(
-              (change) => change.kind !== "delete" && !sameLiveValue(change.from, change.to),
-            );
-      if (!reset && allChanges.length === 0 && visibleKeyChanges.length === 0) {
+      // In this order each change finds the key it names, and no other row on the one it gives.
+      const allChanges =
+        deletions.length + rekeyed.length === 0 ? changes : deletions.concat(rekeyed, changes);
+      if (!reset && allChanges.length === 0 && keyChanges.length === 0) {
         this.budget.free(bytes);
         return prevSnapshot;
       }
@@ -612,7 +570,7 @@ export class LiveRows<R extends object> {
         changes: Object.freeze(allChanges),
         reset,
         version,
-        keyChanges: reset ? Object.freeze([]) : Object.freeze(visibleKeyChanges),
+        keyChanges: Object.freeze(keyChanges),
         patch: reset
           ? { type: "reset" as const, rows: frozen }
           : { type: "patch" as const, retained, changedRows: Object.freeze(changedRows) },

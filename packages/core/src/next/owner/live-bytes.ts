@@ -5,13 +5,14 @@
  * heap beside this count for the worst shapes; Firefox and Safari cannot be measured that way, so
  * the figures below are rounded up from the measured ones.
  */
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { FramePayload, WireFlat, WireVector } from "./frame.js";
 import type { WireColumnMeta } from "./protocol.js";
 import type { PhysicalType } from "../types.js";
 import type { Validity, VectorData } from "../vector/vector.js";
 import { smallCoefficient, scaleAt } from "../vector/vector.js";
 
-/** Bytes for one live result. */
+/** Bytes for one live result: whole numbers, or the page refuses it for good. */
 export interface LiveResultBytes {
   /** The frames with their metadata: kept for the snapshot's `result`. */
   readonly frames: number;
@@ -44,6 +45,8 @@ const BINARY = 384;
 /** Text joined from pieces, which an engine may keep as a tree of them. */
 const JOINED_TEXT = 176;
 const LONG_DECIMAL = 256;
+/** The record of one key change, with the names and types in it. */
+const KEY_CHANGE = 256;
 /** Text of fewer characters is stored whole by every engine. */
 const SHORT_TEXT = 13;
 
@@ -155,8 +158,9 @@ function addValues(
         if (scale < SHORT_TEXT - 3 && small < 1e9) into.rows += STRING;
         else {
           const wide = data.coefficients.repr === "wide" ? data.coefficients.values[row] : null;
-          const digits = wide === null || wide === undefined ? 40 : wide.toString(16).length * 1.25;
-          into.rows += LONG_DECIMAL + 4 * (scale + digits);
+          // At most five decimal digits for four hexadecimal ones, four bytes for each.
+          const digits = wide === null || wide === undefined ? 160 : 5 * wide.toString(16).length;
+          into.rows += LONG_DECIMAL + 4 * scale + digits;
         }
       }
       return;
@@ -214,7 +218,7 @@ function frameBytes(frame: FramePayload): number {
         if (data.coefficients.repr === "int128") add(data.coefficients.limbs);
         else if (data.coefficients.repr === "wide")
           for (const value of data.coefficients.values)
-            bytes += BIGINT + value.toString(16).length / 2;
+            bytes += BIGINT + Math.ceil(value.toString(16).length / 2);
         else add(data.coefficients.values);
         return;
       default:
@@ -291,6 +295,10 @@ function stringOverhead(type: PhysicalType, length: number): number {
   }
 }
 
+/** What the key changes of a delivery hold while it is installed (`readKeyChanges`). */
+export const rekeyBytes = (runs: readonly KeyChangeRun[]): number =>
+  runs.reduce((sum, run) => sum + run.count * (KEY_CHANGE + 2 * STRING) + 3 * run.bytes, 0);
+
 export function liveMetadataBytes(columns: readonly WireColumnMeta[]): number {
   let bytes = 256;
   // The name and type text once as sent and once as the public column.
@@ -298,6 +306,7 @@ export function liveMetadataBytes(columns: readonly WireColumnMeta[]): number {
   return bytes;
 }
 
+/** The owner counts and sends this with the result, so the page does not carry the code for it. */
 export function liveResultBytes(
   columns: readonly WireColumnMeta[],
   frames: readonly FramePayload[],

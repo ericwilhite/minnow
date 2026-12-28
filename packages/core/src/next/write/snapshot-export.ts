@@ -1,6 +1,9 @@
 import { SnapshotScopeError } from "../snapshot-errors.js";
 export { SnapshotScopeError };
 /** Pinned logical export. No source writes, native addresses, whole-table or whole-value copy. */
+import { KEY_FORWARDS_TABLE } from "../access/key-forwards.js";
+import { hasForwards } from "./key-forwards.js";
+import { SnapshotImpl } from "./view.js";
 import { snapshotInput } from "./snapshot-iterator.js";
 import { DURABLE_CODECS } from "../durable-format.js";
 import type { ColumnDef } from "../access/catalog.js";
@@ -226,7 +229,11 @@ export async function exportPinnedSnapshot(
     await writer.frame(SnapshotKind.catalogEnd, 1, part, record.subarray(0, 16));
     const output = writer;
     let object = 1;
-    for (const def of snapshot.catalog.tables) {
+    const tables =
+      snapshot instanceof SnapshotImpl && hasForwards(snapshot)
+        ? [...snapshot.catalog.tables, KEY_FORWARDS_TABLE]
+        : snapshot.catalog.tables;
+    for (const def of tables) {
       await pace(work);
       const columnCredit = def.columns.length * 16 + 256;
       take(budget, columnCredit);

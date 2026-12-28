@@ -19,7 +19,7 @@ npm install @minnowdb/core
   automatic failover, and exactly-once writes.
 - OPFS (default) and IndexedDB (automatic fallback) extent-space storage with WAL recovery, dual
   checksummed root slots, `checkIntegrity()`, online `reindex()`, `compact()`, and portable snapshots.
-- Single `memoryLimitBytes` cap (256 MiB default, less on low-memory phones) with automatic disk spilling and `AbortSignal`
+- Single `memoryLimitBytes` cap (512 MiB default, less on low-memory phones) with automatic disk spilling and `AbortSignal`
   cancellation.
 - Built-in full-text search (`MATCH` / `BM25`), reactive `liveQuery()` stores, and TypeScript
   schema declarations + migrations.

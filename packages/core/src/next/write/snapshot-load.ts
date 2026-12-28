@@ -1,4 +1,5 @@
 import { captureWriterExtents, type CapturedWriterExtents } from "../storage/writer-extents.js";
+import { KEY_FORWARDS_TABLE } from "../access/key-forwards.js";
 import type { ChangeFeed } from "../access/changes.js";
 /** Portable input -> private native generation -> ONE durable publication, after footer AND EOF.
  * The target factory owns a settled/exclusive owner (no active WritePath or background writers).
@@ -870,7 +871,11 @@ async function loadAttempt(
             table === undefined,
           "Table outside catalog/load scope",
         );
-        const def = catalog.tables[tableIndex++];
+        // The key forwards follow the catalog's tables, when there are any.
+        const forwards = tableIndex === catalog.tables.length;
+        const def = forwards ? KEY_FORWARDS_TABLE : catalog.tables[tableIndex];
+        tableIndex++;
+        if (forwards) indexes?.open(KEY_FORWARDS_TABLE);
         snapshotCheck(
           def?.id === snapshotU53(payload, 0) &&
             def.schemaVersion === snapshotU53(payload, 8) &&
@@ -992,7 +997,7 @@ async function loadAttempt(
         catalog !== undefined &&
         catalogReady &&
         table === undefined &&
-        tableIndex === catalog.tables.length,
+        tableIndex >= catalog.tables.length,
       "Incomplete native snapshot generation",
     );
     snapshotCheck(indexes !== undefined, "Missing native index validation");

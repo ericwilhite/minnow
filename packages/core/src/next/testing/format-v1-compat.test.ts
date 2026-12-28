@@ -545,6 +545,50 @@ const BULK = [{ v: -1, c: 1 }, ...Array.from({ length: 15 }, (_, v) => ({ v, c: 
 /** Sequence `ticket_seq` (START 100 INCREMENT 5) emitted 100, 105, 110, then 115 in the tail. */
 const LAST_TICKET_SEQ = 115;
 
+/** Changed primary keys: one of every kind that is stored (see the generator). */
+const LONG_PATH = `${"folder/".repeat(50)}file.txt`;
+const ACCOUNTS = [
+  { id: 1, name: "one" },
+  { id: 2, name: "two" },
+  { id: 6, name: "six" },
+  { id: 30, name: "three" },
+  { id: 42, name: "four" },
+  { id: 70, name: "seven" },
+  { id: 80, name: "eight" },
+];
+const LINES = [
+  { account_id: 1, line: 1, note: "one" },
+  { account_id: 6, line: 1, note: "five" },
+  { account_id: 6, line: 2, note: "six" },
+  { account_id: 30, line: 1, note: "three" },
+];
+async function expectKeys(db: MinnowDatabase): Promise<void> {
+  expect(await rows(db, "SELECT * FROM accounts ORDER BY id")).toEqual(ACCOUNTS);
+  expect(await rows(db, "SELECT * FROM account_lines ORDER BY account_id, line")).toEqual(LINES);
+  // 5 was merged into 6, the forwards of 7 and 8 have expired, and 1 and 2 changed places twice.
+  expect(await db.resolveKeys("accounts", [-4, 40, 41, 3, 5, 7, 1, 2, 8])).toEqual([
+    42, 42, 42, 30, 6, 7, 1, 2, 8,
+  ]);
+  expect(
+    await db.resolveKeys("account_lines", [
+      [1, 1],
+      [2, 1],
+      [3, 1],
+      [5, 1],
+      [-4, 9],
+    ]),
+  ).toEqual([
+    [1, 1],
+    [1, 1],
+    [30, 1],
+    [6, 1],
+    [42, 9],
+  ]);
+  expect(await db.resolveKey("files", LONG_PATH)).toBe("short.txt");
+  expect(await rows(db, "SELECT name FROM accounts WHERE id = -4")).toEqual([{ name: "four" }]);
+  expect(await rows(db, "SELECT name FROM accounts WHERE id = 7")).toEqual([]);
+}
+
 /** The error a promise rejects with (a test then checks its type and message). */
 async function rejection(promise: Promise<unknown>): Promise<Error> {
   try {
@@ -608,9 +652,10 @@ async function expectDataset(db: MinnowDatabase): Promise<void> {
   expect(ranked.map((row) => row.id)).toEqual([1, 2]);
   const [best, next] = ranked;
   expect(best?.s).toBeGreaterThan(next?.s ?? Infinity);
+  await expectKeys(db);
   const integrity = await db.checkIntegrity();
-  expect(integrity).toMatchObject({ ok: true, storageOk: true, checkedTables: 8 });
-  expect(integrity.checkedIndexes).toBe(9);
+  expect(integrity).toMatchObject({ ok: true, storageOk: true, checkedTables: 11 });
+  expect(integrity.checkedIndexes).toBe(12);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -740,6 +785,40 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
     }
   }, 60_000);
 
+  it("follows, refuses, moves and clears its retired keys", async () => {
+    const copy = await copyOf(backend);
+    const db = await copy.open();
+    try {
+      for (const id of [5, -4, 41])
+        await expect(
+          db.execute(`INSERT INTO accounts VALUES (${String(id)}, 'x')`),
+        ).rejects.toMatchObject({ sqlState: "23505" });
+      await expect(
+        db.execute(`INSERT INTO files VALUES ('${LONG_PATH}', 1)`),
+      ).rejects.toMatchObject({ sqlState: "23505" });
+      // Its forward has expired, so the key is free.
+      await db.execute("INSERT INTO accounts VALUES (7, 'new seven')");
+      await db.execute("INSERT INTO account_lines VALUES (-4, 3, 'new line')");
+      await db.execute("UPDATE accounts SET id = 43 WHERE id = 40");
+      await db.execute("UPDATE accounts SET id = 3 - id WHERE id IN (1, 2)");
+    } finally {
+      await db.close();
+    }
+    const reopened = await copy.open();
+    try {
+      expect(await reopened.resolveKeys("accounts", [-4, 40, 41, 42, 7, 5])).toEqual([
+        43, 43, 43, 43, 7, 6,
+      ]);
+      expect(await rows(reopened, "SELECT * FROM account_lines WHERE account_id = 43")).toEqual([
+        { account_id: 43, line: 3, note: "new line" },
+      ]);
+      expect(await reopened.resolveKey("account_lines", [1, 1])).toEqual([2, 1]);
+      expect(await reopened.checkIntegrity()).toMatchObject({ ok: true });
+    } finally {
+      await reopened.close();
+    }
+  }, 60_000);
+
   it("keeps writing (DML on flushed groups and the tail, DDL), closes and reopens cleanly", async () => {
     const copy = await copyOf(backend);
     const db = await copy.open();
@@ -799,8 +878,8 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
       expect(await rows(reopened, "SELECT * FROM kinds ORDER BY id")).toEqual(KINDS);
       expect(await rows(reopened, "SELECT * FROM orders ORDER BY id")).toEqual(ORDERS);
       const integrity = await reopened.checkIntegrity();
-      expect(integrity).toMatchObject({ ok: true, storageOk: true, checkedTables: 9 });
-      expect(integrity.checkedIndexes).toBe(11);
+      expect(integrity).toMatchObject({ ok: true, storageOk: true, checkedTables: 12 });
+      expect(integrity.checkedIndexes).toBe(14);
     } finally {
       await reopened.close();
     }
@@ -880,9 +959,9 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
     {
       // The bulk table's statistics blob, which the open reads eagerly.
       what: "an eagerly read metadata extent",
-      damage: [["data", 135_178]],
+      damage: [["data", 151_562]],
       code: "MINNOW_STORE_CORRUPT",
-      message: /blob at 135168 .* failed its checksum/,
+      message: /blob at 151552 .* failed its checksum/,
     },
   ];
   for (const { what, damage, code, message } of corruptions)
@@ -1081,7 +1160,7 @@ describe.each(["opfs", "indexeddb"] as const)("the frozen 1.0 %s image", (backen
   it("refuses a corrupt flushed group page at the consuming read, and integrity names it", async () => {
     const copy = await copyOf(backend);
     // Inside the bulk table's published group pages (see the fixture's root).
-    await copy.corrupt("data", 60_000);
+    await copy.corrupt("data", 213_000);
     const db = await copy.open();
     try {
       await expect(rows(db, "SELECT sum(v)::INT AS s FROM bulk")).rejects.toMatchObject({
@@ -1214,8 +1293,9 @@ describe("the frozen 1.0 portable snapshot", () => {
       rowCount: manifest.snapshot.rowCount,
       byteLength: snapshotBytes.length,
     });
-    // 7 customers, 10 orders, 5 kinds, 5 audit rows, 7 docs, 2 blobs, 4 tickets, 61,441 bulk.
-    expect(manifest.snapshot.rowCount).toBe(7 + 10 + 5 + 5 + 7 + 2 + 4 + 61_441);
+    // 7 customers, 10 orders, 5 kinds, 5 audit rows, 7 docs, 2 blobs, 4 tickets, 61,441 bulk,
+    // 7 accounts, 4 account lines, 1 file. The stored old keys are in no count.
+    expect(manifest.snapshot.rowCount).toBe(7 + 10 + 5 + 5 + 7 + 2 + 4 + 61_441 + 7 + 4 + 1);
   });
 
   for (const target of ["memory", "opfs", "indexeddb"] as const)

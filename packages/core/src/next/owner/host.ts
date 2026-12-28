@@ -934,16 +934,18 @@ export function serveOwnerWorker<F>(
   locks: WebLockManager,
 ): void {
   let host: Promise<OwnerHost> | null = null;
+  let reported = false;
+  const post = (status: OwnerHostStatus) => {
+    if (status.t === "minnow:failed") reported = true;
+    scope.postMessage(status);
+  };
   scope.onmessage = (event: MessageEvent) => {
     const message = event.data as OwnerHostInit | OwnerHostCommand;
     if (message.t === "minnow:host") {
-      host = startOwnerHost(message, factory, {
-        locks,
-        post: (status) => {
-          scope.postMessage(status);
-        },
+      host = startOwnerHost(message, factory, { locks, post });
+      host.catch((error: unknown) => {
+        if (!reported) post({ t: "minnow:failed", error: toWireError(error) });
       });
-      host.catch(() => undefined);
       return;
     }
     void host

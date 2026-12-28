@@ -1,6 +1,6 @@
 /** Common admitted primary continuation for root/body/RI writes. Discovery and rule
  * programs are immutable root preparation; no independent governor admission or end. */
-import type { IndexDef, TableDef } from "../access/catalog.js";
+import { updateAction, type IndexDef, type TableDef } from "../access/catalog.js";
 import { layoutOf } from "../types.js";
 import { indexLimitViolation } from "../write/index-limits.js";
 import type {
@@ -19,6 +19,8 @@ import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { RegistryCommands, AcceptedCommandRow } from "./registry-commands.js";
 import type { RegistryImages } from "./registry-images.js";
 import type { NativeCommandChecks } from "./command-checks.js";
+import type { NativeKeyMoves, RowOrigin } from "./native-key-moves.js";
+import type { ChangedKeys } from "../write/key-moves.js";
 import type { RegistryTargets } from "./registry-targets.js";
 
 interface TableBinding {
@@ -58,6 +60,7 @@ export interface NativeRowScope {
    * Omitted: the first room is all there is. */
   readonly moreRuleRoom?: (() => boolean) | undefined;
   readonly checks: NativeCommandChecks;
+  readonly keyMoves: NativeKeyMoves;
   /** Return unused root source/image work credit before entering callbacks or waiting
    * for writer growth. Never returns metadata, live payloads, or protected writer credit. */
   releaseIdleStep(): void;
@@ -133,6 +136,7 @@ export class NativeRows {
     oldRowId: number | null,
     hooks: NativeRowHooks,
     signal: AbortSignal,
+    origin: RowOrigin = "statement",
   ): Promise<AcceptedCommandRow> {
     const scope = this.scope,
       binding = scope.tables.find((binding) => binding.table.id === tableId),
@@ -179,9 +183,17 @@ export class NativeRows {
             }
           }
         }
+        const follow = async (): Promise<void> => {
+          if (event === "delete") return;
+          images = await scope.keyMoves.follow(command, binding.table, images, origin, signal);
+          check();
+        };
+        // BEFORE triggers read current keys, and may write old ones.
+        await follow();
         scope.releaseIdleStep();
         await hooks.beforeRow(command, tableId, event, images, budget);
         check();
+        await follow();
         if (
           event !== "delete" &&
           binding.table.columns.some((column) => column.generatedSql !== null)
@@ -281,6 +293,10 @@ export class NativeRows {
             }
           }
         }
+        if (event !== "delete") {
+          await scope.keyMoves.claim(command, binding.table, images, origin, signal);
+          check();
+        }
         const prepared = await scope.primary.prepare(
           command,
           tableId,
@@ -295,13 +311,20 @@ export class NativeRows {
         }
         const lease = await scope.images.readRowImages(images, signal);
         let newRowId: number | null;
+        let rekeyed: ChangedKeys | null = null;
         try {
           check();
           newRowId = await scope.primary.apply(prepared, lease.old, lease.new);
           check();
+          if (lease.old !== null && lease.new !== null && oldRowId !== null)
+            rekeyed = scope.keyMoves.changed(binding.table, lease.old, lease.new, oldRowId);
         } finally {
           lease.release();
           binding.rules.retireGenerated();
+        }
+        if (rekeyed !== null) {
+          await scope.keyMoves.moved(command, binding.table, rekeyed);
+          check();
         }
         if (oldRowId !== null) {
           await scope.targets.note(tableId, oldRowId, newRowId);
@@ -398,11 +421,7 @@ export class NativeRows {
     if (row.event !== "insert")
       for (const child of scope.statement.catalog.tables)
         for (const fk of child.foreignKeys) {
-          if (
-            fk.parentTableId !== table.id ||
-            (!fk.enforced && !(row.event === "update" && fk.onUpdate === "follow"))
-          )
-            continue;
+          if (fk.parentTableId !== table.id || (!fk.enforced && row.event === "delete")) continue;
           if (
             row.event === "update" &&
             !(await scope.checks.parentKeyChanged(row, fk.parentIndexId, signal))
@@ -411,7 +430,7 @@ export class NativeRows {
           await add(
             fk.id,
             row.event === "delete" ? "parentDelete" : "parentUpdate",
-            row.event === "delete" ? fk.onDelete : fk.onUpdate,
+            row.event === "delete" ? fk.onDelete : updateAction(fk),
           );
         }
   }

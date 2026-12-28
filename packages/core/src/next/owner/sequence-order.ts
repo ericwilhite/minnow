@@ -6,7 +6,7 @@
  * The two agree unless a BEFORE trigger's bodies use a sequence the command's own rows use too:
  * PostgreSQL then hands its values out in turn (`rowsMeetSequences`).
  */
-import { followsOnly, type CatalogView, type TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
@@ -151,8 +151,8 @@ export function rowsMeetSequences(
     for (const child of catalog.tables)
       for (const reference of child.foreignKeys) {
         if (reference.parentTableId !== tableId) continue;
-        if (!reference.enforced && (event === "delete" || !followsOnly(reference))) continue;
-        const action = event === "delete" ? reference.onDelete : reference.onUpdate;
+        if (!reference.enforced && event === "delete") continue;
+        const action = event === "delete" ? reference.onDelete : updateAction(reference);
         if (action === "noAction" || action === "restrict") continue;
         if (action === "setDefault" && defaultUsesSequence(child, reference.columnIds)) return true;
         pending.push({

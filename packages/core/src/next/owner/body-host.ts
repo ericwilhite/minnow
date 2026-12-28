@@ -600,6 +600,7 @@ export class NativeBodyHost implements TriggerBodyHost {
           row.id,
           request.hooks,
           request.signal,
+          request.body !== null ? "body" : this.scope.statement.takesKeys ? "row" : "statement",
         );
       }
       this.#identity(request, frame);

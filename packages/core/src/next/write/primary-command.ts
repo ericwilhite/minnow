@@ -3,6 +3,7 @@
 import { ownedController } from "../signals.js";
 import type { CommandToken, WriteEvent } from "../access/statement-command.js";
 import type { TableDef } from "../access/catalog.js";
+import { KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
 import type { Batch } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf } from "../types.js";
@@ -101,7 +102,8 @@ export class NativePrimaryAdapter {
     widths: readonly number[],
   ): Promise<NativePreparedRow> {
     return this.#work(async () => {
-      if (this.#prepared || !this.scope.tables.includes(tableId)) invalid("prepared slot");
+      const written = tableId === KEY_FORWARDS_TABLE_ID || this.scope.tables.includes(tableId);
+      if (this.#prepared || !written) invalid("prepared slot");
       this.scope.commandBudget(command);
       const table = this.scope.statement.catalog.table(tableId) ?? invalid("table");
       if (

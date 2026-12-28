@@ -15,6 +15,7 @@
     "next-export-run.ts",
     "next-export-worker.ts",
     "live-check.ts",
+    "mutable-keys-run.ts",
     "published-worker.ts",
     "published-broker.ts",
     "sqllogictest-run.ts",

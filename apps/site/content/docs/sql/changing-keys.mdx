@@ -1,0 +1,247 @@
+---
+title: Changing primary keys
+description: Give a row created offline its server key. Its references move with it, and the old key keeps finding the row.
+---
+
+An app that works offline creates rows before the server has seen them, so it gives them temporary
+keys. When the server answers with the real key, the row must move to it. Child rows, open forms,
+queued requests, and other tabs still hold the old key, and they must still find the row.
+
+In Minnow you change a primary key with an ordinary `UPDATE`. In the same commit, Minnow moves every
+reference to the row and remembers the old key. For 10 days, the old key still finds the row.
+
+PostgreSQL does not remember old keys. To switch this off, see
+[turning it off](#turning-it-off).
+
+## A row created offline
+
+These examples use the [retail dataset](/#console), where `order_items.order_id` references
+`orders.order_id`. A customer places an order while the device is offline. The app gives it a key that
+the server never uses, here a negative number:
+
+```sql
+INSERT INTO orders (order_id, customer_id, store_id, channel, status, payment_method,
+  item_count, subtotal, discount, tax, shipping, total, placed_at)
+VALUES (-1, 1, 1, 'online', 'placed', 'card', 1, 20, 0, 1.6, 0, 21.6, now());
+
+INSERT INTO order_items (order_item_id, order_id, product_id, quantity, unit_price, discount, line_total)
+VALUES (-1, -1, 1, 1, 20, 0, 20);
+```
+
+Later the server answers that the real key is `900001`:
+
+```sql
+UPDATE orders SET order_id = 900001 WHERE order_id = -1;
+```
+
+That is the whole step. The order item now has `order_id = 900001`, and `-1` still finds the order:
+
+```sql
+SELECT order_id, total FROM orders WHERE order_id = -1;
+```
+
+The result has the current key, `900001`. A screen that holds the old key can read the new one there.
+
+To change many keys in one commit, give the old keys and the new ones to `db.update()`:
+
+```ts
+await db.update("orders", {
+  keys: [-1, -2],
+  changes: { order_id: [900001, 900002] },
+});
+```
+
+All the changes are made together, so rows may also swap keys.
+
+## References move with the row
+
+When a key changes, all rows that reference it change in the same commit. If the reference is part of
+the child's own primary key, the child's key changes too, and so do the references to the child.
+
+- A foreign key without `ON UPDATE` follows the key. In PostgreSQL such a key refuses the change.
+- A foreign key with an `ON UPDATE` action does what the action says, as in PostgreSQL.
+- A `NOT ENFORCED` foreign key always follows, whatever its `ON UPDATE` says. Use one when the parent
+  row may be missing, for example because the device holds only part of the parent table.
+- A column without a foreign key does not follow. Declare its reference in the schema, with
+  `{ enforced: false }` if the parent may be missing.
+
+Generated columns are computed again, and `CHECK`s are checked again, in the row and in its children.
+`UPDATE` triggers fire for each of them.
+
+<Callout>
+  An enforced foreign key has an index that finds the child rows. A `NOT ENFORCED` one does not get
+  an index by itself, and then each change of a key reads that column of the child table. For a
+  large child table, create the index: `CREATE INDEX shipments_order ON shipments (order_id)`.
+</Callout>
+
+## What the old key does
+
+| With the old key `-1`                                    | Result                                      |
+| -------------------------------------------------------- | ------------------------------------------- |
+| `SELECT`, `UPDATE`, `DELETE` with `WHERE order_id = -1`  | Uses row `900001`                           |
+| `db.update()`, `db.delete()`                             | Uses row `900001`                           |
+| `db.upsert()`, `ON CONFLICT (order_id) DO UPDATE`        | Updates row `900001`, never adds a second   |
+| `ON CONFLICT (order_id) DO NOTHING`, or without a target | Skips the row                               |
+| A plain `INSERT` of an order with the key `-1`           | Fails with `UniqueViolationError` (`23505`) |
+| An `UPDATE` that sets the key of an order to `-1`        | Fails with `UniqueViolationError` (`23505`) |
+| A new order item with `order_id = -1`                    | Stored with `order_id = 900001`             |
+
+A row whose key changes several times is found by each key it had. Each old key has its own 10 days.
+
+An old key stays with its row after the row is deleted. It finds nothing then, but `INSERT` still
+refuses it. If you upsert the old key, the new row gets the current key. If the server later sends
+the row again with the key `900001`, `-1` finds it.
+
+`ON CONFLICT` follows an old key only when the primary key is its conflict target. With another
+unique column as the target, as in `ON CONFLICT (order_number)`, and no conflict on that column, the
+old key is refused like in a plain `INSERT`.
+
+### Where Minnow looks for old keys
+
+Minnow follows an old key when a statement compares a primary key or foreign key column with a value:
+
+- **Comparisons:** `=`, `IN`, `= ANY($1)`, `IS NOT DISTINCT FROM`, and their opposites `<>`, `NOT IN`,
+  `<> ALL($1)`, `IS DISTINCT FROM`.
+- **Values:** a constant, a parameter, or an expression of them, such as `-1`, `$1`, or `-$1::int`.
+- **Places:** any `WHERE`, `HAVING`, or `ON`, also in a subquery or a view. `OR` and `NOT` work too.
+- **Composite keys:** one `AND` must give every key column one value, as in
+  `WHERE shop = 1 AND receipt = -1`, or as in `(shop, receipt) IN ((1, -1), (1, -2))`.
+
+It does not follow an old key in these cases:
+
+- A range (`<`, `BETWEEN`), `LIKE`, or a comparison with an expression of the column (`order_id + 0 = -1`).
+- A comparison with another column or with the result of a subquery. Stored references always hold
+  current keys, so joins work.
+- The keys in the rows of a `MERGE` or `UPDATE ... FROM (VALUES ...)` source, which are compared as
+  columns. There an old key matches no row, so `WHEN NOT MATCHED THEN DO NOTHING` changes nothing. Ask
+  `resolveKeys` for the current keys first.
+- A `SELECT` list, `ORDER BY`, the value in a `SET`, a `CHECK`, or a generated column.
+- A trigger body that compares a key with `NEW.x` or `OLD.x`. What a trigger writes into a foreign key
+  column is still changed to the current key.
+
+### Limits
+
+- One statement holds its key changes in memory until it commits, with those of the older keys of the same
+  rows. With a small `memoryLimitBytes`, change the keys of a large table in batches: with 24 MiB, 1,000
+  rows at a time.
+- When rows swap keys in one statement, both keys stay in use, so neither becomes an old key. The same
+  goes for a key that a `MERGE` takes from one row and gives to another: it finds the row that has it now.
+- A trigger body that names an old key, as in `WHERE order_id = -1`, finds the row if the key changed
+  before the statement that fires the trigger. A key that this same statement changes is not old yet.
+- When one statement changes the key of a row more than once, for example through a trigger, only the
+  key before the statement becomes an old key.
+- If a row is deleted and another row later gets its key, an old key of the first row finds the other
+  row. Use temporary keys that are never used twice.
+- When a parent's key changes, `ON UPDATE` can give a child a key that another row had before. This is
+  allowed, and that key then finds the child again.
+- A `NOT ENFORCED` reference to a row that is not in this database, whose key contains a reference of its
+  own, keeps the old key when that reference changes; it is brought up to date when a statement writes
+  it again, as in `UPDATE notes SET order_id = order_id, line = line` after the row has arrived.
+
+## Keys outside the database
+
+A URL, a cache, or a queue of requests can hold an old key. Ask for the current one before you use it:
+
+```ts
+await db.resolveKey("orders", -1); // 900001
+await db.resolveKeys("orders", [-1, -2, 7]); // [900001, 900002, 7]
+await db.resolveKey("receipts", [1, -1]); // a composite key, in primary key order
+```
+
+A key that Minnow does not remember comes back unchanged. The answer does not say that the row exists.
+Inside `db.transaction()`, `tx.resolveKey()` also knows the changes that the transaction made.
+
+An old key can be resolved for 10 days only. If your app may stay offline longer, keep the queue in a
+Minnow table with a foreign key to the row. Then the queue is updated in the same commit.
+
+### Hear about changes
+
+`onKeyChanges` tells the page about every changed key, from any table and any tab:
+
+```ts
+const stop = await db.onKeyChanges((changes) => {
+  for (const { table, from, to } of changes) renameHeldKey(table, from, to);
+});
+
+await stop();
+```
+
+- Each change arrives once and in commit order, and never later than the live query results of the same
+  commit.
+- It starts with the changes made after the `await`. It does not tell about earlier ones.
+- It keeps working when another tab takes over the database, and then tells what happened in between.
+- A key that is still in use is not told. For a swap you hear nothing.
+- A merge is told like any other change: from the temporary key to the key it was merged into.
+- A tab that has no contact for longer than old keys are kept does not hear what it missed.
+- With [relaxed durability](/docs/engine/transactions#durability--idle-timeout), if a crash loses the
+  newest commits, a tab may not hear of key changes that other tabs make before it connects again.
+
+### Live queries
+
+A live query for an old key keeps showing the row after its key changes. Two more things help a list or
+a form to follow:
+
+- A `"ready"` snapshot has `keyChanges`: the changed keys of all tables since the last snapshot, as
+  `{ table, from, to }`. When a commit changes keys but no row of the result, you get no new snapshot: the
+  next one lists them. `onKeyChanges` tells you about them at once.
+- With the `key` and `table` options, a row whose key changed is one change of the type `"rekey"` in
+  `changes`, not a delete and an insert. So a list can keep the row's component and its selection.
+  When two rows of the result are merged, the temporary one is deleted and the other one stays.
+  Rows that swap keys are updates: each key then has the values of the other row. If one of these keys
+  also changes before the next result, `previous` and `row` of a `"rekey"` can be two different rows. The
+  rows of the result are always right.
+
+```ts
+const orders = db.liveQuery("SELECT order_id, status FROM orders", [], {
+  key: "order_id",
+  table: "orders",
+});
+```
+
+## When the server's row is already there
+
+The server's copy of a row can arrive before the answer that names its key. Then two rows stand for the
+same order, and an `UPDATE` onto the key fails because it is taken. Merge the temporary row into the
+other one:
+
+```ts
+await db.mergeKey("orders", -1, 900001);
+```
+
+In one commit, every reference to `-1` moves to `900001`, the row `-1` goes away, and `-1` becomes an
+old key of `900001`. The row `900001` keeps its values.
+
+- Both rows must exist. If not, the call fails with `MissingKeyError`.
+- You can repeat a merge. The second call changes nothing, as long as Minnow remembers the old key and
+  the row still exists.
+- The two rows fire no triggers, and no `ON DELETE` action runs. Rows that move fire their `UPDATE`
+  triggers.
+- If a child cannot move, for example because its new key is taken, nothing changes and the call fails.
+
+## How long old keys work
+
+`keyForwardRetentionMs` sets the time, in milliseconds. The default is 10 days. It is an option of
+`MinnowDatabase.open()` and of the owner worker, beside `memoryLimitBytes`; use the same value in all
+tabs. An old key keeps the time it got when it was stored, also if you change the option later.
+
+After that time, the old key finds nothing and a new row may use it. Later changes of keys remove a few
+expired ones each, and `db.compact()` removes the rest. They are removed in the order they were stored:
+if you made the time shorter, expired ones can stay until the older ones have expired too.
+
+Old keys are stored in the database, so they are there after a reload and in a
+[snapshot](/docs/storage/snapshots). They are not synced to other devices. A database that never
+changes a key stores nothing extra.
+
+### Turning it off
+
+With `keyForwardRetentionMs: 0`, Minnow remembers no old keys and follows none, as PostgreSQL. A key
+that a row left is free for another row. References still move as described above, and `mergeKey` still
+works, but it cannot be repeated: the second call fails with `MissingKeyError`.
+`onKeyChanges` then tells nothing and `keyChanges` is empty. A live query with `key` and `table` still
+reports a row with a new key as one `"rekey"` change.
+
+## Choose temporary keys
+
+- **Never use a key that the server could use.** Take negative numbers for integer keys, or a prefix
+  such as `tmp:` for text keys. A random UUID needs nothing special: send it to the server and keep it.
+- **Never use a temporary key twice.** An `INSERT` of an old key fails while Minnow remembers it.

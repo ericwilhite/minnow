@@ -685,3 +685,30 @@ test("F19 a page that cannot read a newer build's store reloads once, and then s
   expect(loads).toBe(1);
   record("F19-reload", { again });
 });
+
+test("F20 a version that the open tabs are too old for takes the database over at once", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("too-old");
+  const a = await seeded(page, name, "one");
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: "one" });
+  const loads = new Map([a, b].map((older) => [older, 0]));
+  for (const older of loads.keys())
+    older.on("load", () => loads.set(older, (loads.get(older) ?? 0) + 1));
+  const c = await tab(await context.newPage());
+  const opened = await call(c, "open", name, {
+    store,
+    broker: "two",
+    appVersion: 2,
+  });
+  expect(opened, JSON.stringify(opened)).toMatchObject({ ok: true, hosting: true });
+  expect(opened.ms).toBeLessThan(8_000);
+  // Its worker ran once without a database, and only then the older tabs left.
+  expect((await call(c, "status")).hosted).toBe(2);
+  expect((await call(c, "query", "SELECT n FROM t WHERE id = 1")).rows).toEqual([{ n: 0 }]);
+  // Each older tab reloads, to get the new build.
+  await expect.poll(() => [...loads.values()], { timeout: 10_000 }).toEqual([1, 1]);
+  record("F20-too-old", { opened });
+});

@@ -4,7 +4,6 @@
  * rows: a record, a key list and a copied key for every row were most of a bulk DELETE's time and
  * garbage.
  */
-import type { RekeyEffect } from "../access/changes.js";
 import type { GroupDeletes } from "./state.js";
 import type { Memtable } from "./memtable.js";
 import { copyRange } from "./bytes.js";
@@ -162,9 +161,6 @@ export type DeletedRun =
       to: number;
     };
 
-/** What a live subscriber learns of each row (access/changes.ts), or that all of it is unknown. */
-export type RowRekeys = "reset" | ReadonlyArray<RekeyEffect | "reset" | null>;
-
 export interface DeletedRows {
   readonly kind: "deletes";
   readonly statement: number;
@@ -183,8 +179,6 @@ export interface DeletedRows {
   readonly keyBytes: number;
   /** Whether the row ids ascend. */
   readonly ascending: boolean;
-  /** Absent when no change feed is open. */
-  liveRekeys?: RowRekeys | null;
 }
 
 /** The log bytes of `rows` rows' key lists: each its count, then its keys. */

@@ -12,7 +12,7 @@ import { LiveStore, type LiveStoreOptions } from "../owner/live-store.js";
 import type { Param } from "../owner/api.js";
 import { captureLiveParams } from "../owner/live-params.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
+import { setup, until, publicationTurn, WITH_FORWARDS } from "./live-runtime.test-support.js";
 
 for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
   it(`preserves native store snapshots and retirement seed=${String(seed)}`, async () => {
@@ -23,7 +23,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
         fc.boolean(),
         async (values, failDecode) => {
           reach.beginHistory();
-          const f = await setup();
+          const f = await setup(undefined, undefined, WITH_FORWARDS);
           try {
             const db = new MinnowDatabaseClient(f.client, { ready: Promise.resolve() });
             await db.execute("CREATE TABLE t(id INT PRIMARY KEY, n BIGINT, hidden INT)");
@@ -116,7 +116,7 @@ for (const seed of seedsFor("next-live-store-binding", [8890, 8891]))
               expect(afterGap).toMatchObject({
                 status: "ready",
                 reset: true,
-                keyChanges: [],
+                keyChanges: [{ table: "t", from: 1, to: 2 }],
                 changes: [],
                 patch: { type: "reset" },
               });

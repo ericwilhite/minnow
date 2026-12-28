@@ -33,8 +33,9 @@ written by 0.x or a beta are refused and left unchanged.
   with `openTabs: "ask"`. If a 0.x tab makes a new 0.x store beside your 1.0 database, the 1.0 database
   still opens. See
   [moving from 0.x with tabs open](/docs/reference/versioning#moving-from-0x-with-tabs-open).
-- **Changed primary keys.** The old key no longer finds the row. Replace old keys that your app still
-  holds. See [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
+- **Changed primary keys.** An old key finds its row for 10 days, as in 0.x. Two things differ: a foreign
+  key with an `ON UPDATE` action now does what the action says, and `mergeKey()` with a missing row fails
+  with the new `MissingKeyError`. See [changing primary keys](/docs/sql/changing-keys).
 - **No result cache.** Each `db.query()` runs its query again. Use `db.liveQuery()` to keep a result.
 - **`INTEGER` has 32 bits.** `column.integer()` and SQL `INTEGER` hold -2,147,483,648 to 2,147,483,647. A
   larger value, such as `3000000000` or `Date.now()`, was stored in 0.x and now fails with `22003`. So
@@ -138,7 +139,7 @@ written by 0.x or a beta are refused and left unchanged.
 
 **Stored data**
 
-- **New stored format (`@minnowdb/core`).** The stored format is now `16` (manifest `19`). Databases
+- **New stored format (`@minnowdb/core`).** The stored format is now `17` (manifest `19`). Databases
   written by `1.0.0-beta.1` through `1.0.0-beta.3` are **not** upgraded: opening one fails with
   `DurableFormatError` and leaves its data unchanged. To keep the data, call `exportSnapshot()` while
   your app still runs the beta that wrote it. Then install this build, remove the old database with
@@ -323,6 +324,13 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Added
 
+- **Old keys keep working (`@minnowdb/core`).** After an `UPDATE` changes a primary key, the old key
+  finds the row for 10 days, so an app can replace the temporary key of an offline row while forms,
+  queues, and other tabs still hold it. `resolveKey()` and `resolveKeys()` give the current key,
+  `onKeyChanges()` tells about every change, `mergeKey()` joins a temporary row with the server's row,
+  and `db.update(table, { keys, changes })` changes many keys at once. The betas did not have this.
+  An `INSERT` of an old key is refused while it works. Set `keyForwardRetentionMs: 0` for the way of the
+  betas, which is PostgreSQL's. See [changing primary keys](/docs/sql/changing-keys).
 - **Tabs share a database without a common SharedWorker (`@minnowdb/core`).** Two builds of an app open
   at the same time, and tabs in a browser that has no `SharedWorker` (Samsung Internet, Opera Mobile),
   now connect to the tab that runs the database over a `BroadcastChannel`. Before, the second tab failed
@@ -361,9 +369,10 @@ written by 0.x or a beta are refused and left unchanged.
   `MinnowDatabaseClient` method, and `catalog()` returns the typed `SchemaCatalog`. New exported types:
   `SnapshotExportProgress`, `SnapshotImportProgress`, and `ConnectionRefusedReason` (the type of
   `ConnectionRefusedError.reason`). The published type declarations compile with `skipLibCheck: false`.
-- **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
-  64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
-  otherwise. A value you pass always wins.
+- **Larger default memory cap (`@minnowdb/core`).** The default `memoryLimitBytes` is
+  128 MiB on devices that report 2 GB of memory or less, 256 MiB at 4 GB or less, and 512 MiB
+  otherwise (it was 256 MiB in the betas). Live queries keep their rows on the page under a second
+  limit of the same size. A value you pass always wins. See [memory](/docs/engine/memory).
 - **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
   does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
   subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
@@ -376,6 +385,12 @@ written by 0.x or a beta are refused and left unchanged.
   room for the next result, and catches up when another one closes. The page's limit for
   live queries is now `memoryLimitBytes` instead of a fixed 64 MiB. See
   [memory of live queries](/docs/engine/memory#memory-of-live-queries).
+- **A slow live query no longer delays the others (`@minnowdb/core`).** In 0.20.1 the new results of one
+  commit waited for the slowest query it changed. Now all results that are ready within 200 ms after
+  the first one still appear together, so a component that reads several live queries renders once.
+  A slower one comes later on its own, and the others go on with the next commit meanwhile. For a
+  moment two live queries can then show different commits. See
+  [results of one commit](/docs/extensions/live-queries#results-of-one-commit-appear-together).
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
   on a protocol version they both support, and a tab whose version is not supported is told at once
   instead of timing out. The newest build runs the database: an older tab finishes its running work,

@@ -15,6 +15,7 @@ export async function publicOwner(
     /** The write path's memtable rows and tuning (write/test-support.ts `Harness`). */
     memtableRows?: number;
     tuning?: ConstructorParameters<typeof StorageCore>[1];
+    keyForwarding?: StorageCore["harness"]["keyForwarding"];
     /** A closed core to open again (its store survives a close): the owner after a restart. */
     core?: StorageCore;
   } = {},
@@ -22,6 +23,7 @@ export async function publicOwner(
   const core = options.core ?? new StorageCore(options.memtableRows, options.tuning);
   if (options.capBytes !== undefined)
     Object.defineProperty(core.harness, "governor", { value: new Governor(options.capBytes) });
+  if (options.keyForwarding !== undefined) core.harness.keyForwarding = options.keyForwarding;
   await core.open();
   const engine = composeEngine({
     planner: core.lowerer,

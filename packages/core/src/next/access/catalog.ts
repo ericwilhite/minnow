@@ -189,12 +189,10 @@ export interface ForeignKeyDef {
   readonly enforced: boolean;
 }
 
-/**
- * Whether the only thing `key` does is to follow a changed key of its parent: NOT ENFORCED, and no
- * action named ON UPDATE. (NOT ENFORCED with a named action does nothing, as in PostgreSQL.)
- */
-export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): boolean =>
-  !key.enforced && key.onUpdate === "follow";
+/** What `key` does when a key of its parent changes: one NOT ENFORCED follows, whatever it says. */
+export const updateAction = (
+  key: Pick<ForeignKeyDef, "enforced" | "onUpdate">,
+): ForeignKeyUpdateAction => (key.enforced ? key.onUpdate : "follow");
 
 /**
  * The index that finds the children of a foreign key: the one built for it, or, for one that is NOT

@@ -161,6 +161,9 @@ it("a live query opened afterwards says so in its snapshot; it never throws", as
       error: { code: "MINNOW_SUPERSEDED", reason: "protocol", effect: "none" },
     });
     stop();
+    await expect(old.db.onKeyChanges(() => undefined)).rejects.toMatchObject({
+      code: "MINNOW_SUPERSEDED",
+    });
     await next.close();
   }
 });

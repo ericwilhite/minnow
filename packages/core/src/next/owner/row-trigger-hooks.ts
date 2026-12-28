@@ -13,7 +13,7 @@
  * row by row, by name (`REFERENTIAL_TRIGGER`). What a turn's own writes call for waits behind all
  * that waits already, as in PostgreSQL's one queue of a statement's AFTER triggers.
  */
-import { followsOnly, type CatalogView, type TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
@@ -28,7 +28,7 @@ import {
   slotIndex,
   validAt,
 } from "../exec/kernels/vectors.js";
-import { completeWrite, writeShape } from "../exec/modify-returning.js";
+import { completeWrite, followedRows, writeShape } from "../exec/modify-returning.js";
 import type { RowTriggerHooks } from "../exec/row-hooks.js";
 import { SORT_ROW_VIEW_BYTES } from "../exec/sort-row.js";
 import type { StatementRules } from "../exec/statement-rules.js";
@@ -162,9 +162,9 @@ export function rowHookTables(
         }
         const index = table.indexes.find(({ id }) => id === reference.parentIndexId);
         if (index?.columnIds.some(moves) === false) continue;
-        if (!reference.enforced && !followsOnly(reference)) continue;
-        if (reference.onUpdate !== "follow" && !actions && needsActions()) return null;
-        if (reference.onUpdate !== "restrict" && reference.onUpdate !== "noAction") assigns();
+        const action = updateAction(reference);
+        if (action !== "follow" && !actions && needsActions()) return null;
+        if (action !== "restrict" && action !== "noAction") assigns();
       }
   }
   return [...tables];
@@ -519,14 +519,15 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
             one.rows[0] = batch.selection?.rows[k] ?? k;
             const own = { ...batch, selection: one };
             count += await rules.writeOwn(written.id, generated, async (complete) => {
-              const { columns } = await completeWrite(shape, own, complete);
+              const followed = await followedRows(writer, shape, own, root.assigned);
+              const { columns } = await completeWrite(shape, own, complete, followed);
               return rules.withPrevalidated(written.id, async () =>
                 writer[kind]({ ...own, columns }, null),
               );
             });
           }
         } else {
-          const { columns } = await completeWrite(shape, batch, null);
+          const { columns } = await completeWrite(shape, batch, null, null);
           count = await writer[kind]({ ...batch, columns }, null);
         }
         if (count > 0 && kind !== "insert") statement.noteFtsMutation(written.id, kind);

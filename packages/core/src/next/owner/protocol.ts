@@ -1,5 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { SnapshotOp } from "./snapshot-api.js";
 /**
  * The owner/client wire protocol: every message that crosses the MessagePort between a client
@@ -63,6 +63,15 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   holds (no wait in the common case: a read snapshot sees only durable commits).
  * - A stream whose request is not `live` (below) and whose frames stay unreleased for
  *   `ABANDONED_STREAM_MS` is treated as abandoned: cancelled, frames released, `SessionLostError`.
+ *
+ * ## Live results
+ * - A commit's changed results go out in one turn of the owner (live/runtime.ts). Each is a `live`
+ *   message of its own; all but the last on a connection carry `more`, and the client hands them out
+ *   together with the last one, so that whoever reads several of them renders once.
+ * - Any other message ends the turn too, and so does the loss of the connection, after which the
+ *   client subscribes again. A client without subscription `seq` ignores its results.
+ * - The client acknowledges a result once it is installed. Until then the owner keeps it charged
+ *   and sends no newer one, so what a turn keeps on the page is bounded by the owner's live share.
  *
  * ## Cancellation and its acknowledgement
  * - `cancel { target }` asks the owner to stop request `target`. Its acknowledgement is the
@@ -248,7 +257,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  */
 import type { PhysicalType } from "../types.js";
 import type { WireError } from "./errors.js";
-import type { FramePayload, WireInputColumn } from "./frame.js";
+import type { FramePayload, WireFlat, WireInputColumn } from "./frame.js";
+import type { LiveResultBytes } from "./live-bytes.js";
 
 /** A session's transaction state as the owner reports it. */
 export type TransactionState = "idle" | "open" | "failed" | "timedOut";
@@ -265,14 +275,18 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  *
  * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
  * further past `resolvedThrough` than the window: an owner without it refuses such a request.
+ *
+ * 13 has the calls that resolve and merge keys, and sends the changed primary keys before the live
+ * results of their commit. The owner also counts what a client will keep for a live result
+ * (`Done.liveSize`, `Live.size`): a client cannot show a result of an owner that does not say it.
  */
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 13;
 /**
  * The oldest protocol version this build still speaks (owner and client alike). 1.0 is the first
  * release of the 1.0 protocol chain, so its range is the one version; a later build that keeps
- * reading 12's messages keeps 12 here.
+ * reading 13's messages keeps 13 here.
  */
-export const MIN_PROTOCOL_VERSION = 12;
+export const MIN_PROTOCOL_VERSION = 13;
 /**
  * Optional protocol features this build supports, offered in `hello` and intersected in
  * `welcome`. Additive features land here instead of bumping `PROTOCOL_VERSION`; 1.0 has none.
@@ -524,7 +538,8 @@ export interface WriteRequest extends RequestHeader {
   readonly t: "write";
   readonly session: SessionId;
   readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
+  /** `merge` is `mergeKey`: `keys` holds two rows, the source and the target, and nothing else. */
+  readonly op: "insert" | "upsert" | "update" | "delete" | "merge";
   /**
    * Input column names, parallel to `columns`. For `delete`, the primary key columns only. For
    * `update`, the primary key columns plus the columns to set.
@@ -532,6 +547,11 @@ export interface WriteRequest extends RequestHeader {
   readonly names: readonly string[];
   readonly columns: readonly WireInputColumn[];
   readonly rowCount: number;
+  /**
+   * For `update`: the primary keys of the rows to change, one input column per key column in key
+   * order. `names` may then hold key columns: they are new values.
+   */
+  readonly keys?: readonly WireInputColumn[];
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
   /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
@@ -540,6 +560,20 @@ export interface WriteRequest extends RequestHeader {
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
 }
+
+/** What a batch write asks for, apart from its transport. */
+export type BatchWrite = Pick<
+  WriteRequest,
+  | "table"
+  | "op"
+  | "names"
+  | "columns"
+  | "rowCount"
+  | "keys"
+  | "ignoreConflicts"
+  | "conflictWhere"
+  | "returning"
+>;
 
 /**
  * Subscribes to a query: the first reply is its result (`rows`/`done`, kept open), then `live`
@@ -552,6 +586,21 @@ export interface SubscribeRequest extends RequestHeader {
   readonly params: readonly WireValue[];
 }
 
+/**
+ * Opens the connection's stream of key changes (rekeys and merges, every table), one at most:
+ * answered with `keyChangesOpened`, then `keyChanges` for the commits that recorded some, each
+ * acknowledged with `liveAck` (`version`: its `through`). A client that shows key changes with live
+ * results opens it before it subscribes. Ends with `cancel { close: true }`, `liveEnded` or `error`.
+ */
+export interface KeyChangesOpenRequest extends RequestHeader {
+  readonly t: "keyChangesOpen";
+  /**
+   * The last ordinal this client delivered from the same database: later changes that are still
+   * stored are sent first. Omit it to start with the next commit, and after `databaseReplaced`.
+   */
+  readonly after?: number;
+}
+
 /** Catalog and administration calls whose reply is a structured-clone `value`. */
 export interface AdminRequest extends RequestHeader {
   readonly t: "admin";
@@ -561,14 +610,33 @@ export interface AdminRequest extends RequestHeader {
   readonly args: readonly WireValue[];
 }
 
+/** Administration that reads what a SQL session sees; every other op names no session. */
+const SESSION_ADMIN_OPS = ["describeCatalog", "explain", "resolveKeys"] as const;
+export type SessionAdminOp = (typeof SESSION_ADMIN_OPS)[number];
+export const isSessionAdminOp = (op: string): op is SessionAdminOp =>
+  (SESSION_ADMIN_OPS as readonly string[]).includes(op);
+
+/**
+ * The value of `resolveKeys`, whose args are the table and the keys (composite ones as arrays). A
+ * key in no part names no row and comes back as it was given.
+ */
+export interface ResolvedKeys {
+  /** The primary key's columns. */
+  readonly columns: readonly WireColumnMeta[];
+  /** `rows`: positions among the keys given; `columns`: their current keys. */
+  readonly parts: ReadonlyArray<{
+    readonly rows: Uint32Array;
+    readonly columns: readonly WireFlat[];
+  }>;
+}
+
 /**
  * The administrative surface (devtools, Kysely introspection). Each op's argument and value shape
  * is fixed by its client method in api.ts. Snapshot export streams through `rows` frames of bytes.
  */
 export type AdminOp =
   | SnapshotOp
-  | "describeCatalog"
-  | "explain"
+  | SessionAdminOp
   | "catalog"
   | "storageStats"
   | "memoryStats"
@@ -586,6 +654,7 @@ export type Request =
   | EndRequest
   | WriteRequest
   | SubscribeRequest
+  | KeyChangesOpenRequest
   | AdminRequest;
 
 export interface Cancel {
@@ -624,7 +693,7 @@ export interface Liveness {
 
 /**
  * The client has taken live update `version` of subscription `target`: its frames are released
- * and one more update may follow.
+ * and one more update may follow. For the stream of key changes, `version` is the `through` it took.
  */
 export interface LiveAck {
   readonly t: "liveAck";
@@ -792,7 +861,9 @@ export interface Done {
   /** Initial live result acknowledgement token; the request slot itself is settled. */
   readonly liveVersion?: number;
   readonly liveReset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /** As on `Live`. */
+  readonly keysThrough?: number;
+  readonly liveSize?: LiveResultBytes;
   readonly t: "done";
   readonly seq: number;
   readonly columns: readonly WireColumnMeta[] | null;
@@ -853,14 +924,56 @@ export interface Failure {
  */
 export interface Live {
   readonly reset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /**
+   * The ordinal of the last key change its snapshot shows. The connection's `keyChanges` stream has
+   * sent everything up to it before this message, so the key changes of this result are those after
+   * the `keysThrough` of the last result the client installed. They are complete also with `reset`.
+   */
+  readonly keysThrough?: number;
+  /**
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys
+   * that rows got since the last acknowledged result, so that a keyed diff can name a `rekey`. A
+   * merge is not in it: no row got a key.
+   */
+  readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */
   readonly lsn?: number;
   readonly t: "live";
   readonly seq: number;
   readonly version: number;
+  /**
+   * Another result of the same turn follows on this connection: the client hands them out together
+   * once one without `more` or any other message arrives.
+   */
+  readonly more?: true;
+  /** What the client will keep for this result, which the owner counts (live-bytes.ts). */
+  readonly size: LiveResultBytes;
   readonly columns: readonly WireColumnMeta[] | null;
   readonly frames: readonly FramePayload[];
+}
+
+/**
+ * The answer to `keyChangesOpen`: every change after `through` will be sent. When `through` is above
+ * the `after` asked for, the changes in between have expired: the client goes on from `through` and
+ * reports nothing for the gap. When it is below, the client lowers its watermark to it.
+ */
+export interface KeyChangesOpened {
+  readonly t: "keyChangesOpened";
+  readonly seq: number;
+  readonly through: number;
+}
+
+/**
+ * Key changes in ordinal order, complete through `through` (live-keys.ts `readKeyChanges`). A commit
+ * with many comes in several parts. They precede the live results that show the same commit.
+ */
+export interface KeyChangesUpdate {
+  readonly t: "keyChanges";
+  readonly seq: number;
+  readonly through: number;
+  /** Changes before `through` expired before they were sent: `runs` is empty. */
+  readonly gap: boolean;
+  readonly runs: readonly KeyChangeRun[];
 }
 
 export interface LiveEnded {
@@ -945,6 +1058,8 @@ export type OwnerMessage =
   | Reply
   | Live
   | LiveEnded
+  | KeyChangesOpened
+  | KeyChangesUpdate
   | Alive
   | SessionAborted
   | StepDown
@@ -973,6 +1088,7 @@ const CLIENT_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
   "cancel",
   "release",
@@ -992,6 +1108,7 @@ const HEADER_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
 ]);
 
@@ -1127,6 +1244,11 @@ export function parseClientMessage(value: unknown): ClientMessage {
     throw new ProtocolError("Prepare text must be a string");
   if (kind === "subscribe" && typeof (value as { text?: unknown }).text !== "string")
     throw new ProtocolError("Subscribe text must be a string");
+  if (kind === "keyChangesOpen") {
+    const { after } = value as { after?: unknown };
+    if (after !== undefined && !(Number.isSafeInteger(after) && (after as number) >= 0))
+      throw new ProtocolError("keyChangesOpen needs an ordinal or none");
+  }
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {
