@@ -3,12 +3,14 @@
  * `runNow`, `runInitPlan`, and `lookupSegments`.
  */
 import { describe, expect, it, vi } from "vitest";
+import type { IndexCursor } from "../access/key-index.js";
+import type { MemorySegment } from "../access/snapshot.js";
 import { createExecutor } from "../exec/create.js";
 import { compileFastPoint } from "../exec/fast-point.js";
 import { taskClock } from "../exec/pipeline.js";
 import { directChunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, type Grant } from "../memory/governor.js";
 import { composeEngine } from "../owner/compose.js";
 import { MinnowDatabase } from "../owner/database.js";
 import type { RunContext } from "../owner/engine.js";
@@ -421,70 +423,231 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
       await core.execute("INSERT INTO item VALUES (1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c')");
       await core.execute("INSERT INTO dup VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'z')");
 
-      // LIMIT 0 inside scalar subquery returns NULL instead of 21000 even when >1 row matches.
-      expect(
-        rowsOf(await core.execute("SELECT (SELECT id FROM dup WHERE k = 1 LIMIT 0) AS v")),
-      ).toEqual([{ v: null }]);
-      expect(
-        rowsOf(
-          await core.execute(
+      // LIMIT 0 inside scalar subquery returns NULL instead of 21000 and never opens the index.
+      {
+        const dupId = core.harness.path.catalog.tableByName("dup")?.id;
+        if (dupId === undefined) throw new Error("Missing dup table");
+        let dupIndexOps = 0;
+        const snap = core.harness.path.pin();
+        const spySnap = new Proxy(snap, {
+          get(target, prop) {
+            if (prop === "index") {
+              return (tableId: number, indexId: number) => {
+                const idx = target.index(tableId, indexId);
+                if (tableId !== dupId) return idx;
+                return new Proxy(idx, {
+                  get(it, ip) {
+                    if (ip === "planProbe" || ip === "planRange" || ip === "probe") {
+                      return (...args: unknown[]) => {
+                        dupIndexOps++;
+                        return (Reflect.get(it, ip, it) as (...a: unknown[]) => unknown).apply(
+                          it,
+                          args,
+                        );
+                      };
+                    }
+                    const v: unknown = Reflect.get(it, ip, it);
+                    return typeof v === "function"
+                      ? (v as (...a: unknown[]) => unknown).bind(it)
+                      : v;
+                  },
+                });
+              };
+            }
+            const v: unknown = Reflect.get(target, prop, target);
+            return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+          },
+        });
+        try {
+          for (const sql of [
+            "SELECT (SELECT id FROM dup WHERE k = 1 LIMIT 0) AS v",
             "SELECT id, (SELECT id FROM dup WHERE k = 1 LIMIT 0) AS v FROM item WHERE id = 1",
-          ),
-        ),
-      ).toEqual([{ id: 1, v: null }]);
+          ]) {
+            const prep = core.prepare(sql);
+            const rows = await core.read(prep, [], undefined, core.harness.governor, spySnap);
+            expect(oracleRows(rows)).toEqual(
+              sql.includes("FROM item") ? [{ id: 1, v: null }] : [{ v: null }],
+            );
+          }
+          expect(dupIndexOps).toBe(0);
+        } finally {
+          snap.release();
+        }
+      }
 
-      // Outer 0 rows never evaluates a projection initPlan.
-      expect(
-        rowsOf(
-          await core.execute(
-            "SELECT (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id = 999999",
-          ),
-        ),
-      ).toEqual([]);
+      // Outer 0 rows (both point lookup and ordered index range) never evaluate a SELECT-list subquery.
+      for (const emptySql of [
+        "SELECT (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id = 999999",
+        "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE k = 999",
+        "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE k = 999 OFFSET 10",
+      ]) {
+        const lowered = core.lowerer.lower(emptySql, core.context());
+        expect(lowered.kind).toBe("query");
+        if (lowered.kind === "query")
+          expect(compileFastPoint(lowered.plan), emptySql).not.toBeNull();
+        expect(rowsOf(await core.execute(emptySql)), emptySql).toEqual([]);
+      }
 
-      // Inner-project initPlan (evaluated before OFFSET skips rows) MUST run and raise 21000.
-      await expectSqlState(
-        core.execute(
-          "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id >= 1 ORDER BY id OFFSET 10",
-        ),
-        "21000",
-      );
-      await expectSqlState(
-        core.execute(
-          "SELECT id FROM item WHERE id >= 1 ORDER BY (SELECT id FROM dup WHERE k = 1), id OFFSET 10",
-        ),
-        "21000",
-      );
+      // OFFSET in a derived table skips rows before the outer SELECT-list subquery runs (returns []).
+      {
+        const offsetBeforeOuterSql =
+          "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM (SELECT id FROM item WHERE id IN (1, 2) OFFSET 10) s";
+        const lowered = core.lowerer.lower(offsetBeforeOuterSql, core.context());
+        expect(lowered.kind).toBe("query");
+        if (lowered.kind === "query") expect(compileFastPoint(lowered.plan)).not.toBeNull();
+        expect(rowsOf(await core.execute(offsetBeforeOuterSql))).toEqual([]);
+      }
 
-      // Borrow cleanup: fast-point initPlan and row reads release every memory borrow before exit.
-      expect(
-        rowsOf(
-          await core.execute(
-            "SELECT id, pad, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id = 1",
-          ),
-        ),
-      ).toEqual([{ id: 1, pad: "a", lbl: "z" }]);
-      const snap = core.harness.path.pin();
-      try {
-        for (const name of ["item", "dup"]) {
-          const tableId = core.harness.path.catalog.tableByName(name)?.id;
-          if (tableId === undefined) throw new Error(`Missing table ${name}`);
+      // Inner-project initPlan (same query block as OFFSET) runs before OFFSET skips rows -> 21000.
+      for (const preOffsetSql of [
+        "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE k = 10 OFFSET 10",
+        "SELECT id, (SELECT id FROM dup WHERE k = 1) AS v FROM item WHERE id >= 1 ORDER BY id OFFSET 10",
+        "SELECT id FROM item WHERE id >= 1 ORDER BY (SELECT id FROM dup WHERE k = 1), id OFFSET 10",
+      ]) {
+        const lowered = core.lowerer.lower(preOffsetSql, core.context());
+        if (preOffsetSql.includes("k = 10") && lowered.kind === "query") {
+          expect(compileFastPoint(lowered.plan), preOffsetSql).not.toBeNull();
+        }
+        await expectSqlState(core.execute(preOffsetSql), "21000");
+      }
+
+      // Borrow lifecycle on the exact snapshot that ran the query:
+      // 1) Fast-point row reads and initPlans release every memory borrow they start.
+      // 2) Pre-existing borrows held by an outer reader survive both varlen sizing and row fetch.
+      {
+        const itemTableDef = core.harness.path.catalog.tableByName("item");
+        const dupTableDef = core.harness.path.catalog.tableByName("dup");
+        if (itemTableDef === undefined || dupTableDef === undefined) {
+          throw new Error("Missing item/dup table");
+        }
+        await core.execute(`INSERT INTO item VALUES (99, 99, '${"z".repeat(40 * 1024)}')`);
+        const snap = core.harness.path.pin();
+        const memSegOf = (
+          tableId: number,
+        ): MemorySegment & {
+          readonly borrowing?: boolean;
+          endBorrow?: () => void;
+        } => {
           const tbl = snap.table(tableId, {
             budget: { allocate: () => false, free: () => undefined },
           });
           if (tbl instanceof Promise) throw new Error("Expected sync table");
-          for (const seg of tbl.segments) {
-            if (seg.kind === "memory") {
-              expect((seg as { readonly borrowing?: boolean }).borrowing).toBe(false);
-            }
+          const seg = tbl.segments.find((s): s is MemorySegment => s.kind === "memory");
+          if (seg === undefined)
+            throw new Error(`Missing memory segment for table ${String(tableId)}`);
+          return seg;
+        };
+        try {
+          const itemSeg = memSegOf(itemTableDef.id);
+          const dupSeg = memSegOf(dupTableDef.id);
+          expect(itemSeg.borrowing).toBe(false);
+          expect(dupSeg.borrowing).toBe(false);
+
+          // Non-retained read (`coversFullLeaf === false` via LIMIT 1) must end borrows it starts.
+          const prepRead = core.prepare(
+            "SELECT id, pad, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id >= 1 ORDER BY id LIMIT 1",
+          );
+          const readRes = await core.read(prepRead, [], undefined, core.harness.governor, snap);
+          expect(oracleRows(readRes)).toEqual([{ id: 1, pad: "a", lbl: "z" }]);
+          expect(itemSeg.borrowing).toBe(false);
+          expect(dupSeg.borrowing).toBe(false);
+
+          // Hold an outer borrow on both segments; fast-point varlen sizing (including >32 KiB bail),
+          // non-varlen non-retained row fetch, and initPlan fetch must preserve it.
+          const itemIdCol = itemTableDef.columns[0]?.id ?? 0;
+          const dupIdCol = dupTableDef.columns[0]?.id ?? 0;
+          await itemSeg.portableChunk?.(itemIdCol, 0);
+          await dupSeg.portableChunk?.(dupIdCol, 0);
+          expect(itemSeg.borrowing).toBe(true);
+          expect(dupSeg.borrowing).toBe(true);
+
+          try {
+            // Varlen sizing bail (>32 KiB) preserves outer borrow.
+            const prepWide = core.prepare("SELECT id, pad FROM item WHERE id = 99");
+            const wideRes = await core.read(prepWide, [], undefined, core.harness.governor, snap);
+            expect(oracleRows(wideRes)[0]?.id).toBe(99);
+            expect(itemSeg.borrowing).toBe(true);
+
+            // Non-varlen, non-retained row fetch + initPlan fetch preserves outer borrows.
+            const prepFetch = core.prepare(
+              "SELECT id, k, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id >= 1 ORDER BY id LIMIT 1",
+            );
+            const fetchRes = await core.read(prepFetch, [], undefined, core.harness.governor, snap);
+            expect(oracleRows(fetchRes)).toEqual([{ id: 1, k: 10, lbl: "z" }]);
+            expect(itemSeg.borrowing).toBe(true);
+            expect(dupSeg.borrowing).toBe(true);
+          } finally {
+            itemSeg.endBorrow?.();
+            dupSeg.endBorrow?.();
           }
+        } finally {
+          snap.release();
         }
-      } finally {
-        snap.release();
       }
 
-      // Live governor charge for buffered initPlan scalar value: held while cursor is open,
-      // released cleanly when cursor closes.
+      // Async fast initPlan bail is tried once per query execution (never retried on fallback).
+      {
+        const dupId = core.harness.path.catalog.tableByName("dup")?.id;
+        if (dupId === undefined) throw new Error("Missing dup table");
+        let abortedOpens = 0;
+        const snap = core.harness.path.pin();
+        const asyncDupSnap = new Proxy(snap, {
+          get(target, prop) {
+            if (prop === "index") {
+              return (tableId: number, indexId: number) => {
+                const idx = target.index(tableId, indexId);
+                if (tableId !== dupId) return idx;
+                return new Proxy(idx, {
+                  get(it, ip) {
+                    if (ip === "planProbe") {
+                      return (...args: Parameters<typeof it.planProbe>) => {
+                        const plan = it.planProbe(...args);
+                        return {
+                          ...plan,
+                          open(opts: Parameters<typeof plan.open>[0]): IndexCursor {
+                            const cur = plan.open(opts);
+                            opts.signal.addEventListener(
+                              "abort",
+                              () => {
+                                abortedOpens++;
+                              },
+                              { once: true },
+                            );
+                            return {
+                              skip: (n) => cur.skip(n),
+                              next: (out) => Promise.resolve().then(() => cur.next(out)),
+                              close: () => cur.close(),
+                            };
+                          },
+                        };
+                      };
+                    }
+                    const v: unknown = Reflect.get(it, ip, it);
+                    return typeof v === "function"
+                      ? (v as (...a: unknown[]) => unknown).bind(it)
+                      : v;
+                  },
+                });
+              };
+            }
+            const v: unknown = Reflect.get(target, prop, target);
+            return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+          },
+        });
+        try {
+          const prep = core.prepare(
+            "SELECT id, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id = 1",
+          );
+          const res = await core.read(prep, [], undefined, core.harness.governor, asyncDupSnap);
+          expect(oracleRows(res)).toEqual([{ id: 1, lbl: "z" }]);
+          expect(abortedOpens).toBe(1);
+        } finally {
+          snap.release();
+        }
+      }
+
+      // Live governor charge for buffered initPlan scalar value: the dedicated init scalar grant
+      // holds >= 4000 bytes while the cursor is open and frees them explicitly before grant.close().
       const largeRows = Array.from({ length: 400 }, (_, i) => ({
         id: 100 + i,
         k: i % 5,
@@ -494,6 +657,26 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
       const wideLabel = "w".repeat(4000);
       await core.execute(`INSERT INTO dup VALUES (99, 99, '${wideLabel}')`);
       const gov = new Governor(32 * 1024 * 1024);
+      let initGrant: Grant | null = null;
+      const grantEvents: string[] = [];
+      const origTryAdmit = gov.tryAdmit.bind(gov);
+      vi.spyOn(gov, "tryAdmit").mockImplementation((req) => {
+        const g = origTryAdmit(req);
+        if (g !== null && /\/init#\d+\/scalar$/.test(req.label)) {
+          initGrant = g;
+          const origFree = g.free.bind(g);
+          const origClose = g.close.bind(g);
+          g.free = (bytes: number) => {
+            grantEvents.push(`free:${String(bytes)}`);
+            origFree(bytes);
+          };
+          g.close = () => {
+            grantEvents.push(`close:allocated=${String(g.allocated)}`);
+            origClose();
+          };
+        }
+        return g;
+      });
       const prepared = core.prepare(
         "SELECT id, pad, (SELECT label FROM dup WHERE id = 99) AS big FROM item ORDER BY id",
       );
@@ -501,13 +684,16 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
       try {
         const frame = await started.execution.results.next();
         expect(frame).not.toBeNull();
-        expect(gov.usedBytes).toBeGreaterThan(0);
+        expect(initGrant).not.toBeNull();
+        expect((initGrant as Grant | null)?.allocated).toBeGreaterThanOrEqual(4000);
         frame?.release();
       } finally {
         started.execution.cancel();
         await started.execution.executed.catch(() => undefined);
         started.release();
       }
+      expect(grantEvents.some((e) => e.startsWith("free:"))).toBe(true);
+      expect(grantEvents).toContain("close:allocated=0");
       expect(gov.usedBytes).toBe(0);
     } finally {
       await core.close();

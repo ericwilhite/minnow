@@ -1,10 +1,13 @@
 /**
  * Regression tests for fast-point execution and bounded memory-scan predicate evaluation.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { IndexCursor } from "../access/key-index.js";
 import { compileFastPoint } from "../exec/fast-point.js";
+import { taskClock } from "../exec/pipeline.js";
 import { directChunkReads } from "../exec/scan.js";
 import type { PhysicalPlan } from "../ir/ir.js";
+import { Governor } from "../memory/governor.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { oracleRows, type NextStatementResult } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -315,4 +318,223 @@ describe("fast-point regressions", () => {
       await core.close();
     }
   });
+
+  it("preserves prior count across sync-to-async cursor transitions and slice-clock yields in outer and subquery COUNT(*)", async () => {
+    const core = await new StorageCore(1024).open();
+    try {
+      await core.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)");
+      await core.writeBatch(
+        "insertBatch",
+        "items",
+        Array.from({ length: 500 }, (_, i) => ({ id: i + 1, val: i })),
+      );
+      await core.harness.path.quiesce();
+
+      const runWithChunkedCursor = async (
+        sql: string,
+        chunks: ReadonlyArray<{ readonly count: number; readonly async: boolean }>,
+        dueAfterFirstSync = false,
+      ): Promise<{ readonly total: number; readonly maxStep: number; readonly closed: number }> => {
+        const pin = core.harness.path.pin();
+        let maxStep = 0;
+        let closed = 0;
+        let dueCalls = 0;
+        const dueSpy = dueAfterFirstSync
+          ? vi.spyOn(taskClock, "due").mockImplementation(() => {
+              dueCalls++;
+              return dueCalls === 1;
+            })
+          : vi.spyOn(taskClock, "due").mockReturnValue(false);
+        const proxyPin = new Proxy(pin, {
+          get(target, prop) {
+            if (prop === "index") {
+              return (tableId: number, indexId: number) => {
+                const idx = target.index(tableId, indexId);
+                return new Proxy(idx, {
+                  get(it, ip) {
+                    if (ip === "planRange") {
+                      return (...args: Parameters<typeof it.planRange>) => {
+                        const plan = it.planRange(...args);
+                        return {
+                          ...plan,
+                          open(): IndexCursor {
+                            let stepIdx = 0;
+                            return {
+                              skip(step: number) {
+                                maxStep = Math.max(maxStep, step);
+                                const chunk = chunks[stepIdx++];
+                                if (chunk === undefined) return 0;
+                                return chunk.async ? Promise.resolve(chunk.count) : chunk.count;
+                              },
+                              next() {
+                                return 0;
+                              },
+                              close() {
+                                closed++;
+                              },
+                            };
+                          },
+                        };
+                      };
+                    }
+                    const v: unknown = Reflect.get(it, ip, it);
+                    return typeof v === "function"
+                      ? (v as (...a: unknown[]) => unknown).bind(it)
+                      : v;
+                  },
+                });
+              };
+            }
+            const v: unknown = Reflect.get(target, prop, target);
+            return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+          },
+        });
+        try {
+          const prep = core.prepare(sql);
+          const rows = await core.read(prep, [], undefined, core.harness.governor, proxyPin);
+          const out = oracleRows(rows);
+          expect(out).toHaveLength(1);
+          return { total: Number(out[0]?.c), maxStep, closed };
+        } finally {
+          dueSpy.mockRestore();
+          pin.release();
+        }
+      };
+
+      const mixedChunks = [
+        { count: 100, async: false },
+        { count: 50, async: true },
+        { count: 25, async: false },
+      ];
+      const syncChunks = [
+        { count: 100, async: false },
+        { count: 50, async: false },
+      ];
+
+      for (const sql of [
+        "SELECT COUNT(*) AS c FROM items WHERE id >= 1 AND id <= 50",
+        "SELECT (SELECT COUNT(*) FROM items WHERE id >= 1 AND id <= 50) AS c",
+        "SELECT id, (SELECT COUNT(*) FROM items WHERE id >= 1 AND id <= 50) AS c FROM items WHERE val >= 0 ORDER BY id LIMIT 1",
+      ]) {
+        if (!sql.includes("val >= 0")) {
+          const lowered = core.lowerer.lower(sql, core.context());
+          expect(lowered.kind).toBe("query");
+          if (lowered.kind === "query") expect(compileFastPoint(lowered.plan), sql).not.toBeNull();
+        }
+        const mixed = await runWithChunkedCursor(sql, mixedChunks, false);
+        expect(mixed.total, `${sql} sync->async`).toBe(175);
+        expect(mixed.maxStep, `${sql} step cap`).toBeLessThanOrEqual(16_384);
+        expect(mixed.closed, `${sql} cursor closed`).toBe(1);
+
+        const paused = await runWithChunkedCursor(sql, syncChunks, true);
+        expect(paused.total, `${sql} slice-clock yield`).toBe(150);
+        expect(paused.maxStep, `${sql} step cap`).toBeLessThanOrEqual(16_384);
+        expect(paused.closed, `${sql} cursor closed`).toBe(1);
+      }
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  });
+
+  it("cancels cleanly during every cold page read of point, range, IN, count, and scalar subquery queries", async () => {
+    const core = await new StorageCore(256, { merges: { mode: "off" } }).open();
+    try {
+      await core.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, k INTEGER, s TEXT)");
+      await core.execute("CREATE TABLE u (id INT PRIMARY KEY, k INTEGER)");
+      for (let g = 0; g < 6; g++) {
+        await core.writeBatch(
+          "insertBatch",
+          "t",
+          Array.from({ length: 256 }, (_, r) => ({
+            id: g * 256 + r + 1,
+            k: r % 7,
+            s: "s".repeat(1 + (r % 90)),
+          })),
+        );
+        await core.harness.path.quiesce();
+      }
+      await core.writeBatch(
+        "insertBatch",
+        "u",
+        Array.from({ length: 300 }, (_, r) => ({ id: r + 1, k: r * 3 })),
+      );
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+
+      const queries = [
+        "SELECT id, k, s FROM t WHERE id = 777",
+        "SELECT id, s FROM t WHERE id BETWEEN 250 AND 260 ORDER BY id",
+        "SELECT id, s FROM t WHERE id IN (3, 500, 1000)",
+        "SELECT count(*) c FROM t WHERE id > 100",
+        "SELECT k, (SELECT s FROM t WHERE id = 5) q FROM u WHERE id = 7",
+        "SELECT id, s FROM t WHERE id = (SELECT k FROM u WHERE id = 9)",
+      ];
+
+      const formatRows = (res: NextStatementResult): string =>
+        JSON.stringify(rowsOf(res), (_, v: unknown) => (typeof v === "bigint" ? String(v) : v));
+
+      for (const sql of queries) {
+        let points = 0;
+        let rejected = 0;
+        let want = "";
+        for (let n = 0; n < 60; n++) {
+          await core.reopen();
+          const space = core.harness.space as unknown as {
+            read: (...args: unknown[]) => Promise<unknown>;
+          };
+          const realRead = space.read.bind(space);
+          let seen = 0;
+          let wakeHit!: () => void;
+          let releaseGate!: () => void;
+          const hit = new Promise<void>((resolve) => {
+            wakeHit = resolve;
+          });
+          const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+          space.read = (...args: unknown[]) => {
+            if (seen++ !== n) return realRead(...args);
+            wakeHit();
+            return gate.then(() => realRead(...args));
+          };
+
+          const queryGov = new Governor(32 * 1024 * 1024);
+          const controller = new AbortController();
+          const query = core.execute(sql, [], controller.signal, queryGov).then(
+            (res) => ({ rejected: false as const, text: formatRows(res) }),
+            () => ({ rejected: true as const, text: "REJECTED" }),
+          );
+          const first = await Promise.race([
+            hit.then(() => "hit" as const),
+            query.then(() => "end" as const),
+          ]);
+          if (first === "end") {
+            want = (await query).text;
+            space.read = realRead;
+            expect(queryGov.usedBytes, `${sql} leak on complete`).toBe(0);
+            break;
+          }
+          points++;
+          controller.abort(new Error("stop"));
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          releaseGate();
+          const settled = await query;
+          if (settled.rejected) rejected++;
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          space.read = realRead;
+
+          expect(queryGov.usedBytes, `${sql} leak at read #${String(n)}`).toBe(0);
+          const again = formatRows(await core.execute(sql));
+          if (want === "") want = again;
+          expect(again, `${sql} follow-up mismatch at read #${String(n)}`).toBe(want);
+        }
+        expect(points, `${sql} intercepted at least one cold page read`).toBeGreaterThan(0);
+        expect(rejected, `${sql} rejected at least one cancelled read`).toBeGreaterThan(0);
+      }
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 100_000);
 });
