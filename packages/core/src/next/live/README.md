@@ -81,6 +81,5 @@ pnpm exec vitest run --project unit --no-file-parallelism \
   packages/core/src/next/live \
   packages/core/src/next/testing/live-*.test.ts \
   packages/core/src/next/write/changes*.test.ts \
-  packages/core/src/next/exec/result-retain.test.ts \
   packages/core/src/next/exec/retirement.test.ts
 ```
