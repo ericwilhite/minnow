@@ -844,6 +844,55 @@ describe.each(["", " NOT ENFORCED"])("a retired key that a parent%s gives back",
     });
 });
 
+it("a NOT ENFORCED reference to a row that is not here stays, until it is written again", async () => {
+  await run(
+    "CREATE TABLE orders (order_id INTEGER PRIMARY KEY)",
+    `CREATE TABLE lines (order_id INTEGER REFERENCES orders (order_id) NOT ENFORCED, line INTEGER,
+      PRIMARY KEY (order_id, line))`,
+    `CREATE TABLE notes (id INTEGER PRIMARY KEY, order_id INTEGER, line INTEGER, v TEXT,
+      FOREIGN KEY (order_id, line) REFERENCES lines (order_id, line) NOT ENFORCED)`,
+    "INSERT INTO orders VALUES (-1)",
+    "INSERT INTO lines VALUES (-1, 6)",
+    "INSERT INTO notes VALUES (1, -1, 5, 'no such line'), (2, -1, 6, 'a line')",
+    "UPDATE orders SET order_id = 9 WHERE order_id = -1",
+  );
+  const noteOf = async (order: number, line: number): Promise<unknown> =>
+    (await rows("SELECT id FROM notes WHERE order_id = $1 AND line = $2", [order, line])).flat();
+  // The line would have taken its notes along.
+  expect(await rows("SELECT id, order_id FROM notes ORDER BY id")).toEqual([
+    [1, -1],
+    [2, 9],
+  ]);
+  expect([await noteOf(-1, 6), await noteOf(9, 6)]).toEqual([[2], [2]]);
+  expect([await noteOf(-1, 5), await noteOf(9, 5)]).toEqual([[], []]);
+  await run("UPDATE notes SET v = 'other' WHERE id = 1", "INSERT INTO lines VALUES (9, 5)");
+  const joined = `SELECT n.id FROM notes AS n
+    JOIN lines AS l ON l.order_id = n.order_id AND l.line = n.line ORDER BY n.id`;
+  expect(await rows(joined)).toEqual([[2]]);
+
+  // One column alone is no reference: it finds what is stored.
+  expect(await rows("SELECT id FROM notes WHERE order_id = -1")).toEqual([[1]]);
+  await run("UPDATE notes SET order_id = order_id, line = line WHERE order_id = -1");
+  expect(await rows("SELECT id, order_id, line FROM notes ORDER BY id")).toEqual([
+    [1, 9, 5],
+    [2, 9, 6],
+  ]);
+  expect([await noteOf(-1, 5), await noteOf(9, 5)]).toEqual([[1], [1]]);
+  expect(await rows(joined)).toEqual([[1], [2]]);
+
+  // Written again too late, when the old key has expired, it stays.
+  await run(
+    "INSERT INTO orders VALUES (-2)",
+    "INSERT INTO notes VALUES (3, -2, 5, 'no such line')",
+    "UPDATE orders SET order_id = 10 WHERE order_id = -2",
+  );
+  days = 11;
+  await run("UPDATE notes SET order_id = order_id, line = line WHERE order_id = -2");
+  expect(await rows("SELECT order_id FROM notes WHERE id = 3")).toEqual([[-2]]);
+  await run("UPDATE notes SET order_id = 10 WHERE order_id = -2");
+  expect(await noteOf(10, 5)).toEqual([3]);
+});
+
 describe("a child key that contains its reference", () => {
   beforeEach(() =>
     run(
