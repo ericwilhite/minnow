@@ -2547,3 +2547,12 @@ export const INTEGRITY_BESIDE_DDL_REACH = [
   "with the indexes",
   "without the indexes",
 ] as const;
+
+/** Direct batch `db.upsert` past `MODIFY_ROWS` (256) compared with PGlite (`direct-batch-insert.test.ts`). */
+export const DIRECT_BATCH_UPSERT_WIDE_REACH = [
+  "all-conflict past 256",
+  "mixed insert-at-0 update-past-256",
+  "conflictWhere filtered past 256",
+  "generated column updated past 256",
+  "duplicate past 256 raises 21000",
+] as const;

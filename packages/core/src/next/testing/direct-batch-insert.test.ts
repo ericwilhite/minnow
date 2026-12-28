@@ -3,7 +3,11 @@
  * from `BatchInputSource` into `ReturningWriter`/`UpsertWriter`) while preserving atomicity,
  * PostgreSQL conflict/guard/generated-column semantics, tight-cap admission, and concurrent reads.
  */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { createReach, DIRECT_BATCH_UPSERT_WIDE_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { ModifySpool } from "../exec/modify-spool.js";
@@ -219,4 +223,134 @@ describe("pure batch insert & upsert ModifySpool bypass", () => {
       await db.close();
     }
   });
+
+  for (const seed of seedsFor("next-direct-batch-upsert-wide", [0x256a, 0x256b])) {
+    it(`direct batch db.upsert past MODIFY_ROWS (256) matches PGlite (seed ${String(seed)})`, async () => {
+      const reach = createReach("direct batch upsert past 256", DIRECT_BATCH_UPSERT_WIDE_REACH);
+      const pg = new PGlite();
+      try {
+        await fc.assert(
+          fc.asyncProperty(
+            fc.record({
+              mode: fc.constantFrom("all-conflict", "mixed-insert-0", "where-guard", "dup-256"),
+              rows: fc.integer({ min: 300, max: 620 }),
+              withGenerated: fc.boolean(),
+              stride: fc.integer({ min: 2, max: 5 }),
+            }),
+            async ({ mode, rows, withGenerated, stride }) => {
+              reach.beginHistory();
+              const db = await MinnowDatabase.open({
+                backend: new MemoryBackend(),
+                memoryLimitBytes: 128 * 1024 * 1024,
+              });
+              try {
+                const genCol = withGenerated
+                  ? ", gen TEXT GENERATED ALWAYS AS (coalesce(tag, '') || ':' || v::text) STORED"
+                  : "";
+                const ddl = `CREATE TABLE u (id INTEGER PRIMARY KEY, flag BOOLEAN, tag TEXT, v INTEGER${genCol})`;
+                await pg.exec("DROP TABLE IF EXISTS u");
+                await pg.exec(ddl);
+                await db.execute(ddl);
+                await db.execute("CREATE INDEX idx_u_tag ON u (tag)");
+                if (withGenerated) await db.execute("CREATE INDEX idx_u_gen ON u (gen)");
+
+                // Seed rows: in mixed-insert-0, deliberately omit id=0 so row 0 is an INSERT while
+                // rows >= 256 are UPDATEs (catches out-of-bounds locator defaulting to rowId 0).
+                const seedIds: number[] = [];
+                for (let i = 0; i < rows; i++) {
+                  if (mode === "mixed-insert-0" && (i === 0 || i % stride === 0)) continue;
+                  seedIds.push(i);
+                }
+                const seedRows = seedIds.map((id) => ({
+                  id,
+                  flag: id % 3 === 0 ? true : id % 3 === 1 ? false : null,
+                  tag: id % 4 === 0 ? null : `s${String(id)}`,
+                  v: id,
+                }));
+                await db.insert("u", seedRows);
+                const seedSql = seedRows
+                  .map(
+                    (r) =>
+                      `(${String(r.id)},${r.flag === null ? "NULL" : r.flag ? "TRUE" : "FALSE"},${r.tag === null ? "NULL" : `'${r.tag}'`},${String(r.v)})`,
+                  )
+                  .join(",");
+                await pg.exec(`INSERT INTO u(id,flag,tag,v) VALUES ${seedSql}`);
+
+                const batch = Array.from({ length: rows }, (_, i) => ({
+                  id: mode === "dup-256" && i === 270 ? 260 : i,
+                  flag: true,
+                  tag: i % 5 === 0 ? null : `n${String(i)}`,
+                  v: i + 1000,
+                }));
+                const useWhere = mode === "where-guard";
+                const batchSql = batch
+                  .map(
+                    (r) =>
+                      `(${String(r.id)},TRUE,${r.tag === null ? "NULL" : `'${r.tag}'`},${String(r.v)})`,
+                  )
+                  .join(",");
+                const pgUpsert = `INSERT INTO u(id,flag,tag,v) VALUES ${batchSql} ON CONFLICT (id) DO UPDATE SET flag = EXCLUDED.flag, tag = EXCLUDED.tag, v = EXCLUDED.v${useWhere ? " WHERE u.flag = TRUE" : ""}`;
+
+                let minnowErr: string | null = null;
+                let pgErr: string | null = null;
+                const spoolSpy = vi.spyOn(ModifySpool.prototype, "push");
+                try {
+                  await db.upsert(
+                    "u",
+                    batch,
+                    useWhere
+                      ? { conflictWhere: { column: "flag", operator: "=", value: true } }
+                      : {},
+                  );
+                } catch (error) {
+                  minnowErr =
+                    (error as { sqlState?: string }).sqlState ??
+                    (error instanceof Error ? error.message : String(error));
+                } finally {
+                  expect(spoolSpy).not.toHaveBeenCalled();
+                  spoolSpy.mockRestore();
+                }
+                try {
+                  await pg.exec(pgUpsert);
+                } catch (error) {
+                  pgErr =
+                    (error as { code?: string }).code ??
+                    (error instanceof Error ? error.message : String(error));
+                }
+
+                expect(minnowErr).toBe(pgErr);
+                const sel = withGenerated
+                  ? "SELECT id, flag, tag, v, gen FROM u ORDER BY id"
+                  : "SELECT id, flag, tag, v FROM u ORDER BY id";
+                expect((await db.query(sel)).rows()).toEqual((await pg.query(sel)).rows);
+
+                if (mode === "all-conflict") reach.reach("all-conflict past 256");
+                if (mode === "mixed-insert-0") reach.reach("mixed insert-at-0 update-past-256");
+                if (mode === "where-guard") reach.reach("conflictWhere filtered past 256");
+                if (withGenerated && mode !== "dup-256")
+                  reach.reach("generated column updated past 256");
+                if (mode === "dup-256" && minnowErr === "21000")
+                  reach.reach("duplicate past 256 raises 21000");
+              } finally {
+                await db.close();
+              }
+            },
+          ),
+          {
+            seed,
+            numRuns: 8,
+            examples: [
+              [{ mode: "all-conflict", rows: 320, withGenerated: false, stride: 2 }],
+              [{ mode: "mixed-insert-0", rows: 340, withGenerated: true, stride: 3 }],
+              [{ mode: "where-guard", rows: 310, withGenerated: true, stride: 2 }],
+              [{ mode: "dup-256", rows: 300, withGenerated: false, stride: 2 }],
+            ],
+          },
+        );
+        reach.assertReached();
+      } finally {
+        await pg.close();
+      }
+    }, 60_000);
+  }
 });

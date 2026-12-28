@@ -328,30 +328,40 @@ interface Updates {
   readonly old: PrefetchedRows;
   readonly selection: Selection;
   readonly values: readonly Vector[];
-  readonly before: readonly Vector[];
-  readonly codes: Int32Array | null;
 }
 
-function wrapOldColumn(
-  dictionary: Vector | undefined,
+function gatherProposedColumn(
+  column: Vector,
   rows: Uint16Array,
-  codes: Int32Array | null,
+  rowCodes: Int32Array,
   length: number,
   words: number,
 ): Vector {
-  if (dictionary?.form !== "flat") throw new TypeError("Missing old column");
-  if (codes === null) return dictionary;
-  const validity = dictionary.validity === null ? null : new Uint32Array(words);
+  if (column.form === "constant") return { ...column, length };
+  const validity = column.validity === null ? null : new Uint32Array(words);
   if (validity !== null)
-    for (const [k, row] of rows.entries())
-      if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
+    for (let k = 0; k < length; k++)
+      if (isValidSlot(column, rows[k] ?? 0)) setValidity(validity, k, true);
+  if (column.form === "flat") {
+    return {
+      form: "dictionary",
+      type: column.type,
+      length,
+      codes: rowCodes,
+      validity,
+      dictionary: column,
+      dictionaryId: newDictionaryId(),
+    };
+  }
+  const codes = new Int32Array(length);
+  for (let k = 0; k < length; k++) codes[k] = column.codes[rows[k] ?? 0] ?? 0;
   return {
     form: "dictionary",
-    type: dictionary.type,
+    type: column.type,
     length,
     codes,
     validity,
-    dictionary,
+    dictionary: column.dictionary,
     dictionaryId: newDictionaryId(),
   };
 }
@@ -516,6 +526,7 @@ export class UpsertWriter implements Operator {
             { chunkRows: BATCH_ROWS },
           )
         : null;
+    this.#togetherRows = Math.min(BATCH_ROWS, context.arena.capacity);
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
     this.#columnIds = table.columns.map((c) => c.id);
     this.#old = new ColumnStore(
@@ -744,7 +755,10 @@ export class UpsertWriter implements Operator {
         return null;
       }
       const { selection } = updates;
-      return selection.count === 0 ? new Uint16Array(0) : selection.rows.slice(0, selection.count);
+      if (selection.count === 0) return new Uint16Array(0);
+      const out = new Uint16Array(selection.count);
+      for (let i = 0; i < selection.count; i++) out[i] = rows[selection.rows[i] ?? 0] ?? 0;
+      return out;
     } finally {
       this.pool.free(charge.bytes);
       this.context.arena.retireVarlen();
@@ -753,7 +767,7 @@ export class UpsertWriter implements Operator {
   /** Computes all of `rows` and then writes them, or gives false with nothing written. */
   async #updateTogether(proposed: Batch, rows: Uint16Array): Promise<boolean> {
     this.signal.throwIfAborted();
-    const { length } = proposed;
+    const length = rows.length;
     const charge = { bytes: 0 };
     const generated = this.rel.deferGenerated === true;
     try {
@@ -769,22 +783,17 @@ export class UpsertWriter implements Operator {
         this.#togetherRows = rows.length >>> 1;
         return false;
       }
-      const { selection, values, old, before, codes } = updates;
+      const { selection, values, old } = updates;
       if (selection.count === 0) return true;
       let writeValues: readonly Vector[] = values;
       if (generated) {
         const scope = this.scope;
         if (!scope) throw new TypeError("Generated upsert needs bound row rules");
         const nextCols: Vector[] = new Array<Vector>(this.table.columns.length);
-        const words = Math.ceil(length / 32);
         for (const at of this.#unassignedPositions) {
-          if (this.#oldColumns.has(at)) {
-            const existing = before[at];
-            if (existing === undefined) throw new TypeError("Missing old column");
-            nextCols[at] = existing;
-            continue;
-          }
-          nextCols[at] = wrapOldColumn(old.values[at], rows, codes, length, words);
+          const existing = old.values[at];
+          if (existing === undefined) throw new TypeError("Missing old column");
+          nextCols[at] = existing;
         }
         for (let j = 0; j < this.#assignmentPositions.length; j++) {
           const at = this.#assignmentPositions[j] ?? -1;
@@ -832,7 +841,7 @@ export class UpsertWriter implements Operator {
       targets.length = length;
       for (let k = 0; k < selection.count; k++) {
         const row = selection.rows[k] ?? 0;
-        const locator = this.#batchConflicts.locators[row] ?? -1;
+        const locator = old.locators[row] ?? -1;
         targets.data.values[row] = locator;
         this.#updatedLocators.add(locator);
       }
@@ -850,7 +859,8 @@ export class UpsertWriter implements Operator {
     }
   }
   /**
-   * Reads the old rows of `rows` (`charge` counts them) and evaluates WHERE and the assignments.
+   * Reads the old rows of `rows` (`charge` counts them) and evaluates WHERE and the assignments
+   * over a dense `rows.length`-row batch (`<= arena.capacity`) aligned 1:1 with `read`.
    * Null where the values take more than a batch's worth of memory.
    */
   async #compute(
@@ -860,7 +870,7 @@ export class UpsertWriter implements Operator {
     whereOnly = false,
   ): Promise<Updates | null> {
     const n = this.table.columns.length;
-    const { length } = proposed;
+    const length = rows.length;
     const tooLarge = (
       values: ReadonlyArray<Vector | undefined>,
       selection: Selection | null,
@@ -876,22 +886,47 @@ export class UpsertWriter implements Operator {
     const readCols = whereOnly ? this.#whereOldColumnIds : this.#readOldColumnIds;
     const read = await this.#update.read(locators, readCols);
     if (tooLarge(read, null)) return null;
-    // Row k of what was read belongs where the row proposed for it is.
-    const identity = rows.length === length;
-    const codes = identity ? null : new Int32Array(length);
-    if (codes !== null) for (const [k, row] of rows.entries()) codes[row] = k;
+    let identity = proposed.length === length;
+    if (identity) {
+      for (let k = 0; k < length; k++) {
+        if ((rows[k] ?? -1) !== k) {
+          identity = false;
+          break;
+        }
+      }
+    }
     const words = Math.ceil(length / 32);
+    let gatherBytes = 0;
+    if (!identity) {
+      gatherBytes += 4 * length;
+      for (const column of proposed.columns) {
+        if (column.form === "constant") continue;
+        if (column.validity !== null) gatherBytes += 4 * words;
+        if (column.form === "dictionary") gatherBytes += 4 * length;
+      }
+    }
     const bytes = read.reduce(
-      (sum, column) =>
-        column?.form === "flat" ? sum + flatBytes(column) + (codes === null ? 0 : 4 * words) : sum,
-      codes?.byteLength ?? 0,
+      (sum, column) => (column?.form === "flat" ? sum + flatBytes(column) : sum),
+      gatherBytes,
     );
     await ensurePoolRoom(this.pool, this.grant, bytes, this.signal, this.#rowHost?.onRefuse);
     if (!this.pool.allocate(bytes)) throw new ExpressionMemoryError(bytes);
     charge.bytes = bytes;
-    const before = proposed.columns.slice(0, n);
+    let compactCols: readonly Vector[];
+    if (identity) {
+      compactCols = proposed.columns;
+    } else {
+      const rowCodes = new Int32Array(length);
+      for (let k = 0; k < length; k++) rowCodes[k] = rows[k] ?? 0;
+      compactCols = proposed.columns.map((column) =>
+        gatherProposedColumn(column, rows, rowCodes, length, words),
+      );
+    }
+    const before = compactCols.slice(0, n);
     for (const at of whereOnly ? this.#whereOldColumns : this.#oldColumns) {
-      before[at] = wrapOldColumn(read[at], rows, codes, length, words);
+      const existing = read[at];
+      if (existing === undefined) throw new TypeError("Missing old column");
+      before[at] = existing;
     }
     const { where, assignments } = this.#kernels;
     const input: Batch = {
@@ -899,9 +934,9 @@ export class UpsertWriter implements Operator {
       selection: null,
       columns: [
         ...before,
-        ...proposed.columns.slice(0, n),
+        ...compactCols.slice(0, n),
         ...assignments.map(() => this.#locator.vector),
-        ...proposed.columns.slice(n),
+        ...compactCols.slice(n),
       ],
     };
     return evalPoolWithRetry(
@@ -914,24 +949,28 @@ export class UpsertWriter implements Operator {
         host: this.#rowHost,
       },
       async () => {
-        let selection: Selection = { rows, count: rows.length };
+        let selection: Selection;
         if (where !== null) {
-          const condition = await this.#evaluate(where, input, selection);
+          const condition = await this.#evaluate(where, input, null);
           let count = 0;
-          for (const row of rows) if (isTrue(condition, row)) this.#matchedRows[count++] = row;
+          for (let k = 0; k < length; k++) if (isTrue(condition, k)) this.#matchedRows[count++] = k;
           selection = { rows: this.#matchedRows, count };
+        } else {
+          for (let k = 0; k < length; k++) this.#matchedRows[k] = k;
+          selection = { rows: this.#matchedRows, count: length };
         }
         const values: Vector[] = [];
+        const evalSelection = selection.count === length ? null : selection;
         if (!whereOnly && selection.count > 0)
           for (const kernel of assignments)
-            values.push(await this.#evaluate(kernel, input, selection));
+            values.push(await this.#evaluate(kernel, input, evalSelection));
         const old: PrefetchedRows = {
           locators,
           columnIds: this.#columnIds,
           values: read,
           readColumns: readCols,
         };
-        return tooLarge(values, selection) ? null : { selection, values, old, before, codes };
+        return tooLarge(values, evalSelection) ? null : { selection, values, old };
       },
     );
   }
