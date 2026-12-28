@@ -78,6 +78,8 @@ fails with an error that has a `sqlState`.
   `SET TRANSACTION` do something.
 - Some wrong SQL has a less exact code: `LIMIT 'x'` or `UPPER(a) OVER ()` is a syntax error (`42601`),
   where PostgreSQL has a code of its own.
+- CTEs that read each other very many times and also use columns of the query around them fail with
+  `54001`. See [CTEs](/docs/sql/select#common-table-expressions-ctes--series).
 - An error can name a function by another of its names: `CEILING('a')` by `ceil`, `POW` by `power`.
 - An `INSERT` in a trigger body without a column list gives a value for every column. See
   [Triggers](/docs/sql/triggers#supported-syntax-and-rules).

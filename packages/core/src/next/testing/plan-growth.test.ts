@@ -45,16 +45,22 @@ function planOf(sql: string): Cost & { readonly plan: PhysicalPlan } {
     count(root);
   return { nodes, operators, ctes: plan.ctePlans?.length ?? 0, plan };
 }
-function refusalOf(sql: string): { readonly state: string | undefined; readonly nodes: number } {
+function refusalOf(sql: string): {
+  readonly state: string | undefined;
+  readonly message: string;
+  readonly nodes: number;
+} {
   const before = planCloneStats.nodes;
   let state: string | undefined;
+  let message = "";
   try {
     db.lower(sql);
   } catch (error) {
     if (!(error instanceof PlanningError)) throw error;
     state = error.sqlState;
+    message = error.message;
   }
-  return { state, nodes: planCloneStats.nodes - before };
+  return { state, message, nodes: planCloneStats.nodes - before };
 }
 /** For JSON.stringify, which refuses a bigint. */
 const text = (_key: string, value: unknown): unknown =>
@@ -108,10 +114,11 @@ describe("CTEs that read the one before them several times", () => {
 
   it("are refused with 54001 before the work when they read an outer row", () => {
     for (const outer of ["o.a", "b"]) {
-      const { state, nodes } = refusalOf(
+      const { state, message, nodes } = refusalOf(
         `SELECT o.id FROM t o WHERE EXISTS (WITH ${joined(9, 5).replace("a > 0", `a > ${outer}`).replace("FROM t WHERE", "FROM d t(id, n, a) WHERE")} SELECT 1 FROM c9)`,
       );
       expect(state, outer).toBe("54001");
+      expect(message, outer).toMatch(/CTE "c\d" is read too many times$/u);
       expect(nodes, outer).toBeLessThan(450_000);
     }
   });

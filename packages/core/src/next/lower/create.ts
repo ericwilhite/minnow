@@ -984,7 +984,17 @@ function lowerWithinLimits(text: string, context: LoweringContext): LoweredState
   try {
     return withCteCopies({ none: true }, () => lowerStatementWithFallback(text, context));
   } catch {
-    return withCteCopies({}, () => lowerStatementWithFallback(text, context));
+    const whole: CteCopies = {};
+    try {
+      return withCteCopies(whole, () => lowerStatementWithFallback(text, context));
+    } catch (error) {
+      if (whole.large === undefined || !isTooLarge(error)) throw error;
+      const name = `"${whole.large.replaceAll('"', '""')}"`;
+      throw new PlanningError(
+        `SQL plan exceeds maximum AST size: CTE ${name} is read too many times`,
+        "54001",
+      );
+    }
   }
 }
 

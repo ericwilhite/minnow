@@ -477,6 +477,8 @@ export interface CteCopies {
   readonly rewrites?: number;
   /** Set when a CTE is copied. */
   made?: true;
+  /** The first CTE whose copies pass the limit. */
+  large?: string;
 }
 let statementCteCopies: CteCopies | null = null;
 
@@ -5881,6 +5883,7 @@ class Parser {
       ...((this.#withScopes.get(declared)?.depth ?? 0) > 0 ? {} : { alone: true }),
     };
     this.#sharedCtes.set(declared, shared);
+    if (large === true && statementCteCopies !== null) statementCteCopies.large ??= name;
     return shared;
   }
 
