@@ -130,6 +130,14 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/merge-children-pglite.test.ts",
   },
   {
+    name: "next-upsert-unique-pglite",
+    file: "packages/core/src/next/testing/upsert-unique-pglite.test.ts",
+  },
+  {
+    name: "next-merge-rekey-pglite",
+    file: "packages/core/src/next/testing/merge-rekey-pglite.test.ts",
+  },
+  {
     name: "next-merge-rekey",
     file: "packages/core/src/next/testing/merge-rekey-generated.test.ts",
   },

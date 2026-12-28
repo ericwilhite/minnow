@@ -90,6 +90,8 @@
     "next-merge-children": [],
     "next-reused-key": [],
     "next-merge-rekey": [],
+    "next-merge-rekey-pglite": [],
+    "next-upsert-unique-pglite": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
     "json-object-pairs-pglite": [],

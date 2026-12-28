@@ -245,6 +245,8 @@ export class KeyModel {
     return this.#statement(() => {
       const touched = new Set<string>();
       let affected = 0;
+      // Only an upsert by the key changes other unique columns.
+      this.#checkedLater = conflict === "replace" && on === null ? table : null;
       for (const row of given) {
         if (on !== null) {
           const value = row[on] ?? null;
@@ -283,6 +285,14 @@ export class KeyModel {
         affected++;
         this.#insertRow(table, stored);
       }
+      if (this.#checkedLater !== null) {
+        this.#checkedLater = null;
+        const rows = this.all(name);
+        for (const column of table.unique) {
+          const values = rows.map((row) => row[column] ?? null).filter((value) => value !== null);
+          if (new Set(values).size < values.length) this.#refused.add("23505");
+        }
+      }
       return affected;
     });
   }
@@ -296,7 +306,10 @@ export class KeyModel {
     this.#rowsOf(table.name).set(token(key), row);
     this.#logs(table, "insert", null, row);
   }
+  /** The table whose unique columns are checked when the statement ends. */
+  #checkedLater: Table | null = null;
   #repeats(table: Table, row: Row): boolean {
+    if (table === this.#checkedLater) return false;
     return table.unique.some(
       (column) =>
         row[column] !== null && this.all(table.name).some((one) => one[column] === row[column]),
