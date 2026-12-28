@@ -404,8 +404,14 @@ export const STOPPED_PAGE_STATES = [
   "a page stops as it is granted the host lock",
   "the host closes beside a stopped page",
   "a stopped page goes on",
+  "a page leaves",
+  "a page calls as it leaves",
+  "a page comes back",
   "a worker that runs ends",
   "a worker ends as it starts",
+  "a worker file loads for longer than a stopped page may have the host lock",
+  "a page of a newer version leaves while its worker starts",
+  "a page is of an older version than another",
   "a page without a broker",
 ] as const;
 

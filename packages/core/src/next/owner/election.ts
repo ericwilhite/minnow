@@ -262,6 +262,12 @@ export const hostLockName = (db: string): string => `minnow:${db}:host`;
 /** Held by one owner for as long as it lives, and asked for by those who wait for its end. */
 export const ownerAliveLockName = (db: string, ownerId: string): string =>
   `${hostLockName(db)}:${ownerId}`;
+/**
+ * Held by the page that has the host lock while its owner worker starts, which may take long on a
+ * slow network. A page that stopped as it was granted the host lock does not have it.
+ */
+export const startLockName = (db: string, ownerId: string): string =>
+  `minnow:${db}:start:${ownerId}`;
 export const clientLockName = (db: string, clientId: string): string =>
   `minnow:${db}:client:${clientId}`;
 export const skewChannelName = (db: string): string => `minnow:${db}`;

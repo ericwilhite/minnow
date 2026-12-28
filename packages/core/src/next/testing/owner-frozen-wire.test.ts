@@ -161,7 +161,7 @@ it("each lock is asked for as 1.0.0 does", async () => {
   await open().db.query("SELECT id FROM t");
   await open({ protocolOptions: { engine }, settings: { engine } }).db.query("SELECT id FROM t");
   for (const [, name, options] of request.mock.calls) {
-    const kind = name.replace(/:(client|host):.*/u, ":$1:*");
+    const kind = name.replace(/:(client|host|start):.*/u, ":$1:*");
     const wait = `wait ${options.mode ?? ""}`.trim();
     const how = options.steal === true ? "steal" : options.ifAvailable === true ? "free" : wait;
     asked.set(kind, (asked.get(kind) ?? new Set()).add(how));
