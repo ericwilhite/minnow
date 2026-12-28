@@ -229,3 +229,118 @@ it("admits preferred memory-sizing capacity without retry and terminates retries
   expect(capAttempts.length).toBeLessThanOrEqual(2);
   expect(tightGov.usedBytes).toBe(0);
 });
+
+it("caches unchanged memory-segment bounds across snapshots and invalidates on epoch, schema, rowCount, or pressure", async () => {
+  const workCharge = 2 * MAX_BLOB_BYTES + 512 * 1024 + 2048;
+  let summaryCalls = 0;
+  let epoch = 1;
+  let schemaVersion = 1;
+  let rowCount = 4096;
+  let rowBytes = 64;
+  let published = false;
+  const pages = {
+    peek: () => null,
+    read: () => {
+      throw new Error("unexpected page read");
+    },
+  };
+  const view = {
+    pages,
+    table: () => ({
+      columns: [{ id: 1 }, { id: 2 }],
+      segments: [
+        {
+          kind: "memory" as const,
+          rowCount,
+          liveRowCount: rowCount,
+          sizingIdentity: () =>
+            published ? null : { id: 101, epoch, schemaVersion, retained: false },
+          readHint: () => {
+            throw new Error("expected readSummary");
+          },
+          readSummary: (
+            _req: { columns: readonly number[]; chunk: number; rows: number },
+            ctx: { budget: { allocate(n: number): boolean; free(n: number): void } },
+          ) => {
+            summaryCalls++;
+            if (!ctx.budget.allocate(workCharge)) throw new PageBudgetError(workCharge);
+            ctx.budget.free(workCharge);
+            return {
+              rowBytes,
+              totalBytes: rowCount * rowBytes,
+              residentBytes: 4 * 1024 * 1024,
+              scratchBytes: workCharge,
+              ioBytes: MAX_BLOB_BYTES,
+            };
+          },
+        },
+      ],
+    }),
+  };
+  const source = {
+    id: 1,
+    tableId: 1,
+    columns: [1, 2],
+    types: [{ kind: "int32" as const, bits: 32 as const }, { kind: "text" as const }],
+    windowBytes: 0,
+    stagingBytes: 4096,
+    rows: null,
+  };
+  const gov = new Governor(32 * 1024 * 1024);
+
+  // First sizing misses and calls readSummary once.
+  const first = await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(1);
+  expect(first.hasMemorySegment).toBe(true);
+  expect(first.unretainedMemory).toBe(true);
+
+  // Repeated sizing of the unchanged segment hits synchronously without calling readSummary.
+  const secondMaybe = boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(secondMaybe instanceof Promise).toBe(false);
+  const second = await secondMaybe;
+  expect(summaryCalls).toBe(1);
+  expect(second).toEqual(first);
+
+  // Epoch bump (append / truncate / rollback) invalidates the cache.
+  epoch++;
+  rowBytes = 8192;
+  const afterEpoch = await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(2);
+  expect(afterEpoch.bytes).toBeGreaterThan(first.bytes);
+
+  // Schema version bump (ALTER TABLE) invalidates the cache.
+  schemaVersion++;
+  await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(3);
+
+  // Publication (`sizingIdentity() === null`) bypasses the cache.
+  published = true;
+  await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(4);
+  published = false;
+
+  // Tight governor cap below minSizingCap misses the cache and still throws MemoryAdmissionError.
+  const tinyGov = new Governor(1024 * 1024);
+  await expect(
+    boundSource(view, source, tinyGov, new AbortController().signal, 4096),
+  ).rejects.toThrow(MemoryAdmissionError);
+  expect(summaryCalls).toBe(6);
+  expect(gov.usedBytes).toBe(0);
+  expect(tinyGov.usedBytes).toBe(0);
+
+  // Bounded eviction: > 2048 distinct epochs remain bounded without leaking.
+  for (let e = 10; e < 2100; e++) {
+    epoch = e;
+    rowCount = 4096;
+    await boundSource(view, source, gov, new AbortController().signal, 4096);
+  }
+  const callsAfterEviction = summaryCalls;
+  // Earliest epoch (10) was evicted and must re-size.
+  epoch = 10;
+  await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(callsAfterEviction + 1);
+  // Most recent epoch (2099) is still cached.
+  epoch = 2099;
+  await boundSource(view, source, gov, new AbortController().signal, 4096);
+  expect(summaryCalls).toBe(callsAfterEviction + 1);
+});

@@ -106,6 +106,13 @@ interface Snapshot {
             readonly scratchBytes: number;
             readonly ioBytes: number;
           } | null>;
+          /** Structural subset of access/MemorySegment.sizingIdentity (bounded sizing cache key). */
+          sizingIdentity?: () => {
+            readonly id: number;
+            readonly epoch: number;
+            readonly schemaVersion: number;
+            readonly retained: boolean;
+          } | null;
         }
       | {
           readonly kind: "group";
@@ -344,6 +351,60 @@ function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
   return cache;
 }
 
+interface CachedMemoryBound {
+  readonly maxBytes: number;
+  readonly io: number;
+  readonly largestValue: number;
+  readonly valueBytes: number;
+  readonly unretained: boolean;
+  readonly minSizingCap: number;
+}
+
+const MAX_CACHED_MEMORY_BOUNDS = 2048;
+const memoryBoundCaches = new WeakMap<SpaceReader, Map<string, CachedMemoryBound>>();
+
+function memoryBoundCacheFor(pages: SpaceReader): Map<string, CachedMemoryBound> {
+  let cache = memoryBoundCaches.get(pages);
+  if (cache === undefined) {
+    cache = new Map();
+    memoryBoundCaches.set(pages, cache);
+  }
+  return cache;
+}
+
+function validCachedMemoryBound(
+  memoryBounds: Map<string, CachedMemoryBound>,
+  key: string,
+  governor: MemoryGovernor,
+): CachedMemoryBound | undefined {
+  const hit = memoryBounds.get(key);
+  const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+  if (hit === undefined || hit.minSizingCap > availableRoom || hit.minSizingCap > governor.capBytes)
+    return undefined;
+  return hit;
+}
+
+function memoryBoundKey(
+  tableId: number,
+  ident: {
+    readonly id: number;
+    readonly epoch: number;
+    readonly schemaVersion: number;
+    readonly retained: boolean;
+  },
+  rowCount: number,
+  rows: number,
+  stagingBytes: number,
+  target: number,
+  prefixRows: number,
+  batchRows: number,
+  spanRows: number,
+  columnsKey: string,
+  typesKey: string,
+): string {
+  return `${String(tableId)}|${String(ident.id)}:${String(ident.epoch)}:${String(ident.schemaVersion)}:${ident.retained ? "1" : "0"}|${String(rowCount)}:${String(rows)}|${String(stagingBytes)}|${String(target)}|${String(prefixRows)}|${String(batchRows)}|${String(spanRows)}|${columnsKey}|${typesKey}`;
+}
+
 function validCachedGroupBound(
   groupBounds: Map<string, CachedGroupBound>,
   key: string,
@@ -408,14 +469,12 @@ export function boundSource(
       ? floatColsMask
       : 0;
   const typesKey = source.types.map((t) => t.kind).join(",");
+  const memoryCacheEligible =
+    source.segments === undefined && !source.selectedRow && source.locators === undefined;
   const cacheEligibleBase =
-    directoryCache !== undefined &&
-    source.segments === undefined &&
-    !source.selectedRow &&
-    source.locators === undefined &&
-    source.domainColumn === undefined;
+    directoryCache !== undefined && memoryCacheEligible && source.domainColumn === undefined;
   let preloadedTable: ReturnType<Snapshot["table"]> | undefined;
-  if (cacheEligibleBase) {
+  if (memoryCacheEligible && source.domainColumn === undefined) {
     preloadedTable = view.table(source.tableId, { budget: NO_ALLOCATION });
     if (!(preloadedTable instanceof Promise)) {
       const table = preloadedTable;
@@ -428,7 +487,8 @@ export function boundSource(
           readonly segmentCount?: number;
         };
         const visits = lazy.segmentCount ?? table.segments.length;
-        const groupBounds = groupBoundCacheFor(view.pages);
+        const groupBounds = directoryCache === undefined ? null : groupBoundCacheFor(view.pages);
+        const memoryBounds = memoryBoundCacheFor(view.pages);
         const columnsKey = source.columns.join(",");
         const batchRowsKey = source.batchRows ?? 0;
         let maximum = 0;
@@ -438,6 +498,8 @@ export function boundSource(
         let safeFloatMask = allFloatMask;
         let totalRows = 0;
         let remaining = source.rows;
+        let unretainedMemory = false;
+        let hasMemorySegment = false;
         let allHit = true;
         for (let at = 0; at < visits; at++) {
           if (remaining === 0) break;
@@ -450,7 +512,44 @@ export function boundSource(
               : segment.rowCount;
           if (remaining !== null)
             remaining = live === undefined ? null : Math.max(0, remaining - live);
-          if (segment.kind !== "group") {
+          if (segment.kind === "memory") {
+            hasMemorySegment = true;
+            safeFloatMask = 0;
+            if (segment.readHint === undefined || source.columns.length === 0) {
+              allHit = false;
+              break;
+            }
+            const ident = segment.sizingIdentity?.() ?? null;
+            if (ident === null) {
+              allHit = false;
+              break;
+            }
+            const memKey = memoryBoundKey(
+              source.tableId,
+              ident,
+              segment.rowCount,
+              rows,
+              source.stagingBytes,
+              target,
+              prefixRows,
+              batchRowsKey,
+              spanRows,
+              columnsKey,
+              typesKey,
+            );
+            const hit = validCachedMemoryBound(memoryBounds, memKey, governor);
+            if (hit === undefined) {
+              allHit = false;
+              break;
+            }
+            if (hit.unretained) unretainedMemory = true;
+            if (hit.maxBytes > maximum) maximum = hit.maxBytes;
+            if (hit.io > io) io = hit.io;
+            if (hit.largestValue > largestValue) largestValue = hit.largestValue;
+            if (hit.valueBytes > valueBytes) valueBytes = hit.valueBytes;
+            continue;
+          }
+          if (groupBounds === null) {
             allHit = false;
             break;
           }
@@ -500,6 +599,8 @@ export function boundSource(
             windowBytes,
             targetBytes: target,
             ...(safeFloatMask !== 0 ? { safeFloatMask } : {}),
+            ...(unretainedMemory ? { unretainedMemory: true as const } : {}),
+            ...(hasMemorySegment ? { hasMemorySegment: true as const } : {}),
           };
         }
       }
@@ -520,7 +621,8 @@ export function boundSource(
     const retention = source.retain === false && fullColumns ? { retain: false } : {};
     const cacheEligible = cacheEligibleBase && retention.retain !== false;
     const groupBounds = cacheEligible ? groupBoundCacheFor(view.pages) : null;
-    const columnsKey = cacheEligible ? source.columns.join(",") : "";
+    const memoryBounds = memoryCacheEligible ? memoryBoundCacheFor(view.pages) : null;
+    const columnsKey = cacheEligible || memoryCacheEligible ? source.columns.join(",") : "";
     const batchRowsKey = source.batchRows ?? 0;
     const sizingPages: SpaceReader =
       retention.retain === false
@@ -631,6 +733,34 @@ export function boundSource(
         safeFloatMask = 0;
         if (segment.liveRowCount !== 0) certificate.unknown();
         if (segment.readHint !== undefined && source.columns.length > 0) {
+          const memIdent = memoryBounds === null ? null : (segment.sizingIdentity?.() ?? null);
+          const memCacheKey =
+            memIdent === null
+              ? null
+              : memoryBoundKey(
+                  source.tableId,
+                  memIdent,
+                  segment.rowCount,
+                  rows,
+                  source.stagingBytes,
+                  target,
+                  prefixRows,
+                  batchRowsKey,
+                  spanRows,
+                  columnsKey,
+                  typesKey,
+                );
+          if (memCacheKey !== null && memoryBounds !== null) {
+            const hit = validCachedMemoryBound(memoryBounds, memCacheKey, governor);
+            if (hit !== undefined) {
+              if (hit.unretained) unretainedMemory = true;
+              maximum = Math.max(maximum, hit.maxBytes);
+              io = Math.max(io, hit.io);
+              largestValue = Math.max(largestValue, hit.largestValue);
+              valueBytes = Math.max(valueBytes, hit.valueBytes);
+              continue;
+            }
+          }
           let capacity = Math.min(governor.capBytes, 65536);
           // Unretained memory segments charge WORK (2 * MAX_BLOB_BYTES + 512 KiB) plus per-column
           // overhead. Try a non-blocking grant of that size once first so warm sizing never throws
@@ -664,7 +794,9 @@ export function boundSource(
               totalOutput = 0,
               largestOutput = 0,
               resident = 0,
-              scratch = 0;
+              scratch = 0,
+              segIo = 0,
+              segValueBytes = 0;
             try {
               // Named selected rows are sized from their own widths, one exact hint each.
               const selected =
@@ -690,8 +822,8 @@ export function boundSource(
                 largestOutput = Math.max(largestOutput, hint.outputBytes);
                 resident = Math.max(resident, hint.residentBytes);
                 scratch = Math.max(scratch, hint.scratchBytes);
-                io = Math.max(io, hint.ioBytes);
-                valueBytes = Math.max(valueBytes, hint.outputBytes);
+                segIo = Math.max(segIo, hint.ioBytes);
+                segValueBytes = Math.max(segValueBytes, hint.outputBytes);
                 const pause = pauseIfDue(task);
                 if (pause) yield pause;
               }
@@ -717,9 +849,9 @@ export function boundSource(
                 resident = Math.max(resident, summary.residentBytes);
                 // The scan reads a batch at a step within the output counted below.
                 scratch = Math.max(scratch, summary.scratchBytes + 8 * Math.min(spanRows, rows));
-                io = Math.max(io, summary.ioBytes);
-                valueBytes = Math.max(
-                  valueBytes,
+                segIo = Math.max(segIo, summary.ioBytes);
+                segValueBytes = Math.max(
+                  segValueBytes,
                   summary.rowBytes,
                   oneRow ? 0 : Math.min(summary.totalBytes, target),
                 );
@@ -760,8 +892,8 @@ export function boundSource(
                   largestOutput = Math.max(largestOutput, hint.outputBytes);
                   resident = Math.max(resident, hint.residentBytes);
                   scratch = Math.max(scratch, hint.scratchBytes);
-                  io = Math.max(io, hint.ioBytes);
-                  valueBytes = Math.max(valueBytes, hint.outputBytes);
+                  segIo = Math.max(segIo, hint.ioBytes);
+                  segValueBytes = Math.max(segValueBytes, hint.outputBytes);
                   start += hint.rowCount;
                   const pause = pauseIfDue(task);
                   if (pause) yield pause;
@@ -780,22 +912,38 @@ export function boundSource(
               grant.close();
             }
             if (!retry) {
-              if (source.locators === undefined && resident > 0) unretainedMemory = true;
+              const segUnretained = source.locators === undefined && resident > 0;
+              if (segUnretained) unretainedMemory = true;
               // The union of all measured prefixes bounds a short complete source,
               // including shifted starts. A LIMIT covering only part of the physical
               // source cannot certify that union: retain the byte-target floor there.
               const covered = Math.max(totalOutput, largestOutput);
               const output = rows === segment.rowCount ? covered : Math.max(target, covered);
-              maximum = Math.max(
-                maximum,
+              const segMax =
                 source.stagingBytes +
-                  resident +
-                  scratch +
-                  2 * output +
-                  8192 +
-                  source.columns.length * 4096,
-              );
+                resident +
+                scratch +
+                2 * output +
+                8192 +
+                source.columns.length * 4096;
+              maximum = Math.max(maximum, segMax);
+              io = Math.max(io, segIo);
               largestValue = Math.max(largestValue, output);
+              valueBytes = Math.max(valueBytes, segValueBytes);
+              if (memCacheKey !== null && memoryBounds !== null) {
+                if (memoryBounds.size >= MAX_CACHED_MEMORY_BOUNDS) {
+                  const firstKey = memoryBounds.keys().next().value;
+                  if (firstKey !== undefined) memoryBounds.delete(firstKey);
+                }
+                memoryBounds.set(memCacheKey, {
+                  maxBytes: segMax,
+                  io: segIo,
+                  largestValue: output,
+                  valueBytes: segValueBytes,
+                  unretained: segUnretained,
+                  minSizingCap: Math.max(65536, budget.required),
+                });
+              }
               break;
             }
             if (budgetCapacity === governor.capBytes)

@@ -627,6 +627,30 @@ class MemorySegmentImpl implements MemorySegment {
     return this.#bounded().summary(request, context);
   }
 
+  sizingIdentity(): {
+    readonly id: number;
+    readonly epoch: number;
+    readonly schemaVersion: number;
+    readonly retained: boolean;
+  } | null {
+    if (this.memtable.published !== null) return null;
+    const chunks = Math.ceil(this.rowCount / MEMORY_CHUNK_ROWS);
+    let retained = false;
+    if (this.#retainedAll !== null) {
+      if (this.#retainedAll.length < chunks) return null;
+      retained = true;
+    } else if (this.#retained !== null) {
+      if (chunks > 1 || this.#retainedChunk !== 0) return null;
+      retained = true;
+    }
+    return {
+      id: this.memtable.id,
+      epoch: this.memtable.sizingEpoch,
+      schemaVersion: this.view.schemaVersion,
+      retained,
+    };
+  }
+
   readRow(
     request: MemoryReadRequest,
     context: MemoryReadContext,

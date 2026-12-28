@@ -1762,3 +1762,100 @@ it("matches #summarySync and #summary exactly across types, retention, missing c
     await h.close();
   }
 });
+
+it("keeps MemorySegment.sizingIdentity stable across unrelated writes and invalidates on table mutations", async () => {
+  const h = new Harness();
+  await h.open();
+  try {
+    let t1 = 0;
+    let t2 = 0;
+    await autocommit(h.path, async (s) => {
+      t1 =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t1", [column("id", INT, false), column("v", { kind: "text" })]),
+          })
+        ).id ?? 0;
+      t2 =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t2", [column("id", INT, false), column("n", INT)]),
+          })
+        ).id ?? 0;
+    });
+    await autocommit(h.path, (s) =>
+      s.table(t1).insert(batch(ints([1, 2, 3]), texts(["a", "b", "c"])), null),
+    );
+    await autocommit(h.path, (s) => s.table(t2).insert(batch(ints([1]), ints([10])), null));
+
+    const identityOf = (tableId: number) => {
+      const snap = h.path.pin();
+      try {
+        const tbl = snap.table(tableId, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        const seg = tbl.segments.find((s) => s.kind === "memory");
+        if (seg?.kind !== "memory") return null;
+        return seg.sizingIdentity?.() ?? null;
+      } finally {
+        snap.release();
+      }
+    };
+
+    const id1 = identityOf(t1);
+    expect(id1).not.toBeNull();
+
+    // Unrelated write to t2 leaves t1's sizingIdentity identical.
+    await autocommit(h.path, (s) => s.table(t2).insert(batch(ints([2]), ints([20])), null));
+    expect(identityOf(t1)).toEqual(id1);
+
+    // Insert into t1 advances epoch.
+    await autocommit(h.path, (s) => s.table(t1).insert(batch(ints([4]), texts(["d"])), null));
+    const id2 = identityOf(t1);
+    expect(id2).not.toBeNull();
+    expect(id2?.id).toBe(id1?.id);
+    expect(id2?.epoch).toBeGreaterThan(id1?.epoch ?? -1);
+
+    // Rolled-back insert into t1 also advances epoch.
+    const tx = await h.path.begin();
+    const st = tx.statement({ rules });
+    await st.table(t1).insert(batch(ints([5]), texts(["rolled-back-wide".repeat(100)])), null);
+    st.rollback();
+    tx.rollback();
+    const id3 = identityOf(t1);
+    expect(id3?.epoch).toBeGreaterThan(id2?.epoch ?? -1);
+
+    // ALTER TABLE advances schemaVersion.
+    const snapBeforeAlter = h.path.pin();
+    const colsBefore = (() => {
+      try {
+        const tbl = snapBeforeAlter.table(t1, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        return tbl.columns.map((c) => ({ ...column(c.name, c.type, c.nullable), id: c.id }));
+      } finally {
+        snapBeforeAlter.release();
+      }
+    })();
+    await autocommit(h.path, (s) =>
+      s.changeCatalog({
+        kind: "alterTable",
+        tableId: t1,
+        table: tableInput("t1", [...colsBefore, column("extra", INT)]),
+      }),
+    );
+    const id4 = identityOf(t1);
+    expect(id4?.schemaVersion).toBeGreaterThan(id3?.schemaVersion ?? -1);
+
+    // TRUNCATE creates a new memtable with a distinct id.
+    await autocommit(h.path, (s) => s.changeCatalog({ kind: "truncateTable", tableId: t1 }));
+    await autocommit(h.path, (s) =>
+      s.table(t1).insert(batch(ints([1]), texts(["fresh"]), ints([1])), null),
+    );
+    const id5 = identityOf(t1);
+    expect(id5).not.toBeNull();
+    expect(id5?.id).not.toBe(id4?.id);
+  } finally {
+    await h.close();
+  }
+});

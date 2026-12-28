@@ -427,6 +427,17 @@ export interface MemorySegment extends SegmentBase {
     context: MemoryReadContext,
   ): MaybePromise<MemoryReadSummary | null>;
   /**
+   * Immutable sizing identity for an unpublished resident memtable segment, or `null` when
+   * published or partially retained. Used by bounded sizing caches to avoid re-sizing unchanged
+   * tables across snapshots.
+   */
+  sizingIdentity?(): {
+    readonly id: number;
+    readonly epoch: number;
+    readonly schemaVersion: number;
+    readonly retained: boolean;
+  } | null;
+  /**
    * One row in one step: the `readHint` of `request` (`maxRows` 1), then `prepare` with its
    * output needs (the caller allocates and charges the outputs, as for `chunk`'s bounded path),
    * then the bounded `chunk` of each requested column into them, under one read context. Returns
