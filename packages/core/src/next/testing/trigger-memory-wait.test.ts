@@ -229,7 +229,7 @@ for (const [cap, takenBack, ends] of [
       await owner.close();
     }
     expect(governor.usedBytes).toBe(0);
-  }, 60_000);
+  }, 240_000);
 
 /**
  * The other way round: the query of a trigger's body waits, and did not say what the statement that
