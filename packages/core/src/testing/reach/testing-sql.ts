@@ -6747,3 +6747,36 @@ export const KYSELY_NAMES_REACH = [
   "column: quote",
   "column: upper case",
 ] as const;
+
+/** Top-N scan boundary histories (`next/testing/topn-scan-boundaries-pglite.test.ts`). */
+export const TOPN_SCAN_BOUNDARIES_REACH = [
+  "group-pruned",
+  "page-pruned",
+  "snapshot-pruned",
+  "added-column",
+  "float8-specials",
+  "bigint-over-53bit",
+  "long-text-utf8",
+  "fat-rows",
+  "deletions",
+] as const;
+
+/** Exhaustive 3-block Top-N threshold orderings (`next/testing/topn-scan-blocks-pglite.test.ts`). */
+export const TOPN_SCAN_BLOCKS_REACH = [
+  "DOUBLE PRECISION",
+  "REAL",
+  "TEXT",
+  "BIGINT",
+  "DATE",
+  "BOOLEAN",
+  "group-or-page-pruned",
+  "offset-crossing-block",
+] as const;
+
+/** Multi-page key batches and fat dense-batch splits (`next/testing/topn-scan-edges-pglite.test.ts`). */
+export const TOPN_SCAN_EDGES_REACH = [
+  "multi-page-key-batch",
+  "multi-page-pruned",
+  "fat-dense-batch-fallback",
+  "fat-dense-filtered",
+] as const;
