@@ -48,6 +48,8 @@ interface Query {
   running: number;
   handle: LiveHandle;
   owed: number | null;
+  /** The application's code, which may close the query or throw. */
+  onShown: (() => void) | null;
 }
 
 /** `count` live queries of one value that every commit raises. */
@@ -112,6 +114,7 @@ async function rounds(count: number) {
   if (runtime === undefined) throw new Error("Missing live runtime");
   await active.client.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
   await active.client.query("INSERT INTO t VALUES (1, 0)");
+  const empty = runtime.retainedBytes;
   for (let at = 0; at < count; at++) {
     const query: Query = {
       shown: [],
@@ -120,6 +123,7 @@ async function rounds(count: number) {
       running: 0,
       handle: undefined as unknown as LiveHandle,
       owed: null,
+      onShown: null,
     };
     queries.push(query);
     query.handle = runtime.subscribe(
@@ -137,8 +141,12 @@ async function rounds(count: number) {
         query.shown.push({ n, turn });
         if (late) query.owed = result.version;
         else queueMicrotask(() => query.handle.ack(result.version));
+        query.onShown?.();
       },
-      (error) => expect.unreachable(error.message),
+      (error, version) => {
+        if (error.message !== "the application's") expect.unreachable(error.message);
+        queueMicrotask(() => query.handle.ack(version));
+      },
       () => expect.unreachable("dropped"),
     );
   }
@@ -182,12 +190,16 @@ async function rounds(count: number) {
     /** Closes everything, with the time that takes. */
     end: async () => {
       for (const query of queries) query.gate?.open();
+      for (const query of queries) query.handle.close();
+      await settle();
+      const kept = runtime.retainedBytes - empty;
       const world = { open: true };
       void active.close().finally(() => (world.open = false));
       while (world.open) {
         await vi.advanceTimersByTimeAsync(50);
         await new Promise((resolve) => setImmediate(resolve));
       }
+      expect(kept, "bytes of closed queries").toBe(0);
     },
     get committed() {
       return committed;
@@ -240,6 +252,35 @@ for (const [name, wait, together] of [
       await world.end();
     }
   });
+
+it("a query gives its memory back whenever it closes, also from inside its own result", async () => {
+  const world = await rounds(6);
+  const [slow, before, inside, throws, both] = world.queries;
+  try {
+    world.close(slow);
+    await world.commit();
+    // Its result is there and waits for the slow one.
+    expect(before?.shown).toHaveLength(1);
+    before?.handle.close();
+    if (inside === undefined || throws === undefined || both === undefined)
+      throw new Error("Six queries");
+    inside.onShown = () => inside.handle.close();
+    throws.onShown = () => {
+      throws.onShown = null;
+      throw new Error("the application's");
+    };
+    both.onShown = () => {
+      both.handle.close();
+      throw new Error("the application's");
+    };
+    await world.open(slow);
+    await world.pass(LIVE_TOGETHER_MS);
+    expect(inside.shown).toHaveLength(2);
+    expect(both.shown).toHaveLength(2);
+  } finally {
+    await world.end();
+  }
+});
 
 it("results that missed the window come together too, and none waits longer than it", async () => {
   const world = await rounds(7);

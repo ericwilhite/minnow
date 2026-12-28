@@ -12,7 +12,7 @@ import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { ClientResult, ProtocolClient } from "../owner/client.js";
 import { decodeResult } from "../owner/result.js";
-import type { Governor } from "../memory/governor.js";
+import type { Governor, Grant, MemoryAdmissionError } from "../memory/governor.js";
 import type { OwnerEngine } from "../owner/engine.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { until } from "./live-runtime.test-support.js";
@@ -248,6 +248,97 @@ it("a run finishes beside a statement that waits, whose memory it could not give
   } finally {
     waiting?.abort();
     held.close();
+    await owner.close();
+  }
+});
+
+it("a run behind a statement that waits gives it the room set aside for its result", async () => {
+  const owner = await publicOwner({ capBytes: 64 << 20 });
+  const { governor } = owner.core.harness;
+  let served = null as Grant | null,
+    refused: unknown = null,
+    setAside = 0;
+  try {
+    await table(owner.client, 8_000, 1_000);
+    const seen: unknown[] = [];
+    const handle = owner.client.subscribeLive("SELECT * FROM s ORDER BY id", [], {
+      onResult: (result) => void seen.push([...decodeResult(result).tuples()][0]?.[2]),
+      onError: (failure) => void seen.push(failure.message),
+    });
+    await until(() => seen.length === 1 && owner.engine.live?.stats.running === 0);
+    const live = () => owner.engine.live?.retainedBytes ?? 0;
+    const idle = live();
+    // The statement asks between the moment the run takes its room and its first read.
+    const open = owner.engine.openSession.bind(owner.engine);
+    vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = open(...args);
+      if (args[0] !== "live") return session;
+      const run = session.run.bind(session);
+      vi.spyOn(session, "run").mockImplementation((...input) => {
+        if (setAside === 0) {
+          setAside = live() - idle;
+          governor
+            .admit({
+              label: "waits",
+              minimumBytes: governor.usableCapacity(false) - (4 << 20),
+              spillable: false,
+            })
+            .then(
+              (grant) => (served = grant),
+              (error: unknown) => (refused = error),
+            );
+        }
+        return run(...input);
+      });
+      return session;
+    });
+    await owner.client.query("UPDATE s SET n = 0 WHERE id = 1");
+    await until(() => served !== null || refused !== null);
+    expect(refused).toBeNull();
+    // More than the statement left free: without that room it could not have been served.
+    expect(setAside).toBeGreaterThan(4 << 20);
+    served?.close();
+    await until(() => seen.length === 2);
+    expect(seen).toEqual([1, 0]);
+    handle.close();
+  } finally {
+    served?.close();
+    await owner.close();
+  }
+});
+
+it("a result too large for the live share says how much it needs and what to do", async () => {
+  const owner = await publicOwner({ capBytes: 64 << 20 });
+  try {
+    await table(owner.client, 20_000, 1_000);
+    const errors: Error[] = [];
+    const handle = owner.client.subscribeLive("SELECT * FROM s", [], {
+      onResult: () => expect.unreachable("14 MiB hold no 20 MB"),
+      onError: (error) => void errors.push(error),
+    });
+    await until(() => errors.length > 0);
+    const [error] = errors as MemoryAdmissionError[];
+    expect(error).toMatchObject({ code: "MINNOW_MEMORY_ADMISSION", overCap: true });
+    // The whole result, not what there was of it when the room ended.
+    expect(error?.bytes).toBeGreaterThan(20_000_000);
+    expect(error?.bytes).toBeLessThan(25_000_000);
+    expect(error?.capacity).toBeGreaterThan(13 << 20);
+    expect(error?.capacity).toBeLessThanOrEqual(14 << 20);
+    expect(error?.message).toContain(String(error?.bytes));
+    expect(error?.message).toContain("select fewer rows or columns");
+    expect(error?.message).toContain("or raise memoryLimitBytes");
+    handle.close();
+    await until(() => owner.engine.live?.stats.running === 0);
+    // Counting ends at the memory there is.
+    const endless = owner.client.subscribeLive(
+      "SELECT a.a, b.id FROM s AS a CROSS JOIN s AS b WHERE a.n + b.n > 0",
+      [],
+      { onResult: () => undefined, onError: (more) => void errors.push(more) },
+    );
+    await until(() => errors.length > 1);
+    expect((errors[1] as MemoryAdmissionError).bytes).toBeGreaterThan(64 << 20);
+    endless.close();
+  } finally {
     await owner.close();
   }
 });

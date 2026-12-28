@@ -855,7 +855,7 @@ describe("live subscription memory refusals say whether a retry can succeed", ()
         const error = refusal(snapshot);
         expect(error.overCap, error.message).toBe(true);
         expect(error.bytes).toBeGreaterThan(error.capacity);
-        expect(error.message).toMatch(/needs a minimum above the cap/u);
+        expect(error.message).toContain("or raise memoryLimitBytes");
         expect(classifyError(error)).toMatchObject({
           kind: "sql",
           retryable: false,

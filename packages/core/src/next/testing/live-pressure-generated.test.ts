@@ -4,7 +4,8 @@
  *
  * Law (site docs, live queries, "How many fit"): a live query that shows rows keeps them without an
  * error when there is no room, and catches up by itself when there is. One without rows waits its
- * turn, says so after five seconds, and loads once there is room. No write is refused for them.
+ * turn, says so after five seconds, and loads once there is room. No write is refused for them, and
+ * no statement that waits for memory (memory/governor.ts, rule 6).
  */
 import { afterAll, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -27,6 +28,7 @@ const reach = createReach("live queries under memory pressure", [
   "more results than the owner's share holds at once",
   "a commit that changes every result",
   "a commit while other work holds the memory",
+  "a statement waits for memory while live queries run",
   "a page with room for some of the results",
   "loaded without a write once others closed",
 ]);
@@ -36,6 +38,9 @@ const ROWS = 3_000;
 const PAD_LENGTH = 500;
 /** The owner's share for live queries: a quarter of what is left beside its reserve. */
 const OWNER_SHARE = 0.2;
+
+/** What one more commit may keep, beside what was kept before it. */
+const STATEMENT_ROOM_BYTES = 3 << 20;
 
 /** Another page on the owner, with its own memory for live queries. */
 async function page(owner: Awaited<ReturnType<typeof publicOwner>>, liveMemoryBytes?: number) {
@@ -158,20 +163,19 @@ for (const seed of seedsFor(
         await vi.waitFor(() => expect(watched.some((one) => one.shown)).toBe(true), 20_000);
       await settled("loading");
 
+      const { governor } = owner.core.harness;
+      const kept = () => governor.usedBytes - governor.evictableCacheBytes;
+      let keptIdle: number | null = null,
+        statement: Promise<void> | null = null;
       for (let step = 1; step <= 8; step++) {
         const roll = random();
         if (others === null && roll < 0.3) {
-          const { governor } = owner.engine.live ?? {};
-          const free =
-            governor === undefined
-              ? 0
-              : governor.capBytes - governor.reserveBytes - governor.usedBytes;
-          others =
-            governor?.tryAdmit({
-              label: "other work",
-              minimumBytes: Math.max(0, free - (1 << 20)),
-              spillable: false,
-            }) ?? null;
+          const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          others = governor.tryAdmit({
+            label: "other work",
+            minimumBytes: Math.max(0, free - (1 << 20)),
+            spillable: false,
+          });
           setTimeout(
             () => {
               others?.close();
@@ -191,9 +195,40 @@ for (const seed of seedsFor(
           const row = model[id - 1];
           if (row !== undefined) model[id - 1] = { ...row, v: step };
         }
-        if (random() < 0.7) await settled(`step ${String(step)}`);
+        if (others === null && keptIdle !== null && random() < 0.6) {
+          // It fits beside what stayed when all was quiet, not beside what live queries take to run.
+          const running = () => (owner.engine.live?.stats.running ?? 0) > 0;
+          for (let turn = 0; turn < 200 && !running(); turn++)
+            await new Promise((resolve) => setImmediate(resolve));
+          const whileRunning = running();
+          statement = governor
+            .admit({
+              label: "a statement",
+              minimumBytes: Math.max(
+                0,
+                governor.capBytes - governor.reserveBytes - keptIdle - STATEMENT_ROOM_BYTES,
+              ),
+              spillable: false,
+            })
+            .then(
+              async (grant) => {
+                await new Promise((resolve) => setTimeout(resolve, int(100)));
+                grant.close();
+              },
+              (error: unknown) => void wrong.push(`statement: ${String(error)}`),
+            );
+          if (whileRunning && governor.queued)
+            reach.reach("a statement waits for memory while live queries run");
+        }
+        keptIdle = null;
+        if (random() < 0.7) {
+          await settled(`step ${String(step)}`);
+          await statement;
+          if (others === null) keptIdle = kept();
+        }
       }
       await settled("the last commit");
+      await statement;
       if (tight) {
         const missing = watched.filter(({ shown }) => !shown).length;
         if (missing > 0) reach.reach("a page with room for some of the results");

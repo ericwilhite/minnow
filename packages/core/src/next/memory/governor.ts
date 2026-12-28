@@ -460,6 +460,8 @@ export interface MemoryGovernor {
    * governors that never wait (a prepaid native body's).
    */
   servableNow?(own: WaitingHoldings, includesProgress?: boolean, unasked?: boolean): number;
+  /** Whether any request waits in a queue (`Governor.queued`). */
+  readonly queued?: boolean;
   /** Whether `bytes` could be admitted at once, without waiting (`Governor.canAdmitNow`). */
   canAdmitNow?(bytes: number, includesProgress: boolean): boolean;
   /** The turnstile before a credit-free writer takes the writer turn (`Governor.turnstile`). */
@@ -3946,15 +3948,7 @@ export class Governor implements MemoryGovernor {
    * running statement only holds it until it ends, which is what the waiters wait for.
    */
   grow(grant: GrantImpl, bytes: number, required = false): boolean {
-    if (
-      !required &&
-      (this.#loans.length > 0 ||
-        this.#reads.length > 0 ||
-        this.#holders.length > 0 ||
-        this.#session.length > 0 ||
-        this.#admissions.length > 0)
-    )
-      return false;
+    if (!required && this.queued) return false;
     if (!this.#room(bytes, false) && !(grant.takesIdle && this.#idleRoom(grant, bytes))) {
       this.#refusedGrowths++;
       return false;
@@ -4292,6 +4286,17 @@ export class Governor implements MemoryGovernor {
     for (const request of this.#session)
       for (const other of served) if (other.seq > request.seq) request.passed += 1;
     if (this.#session.length === 0) this.#serve(this.#admissions, false);
+  }
+
+  /** Whether any request waits in a queue. */
+  get queued(): boolean {
+    return (
+      this.#loans.length > 0 ||
+      this.#reads.length > 0 ||
+      this.#holders.length > 0 ||
+      this.#session.length > 0 ||
+      this.#admissions.length > 0
+    );
   }
 
   /** Requests waiting in each queue now (tests observe a request queued, never by timing). */
@@ -5009,15 +5014,7 @@ export class Governor implements MemoryGovernor {
    */
   canAdmitNow(bytes: number, includesProgress: boolean): boolean {
     // Any queued request, holder growth included (GOVERNOR-WAIT-POLICY): never "at once" past it.
-    if (
-      this.#draining ||
-      this.#loans.length > 0 ||
-      this.#reads.length > 0 ||
-      this.#holders.length > 0 ||
-      this.#session.length > 0 ||
-      this.#admissions.length > 0
-    )
-      return false;
+    if (this.#draining || this.queued) return false;
     return this.#room(bytes, includesProgress);
   }
 
@@ -5190,15 +5187,7 @@ export class Governor implements MemoryGovernor {
         false,
         this.capBytes - this.reserveBytes,
       );
-    if (
-      this.#draining ||
-      this.#loans.length > 0 ||
-      this.#reads.length > 0 ||
-      this.#holders.length > 0 ||
-      this.#session.length > 0 ||
-      this.#admissions.length > 0
-    )
-      return null;
+    if (this.#draining || this.queued) return null;
     if (!this.#room(options.minimumBytes, false)) return null;
     this.#take(options.minimumBytes);
     this.#observeGrant(options.label, "tryAdmit", options.minimumBytes);
@@ -5255,15 +5244,7 @@ export class Governor implements MemoryGovernor {
         this.assertMutable();
         // An unregistered cache takes nothing because no eviction could return it.
         if (!active) return false;
-        if (
-          !ahead &&
-          (this.#loans.length > 0 ||
-            this.#reads.length > 0 ||
-            this.#holders.length > 0 ||
-            this.#session.length > 0 ||
-            this.#admissions.length > 0)
-        )
-          return false;
+        if (!ahead && this.queued) return false;
         if (this.#missing(bytes, false) > 0) return false;
         this.#take(bytes);
         held(bytes);

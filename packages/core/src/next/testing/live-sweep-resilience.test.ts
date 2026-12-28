@@ -1,6 +1,6 @@
 /**
- * Regression suite for FTS workspace sizing, ChangeFeed poll-vs-dispatch isolation,
- * eviction-resilient live deduplication, plan caching, and headroom-aware sweep concurrency.
+ * Live queries beside full-text search, a poll that is faster than the change feed, results that
+ * stay as they are, a database without a plan cache, and a query that closes as its turn comes.
  */
 import { describe, expect, it } from "vitest";
 import { LiveRuntime } from "../live/runtime.js";
@@ -17,7 +17,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness } from "../write/test-support.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
-describe("FTS workspace sizing and live-sweep resilience", () => {
+describe("full-text workspace and many live queries", () => {
   it("keeps FTS workspace sizing bounded and proportional to input bytes while covering worst-case Unicode NFKC", () => {
     expect(ftsWorkspaceBytes(0)).toBe(32 * 1024);
     expect(ftsWorkspaceBytes(30)).toBeLessThan(64 * 1024);
@@ -154,7 +154,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       expect(errors).toEqual([]);
       expect(h.governor.peakBytes).toBeLessThan(110 << 20);
 
-      // Write to t_b so both SQL and FTS subscriptions re-sweep under concurrent load.
+      // Write to t_b so both SQL and FTS live queries run again under concurrent load.
       await client.query("INSERT INTO t_b VALUES (99, 'quick fresh document', 'hello fresh body')");
       await publicationTurn();
       await until(() => {
@@ -488,7 +488,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     expect(h.governor.usedBytes).toBe(0);
   }, 60_000);
 
-  it("does not deadlock a sweep when a waiting subscription closes right at wakeup handoff", async () => {
+  it("goes on when a waiting live query closes just as its turn comes", async () => {
     const active = await setup(64 << 20);
     const { client, engine, h } = active;
     const runtime = engine.live;
