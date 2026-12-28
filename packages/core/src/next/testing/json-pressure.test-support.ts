@@ -15,9 +15,6 @@ export interface JsonPressureCase {
   readonly value: string;
   readonly cancel: boolean;
   readonly except: boolean;
-  /** "progress": occupy all remaining credit including reserve via `admitGroup` on block;
-   * "spillable": pre-admit a 0-byte spillable grant and fill up to cap - reserve on block. */
-  readonly blockerMode: "progress" | "spillable";
   readonly checkCapacity: (maxCapacity: number) => void;
   readonly reach: {
     beginHistory(): void;
@@ -26,18 +23,11 @@ export interface JsonPressureCase {
 }
 
 export async function runJsonPressureHistory(options: JsonPressureCase): Promise<void> {
-  const { pg, capBytes, sql, value, cancel, except, blockerMode, checkCapacity, reach } = options;
+  const { pg, capBytes, sql, value, cancel, except, checkCapacity, reach } = options;
   reach.beginHistory();
   const core = await new StorageCore().open(),
     governor = new Governor(capBytes);
-  let blocker: Grant | undefined =
-    blockerMode === "spillable"
-      ? await governor.admit({
-          label: "competing retained value",
-          minimumBytes: 0,
-          spillable: true,
-        })
-      : undefined;
+  let blocker: Grant | undefined;
   const expected = await pg.query(sql, [value]);
   const prepare = core.executor.prepare.bind(core.executor);
   let execution: Execution | undefined,
@@ -68,27 +58,21 @@ export async function runJsonPressureHistory(options: JsonPressureCase): Promise
       !waited && admitOptions.idleCredit !== undefined && total > admitOptions.idleCredit.held;
     if (block) {
       waited = true;
-      if (blockerMode === "progress") {
-        const held = await admit({
-          label: "competing retained progress step",
-          includesProgress: true,
-          grants: [
-            {
-              label: "competing progress",
-              minimumBytes: governor.capBytes - governor.usedBytes,
-              spillable: false,
-            },
-          ],
-        });
-        blocker = held[0];
-        if (!blocker) throw new Error("Missing competing native grant");
-        expect(blocker.allocate(blocker.held)).toBe(true);
-      } else {
-        if (!blocker) throw new Error("Missing spillable blocker");
-        expect(
-          blocker.allocate(governor.capBytes - governor.reserveBytes - governor.usedBytes),
-        ).toBe(true);
-      }
+      // All that is free, with the reserve: the growth may be small enough to fit in that.
+      const held = await admit({
+        label: "competing retained progress step",
+        includesProgress: true,
+        grants: [
+          {
+            label: "competing progress",
+            minimumBytes: governor.capBytes - governor.usedBytes,
+            spillable: false,
+          },
+        ],
+      });
+      blocker = held[0];
+      if (!blocker) throw new Error("Missing competing native grant");
+      expect(blocker.allocate(blocker.held)).toBe(true);
     }
     const pending = admit(admitOptions);
     let settled = false;

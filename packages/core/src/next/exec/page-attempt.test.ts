@@ -1,13 +1,15 @@
 /**
- * The rows several operators read (shared-rows.ts): what they may hold, and when they go. What a
- * reader gets is compared with PostgreSQL in testing/shared-rows-pglite.test.ts.
+ * The rows of an attempt at a page (page-attempt.ts): what they may hold, and when they go. Pages
+ * are compared with PostgreSQL in testing/page-joins-pglite.test.ts.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
 import type { Batch } from "../vector/vector.js";
 import { ANYNUM, INT, TEXT, valueAt, vectorOf, type Value } from "./join-fixtures.js";
 import type { Operator } from "./pipeline.js";
-import { rowsBudget, RowsRefused, SharedRows, type RowsBudget } from "./shared-rows.js";
+import { rowsBudget } from "./cte-rows.js";
+import { PageRows, RowsRefused } from "./page-attempt.js";
+import type { RowsBudget } from "./work-queue.js";
 
 const CAP = 8 * 1024 * 1024;
 let governor = new Governor(CAP);
@@ -49,28 +51,28 @@ function reader(ready: () => Promise<void> = () => Promise.resolve()) {
   };
   return { rows, sink };
 }
-const read = (rows: SharedRows, sink: Operator, columns = [0, 1], stopped = () => false) =>
-  Promise.resolve(rows.read(columns, sink, stopped, new AbortController().signal));
+const read = (rows: PageRows, sink: Operator, stopped = () => false) =>
+  Promise.resolve(rows.read(sink, stopped, new AbortController().signal));
 
-describe("rows that several operators read", () => {
-  it("are read whole and in order by each, in the columns it wants", async () => {
-    const rows = new SharedRows([INT, TEXT], grantOf(), rowsBudget(CAP));
+describe("rows of an attempt", () => {
+  it("are read whole and in order by each reader", async () => {
+    const rows = new PageRows([INT, TEXT], grantOf(), rowsBudget(CAP));
     for (let from = 0; from < 9000; from += 1500) rows.append(batchOf(from, 1500));
     rows.append({ ...batchOf(9000, 10), selection: { rows: Uint16Array.of(2, 4), count: 2 } });
     rows.complete();
     const a = reader(),
       b = reader();
     // One starts while the other is between two batches.
-    await Promise.all([read(rows, a.sink), read(rows, b.sink, [1])]);
+    await Promise.all([read(rows, a.sink), read(rows, b.sink)]);
     expect(a.rows).toHaveLength(9002);
     expect(a.rows.map(([id]) => id)).toEqual([
       ...Array.from({ length: 9000 }, (_, k) => k),
       9002,
       9004,
     ]);
-    expect(b.rows).toEqual(a.rows.map(([, text]) => [text]));
+    expect(b.rows).toEqual(a.rows);
     const c = reader();
-    await read(rows, c.sink, [0], () => c.rows.length > 0);
+    await read(rows, c.sink, () => c.rows.length > 0);
     expect(c.rows.length).toBeLessThan(9000);
     expect(rows.kept).toBe(true);
     rows.close();
@@ -78,10 +80,10 @@ describe("rows that several operators read", () => {
 
   it("stop at the budget all the rows of a statement have, and give it back", () => {
     const budget: RowsBudget = { bytes: 100_000 };
-    const first = new SharedRows([INT, TEXT], grantOf(), budget);
+    const first = new PageRows([INT, TEXT], grantOf(), budget);
     first.append(batchOf(0, 1000));
     expect(budget.bytes).toBeLessThan(90_000);
-    const second = new SharedRows([INT, TEXT], grantOf(), budget);
+    const second = new PageRows([INT, TEXT], grantOf(), budget);
     expect(() => {
       for (let from = 0; from < 100_000; from += 1000) second.append(batchOf(from, 1000));
     }).toThrow(RowsRefused);
@@ -127,7 +129,7 @@ describe("rows that several operators read", () => {
     };
     const budget: RowsBudget = { bytes: 300_000 };
     for (const first of [small, wide]) {
-      const rows = new SharedRows([ANYNUM], grantOf(), budget);
+      const rows = new PageRows([ANYNUM], grantOf(), budget);
       rows.append(first);
       rows.append(wide);
       const each = 1200 * n;
@@ -142,7 +144,7 @@ describe("rows that several operators read", () => {
   });
 
   it("go when memory is needed, but not under a reader", async () => {
-    const rows = new SharedRows([INT, TEXT], grantOf(), rowsBudget(CAP));
+    const rows = new PageRows([INT, TEXT], grantOf(), rowsBudget(CAP));
     for (let from = 0; from < 9000; from += 1500) rows.append(batchOf(from, 1500));
     // The plan that fills them asks for memory itself.
     const other = grantOf("other");
@@ -165,14 +167,14 @@ describe("rows that several operators read", () => {
 
     await other.reclaimRoom?.(CAP);
     expect(rows.kept).toBe(false);
-    expect(() => rows.read([0], a.sink, () => false, new AbortController().signal)).toThrow(
+    expect(() => rows.read(a.sink, () => false, new AbortController().signal)).toThrow(
       "given back",
     );
     other.close();
   });
 
   it("fail a reader whose rows are gone, and never end it early", async () => {
-    const rows = new SharedRows([INT, TEXT], grantOf(), rowsBudget(CAP));
+    const rows = new PageRows([INT, TEXT], grantOf(), rowsBudget(CAP));
     for (let from = 0; from < 9000; from += 1500) rows.append(batchOf(from, 1500));
     rows.complete();
     let resume = (): void => undefined;
@@ -182,7 +184,7 @@ describe("rows that several operators read", () => {
     let enough = false;
     const a = reader(() => gate),
       reading = read(rows, a.sink),
-      stopping = read(rows, reader(() => gate).sink, [0], () => enough);
+      stopping = read(rows, reader(() => gate).sink, () => enough);
     // Nothing in the engine does this.
     rows.close();
     // That the rows are gone is nothing to a reader that wants no more.
@@ -199,7 +201,7 @@ describe("rows that several operators read", () => {
       minimumBytes: 6_500_000,
       spillable: false,
     });
-    const rows = new SharedRows([INT, TEXT], grantOf(), rowsBudget(CAP));
+    const rows = new PageRows([INT, TEXT], grantOf(), rowsBudget(CAP));
     for (let from = 0; from < 9000; from += 1500) rows.append(batchOf(from, 1500));
     rows.complete();
     let resume = (): void => undefined;

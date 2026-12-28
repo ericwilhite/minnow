@@ -170,7 +170,7 @@ export const outerRowsRefusal = () =>
  * Puts the CTE queries of a statement in its plan: in the place of the leaf, where one operator
  * reads the CTE once, else in `ctePlans`, with a slot from `newSlot`. `plans` are the queries,
  * rewritten; one that nothing reads is left out. Processes every root of the plan (`root`,
- * `initPlans`, and any alternative/shared plans such as page-first attempts) so no subplan can
+ * `initPlans`, and the attempts at a page) so no subplan can
  * retain an unplaced temporary CTE slot.
  */
 export function placeCtes(
@@ -178,10 +178,10 @@ export function placeCtes(
   initPlans: PhysicalPlan["initPlans"],
   plans: ReadonlyMap<number, Rel>,
   newSlot: () => number,
-  sharedPlans: NonNullable<PhysicalPlan["sharedPlans"]> = [],
-): Pick<PhysicalPlan, "root" | "initPlans" | "ctePlans" | "sharedPlans"> {
+  pageAttempts: NonNullable<PhysicalPlan["pageAttempts"]> = [],
+): Pick<PhysicalPlan, "root" | "initPlans" | "ctePlans" | "pageAttempts"> {
   if (plans.size === 0)
-    return sharedPlans.length === 0 ? { root, initPlans } : { root, initPlans, sharedPlans };
+    return pageAttempts.length === 0 ? { root, initPlans } : { root, initPlans, pageAttempts };
   /** Leaves per slot; one that an operator may read again counts twice. */
   const readers = new Map<number, number>();
   const count = (rel: Rel, again: boolean): void => {
@@ -209,7 +209,7 @@ export function placeCtes(
   // A query that no operator of the statement reads may still name an init plan, and is then read
   // from there. Counting it when it never runs only keeps rows that could have been streamed.
   for (const init of initPlans) count(init.plan, false);
-  for (const shared of sharedPlans) count(shared.plan, false);
+  for (const { plan } of pageAttempts) count(plan, false);
   const slots = new Map<number, number>();
   for (const [slot, uses] of readers) if (uses > 1) slots.set(slot, newSlot());
   const planOf = (slot: number): Rel => {
@@ -226,9 +226,9 @@ export function placeCtes(
   return {
     root: place(root),
     initPlans: initPlans.map((init) => ({ slot: init.slot, plan: place(init.plan) })),
-    ...(sharedPlans.length === 0
+    ...(pageAttempts.length === 0
       ? {}
-      : { sharedPlans: sharedPlans.map((shared) => ({ ...shared, plan: place(shared.plan) })) }),
+      : { pageAttempts: pageAttempts.map((entry) => ({ ...entry, plan: place(entry.plan) })) }),
     ...(ctePlans.length === 0 ? {} : { ctePlans }),
   };
 }

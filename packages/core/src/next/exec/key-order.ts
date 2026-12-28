@@ -402,6 +402,7 @@ export async function runIndexOrder(
             boundedMemory: true,
             readTable: () => runtime.table(shape.tableId, fetchGrant),
             pages: runtime.readPages(runtime.view.pages),
+            admitAhead: runtime.admitAhead,
           }
         : {}),
       tableId: shape.tableId,

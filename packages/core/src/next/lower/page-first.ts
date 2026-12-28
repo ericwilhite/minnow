@@ -44,9 +44,9 @@
  *
  * ## 4. A join or a filter that drops rows
  * How many outer rows a page of an inner join needs is not known before. The plan is tried on
- * twice as many as the page has and 32 more (`PageAttempt`), as a shared plan that one operator
+ * twice as many as the page has and 32 more (`PageAttempt`), as a plan that the page's projection
  * names. When it gives a whole page, or there were no more outer rows, its rows are the page
- * (exec/shared-rows.ts `isWhole`). Otherwise the operator runs as if nothing had been tried, which
+ * (exec/page-attempt.ts `isWhole`). Otherwise the page runs as if nothing had been tried, which
  * costs what the attempt read. It is not tried on tables below `ATTEMPT_ROWS`, nor when no join
  * could look its inner rows up by the outer rows' keys.
  *
@@ -77,7 +77,7 @@ import { at, column, columnsIn, EQUALS, mapColumns, TableRead, type PlanBuilder 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type FilterRel = Extract<Rel, { op: "filter" }>;
 type PageRel = Extract<Rel, { op: "limit" | "sort" }>;
-type Attempt = NonNullable<PhysicalPlan["sharedPlans"]>[number];
+type Attempt = NonNullable<PhysicalPlan["pageAttempts"]>[number];
 
 const BOOL: PhysicalType = { kind: "bool" };
 const INT8: PhysicalType = { kind: "int64" };
@@ -320,7 +320,7 @@ class PageFirst {
   /**
    * An inner join and a filter may drop outer rows, so how many of them a page needs is known only
    * once it is there. The page keeps its plan, and gets another one to try first, over somewhat
-   * more outer rows than it has rows (`PhysicalPlan.sharedPlans`).
+   * more outer rows than it has rows (`PhysicalPlan.pageAttempts`).
    */
   #attempted(page: PageRel): Rel | null {
     if (this.#builder.rowLocking !== undefined) return null;
@@ -341,7 +341,6 @@ class PageFirst {
     this.attempts.push({
       slot,
       plan: narrowed.rel,
-      leastBytes: 0,
       attempt: { limit: page.limit, outer: narrowed.outer, outerLimit: narrowed.limit },
     });
     this.#settled.add(page);
@@ -351,7 +350,7 @@ class PageFirst {
       input: page,
       exprs: page.output.map(({ type }, index) => column(index, type)),
       output: page.output,
-      shared: { slot, columns: page.output.map((_, index) => index) },
+      attempt: slot,
     };
   }
 

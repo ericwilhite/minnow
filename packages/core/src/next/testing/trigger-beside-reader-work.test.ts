@@ -34,8 +34,9 @@ vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 const MIB = 1024 * 1024;
 const GROUPS = 97;
 const READ_SQL = "SELECT pad, count(*)::int AS c FROM b GROUP BY pad ORDER BY c, pad LIMIT 5";
-const UPDATE_SQL =
-  "UPDATE a SET v = v + s.c FROM (SELECT g, count(*)::int AS c FROM a GROUP BY g) s " +
+/** Adds the size of its group to every row. The groups can keep more, which takes more memory. */
+const updateSql = (more = "") =>
+  `UPDATE a SET v = v + s.c FROM (SELECT g, count(*)::int AS c${more} FROM a GROUP BY g) s ` +
   "WHERE s.g = a.g";
 
 afterEach(() => {
@@ -132,7 +133,8 @@ it.each([
   async ({ rows, beside, otherTables }) => {
     const env = await setup(rows, otherTables);
     try {
-      const update = env.db.execute(UPDATE_SQL);
+      // Lists, so that the first try does not fit beside the writer's idle memory.
+      const update = env.db.execute(updateSql(", string_agg(DISTINCT left(pad, 9), ',') AS p"));
       if (beside === "a reader") await env.besideReader(update);
       else await update;
       expect(triggerBatchWork.fallbacks).toBe(0);
@@ -284,10 +286,10 @@ it.each(["the ordinary writer", "native commands"])(
     rowHooksTuning.enabled = path === "the ordinary writer";
     // Few of the table's rows: what the query waits for is memory, which the whole table takes.
     const env = await setup(2_000, 0);
-    const changed = 100;
+    const changed = 200;
     try {
       const reads = await env.besideReader(
-        env.db.execute(`${UPDATE_SQL} AND a.id <= ${String(changed)}`),
+        env.db.execute(`${updateSql()} AND a.id <= ${String(changed)}`),
       );
       expect(reads).toBeGreaterThanOrEqual(5);
       expect(
