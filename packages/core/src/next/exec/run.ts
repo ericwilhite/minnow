@@ -191,6 +191,9 @@ function isPureBatchModifyInput(rel: Rel): boolean {
 
 /** Per-execution only: never retained by an immutable prepared plan. */
 export class QueryRuntime {
+  /** Test-only hook invoked whenever an optional plan falls back to its smaller twin on refusal. */
+  static onReservationFallback:
+    ((kind: "reserve" | "restart" | "inner-reserve" | "inner-restart") => void) | null = null;
   nativeInputTargets: NativeInputTargets | null = null;
   /** Input is materialized before native writes; only this bounded spool survives producer retirement. */
   modification: {
@@ -3233,15 +3236,58 @@ export class QueryExecution implements Execution {
       work = program(runtime, sink);
     } catch (error) {
       // Any other failure stays synchronous, exactly as without the facade.
-      if (!this.#restartable(error)) throw error;
-      return this.#restart(error, program);
+      if (this.#restartable(error)) return this.#restart(error, program);
+      const fallback = this.#fallbackable(error);
+      if (fallback !== null) return this.#fallbackTo(fallback);
+      throw error;
     }
     return work instanceof Promise
       ? work.catch((error: unknown) => {
-          if (!this.#restartable(error)) throw error;
-          return this.#restart(error, program);
+          if (this.#restartable(error)) return this.#restart(error, program);
+          const fallback = this.#fallbackable(error);
+          if (fallback !== null) return this.#fallbackTo(fallback);
+          throw error;
         })
       : work;
+  }
+
+  /** An unreserved optional recipe refused on admission can run its smaller twin cleanly. */
+  #fallbackable(error: unknown): Program | null {
+    const runtime = this.#runtime;
+    const fallback = runtime?.reservationFallback ?? null;
+    if (
+      !(error instanceof MemoryAdmissionError) ||
+      this.#aborted ||
+      runtime === null ||
+      fallback === null ||
+      this.#sink === null ||
+      this.#sink.rowCount !== 0 ||
+      runtime.modification !== null ||
+      runtime.sequenceLsn > 0
+    )
+      return null;
+    return fallback;
+  }
+
+  /** Closes the refused attempt cleanly and restarts from scratch on its smaller fallback plan. */
+  async #fallbackTo(fallback: Program): Promise<void> {
+    const runtime = this.#runtime;
+    if (runtime === null) throw new TypeError("execution runtime missing");
+    QueryRuntime.onReservationFallback?.("reserve");
+    runtime.abort(RESTART);
+    await runtime.close();
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
+    this.#preparation?.resetForFallback();
+    this.#restartNeed = 0;
+    this.#restarts = 0;
+    this.#signal().throwIfAborted();
+    const fresh = this.#newRuntime();
+    this.#runtime = fresh;
+    if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
+    const grant = this.#result;
+    if (grant === null) throw new TypeError("execution result grant missing");
+    this.#bind(fresh, grant);
+    return this.#attempt(fallback);
   }
 
   /** A would-wait before the reservation installed: the attempt can be prepared again. */
@@ -3277,7 +3323,7 @@ export class QueryExecution implements Execution {
       this.#restarts = 0;
     } else this.#restarts++;
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
-    const fallback = runtime.reservationFallback;
+    const fallback = runtime.sequenceLsn === 0 ? runtime.reservationFallback : null;
     runtime.abort(RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
@@ -3290,6 +3336,7 @@ export class QueryExecution implements Execution {
         // An optional recipe (e.g. late-materialized wide Top-N) needed more memory than is
         // available beside concurrent holders. Prepare again from scratch with its smaller
         // ordinary fallback plan.
+        QueryRuntime.onReservationFallback?.("restart");
         preparation.resetForFallback();
         this.#restartNeed = 0;
         this.#restarts = 0;
@@ -3298,6 +3345,7 @@ export class QueryExecution implements Execution {
         throw regrowError;
       }
     }
+    this.#signal().throwIfAborted();
     const fresh = this.#newRuntime();
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
@@ -3638,6 +3686,7 @@ export async function runInnerPlan(
     await runtime?.close();
     runtime = null;
   };
+  let activeProgram = program;
   try {
     for (;;) {
       parent.signal.throwIfAborted();
@@ -3662,7 +3711,7 @@ export async function runInnerPlan(
       try {
         parent.enterInitPlan();
         try {
-          await program(runtime, rows.sink);
+          await activeProgram(runtime, rows.sink);
           await rows.settled();
         } finally {
           parent.leaveInitPlan();
@@ -3680,6 +3729,22 @@ export async function runInnerPlan(
           await parent.resolveInitPlan(error.slot);
           preparation = makePreparation();
           await rows.open();
+          continue;
+        }
+        const fallback = runtime.sequenceLsn === 0 ? runtime.reservationFallback : null;
+        if (
+          fallback !== null &&
+          error instanceof MemoryAdmissionError &&
+          !parent.signal.aborted &&
+          !rows.started()
+        ) {
+          QueryRuntime.onReservationFallback?.("inner-reserve");
+          await stop(error);
+          await settled();
+          preparation?.resetForFallback();
+          restartNeed = 0;
+          restarts = 0;
+          activeProgram = fallback;
           continue;
         }
         if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
@@ -3701,7 +3766,23 @@ export async function runInnerPlan(
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
         await settled();
-        await preparation.regrow(error, parent.signal, holdings);
+        try {
+          await preparation.regrow(error, parent.signal, holdings);
+        } catch (regrowError) {
+          if (
+            fallback !== null &&
+            regrowError instanceof MemoryAdmissionError &&
+            !parent.signal.aborted
+          ) {
+            QueryRuntime.onReservationFallback?.("inner-restart");
+            preparation.resetForFallback();
+            restartNeed = 0;
+            restarts = 0;
+            activeProgram = fallback;
+            continue;
+          }
+          throw regrowError;
+        }
       }
     }
     preparation?.close();

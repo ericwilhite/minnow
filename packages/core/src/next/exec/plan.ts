@@ -5360,6 +5360,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   }
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
+    // Register the cheaper twin (if any) before sizing, aggregate choice, or reservation starts
+    // so every admission path (direct, phased, or inner plan) falls back through one mechanism.
+    runtime.setReservationFallback(fallback);
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
     // buffers for those unreachable pipelines (including when zero is a bound parameter).
     const active = new Set<number>();
@@ -6446,32 +6449,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unionAllRecipes.size === 0
               ? entries
               : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
-          const fallbackOnRefusal =
-            fallback !== null && aggregatePlanners.size === 0 && options.spooled === undefined
-              ? fallback
-              : null;
-          if (fallbackOnRefusal === null) {
-            return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
-          }
-          runtime.setReservationFallback(fallbackOnRefusal);
-          const recover = (error: unknown): MaybePromise<void> => {
-            if (!(error instanceof MemoryAdmissionError) || runtime.isAborted) throw error;
-            runtime.resetSizing();
-            return fallbackOnRefusal(runtime, sink);
-          };
-          let reserved: MaybePromise<void>;
-          try {
-            reserved = runtime.reserve(direct);
-          } catch (error) {
-            return recover(error);
-          }
-          if (reserved instanceof Promise) {
-            return reserved.then(
-              () => recipe(runtime, sink, []),
-              (error: unknown) => recover(error),
-            );
-          }
-          return recipe(runtime, sink, []);
+          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
         }
         runtime.enablePhases();
         const state: Phases = {

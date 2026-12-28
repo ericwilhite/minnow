@@ -6780,3 +6780,20 @@ export const TOPN_SCAN_EDGES_REACH = [
   "fat-dense-batch-fallback",
   "fat-dense-filtered",
 ] as const;
+
+/** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
+export const LATE_SORT_FALLBACK_REACH = [
+  "outer-reserve",
+  "outer-restart",
+  "inner-reserve",
+  "inner-restart",
+  "cancel-no-fallback",
+  "snapshot-insert",
+  "snapshot-delete",
+  "snapshot-compact",
+  "cursor-nested-json",
+  "cursor-nested-array",
+  "cursor-outer-agg",
+  "cursor-outer-json-phase",
+  "cursor-expanding-concat",
+] as const;

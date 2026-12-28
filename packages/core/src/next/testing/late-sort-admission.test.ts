@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
+import { QueryRuntime } from "../exec/run.js";
 import { Governor } from "../memory/governor.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StorageCore } from "./storage-core.js";
@@ -219,38 +220,50 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
           () => db.compact(),
         );
         let firstRefusals = 0;
-        for (let round = 0; round < 5; round++) {
-          const cur = db.cursor("SELECT * FROM t ORDER BY id");
-          try {
-            const first = await cur.next();
-            expect(first.done).toBe(false);
-            let idx = 0;
-            for (const lim of [40, 40, 300]) {
-              for (const parameterized of [true, false]) {
-                const sql = `SELECT * FROM t ORDER BY k, id LIMIT ${parameterized ? "$1" : String(lim)}`;
-                const params = parameterized ? [lim] : [];
-                const res = await db.query(sql, params).catch((e: unknown) => e);
-                if (res instanceof Error) {
-                  expect((res as { sqlState?: string }).sqlState).toBe("53200");
-                  if (idx === 0) firstRefusals++;
-                } else {
-                  expect(
-                    (res as { tuples(): unknown[][] }).tuples(),
-                    `${label} round=${String(round)} lim=${String(lim)} param=${String(parameterized)}`,
-                  ).toEqual(expected.get(lim));
+        let fallbackEvents = 0;
+        QueryRuntime.onReservationFallback = () => {
+          fallbackEvents++;
+        };
+        try {
+          for (let round = 0; round < 5; round++) {
+            const cur = db.cursor("SELECT * FROM t ORDER BY id");
+            try {
+              const first = await cur.next();
+              expect(first.done).toBe(false);
+              let idx = 0;
+              for (const lim of [40, 40, 300]) {
+                for (const parameterized of [true, false]) {
+                  const sql = `SELECT * FROM t ORDER BY k, id LIMIT ${parameterized ? "$1" : String(lim)}`;
+                  const params = parameterized ? [lim] : [];
+                  const res = await db.query(sql, params).catch((e: unknown) => e);
+                  if (res instanceof Error) {
+                    expect((res as { sqlState?: string }).sqlState).toBe("53200");
+                    if (idx === 0) firstRefusals++;
+                  } else {
+                    expect(
+                      (res as { tuples(): unknown[][] }).tuples(),
+                      `${label} round=${String(round)} lim=${String(lim)} param=${String(parameterized)}`,
+                    ).toEqual(expected.get(lim));
+                  }
+                  idx++;
                 }
-                idx++;
               }
+            } finally {
+              await cur.close();
             }
-          } finally {
-            await cur.close();
           }
+        } finally {
+          QueryRuntime.onReservationFallback = null;
         }
         // At 34 MiB (18x300), late-sort fallback matches ordinary sort (<= 1/5 first-query refusals,
-        // vs 4/5 without admission fallback); at 32 MiB (60x20), 0 refusals.
+        // vs 4/5 without admission fallback) and directly triggers the reservation fallback hook;
+        // at 32 MiB (60x20), 0 refusals.
         expect(firstRefusals, `${label} first-query refusals out of 5`).toBeLessThanOrEqual(
           capMiB === 34 ? 1 : 0,
         );
+        if (capMiB === 34) {
+          expect(fallbackEvents, `${label} must invoke reservation fallback`).toBeGreaterThan(0);
+        }
         reach.reach(label);
       } finally {
         await db.close();
@@ -276,7 +289,8 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
           },
         );
         // Find a transient caller-waited hold right inside the window where the late plan's
-        // reservation fails admission while its ordinary fallback plan still fits.
+        // Find a caller-waited hold where the late plan's minimum exceeds servableCap while its
+        // ordinary twin fits (`smallerProgram` switches cleanly with zero leaked grants).
         const maxHold = Math.max(0, governor.capBytes - governor.usedBytes - 4 * MiB);
         let sawFallback = false;
         for (let holdBytes = maxHold; holdBytes >= 4 * MiB; holdBytes -= 512 * KiB) {
@@ -289,13 +303,15 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
           if (holder === null) continue;
           const stopWait = governor.waitForCaller(() => ({ grants: [holder] }));
           try {
-            const usedBefore = governor.usedBytes;
+            const usedBefore = governor.usedBytes - governor.evictableCacheBytes;
             const res = await core
               .execute("SELECT * FROM t ORDER BY k, id LIMIT $1", [40])
               .catch((e: unknown) => e);
             if (!(res instanceof Error)) {
               expect(typeof res === "object" && res !== null && "batches" in res).toBe(true);
-              expect(governor.usedBytes).toBeLessThanOrEqual(usedBefore + 256 * KiB);
+              expect(governor.usedBytes - governor.evictableCacheBytes).toBeLessThanOrEqual(
+                usedBefore + 64 * KiB,
+              );
               if (core.lastProfile?.pipelines === 1) {
                 sawFallback = true;
                 reach.reach("fallback-pipeline-1");
