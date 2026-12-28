@@ -52,10 +52,14 @@ const RESOLVED: Promise<void> = Promise.resolve();
 export class ModifySpool implements Operator {
   readonly #grant: Grant;
   readonly #pool: Pool;
-  readonly #makeSpill: () => readonly [SpillFiles, PageWriter, SpillIo, RecursiveTape];
-  #spill: readonly [SpillFiles, PageWriter, SpillIo, RecursiveTape] | null = null;
+  readonly #files: SpillFiles;
+  readonly #pages: PageWriter;
+  readonly #io: SpillIo;
+  readonly #tape: RecursiveTape;
   readonly #store: ColumnStore;
   readonly #views: number;
+  readonly #spillOnFinish: boolean;
+  #spilled = false;
   #pending: Promise<void> | null = null;
   #closing: Promise<void> | null = null;
   #sealed = false;
@@ -73,6 +77,7 @@ export class ModifySpool implements Operator {
     readMultiplier = 1,
     onRefuse?: (missing: number, available: number) => never,
     chunkRows = SPOOL_ROWS,
+    spillOnFinish = false,
   ) {
     this.#grant = grant;
     const charge = new Charge(grant);
@@ -80,55 +85,51 @@ export class ModifySpool implements Operator {
     this.#pool = pool;
     this.#ownsPool = sharedPool === undefined;
     this.#readMultiplier = readMultiplier;
-    this.#makeSpill = () => {
-      // Fund spill write batching from reserved/free grant credit first; if a bounded grant has
-      // none left, borrow idle base-pool surplus (never while a progress loan is active, and
-      // keeping working room for ColumnStore + PageWriter so normal steps do not borrow loans).
-      let poolBatchBytes = 0;
-      const spillBudget: ByteCharge = {
-        allocate(bytes: number): boolean {
-          if (charge.allocate(bytes)) return true;
-          if (!pool.owes && pool.allocate(bytes, SPOOL_POOL_KEEP_BYTES)) {
-            poolBatchBytes += bytes;
-            return true;
-          }
-          return false;
-        },
-        free(bytes: number): void {
-          const fromPool = Math.min(bytes, poolBatchBytes);
-          if (fromPool > 0) {
-            poolBatchBytes -= fromPool;
-            pool.free(fromPool);
-          }
-          const fromGrant = bytes - fromPool;
-          if (fromGrant > 0) charge.free(fromGrant);
-        },
-      };
-      const files = new SpillFiles(spill, queryId, spillBudget);
-      const pages = new PageWriter(pool, 16384);
-      const io = new SpillIo(
-        pool,
-        files,
-        pages,
-        {
-          grant,
-          queryId,
-          signal,
-          ...(onRefuse === undefined
-            ? {}
-            : { need: (bytes) => ensurePoolRoom(pool, grant, bytes, signal, onRefuse) }),
-        },
-        () => signal.throwIfAborted(),
-      );
-      return [files, pages, io, new RecursiveTape(io, 0)] as const;
+    this.#spillOnFinish = spillOnFinish;
+    // Fund spill write batching from reserved/free grant credit first; if a bounded grant has
+    // none left, borrow idle base-pool surplus (never while a progress loan is active, and
+    // keeping working room for ColumnStore + PageWriter so normal steps do not borrow loans).
+    let poolBatchBytes = 0;
+    const spillBudget: ByteCharge = {
+      allocate(bytes: number): boolean {
+        if (charge.allocate(bytes)) return true;
+        if (!pool.owes && pool.allocate(bytes, SPOOL_POOL_KEEP_BYTES)) {
+          poolBatchBytes += bytes;
+          return true;
+        }
+        return false;
+      },
+      free(bytes: number): void {
+        const fromPool = Math.min(bytes, poolBatchBytes);
+        if (fromPool > 0) {
+          poolBatchBytes -= fromPool;
+          pool.free(fromPool);
+        }
+        const fromGrant = bytes - fromPool;
+        if (fromGrant > 0) charge.free(fromGrant);
+      },
     };
+    this.#files = new SpillFiles(spill, queryId, spillBudget);
+    this.#pages = new PageWriter(pool, 16384);
+    this.#io = new SpillIo(
+      pool,
+      this.#files,
+      this.#pages,
+      {
+        grant,
+        queryId,
+        signal,
+        ...(onRefuse === undefined
+          ? {}
+          : { need: (bytes) => ensurePoolRoom(pool, grant, bytes, signal, onRefuse) }),
+      },
+      () => signal.throwIfAborted(),
+    );
+    this.#tape = new RecursiveTape(this.#io, 0);
     this.#store = new ColumnStore(types, pool, { chunkRows, targetBytes: 65536 });
     this.#views = types.length * SORT_ROW_VIEW_BYTES;
     if (!pool.allocate(this.#views))
       throw new RangeError("Modification input views were not admitted");
-  }
-  #ensureSpill() {
-    return (this.#spill ??= this.#makeSpill());
   }
   push(batch: Batch, transfer?: Transfer): "ready" | "blocked" {
     const count = batch.selection?.count ?? batch.length;
@@ -160,11 +161,11 @@ export class ModifySpool implements Operator {
   }
   async #flush(): Promise<void> {
     if (this.#store.rows === 0) return;
-    const [, pages, io, tape] = this.#ensureSpill();
+    this.#spilled = true;
     const oversized = PageWriter.encodedBytes(this.#store.vectors(), this.#store.rows) > 65536;
-    await tape.append(this.#store.vectors(), this.#store.rows);
-    io.reset(this.#store);
-    pages.shrinkIf(oversized || this.#pool.owes);
+    await this.#tape.append(this.#store.vectors(), this.#store.rows);
+    this.#io.reset(this.#store);
+    this.#pages.shrinkIf(oversized || this.#pool.owes);
   }
   async #append(batch: Batch, start: number, count: number): Promise<void> {
     if (this.#sealed) throw new TypeError("Modification input spool is sealed");
@@ -186,25 +187,25 @@ export class ModifySpool implements Operator {
       await this.#flush();
       const row = batch.selection?.rows[at] ?? at;
       if (this.#store.appendNeed(batch.columns, row) > 65536) {
-        const [, pages, io, tape] = this.#ensureSpill();
+        this.#spilled = true;
         const views = batch.columns.map((column) => sortRowView(column, row));
         // Preflight the complete encode step before borrowing: a wide row gets one loan.
-        await io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
-        await tape.append(views, 1);
-        pages.shrinkIf(true);
+        await this.#io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
+        await this.#tape.append(views, 1);
+        this.#pages.shrinkIf(true);
         at++;
       } else if (copied === 0) {
         // A denied small row must obtain a complete step before retry, never spin.
-        await this.#ensureSpill()[2].need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
+        await this.#io.need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
       }
     }
   }
   async finish(): Promise<void> {
     await this.#pending;
-    if (this.#spill !== null) {
+    if (this.#spilled || (this.#spillOnFinish && this.#store.rows > 0)) {
       await this.#flush();
       this.#store.close();
-      this.#spill[1].shrinkIf(true);
+      this.#pages.shrinkIf(true);
     } else if (this.#store.rows === 0) {
       this.#store.close();
     }
@@ -220,20 +221,23 @@ export class ModifySpool implements Operator {
       await pushAndWait(sink, { columns, length, selection: null });
       return true;
     };
-    const spill = this.#spill;
-    if (spill === null) {
+    if (!this.#spilled) {
       try {
         if (this.#store.rows > 0) await emit(this.#store.vectors(), this.#store.rows);
       } finally {
         this.#store.close();
+        if (trimBeforePush) {
+          this.#pool.trimStep();
+          releaseIdle(this.#grant);
+        }
       }
     } else {
-      await (this.#pending = spill[3].each(
+      await (this.#pending = this.#tape.each(
         this.types,
         emit,
         this.#readMultiplier === 1
           ? undefined
-          : (bytes) => spill[2].need(Math.ceil(this.#readMultiplier * bytes)),
+          : (bytes) => this.#io.need(Math.ceil(this.#readMultiplier * bytes)),
       ));
       this.#pending = null;
     }
@@ -258,13 +262,11 @@ export class ModifySpool implements Operator {
     return (this.#closing ??= (async () => {
       await this.#pending?.catch(() => undefined);
       try {
-        if (this.#spill !== null) {
-          await this.#spill[3].close();
-          await this.#spill[0].closeAll();
-        }
+        await this.#tape.close();
+        await this.#files.closeAll();
       } finally {
         this.#store.close();
-        this.#spill?.[1].close();
+        this.#pages.close();
         this.#pool.free(this.#views);
         if (this.#ownsPool) this.#pool.close();
       }

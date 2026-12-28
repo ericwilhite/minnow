@@ -2430,6 +2430,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       pool,
                       2,
                       classifyModifyRefusal,
+                      undefined,
+                      true,
                     )
                   : null;
                 const arena = new OutputArena(pool, MODIFY_ROWS);
