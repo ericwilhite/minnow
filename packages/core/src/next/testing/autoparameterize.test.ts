@@ -627,6 +627,24 @@ describe("DML value parameterization (owner plan cache)", () => {
     // Expressions and casts inside VALUES / SET are not lifted as standalone values.
     expect(parameterize("INSERT INTO dml (id, val) VALUES (1 + 2, 3::integer)", true)).toBeNull();
   });
+
+  it("skips constant condition equalities like WHERE 1 = 1 without blocking sibling filters", () => {
+    expect(parameterize("SELECT id FROM customers WHERE 1 = 1 AND id = $1")).toBeNull();
+    expect(parameterize("SELECT id FROM customers WHERE (1 = 1) AND id = $1")).toBeNull();
+    expect(parameterize("SELECT id FROM customers WHERE id = $1 AND -1 = -1")).toBeNull();
+    expect(parameterize("SELECT id FROM customers WHERE 'a' = 'a'")).toBeNull();
+
+    // Sibling liftable equalities stay parameterizable and share one plan across values.
+    const next = database();
+    const a = parameterize("SELECT name FROM customers WHERE 1 = 1 AND id = 42");
+    const b = parameterize("SELECT name FROM customers WHERE 1 = 1 AND id = 99");
+    expect(a?.text).toBe("SELECT name FROM customers WHERE 1 = 1 AND id = $1");
+    expect(a?.key).toBe(b?.key);
+    expect(a && next.lowerer.lowerParameterized(a, next.context()).kind).toBe("parameterized");
+
+    // Top-level SELECT expressions like `SELECT 1 = 1 AS a` remain parameterizable.
+    expect(parameterize("SELECT 1 = 1 AS a")?.text).toBe("SELECT 1 = $1 AS a");
+  });
 });
 
 function bigints(_key: string, value: unknown): unknown {

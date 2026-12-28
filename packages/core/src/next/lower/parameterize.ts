@@ -101,6 +101,8 @@ const INT8_MAX = 9223372036854775807n;
 
 /** Statements whose `=` operands are expressions (not DDL options or SET values). */
 const LEADING = new Set(["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"]);
+/** Keywords directly preceding a boolean condition; `<literal> = <literal>` there never lifts. */
+const CONDITION_BEFORE = new Set(["WHERE", "AND", "OR", "HAVING", "ON", "WHEN", "NOT"]);
 /** Words that may follow a lifted literal: it is then the whole operand. */
 const AFTER = new Set([
   "AND",
@@ -351,6 +353,39 @@ export function parameterize(text: string, dmlValues = false): ParameterizedText
       if (operator?.kind !== "other" || (operator.text !== "(" && operator.text !== ",")) continue;
     } else if (operator?.kind !== "other" || operator.text !== "=") {
       continue;
+    }
+    // A constant-only condition like `WHERE 1 = 1` is always rejected by `liftedSlotsAreEquivalent`
+    // because the other operand has no runtime input. Skipping it here avoids lowering the whole
+    // query twice (once for the doomed template, once for the raw fallback) and keeps sibling
+    // liftable equalities (e.g. `WHERE 1 = 1 AND id = 42`) parameterizable.
+    if (!inValTuple && !assigning) {
+      const eqIndex = negative ? index - 2 : index - 1;
+      const lhs = tokens[eqIndex - 1];
+      if (
+        lhs !== undefined &&
+        (lhs.kind === "integer" ||
+          lhs.kind === "string" ||
+          (lhs.kind === "word" &&
+            (lhs.text === "TRUE" || lhs.text === "FALSE" || lhs.text === "NULL")))
+      ) {
+        let beforeIdx = eqIndex - 2;
+        const minus = tokens[beforeIdx];
+        if (
+          lhs.kind === "integer" &&
+          minus?.kind === "other" &&
+          minus.text === "-" &&
+          minus.end === lhs.start
+        ) {
+          beforeIdx -= 1;
+        }
+        for (;;) {
+          const paren = tokens[beforeIdx];
+          if (paren?.kind !== "other" || paren.text !== "(") break;
+          beforeIdx -= 1;
+        }
+        const before = tokens[beforeIdx];
+        if (before?.kind === "word" && CONDITION_BEFORE.has(before.text)) continue;
+      }
     }
     const after = tokens[index + 1];
     const ends = inValTuple
