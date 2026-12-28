@@ -206,7 +206,19 @@ class Writer {
     let body = this.block(of);
     if (of.shape === 3 && of.materialized < 3) {
       this.reached.add("a recursion");
-      body = `SELECT * FROM (${body}) s UNION SELECT r.id + 1, r.n, y.k FROM ${name} r JOIN ${this.source(of.materialized)} y ON y.id = r.id WHERE r.id < 6`;
+      // An IN that compares a range of the step before is refused: its type is not known there.
+      const conditions = of.conditions.map(
+        (one) =>
+          ` AND ${this.condition({ ...one, form: one.form === 2 ? 6 : one.form }, ["r", "y"])}`,
+      );
+      if (of.conditions.filter(({ form }) => form < 8).length > 1)
+        this.reached.add("subqueries beside each other in a recursive step");
+      let value = "y.k";
+      if (of.sources[0]?.left === true) {
+        this.reached.add("a subquery in the SELECT list of a recursive step");
+        value = `(SELECT max(z.n) FROM ${this.source(of.materialized + 1)} z WHERE z.id >= r.id AND z.k <> y.id)`;
+      }
+      body = `SELECT * FROM (${body}) s UNION SELECT r.id + 1, r.n, ${value} FROM ${name} r JOIN ${this.source(of.materialized)} y ON y.id = r.id WHERE r.id < 6${conditions.join("")}`;
     }
     this.#ctes.push(name);
     this.#uses.set(name, 0);

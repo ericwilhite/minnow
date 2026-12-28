@@ -6227,6 +6227,8 @@ export const PLAN_GROWTH_REACH = [
   "a CTE read three times",
   "a WITH in a subquery",
   "a recursion",
+  "subqueries beside each other in a recursive step",
+  "a subquery in the SELECT list of a recursive step",
   "groups",
   "a set operation",
   "a window",

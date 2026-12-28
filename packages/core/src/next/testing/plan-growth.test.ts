@@ -243,6 +243,15 @@ describe("correlated subqueries beside each other", () => {
     expect(forty).toBeLessThan(120_000);
   });
 
+  it("stay copies in a recursive step, where each step gives them other rows", () => {
+    const step = (count: number): Cost =>
+      planOf(
+        `WITH RECURSIVE r AS (SELECT id, a, 1 AS d FROM t UNION ALL SELECT t.id, t.a, (SELECT max(d.g) FROM d WHERE d.id >= r.d)::integer FROM r JOIN t ON t.id = r.a WHERE ${list(count, (at) => `(SELECT count(*) FROM l WHERE l.id > r.d + ${String(at)}) > 1`, " AND ")}) SELECT * FROM r`,
+      );
+    for (const count of [1, 2, 3, 8]) expect(step(count).ctes, String(count)).toBe(0);
+    expect(step(8).operators).toBeLessThan(8_000);
+  });
+
   it.each([
     ["a scalar subquery", 1],
     ["a nested EXISTS", 3],
