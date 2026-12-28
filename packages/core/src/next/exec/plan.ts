@@ -4719,8 +4719,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             rel.residual !== null || (rel.filter !== undefined && rel.filter !== null)
               ? [...lt, ...rt]
               : lt;
-          const hasVariableLeftKey = lk.exprs !== null && lk.exprs.some(variableWidthExpr);
-          const hasVariableRightKey = rk.exprs !== null && rk.exprs.some(variableWidthExpr);
+          const hasVariableLeftKey = lk.exprs?.some(variableWidthExpr) === true;
+          const hasVariableRightKey = rk.exprs?.some(variableWidthExpr) === true;
           const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
           const hasVariablePredicate =
             (rel.residual !== null && variableWidthExpr(rel.residual)) ||
@@ -5463,7 +5463,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         return;
       }
       if (Array.isArray(value)) {
-        for (let i = 0; i < value.length; i++) inspectCompile(value[i], nextRelId);
+        for (const item of value) inspectCompile(item, nextRelId);
         return;
       }
       const record = value as Record<string, unknown>;
@@ -5504,10 +5504,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     const compiledArms: CompiledKeyedArm[] = [];
     for (const arm of arms) {
       const counts = new Map<number, Map<number, number>>();
-      let hasParam = false;
+      const paramSeen = { value: false };
       const row = projectedInputBytes(arm.exprs, arm.input, {
         parameter: () => {
-          hasParam = true;
+          paramSeen.value = true;
           return 0;
         },
         source(logical, index, coefficient) {
@@ -5545,7 +5545,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         arm,
         repeatedSources,
         repeatKeySources,
-        staticRow: hasParam ? undefined : row,
+        staticRow: paramSeen.value ? undefined : row,
       });
     }
     compiledKeyedInputs.set(id, compiledArms);

@@ -102,9 +102,7 @@ function resolveForward(rel: Rel, column: number): ColumnTarget {
 
   const target: ColumnTarget = { rel: cur, column: col };
   if (path !== null) {
-    for (let i = 0; i < path.length; i++) {
-      const step = path[i];
-      if (step === undefined) continue;
+    for (const step of path) {
       let entries = forwardCache.get(step.rel);
       if (entries === undefined) {
         entries = [];

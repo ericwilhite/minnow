@@ -513,7 +513,7 @@ function runJoinScopeAndCorrelation(
       if (column.includes(".")) {
         rememberIdentifierSource(rightExpr, [source.alias, column], [true, true]);
       }
-      if (mergedSet !== null && mergedSet.has(column)) {
+      if (mergedSet?.has(column) === true) {
         const leftOwners = existing.filter((owner) => leftSet === null || leftSet.has(owner));
         if (leftOwners.length > 1) {
           throw new TypeError(`column reference "${column}" is ambiguous`);
