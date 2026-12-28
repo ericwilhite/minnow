@@ -1,18 +1,20 @@
 /** The app of the upgrade suites (upgrade-tabs*.spec.ts) in one browser profile, and its checks. */
-import { expect, type BrowserContext, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import type { Report, TabConfig, TabHandle } from "../browser/upgrade-tabs/page.js";
 import { requireWorkerOpfs } from "./fixtures.js";
 import { Site, type Build } from "./upgrade-tabs-site.js";
 
 export type TabWindow = Window & { minnowTab?: TabHandle };
 
-/** `SupersededError` has no `effect`: its call was never sent, or its transaction never committed. */
+/** `SupersededError` of 0.20.1 has no `effect`: its call was never sent, or never committed. */
 const promisesNothingStored = ({ name, effect }: Report): boolean =>
   effect === "none" || name === "SupersededError";
 
 /** One app in one browser profile: its tabs, its deploys, and what they reported. */
 export class App {
   readonly #pages = new Map<string, Page>();
+  /** When each tab was opened, with which build, and when it was closed. */
+  readonly #tabs = new Map<string, { build: string; opened: number; closed: number }>();
 
   private constructor(
     readonly context: BrowserContext,
@@ -39,6 +41,7 @@ export class App {
     this.#pages.set(tab, page);
     const full: TabConfig = { store: this.store, db: "app", ...config };
     const query = new URLSearchParams({ tab, config: JSON.stringify(full) });
+    this.#tabs.set(tab, { build: this.site.serves(tab).id, opened: Date.now(), closed: Infinity });
     await page.goto(`${this.site.origin}/?${query.toString()}`, { waitUntil: "commit" });
     return page;
   }
@@ -46,6 +49,8 @@ export class App {
   async close(tab: string): Promise<void> {
     const page = this.#pages.get(tab);
     this.#pages.delete(tab);
+    const times = this.#tabs.get(tab);
+    if (times !== undefined) times.closed = Date.now();
     await page?.close();
   }
 
@@ -71,6 +76,32 @@ export class App {
           message: `${tab} is still answered`,
         })
         .toBe(true);
+  }
+
+  /**
+   * For each tab of another build that opened beside older ones: how long after its opening each
+   * of those worked again, which is when the longest pause between its answers ended.
+   */
+  takeovers(): string[] {
+    const found: string[] = [];
+    for (const [tab, { build, opened, closed }] of this.#tabs)
+      for (const [older, times] of this.#tabs) {
+        if (times.opened >= opened || times.build === build) continue;
+        const end = Math.min(closed, times.closed);
+        const answers = this.site.of(older, "answer").filter(({ t }) => t < end);
+        if ((answers[0]?.t ?? Infinity) > opened) continue;
+        let [longest, back] = [0, 0];
+        answers.forEach(({ t }, i) => {
+          const pause = t - (answers[i - 1]?.t ?? t);
+          if (t > opened && pause > longest) [longest, back] = [pause, t - opened];
+        });
+        const last = answers.at(-1)?.t ?? 0;
+        const refused = this.site.of(older, "error").some(({ t }) => t > last && t < end);
+        found.push(
+          `${older} beside ${tab}: ${refused ? "refused" : `${String(Math.round(back))} ms`}`,
+        );
+      }
+    return found;
   }
 
   /** Builds whose owner worker was fetched, in order: who hosted the database. */
@@ -153,7 +184,13 @@ export async function withApp(
   const app = await App.start(context, store, first);
   try {
     await body(app);
+  } catch (error) {
+    const timeline = [...app.site.reports].sort((a, b) => a.t - b.t);
+    await test.info().attach("timeline.json", { body: JSON.stringify(timeline) });
+    throw error;
   } finally {
+    for (const description of app.takeovers())
+      test.info().annotations.push({ type: "older tab works again", description });
     app.site.close();
   }
 }

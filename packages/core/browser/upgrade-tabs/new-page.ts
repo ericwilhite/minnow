@@ -19,7 +19,7 @@ runTab({
   async open(config, emit) {
     if (config.legacy === "refuse" || config.legacy === "ask") {
       const started = performance.now();
-      await deleteLegacyDatabase(config.db, { openTabs: config.legacy });
+      await deleteLegacyDatabase(config.db, globalThis, { openTabs: config.legacy });
       emit("deleted", { ms: Math.round(performance.now() - started) });
     }
     db ??= connectWorkerClient({

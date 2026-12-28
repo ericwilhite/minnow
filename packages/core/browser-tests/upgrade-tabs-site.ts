@@ -173,7 +173,7 @@ export class Site {
       }
       if (url.pathname === "/") {
         const tab = url.searchParams.get("tab") ?? "";
-        const served = this.staleOnce.get(tab) ?? this.stale.get(tab) ?? this.#current;
+        const served = this.serves(tab);
         this.staleOnce.delete(tab);
         response
           .writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
@@ -208,6 +208,11 @@ export class Site {
 
   get origin(): string {
     return `http://127.0.0.1:${String((this.#server.address() as AddressInfo).port)}`;
+  }
+
+  /** The build that the next load of `tab` gets. */
+  serves(tab: string): Build {
+    return this.staleOnce.get(tab) ?? this.stale.get(tab) ?? this.#current;
   }
 
   deploy(next: Build): void {

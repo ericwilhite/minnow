@@ -69,15 +69,38 @@ for (const store of ["opfs", "indexeddb"] as const) {
     });
   });
 
-  test(`${store}: 0.x data and its open tab do not keep a 1.0 database from opening`, async ({
+  test(`${store}: 1.0 refuses 0.x data and leaves it and its open tab alone`, async ({
     context,
   }) => {
     await withApp(context, store, old, async (app) => {
       await app.open("old", { work: "write" });
       await app.answers("old", old);
       app.site.deploy(current);
+      await app.open("new", { legacy: "keep" });
+      await expect
+        .poll(() => app.site.of("new", "error").at(-1)?.name, { timeout: 10_000 })
+        .toBe("LegacyDataError");
+      await app.answersAfter(["old"], Date.now());
+      expect(app.reloads("old")).toBe(0);
+      expect(app.site.of("old", "superseded")).toEqual([]);
+      await app.audit("old", [old]);
+    });
+  });
+
+  test(`${store}: a 0.x store and its open tab beside a 1.0 database do not stop 1.0`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      await app.open("first", { work: "write" });
+      await app.answers("first", current);
+      app.site.deploy(old);
+      await app.open("old", { work: "write" });
+      await app.answers("old", old);
+      await app.close("first");
+      app.site.deploy(current);
       await app.open("new", { work: "write", legacy: "keep" });
       await app.answers("new", current);
+      await app.answersAfter(["old"], Date.now());
       expect(app.reloads("old")).toBe(0);
       await app.audit("new", [current]);
     });
