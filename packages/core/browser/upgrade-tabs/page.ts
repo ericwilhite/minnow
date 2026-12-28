@@ -5,7 +5,8 @@
  * beacon, so what a closed or reloaded page saw is kept.
  */
 export interface TabConfig {
-  readonly store: "opfs" | "indexeddb";
+  /** A 0.20.1 page has no `memory`. */
+  readonly store: "opfs" | "indexeddb" | "memory";
   readonly db: string;
   readonly work?: "idle" | "write" | "transaction";
   readonly transactionMs?: number;

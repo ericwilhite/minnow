@@ -4,10 +4,12 @@ import {
   installOwnerWorker,
   type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
+import { MemoryBackend } from "@minnowdb/core/worker/memory";
 
 installOwnerWorker(
   self as unknown as OwnerWorkerScope,
   async (database, options) => {
+    if (self.name === "memory") return new MemoryBackend();
     const platform =
       self.name === "indexeddb"
         ? { navigator: { locks: navigator.locks }, indexedDB: globalThis.indexedDB }

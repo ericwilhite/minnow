@@ -336,3 +336,60 @@ for (const store of ["opfs", "indexeddb"] as const) {
     });
   });
 }
+
+// The page of an older tab can do nothing with `DatabaseReplacedError`: a new client of the same old
+// version is refused as well. Only a reload helps, and `SupersededError` says so.
+const BUSY_MS = 5_000;
+for (const [store, how] of [
+  ["memory", "that starts empty"],
+  ["opfs", "that a snapshot replaced"],
+  ["indexeddb", "that a snapshot replaced"],
+] as const)
+  for (const [reason, next] of [
+    ["appVersion", () => app3],
+    ["protocol", () => incompatible],
+  ] as const)
+    test(`${store}: older tabs are superseded (${reason}) by an owner of a database ${how}`, async ({
+      context,
+    }) => {
+      await withApp(context, store, app1, async (app) => {
+        await app.open("host");
+        await app.answers("host", app1);
+        const late = [
+          await app.open("reload"),
+          await app.open("prompt", { whenSuperseded: "prompt" }),
+        ];
+        for (const tab of ["reload", "prompt"]) await app.answers(tab, app1);
+        const busySince = Date.now();
+        // Two tabs that are busy until the database is another one: they meet its owner only then.
+        for (const page of store === "memory" ? [] : late)
+          await page.evaluate((ms) => {
+            setTimeout(() => {
+              for (const end = Date.now() + ms; Date.now() < end;);
+            }, 0);
+          }, BUSY_MS);
+        app.site.deploy(next());
+        const page = await app.open("new");
+        await app.answers("new", next());
+        if (store !== "memory") {
+          await page.evaluate(() => (window as TabWindow).minnowTab?.replace());
+          const took = Date.now() - busySince;
+          test.info().annotations.push({ type: "replaced after, ms", description: String(took) });
+          expect(took, "the busy tabs were still busy").toBeLessThan(BUSY_MS);
+        }
+        await app.answers("reload", next(), 15_000);
+        await app.refused("prompt", reason);
+        // Only as the old version: a tab that reloaded in time hears of the import as any other does.
+        for (const tab of ["host", "reload", "prompt"]) {
+          const told = app.site
+            .of(tab, "error", app1.id)
+            .map((error) => `${String(error.name)} (${String(error.reason)})`);
+          test.info().annotations.push({
+            type: `told to ${tab}`,
+            description: JSON.stringify([...new Set(told)]),
+          });
+          expect(told.filter((name) => name.startsWith("DatabaseReplacedError"))).toEqual([]);
+          expect(app.reloads(tab)).toBe(tab === "prompt" ? 0 : 1);
+        }
+      });
+    });
