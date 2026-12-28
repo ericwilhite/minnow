@@ -646,10 +646,8 @@ export class LiveStore<R extends object = Row> {
         this.#input === null ? null : { input: this.#input, rows: this.#state.getSnapshot().rows };
       let open: (charge: Charge) => LiveRowSource<R>;
       if (decode === undefined) {
-        // Plain rows may stay the same objects over a reset; keyed ones never do.
-        const before = this.#keyed !== null && delivery.reset ? null : last;
         open = (charge) =>
-          new DeliveredRows<R>(input, count, before, this.#options.key ?? null, charge);
+          new DeliveredRows<R>(input, count, last, this.#options.key ?? null, charge);
       } else {
         // Plugins may mutate their rows and binary views. The admitted copy is separate
         // from the canonical Result and rebuilds its own dictionaries from complete frames.

@@ -534,6 +534,10 @@ export class LiveRows<R extends object> {
               matchedCount++;
             }
           }
+        } else {
+          // Which row had this key before is not known, so no change is told. One that shows the
+          // same values is kept all the same: nothing about it is new.
+          oldIndex = prevIndex.get(id);
         }
         const oldRow = oldIndex !== undefined ? prevRows[oldIndex] : undefined;
         const row = source.row(at, oldRow, oldIndex ?? -1);
@@ -542,11 +546,11 @@ export class LiveRows<R extends object> {
         // The row's own text: the source's may be another copy of it.
         index.set(typeof id === "string" ? (row[keyProp] as string) : id, at);
         if (same && oldIndex !== undefined) retained[at] = oldIndex;
-        else {
+        if (reset) continue;
+        if (!same) {
           charge(CHANGED_ROW_BYTES + CHANGE_BYTES);
           changedRows.push({ index: at, row });
         }
-        if (reset) continue;
         if (oldRow === undefined || oldIndex === undefined)
           changes.push({ type: "insert", row, index: at });
         else if (origin !== undefined && origin !== id)
@@ -574,7 +578,7 @@ export class LiveRows<R extends object> {
         }
       }
       const delivered = source.finish();
-      for (const { row } of changedRows) Object.freeze(row);
+      for (const [at, row] of rows.entries()) if (retained[at] === -1) Object.freeze(row);
       const deletions: Array<RowChange<R>> = [];
       if (!reset && matched !== null && matchedCount < prevRows.length) {
         charge((prevRows.length - matchedCount) * CHANGE_BYTES);
