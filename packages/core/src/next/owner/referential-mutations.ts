@@ -165,7 +165,7 @@ export class NativeReferentialMutations {
         return;
       }
       check();
-      /** Another foreign key may have moved a child along already: PostgreSQL finds it no more. */
+      /** The action of another foreign key may have written the reference of a child since it was found. */
       const sharesColumn =
         entry.kind === "follow" &&
         child.foreignKeys.some(
@@ -239,13 +239,14 @@ export class NativeReferentialMutations {
             }
           }
           if (sharesColumn) {
-            const moves = await scope.checks.referenceChanges(
+            const isChild = await scope.checks.referencesOldKey(
               { tableId: child.id, images },
               fk,
+              parent,
               signal,
             );
             check();
-            if (!moves) continue;
+            if (!isChild) continue;
           }
           await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal);
           check();

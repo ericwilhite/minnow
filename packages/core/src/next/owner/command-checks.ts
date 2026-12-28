@@ -561,40 +561,42 @@ export class NativeCommandChecks {
     indexId: number,
     signal: AbortSignal,
   ): Promise<boolean> {
-    return this.#work(signal, (stop) => {
+    return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
-        index = table.indexes.find((index) => index.id === indexId) ?? invalid();
-      return this.#keyChanges(row, index, index.columnIds, stop);
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        old = await this.#key(row, index, index.columnIds, stop, "old"),
+        previous = this.#previous ?? invalid();
+      if (!old) return false;
+      if (old.length > previous.length) invalid();
+      previous.set(old);
+      const length = old.length,
+        next = await this.#key(row, index, index.columnIds, stop, "new");
+      if (next?.length !== length) return true;
+      for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
+      return false;
     });
   }
-  /** Whether writing `row`, a child, changes its reference. */
-  referenceChanges(
-    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+  /** Whether `child` references the key that `parent` had before its change. */
+  referencesOldKey(
+    child: Pick<AcceptedCommandRow, "tableId" | "images">,
     fk: ForeignKeyDef,
+    parent: Pick<AcceptedCommandRow, "tableId" | "images">,
     signal: AbortSignal,
   ): Promise<boolean> {
-    return this.#work(signal, (stop) => {
-      const parent = tableOf(this.scope.statement.catalog, fk.parentTableId),
-        index = parent.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid();
-      return this.#keyChanges(row, index, fk.columnIds, stop);
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, fk.parentTableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
+        held = await this.#key(child, index, fk.columnIds, stop, "old"),
+        previous = this.#previous ?? invalid();
+      if (!held) return false;
+      if (held.length > previous.length) invalid();
+      previous.set(held);
+      const length = held.length,
+        key = await this.#key(parent, index, index.columnIds, stop, "old");
+      if (key?.length !== length) return false;
+      for (let i = 0; i < length; i++) if (previous[i] !== key[i]) return false;
+      return true;
     });
-  }
-  async #keyChanges(
-    row: Pick<AcceptedCommandRow, "tableId" | "images">,
-    index: IndexDef,
-    ids: readonly number[],
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    const old = await this.#key(row, index, ids, signal, "old"),
-      previous = this.#previous ?? invalid();
-    if (!old) return false;
-    if (old.length > previous.length) invalid();
-    previous.set(old);
-    const length = old.length,
-      next = await this.#key(row, index, ids, signal, "new");
-    if (next?.length !== length) return true;
-    for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
-    return false;
   }
   /** A NULL NEW reference has no child check. Unlike parent actions, NULL OLD to
    * non-NULL NEW is a change and must not be silently skipped. */

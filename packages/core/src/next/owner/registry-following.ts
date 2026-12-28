@@ -59,6 +59,19 @@ function corrupt(): never {
 }
 const asks = (action: ForeignKeyDef["onUpdate"]): boolean =>
   action === "restrict" || action === "noAction";
+/**
+ * Whether the children follow `fk` parent row by parent row, not those of all rows in the turn of the
+ * first: another foreign key over a column of `fk` asks for them, or writes them otherwise.
+ */
+const inTurn = (child: TableDef, fk: ForeignKeyDef): boolean =>
+  child.foreignKeys.some(
+    (other) =>
+      other.id !== fk.id &&
+      other.enforced &&
+      other.onUpdate !== "follow" &&
+      other.onUpdate !== "cascade" &&
+      other.columnIds.some((id) => fk.columnIds.includes(id)),
+  );
 const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 export class RegistryFollowing {
@@ -265,7 +278,7 @@ export class RegistryFollowing {
               invalid();
             const slot = this.#groupSlot(command),
               key = this.#keyIndex(fk.id),
-              saved = slot.heads[key] ?? 0,
+              saved = inTurn(child, fk) ? 0 : (slot.heads[key] ?? 0),
               leader = saved === 0 ? entry.id : saved,
               record = this.#record ?? invalid(),
               view = viewOf(record);

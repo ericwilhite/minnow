@@ -114,6 +114,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/reused-key-pglite.test.ts",
   },
   {
+    name: "next-shared-column",
+    file: "packages/core/src/next/testing/shared-column-pglite.test.ts",
+  },
+  {
     name: "next-trigger-body-rows",
     file: "packages/core/src/next/testing/trigger-body-rows-pglite.test.ts",
   },

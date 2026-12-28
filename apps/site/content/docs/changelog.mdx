@@ -593,7 +593,10 @@ written by 0.x or a beta are refused and left unchanged.
   deletes a row and gives its key to another row now fails with `0A000` when an `ON DELETE` action has to
   change children of the deleted row; before, it could keep or change the wrong child rows. An
   `UPDATE` that swaps the values of a key that references itself (`id INT PRIMARY KEY REFERENCES p (id)`)
-  now fails with `23505`, as in PostgreSQL; before, it never ended. See
+  now fails with `23505`, as in PostgreSQL; before, it never ended. With two foreign keys over one
+  column, one with `ON UPDATE NO ACTION`, `RESTRICT`, `SET NULL`, or `SET DEFAULT` and a later one that
+  follows, an `UPDATE` of several rows could move child rows that the first key refuses or clears; the
+  keys now act in the order they were made. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are

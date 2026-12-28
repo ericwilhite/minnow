@@ -19,11 +19,19 @@ import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, REUSED_KEY_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { MinnowDatabase } from "../owner/database.js";
-import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
-import { triggerBatchTuning } from "../owner/trigger-batches.js";
-import { MemoryBackend } from "../storage/memory-store.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import {
+  inMinnow,
+  inPostgres,
+  minnowRuns as minnow,
+  postgresRuns,
+  run,
+  trigger,
+  WAYS,
+  withoutClause,
+  type Rows,
+  type Text,
+} from "./referential-ways.test-support.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
@@ -38,70 +46,12 @@ afterAll(async () => {
   await pg.close();
   reach.assertReached();
 });
-const run = (way: Way): void => {
-  triggerBatchTuning.enabled = way === "as it chooses";
-  rowHooksTuning.enabled = way !== "native commands";
-};
 afterEach(() => {
   run("as it chooses");
 });
 
-const WAYS = ["as it chooses", "row by row", "native commands"] as const;
-type Way = (typeof WAYS)[number];
-type Rows = readonly unknown[][];
-/** The same statement in both dialects. */
-type Text = string | readonly [minnow: string, postgres: string];
-
-const stateOf = (work: Promise<unknown>): Promise<string> =>
-  work.then(
-    () => "ok",
-    (error: unknown) => {
-      const { sqlState, code } = error as Record<string, string | undefined>;
-      return sqlState ?? code ?? String(error);
-    },
-  );
-const inMinnow = (text: Text): string => (typeof text === "string" ? text : text[0]);
-const inPostgres = (text: Text): string => (typeof text === "string" ? text : text[1]);
-
-const trigger = (name: string, when: string, body: string): Text => {
-  const head = `CREATE TRIGGER ${name} ${when} FOR EACH ROW`;
-  return [
-    `${head} BEGIN ${body}; END`,
-    `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN COALESCE(NEW, OLD); END $$; ${head} EXECUTE FUNCTION ${name}()`,
-  ];
-};
-
-async function postgres(setup: readonly Text[], sql: string, tables: readonly string[]) {
-  await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
-  for (const text of setup) await pg.exec(inPostgres(text));
-  const state = await stateOf(pg.exec(sql));
-  const rows: Rows[] = [];
-  for (const table of tables)
-    rows.push((await pg.query<unknown[]>(read(table), [], { rowMode: "array" })).rows);
-  return { state, rows };
-}
-
-async function minnow(way: Way, setup: readonly Text[], sql: string, tables: readonly string[]) {
-  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-  try {
-    for (const text of setup) await db.execute(inMinnow(text));
-    const all = async (): Promise<Rows[]> => {
-      const rows: Rows[] = [];
-      for (const table of tables) rows.push((await db.query(read(table))).tuples());
-      return rows;
-    };
-    const before = await all();
-    run(way);
-    const state = await stateOf(db.execute(sql));
-    run("as it chooses");
-    return { state, before, rows: await all() };
-  } finally {
-    await db.close();
-  }
-}
-
-const read = (table: string): string =>
-  `SELECT * FROM ${table} ORDER BY ${table === "log" ? "id, o, n" : "id"}`;
+const postgres = (setup: readonly Text[], sql: string, tables: readonly string[]) =>
+  postgresRuns(pg, setup, sql, tables);
 
 const DELETES = ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"] as const;
 const UPDATES = [
@@ -412,14 +362,56 @@ describe.each(WAYS)("%s", (way) => {
     },
   );
 
+  it("RESTRICT refuses the key of a cascaded child for a child that follows", async () => {
+    const setup: Text[] = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT, UNIQUE (id, k))",
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT UNIQUE, FOREIGN KEY (pid, x) REFERENCES p (id, k) ON DELETE CASCADE${clause})`,
+      ),
+      "CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x) ON DELETE RESTRICT)",
+      "INSERT INTO p VALUES (1, 2), (2, 3)",
+      "INSERT INTO c VALUES (1, 1, 2), (3, 2, 3)",
+      "INSERT INTO g VALUES (1, 2), (3, 3)",
+    ];
+    const sql =
+      "MERGE INTO p USING (VALUES (1), (2)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = 2";
+    const tables = ["p", "c", "g"];
+    const expected = await postgres(setup, sql, tables);
+    expect(expected.state).toBe("23001");
+    expect(await minnow(way, setup, sql, tables)).toMatchObject(expected);
+  });
+
+  it("every child follows where the second changed key is the one that changed hands", async () => {
+    const setup: Text[] = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k) ON DELETE CASCADE${clause}, y INT REFERENCES p (u) ON DELETE CASCADE${clause}, g INT GENERATED ALWAYS AS (x + y) STORED UNIQUE)`,
+      ),
+      "INSERT INTO p VALUES (4, 4, 104), (1, 1, 101), (2, 2, 102), (5, 5, 105)",
+      "INSERT INTO c (id, x, y) VALUES (1, 2, 102), (2, 2, 104), (3, 5, 102), (4, 5, 104)",
+    ];
+    const take = (source: string): string =>
+      `MERGE INTO p USING (VALUES ${source}) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET u = CASE p.id WHEN 2 THEN 5000 ELSE 102 END`;
+    // (PostgreSQL takes the key of row 2 only once that row has another one.)
+    const expected = await postgres(setup, take("(1), (2), (4)"), ["p", "c"]);
+    expect(expected.rows[1]).toEqual([
+      [1, 2, 5000, 5002],
+      [2, 2, 102, 104],
+      [3, 5, 5000, 5005],
+      [4, 5, 102, 107],
+    ]);
+    expect(await minnow(way, setup, take("(1), (4), (2)"), ["p", "c"])).toMatchObject(expected);
+  });
+
   it("two foreign keys over one column write a child once", async () => {
     const setup: Text[] = [
       ...PARENTS,
-      ...[""].map((): Text => {
-        const text = (action: string): string =>
-          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k)${action}, CONSTRAINT also FOREIGN KEY (x) REFERENCES p (k)${action})`;
-        return [text(""), text(" ON UPDATE CASCADE")];
-      }),
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k)${clause}, CONSTRAINT also FOREIGN KEY (x) REFERENCES p (k)${clause})`,
+      ),
       "INSERT INTO c VALUES (1, 10), (2, 20)",
       LISTENS,
     ];
