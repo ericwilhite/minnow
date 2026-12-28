@@ -22,18 +22,13 @@ import {
 } from "../access/changes.js";
 import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
-import {
-  arrayBufferState,
-  isArrayBufferBrand,
-  isSharedMemory,
-  viewedBuffer,
-} from "../buffer-brand.js";
 import { forRequest, StoreQuotaError } from "../storage-errors.js";
 import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
 import { prepareLiveError } from "./errors.js";
+import { LIVE_FRAME_BYTES, ResultSize, valueBytes } from "./result-size.js";
 import { LiveFingerprinter, sameFingerprint, type LiveFingerprint } from "./fingerprint.js";
 import {
   LIVE_ERROR_ROOM_BYTES,
@@ -119,7 +114,7 @@ class Entry {
   plan: PlannedStatement | null = null;
   /** The most memory a run of it took. */
   estimatedBytes = 0;
-  /** What its last result took, or twice what was refused: set aside before it runs. */
+  /** What its last result took, also one that was refused: set aside before it runs. */
   resultBytes = FIRST_RESULT_BYTES;
   /** What its last run took in milliseconds of its own (`LiveRuntime.#share`); null before one. */
   cost: number | null = null;
@@ -257,33 +252,10 @@ interface Place {
   bytes: number;
 }
 
-/** Budget captured parameters before structured clone. Includes array/object/map descriptors. */
-function valueBytes(value: unknown): number {
-  if (typeof value === "string") return stringBytes(value);
-  if (typeof value === "bigint") return 64 + value.toString(16).length;
-  if (value === null || typeof value !== "object") return 32;
-  if (isSharedMemory(value))
-    throw new TypeError("The owner protocol does not accept SharedArrayBuffer values");
-  if (isArrayBufferBrand(value)) return 128 + (arrayBufferState(value)?.byteLength ?? 0);
-  if (ArrayBuffer.isView(value)) {
-    // Structured clone copies the complete backing store, even for a narrow parameter view: its
-    // real buffer (internal slot), not what an own `buffer` property claims.
-    const buffer = viewedBuffer(value);
-    return (
-      128 + (buffer === undefined ? 0 : (arrayBufferState(buffer as ArrayBuffer)?.byteLength ?? 0))
-    );
-  }
-  if (value instanceof Date) return 64;
-  let bytes = 128;
-  if (Array.isArray(value)) {
-    for (const item of value) bytes += 48 + valueBytes(item);
-    return bytes;
-  }
-  const rec = value as Record<string, unknown>;
-  for (const key in rec) {
-    if (Object.hasOwn(rec, key)) bytes += stringBytes(key) + valueBytes(rec[key]);
-  }
-  return bytes;
+/** What is free of the live share, and of the memory everything here shares. */
+interface Left {
+  readonly share: number;
+  readonly memory: number;
 }
 
 const nativeSetImmediate: ((callback: () => void) => ReturnType<typeof setImmediate>) | null =
@@ -544,7 +516,7 @@ export class LiveRuntime {
    * queries or other work, which a retry can find again once they close: transient. It names the
    * room left where it is missing: of the live share, or of the memory everything here shares.
    */
-  #refusal(label: string, bytes: number, own: number): MemoryAdmissionError {
+  #refusal(label: string, bytes: number, own: number, left = this.#left()): MemoryAdmissionError {
     const alone = this.#limit - LIVE_RUNTIME_BASE_BYTES;
     if (own + bytes > alone)
       return deterministicAdmissionError(
@@ -553,21 +525,27 @@ export class LiveRuntime {
         alone,
         "needs more than the database worker keeps for live queries: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes",
       );
-    const { capBytes, reserveBytes, usedBytes } = this.governor;
-    const share = Math.max(0, this.#limit - this.#used);
-    return bytes > share
+    return bytes > left.share
       ? new MemoryAdmissionError(
           label,
           bytes,
-          share,
+          left.share,
           "needs memory other live queries hold: retry once they close",
         )
       : new MemoryAdmissionError(
           label,
           bytes,
-          Math.max(0, Math.min(bytes - 1, capBytes - reserveBytes - usedBytes)),
+          Math.min(bytes - 1, left.memory),
           "needs memory other statements hold: retry once they end",
         );
+  }
+  /** What is free, with the `held` bytes that a run gives back. */
+  #left(held = 0): Left {
+    const { capBytes, reserveBytes, usedBytes } = this.governor;
+    return {
+      share: Math.max(0, this.#limit - this.#used + held),
+      memory: Math.max(0, capBytes - reserveBytes - usedBytes + held),
+    };
   }
   #free(bytes: number): void {
     this.#used -= bytes;
@@ -1163,12 +1141,16 @@ export class LiveRuntime {
     await entry.ready;
     const usedBefore = this.governor.usedBytes;
     const own = () => entry.metadata + entry.dependencyBytes;
-    // Room for the result first: without it the query would run for nothing.
-    const alone = this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
+    const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
     const take = (more: number, label: string): void => {
       place.bytes += more;
       if (place.bytes <= place.room) return;
-      this.#charge(place.bytes - place.room, label, own() + place.room);
+      try {
+        this.#charge(place.bytes - place.room, label, own() + place.room);
+      } catch (error) {
+        refusal = error;
+        throw error;
+      }
       place.room = place.bytes;
     };
     const giveBack = (): void => {
@@ -1177,9 +1159,18 @@ export class LiveRuntime {
       this.#free(room);
     };
     let run: ReturnType<EngineSession["run"]> | null = null,
-      squeezed = false;
+      squeezed = false,
+      refusal: unknown = null;
+    const size = new ResultSize();
+    // The next run sets aside some more than that: its frames may be cut differently.
+    const learn = (): void => {
+      entry.resultBytes = size.bytes + (size.bytes >> 3);
+    };
     try {
-      const wanted = Math.max(0, Math.min(entry.resultBytes, alone));
+      // Room for the result first: without it the query would run for nothing. Never more than can
+      // be free, beside what the open queries keep whether they run or not: it would wait for good.
+      const free = this.#limit - LIVE_RUNTIME_BASE_BYTES - this.#totals.pinned;
+      const wanted = Math.max(0, Math.min(entry.resultBytes, free));
       try {
         this.#charge(wanted, "live query result", own());
       } catch (error) {
@@ -1190,7 +1181,7 @@ export class LiveRuntime {
       run = session.run(plan, entry.params, {
         signal: entry.abort.signal,
         request: null,
-        windowBytes: 64 * 1024,
+        windowBytes: LIVE_FRAME_BYTES,
         frameRows: null,
       });
       // Observe the rejection while draining the stream; it may fail before next().
@@ -1204,8 +1195,7 @@ export class LiveRuntime {
       const frames: FramePayload[] = [];
       const transfer: ArrayBuffer[] = [];
       const fingerprinter = new LiveFingerprinter(plan.columns);
-      let tooLarge: MemoryAdmissionError | null = null,
-        whole = 0;
+      let left: Left | undefined;
       for (;;) {
         const frame = await run.results.next();
         observe();
@@ -1214,23 +1204,24 @@ export class LiveRuntime {
           const durable = this.engine.durable(frame.requiresLsn);
           if (durable !== null) await durable;
           entry.abort.signal.throwIfAborted();
-          const more = valueBytes(frame.payload);
-          whole += more;
-          if (tooLarge !== null) {
-            if (whole > this.governor.capBytes) break;
+          const more = size.add(frame);
+          squeezed ||= this.governor.canAdmitNow?.(0, false) === false;
+          if (left !== undefined) {
+            // Not while others wait for the memory that this run takes.
+            if (squeezed) throw refusal;
+            if (size.bytes > this.governor.capBytes) break;
             continue;
           }
-          squeezed ||= this.governor.canAdmitNow?.(0, false) === false;
           // The result keeps the frame's buffers and pays for them itself. The memory they were
           // made in goes back to the execution, which was admitted with just enough to make the
           // next frame.
           try {
             take(more, "live result frame");
           } catch (error) {
-            if (squeezed || !(error instanceof MemoryAdmissionError) || !error.overCap) throw error;
-            // It fits nowhere. The rest is only counted, to say how much it needs: up to the whole
-            // memory, so that no query without an end runs for that.
-            tooLarge = error;
+            if (squeezed || !(error instanceof MemoryAdmissionError)) throw error;
+            // The rest is only counted: the next run then waits for the room it needs, or the error
+            // says how much that is. Up to the whole memory: a query may have no end.
+            left = this.#left(place.room);
             frames.length = transfer.length = 0;
             giveBack();
             continue;
@@ -1242,7 +1233,10 @@ export class LiveRuntime {
           frame.release();
         }
       }
-      if (tooLarge !== null) throw this.#refusal("live query result", whole, own());
+      if (left !== undefined) {
+        learn();
+        throw this.#refusal("live query result", size.bytes, own(), left);
+      }
       await run.done;
       await run.cleaned;
       const snapshotLsn = session.snapshotLsn ?? this.feed.probe();
@@ -1270,7 +1264,7 @@ export class LiveRuntime {
       ) {
         entry.admitted();
         entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, snapshotLsn);
-        entry.resultBytes = place.bytes;
+        learn();
         giveBack();
         return;
       }
@@ -1295,10 +1289,13 @@ export class LiveRuntime {
       for (const buffer of transfer)
         if (buffer.byteLength >= LIVE_MOVED_BYTES) copied -= buffer.byteLength;
       if (copied > this.#copyBytes) {
-        this.#charge(copied - this.#copyBytes, "live query result", own() + place.room);
+        // Over the live share if need be: it is short-lived, and smaller than the result.
+        const more = copied - this.#copyBytes;
+        if (this.#cache.charge(more, true)) this.#used += more;
+        else throw (refusal = this.#refusal("live query result", more, own() + place.room));
         this.#copyBytes = copied;
       }
-      entry.resultBytes = place.bytes;
+      learn();
       if (entry.closed) {
         giveBack();
         return;
@@ -1311,19 +1308,19 @@ export class LiveRuntime {
       place.room = place.bytes = 0;
     } catch (failure) {
       let error: unknown = failure;
-      // A run beside statements that wait for memory makes smaller frames, which take more room for
-      // the same rows: that this result fits nowhere is only known from a run without them.
-      const { bytes } = place;
-      if (squeezed && bytes > place.room && error instanceof MemoryAdmissionError && error.overCap)
+      // That a result fits nowhere is only known from a run that could make full frames.
+      if (
+        error === refusal &&
+        error instanceof MemoryAdmissionError &&
+        error.overCap &&
+        (squeezed || size.bytes <= alone())
+      )
         error = new MemoryAdmissionError(
           error.label,
           error.bytes,
           error.capacity,
           "needs memory that waiting statements ask for: it runs again",
         );
-      // Room for twice what it got to, next time: then the result fits, or its query waits.
-      if (error instanceof MemoryAdmissionError && !error.overCap && bytes > 0)
-        entry.resultBytes = Math.max(entry.resultBytes, 2 * bytes);
       this.#prepareFailure(entry, error, place.quiet && this.#places.size === 1);
       run?.results.cancel();
       await run?.done.catch(() => undefined);

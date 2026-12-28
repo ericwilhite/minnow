@@ -1,6 +1,7 @@
 /**
  * Many live queries on little memory: any number of them, results of any size, a page and an owner
- * with room for all or for some, and other work that takes memory away for a while.
+ * with room for all or for some, rows of a few long or many short columns, and other work that
+ * takes memory away for a while.
  *
  * Law (site docs, live queries, "How many fit"): a live query that shows rows keeps them without an
  * error when there is no room, and catches up by itself when there is. One without rows waits its
@@ -23,6 +24,7 @@ interface LiveRow extends Record<string, unknown> {
 }
 const reach = createReach("live queries under memory pressure", [
   "one live query",
+  "rows of many columns",
   "hundreds of live queries",
   "results of thousands of rows",
   "more results than the owner's share holds at once",
@@ -36,6 +38,8 @@ afterAll(() => reach.assertReached());
 
 const ROWS = 3_000;
 const PAD_LENGTH = 500;
+/** Wide rows have their bytes in this many columns: a small frame of them is nearly all overhead. */
+const WIDE_COLUMNS = 30;
 /** The owner's share for live queries: a quarter of what is left beside its reserve. */
 const OWNER_SHARE = 0.2;
 
@@ -77,35 +81,50 @@ const SIZES = [
 
 for (const seed of seedsFor(
   "next-live-pressure-generated",
-  [0x1f0e1, 0x1f0e2, 0x1f0e3, 0x1f0e4, 0x1f0e5, 0x1f0e6],
+  [0x1f0e1, 0x1f0e2, 0x1f0e3, 0x1f0e4, 0x1f0e5, 0x1f0e6, 0x1f0e7, 0x1f0e8, 0x1f0eb],
 ))
   it(`live queries stay and catch up whatever the memory (seed ${String(seed)})`, async () => {
     reach.beginHistory();
     const random = mulberry32(seed);
     const int = (n: number) => Math.floor(random() * n);
     const [count, limit] = SIZES[seed % SIZES.length] ?? SIZES[0];
-    const capBytes = [32, 40, 64][int(3)] ?? 32;
+    const wide = Math.floor(seed / SIZES.length) % 2 === 1;
+    // To read 3,000 wide rows takes 25 MiB by itself: the result has no room beside that in 32.
+    const capBytes = [wide ? 40 : 32, 40, 64][int(3)] ?? 40;
     const owner = await publicOwner({ capBytes: capBytes << 20 });
     const writer = await page(owner);
     const wrong: string[] = [];
+    const more = Array.from({ length: wide ? WIDE_COLUMNS : 0 }, (_, at) => `c${String(at)}`);
     const model = Array.from({ length: ROWS }, (_, at) => ({
       id: at + 1,
       v: 0,
-      pad: String(at).padEnd(PAD_LENGTH, "p"),
+      pad: String(at).padEnd(wide ? 8 : PAD_LENGTH, "p"),
+      ...Object.fromEntries(
+        more.map((name, column) => [
+          name,
+          `${String(at)}-${String(column)}`.padEnd(PAD_LENGTH / WIDE_COLUMNS, "c"),
+        ]),
+      ),
     }));
-    const sql = `SELECT id, v, pad FROM t WHERE id > $1 ORDER BY id LIMIT ${String(limit)}`;
+    if (wide) reach.reach("rows of many columns");
+    const sql = `SELECT * FROM t WHERE id > $1 ORDER BY id LIMIT ${String(limit)}`;
     const expected = (from: number) => model.slice(from, from + limit);
     let others = null as Grant | null;
     const pages = [writer];
     try {
-      await writer.db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)");
+      await writer.db.execute(
+        `CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT${more.map((name) => `, ${name} TEXT`).join("")})`,
+      );
       for (let at = 0; at < ROWS; at += 1_000)
         await writer.db.insert("t", model.slice(at, at + 1_000));
 
       // How much one of them keeps on a page.
       const first = writer.db.liveQuery<LiveRow>(sql, [0]);
       first.subscribe(() => undefined);
-      await vi.waitFor(() => expect(first.getSnapshot().status).toBe("ready"), 20_000);
+      await vi.waitFor(
+        () => expect(first.getSnapshot()).toMatchObject({ status: "ready" }),
+        20_000,
+      );
       const oneBytes = first.usedBytes;
       await first.close();
 

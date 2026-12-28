@@ -62,10 +62,13 @@ follows are recorded by `write/live-rekeys.ts`.
   expected result before it starts, so that no query runs for a result that cannot be kept. While a
   request waits in the governor's queue it may take back what a run has not used of that room, since
   the run itself may wait behind it. A frame's memory goes back to the execution at once and the live
-  share pays for the bytes it keeps. A result that was finished can always be sent. After a transient
+  share pays for the bytes it keeps. A run that was refused memory halfway counts the rest of its
+  result, so that the next one asks for what it takes: in full frames (`result-size.ts`), and never
+  for more than open queries leave free. The short-lived copy that sending makes may go over the
+  share. A result that was finished can always be sent. After a transient
   `MemoryAdmissionError` (`overCap: false`) the query runs again by itself, soon at first and then
-  every second; a subscriber with rows keeps them, one without hears of it once after 5 s. A result
-  that is too large by itself is still counted to its end, so that its error can say what it needs.
+  every second; a subscriber with rows keeps them, one without hears of it once after 5 s. The error
+  of a result that is too large by itself says what it needs.
 - **Client side:** Receiving stores (`owner/live-store.ts`) share a budget of `memoryLimitBytes` per
   client (`ProtocolClient.liveMemoryBytes`, by default the owner's default for the device), further
   bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its

@@ -198,7 +198,7 @@ it("one result may take nearly the whole live share, beside a statement that wai
   const owner = await publicOwner({ capBytes: 64 << 20 });
   let waiting = null as Waiting | null;
   try {
-    await table(owner.client, 11_000, 1_000);
+    await table(owner.client, 11_700, 1_000);
     const runs = countRuns(owner.engine);
     const seen: string[] = [];
     const watch = () =>
@@ -214,7 +214,7 @@ it("one result may take nearly the whole live share, beside a statement that wai
     const second = watch();
     // The room it asks for grows with each run, until the whole result fits.
     await until(() => seen.length > 1 || runs() - before > 10);
-    expect(seen).toEqual(["11000 rows", "11000 rows"]);
+    expect(seen).toEqual(["11700 rows", "11700 rows"]);
     expect(waiting).toMatchObject({ refused: null });
     second.close();
   } finally {
@@ -303,6 +303,61 @@ it("a run behind a statement that waits gives it the room set aside for its resu
     handle.close();
   } finally {
     served?.close();
+    await owner.close();
+  }
+});
+
+it("a result that was refused once has its turn, however many other queries are open", async () => {
+  const owner = await publicOwner({ capBytes: 64 << 20 });
+  const { governor } = owner.core.harness;
+  let held = null as Grant | null;
+  try {
+    // 12 MB, one row in a frame. For live results there are 14.6 MB, less what queries keep.
+    await table(owner.client, 200, 60_000);
+    let shown = 0;
+    // What they keep for good is 1.4 MB: their text, above all.
+    const idle = " ".repeat(10_500);
+    const others = Array.from({ length: 60 }, (_, at) =>
+      owner.client.subscribeLive(
+        `SELECT count(*) AS n FROM s WHERE id > ${String(at)}${idle}`,
+        [],
+        {
+          onResult: () => void shown++,
+          onError: (error) => expect.unreachable(error.message),
+        },
+      ),
+    );
+    await until(() => shown === others.length);
+    // Other work takes memory until the first run has failed, with most of the result there.
+    const runs = countRuns(owner.engine);
+    const before = runs();
+    let first = true;
+    afterFirstFrame(owner.engine, () => {
+      if (!first) return;
+      first = false;
+      const { capBytes, reserveBytes, usedBytes } = governor;
+      held = governor.tryAdmit({
+        label: "other work",
+        minimumBytes: capBytes - reserveBytes - usedBytes - (10 << 20),
+        spillable: false,
+      });
+    });
+    const seen: string[] = [];
+    const handle = owner.client.subscribeLive("SELECT * FROM s", [], {
+      onResult: (result) => void seen.push(`${String(decodeResult(result).rowCount)} rows`),
+      onError: (error) => void seen.push(error.message),
+    });
+    await until(() => runs() > before + 1 || seen.length > 0);
+    expect(held).not.toBeNull();
+    held?.close();
+    await until(() => seen.length > 0);
+    expect(seen).toEqual(["200 rows"]);
+    // It ran for nothing at most twice: the first run says what it needs.
+    expect(runs() - before).toBeLessThanOrEqual(3);
+    handle.close();
+    for (const other of others) other.close();
+  } finally {
+    held?.close();
     await owner.close();
   }
 });
