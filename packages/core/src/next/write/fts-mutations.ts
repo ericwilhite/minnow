@@ -70,10 +70,13 @@ export class FtsMutations {
   get appliedLsn(): number {
     return this.#applied;
   }
-  /** True when `tableId` already holds an active, uncovered committed invalidation. */
-  hasActive(tableId: number): boolean {
+  /** True when `tableId` already holds an active, uncovered committed invalidation at `schemaVersion`. */
+  hasActive(tableId: number, schemaVersion?: number): boolean {
     if (this.#closed || this.#active !== null || this.#readers > 0) return false;
-    const commit = this.#entries.get(tableId)?.commit;
+    const entry = this.#entries.get(tableId);
+    if (entry === undefined) return false;
+    if (schemaVersion !== undefined && entry.schemaVersion !== schemaVersion) return false;
+    const commit = entry.commit;
     return commit?.state === "committed" && commit.lsn > this.#covered;
   }
   #charge(n: number): void {

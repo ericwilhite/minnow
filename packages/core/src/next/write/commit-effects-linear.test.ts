@@ -300,10 +300,22 @@ it("skips FtsMutations.prepare on repeated small keyed deletes while active", as
     await removeOne(at[6] ?? -1);
     expect(prepareSpy).toHaveBeenCalledTimes(2);
 
+    // A keyed delete committed while a recycle checkpoint is in flight must not bypass
+    // `FtsMutations.prepare`, so the post-recycle interval retains its own journal entry.
+    const tx = await path.begin();
+    const stmt = tx.statement({ rules });
+    await stmt.table(t).delete(batch(locators([at[7] ?? -1], t)), null);
+    await stmt.end();
+    const recycle = path.recycleLog();
+    const receipt = await tx.commit(null);
+    await receipt.durable;
+    await recycle;
+    expect(prepareSpy).toHaveBeenCalledTimes(3);
+
     path = await h.reopen();
     const snap = path.pin();
     try {
-      expect(await rowsOf(snap, t)).toEqual([[8]]);
+      expect(await rowsOf(snap, t)).toEqual([]);
     } finally {
       snap.release();
     }

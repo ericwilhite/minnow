@@ -35,26 +35,37 @@ export { isFtsKeyedUndo } from "./fts-undo.js";
 import { isFtsKeyedUndo } from "./fts-undo.js";
 import type { FtsMutations } from "./fts-mutations.js";
 /** A fixed-size synchronous hint only. Unknown/expired work takes the sliced commit route. */
-export function hasFtsWrites(tx: TransactionImpl, mutations?: FtsMutations | null): boolean {
-  if (tx.catalog.fts.length > 64) return true;
+export function hasFtsWrites(
+  tx: TransactionImpl,
+  mutations?: FtsMutations | null,
+): "none" | "fts" | "bypassed" {
+  if (tx.catalog.fts.length > 64) return "fts";
   const limit = Math.min(1024, tx.undo.length);
   const hasFts = tx.catalog.fts.length > 0;
+  let bypassed = false;
   for (let i = 0; i < limit; i++) {
-    if (i > 0 && (i & 63) === 0 && taskClock.due()) return true;
+    if (i > 0 && (i & 63) === 0 && taskClock.due()) return "fts";
     const e = tx.undo[i];
     if (!e) continue;
     if (isFtsKeyedUndo(e)) {
-      if (!("tableId" in e) || !mutations?.hasActive(e.tableId)) return true;
+      const schemaVersion = "tableId" in e ? tx.catalog.table(e.tableId)?.schemaVersion : undefined;
+      if (
+        !("tableId" in e) ||
+        schemaVersion === undefined ||
+        !mutations?.hasActive(e.tableId, schemaVersion)
+      )
+        return "fts";
+      bypassed = true;
     } else if (
       hasFts &&
       e.kind === "rows" &&
       e.count > 0 &&
       tx.catalog.fts.some((d) => d.tableId === e.tableId)
     ) {
-      return true;
+      return "fts";
     }
   }
-  return limit < tx.undo.length;
+  return limit < tx.undo.length ? "fts" : bypassed ? "bypassed" : "none";
 }
 /** One bounded traversal per table, not one whole-undo search per inserted range. */
 export async function ftsTableEligibility(

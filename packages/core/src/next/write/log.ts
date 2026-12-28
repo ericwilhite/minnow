@@ -273,6 +273,21 @@ export class LogAppender {
   }
 
   /**
+   * Whether `append(body)` will assign an LSN and queue synchronously without streaming, waiting
+   * for a drain, or deferring across an active log recycle.
+   */
+  canAppendSync(bodyLength: number): boolean {
+    if (this.#streaming !== null || this.#deferred !== null) return false;
+    const frameParts = Math.max(1, Math.ceil(bodyLength / MAX_FRAME_BODY_BYTES));
+    const framed = bodyLength + frameParts * (40 + COMMIT_BUFFER_OVERHEAD);
+    return (
+      this.buffers === undefined ||
+      (framed <= LOG_QUEUE_BYTES &&
+        this.#queuedCost + this.#inFlightBytes + this.#deferredBytes + framed <= LOG_QUEUE_BYTES)
+    );
+  }
+
+  /**
    * Queues one transaction (one or more frames); returns its last LSN, waiting only under
    * bounded-queue pressure. A transaction
    * whose last frame would pass `MAX_LSN` (committed LSNs end there; pending statement seqs lie
