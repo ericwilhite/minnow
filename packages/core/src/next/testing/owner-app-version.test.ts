@@ -10,6 +10,7 @@ import { loadTiming } from "../owner/connector.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { SupersededError } from "../owner/errors.js";
 import { PROTOCOL_VERSION } from "../owner/protocol.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
 let world: FullStorageWorld;
@@ -101,6 +102,19 @@ it("an older tab that comes later is superseded at once, also after the owner ch
   await first.db.close();
   await second.db.query("SELECT 1");
   await superseded(open());
+});
+
+it("an older tab must reload also when the new one has another database", async () => {
+  // In memory each owner's database is its own.
+  world.wrap = () => new MemoryBackend();
+  const old = open({ appVersion: 1 });
+  const same = open({ appVersion: 2 });
+  await old.db.ready();
+  await same.db.ready();
+  await open({ appVersion: 2, minAppVersion: 2 }).db.ready();
+  await superseded(old);
+  expect(old.db.status).toBe("superseded");
+  await expect(same.db.query("SELECT 1")).rejects.toMatchObject({ name: "DatabaseReplacedError" });
 });
 
 it("a new tab beside tabs that are all new enough changes nothing for them", async () => {
