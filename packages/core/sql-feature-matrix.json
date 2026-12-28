@@ -1467,7 +1467,7 @@
       "status": "unsupported",
       "example": "SELECT '{\"a\": {\"b\": [\"x\", \"y\"]}}' -> 'a' -> 'b' ->> 1 AS second_item",
       "notes": "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
-      "error": "function json_get(unknown, unknown) is not unique"
+      "error": "operator is not unique: unknown -> unknown"
     },
     {
       "id": "ddl.create-table-if-not-exists",

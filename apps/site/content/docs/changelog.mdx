@@ -340,6 +340,10 @@ written by 0.x or a beta are refused and left unchanged.
   `STRING_AGG`, and the JSON aggregates; `HAVING` without `GROUP BY`; window frames over time
   (`RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW`); a subquery as the offset or default of
   `LAG` and `LEAD`; and `WINDOW w2 AS (w ...)`.
+- **PostgreSQL's words in type errors (`@minnowdb/core`).** An operator or function that does not take
+  the types you give it now fails with PostgreSQL's message, such as
+  `operator does not exist: text + integer`. Before, the message named internal functions and types,
+  such as `function add(text, int4)`.
 - **Smaller SQL forms (`@minnowdb/core`).** `IS` after a comparison without parentheses, `ISNULL` and
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
