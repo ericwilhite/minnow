@@ -8,6 +8,7 @@ import { compileFastPoint } from "../exec/fast-point.js";
 import { taskClock } from "../exec/pipeline.js";
 import { directChunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
+import { Governor } from "../memory/governor.js";
 import { composeEngine } from "../owner/compose.js";
 import type { RunContext } from "../owner/engine.js";
 import { oracleRows, type NextStatementResult } from "./differential-adapter.js";
@@ -293,4 +294,118 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
     }
     expect(core.harness.governor.usedBytes).toBe(0);
   });
+
+  it("runs self-table scalar subquery lookups across indexed/unindexed, memory/stored, equality/range, NULL/empty, and 24/64/256 MiB caps", async () => {
+    const core = await new StorageCore(4096).open();
+    try {
+      await core.execute("CREATE TABLE t_idx (id INTEGER PRIMARY KEY, b INTEGER)");
+      await core.execute("CREATE INDEX t_idx_b ON t_idx (b)");
+      await core.execute("CREATE TABLE t_scan (id INTEGER PRIMARY KEY, b INTEGER)");
+      // 1,600 rows with 20 distinct b values (80 rows per value, exceeding FAST_MAX_ROWS=64 so
+      // outer equality exercises genericProgram while the inner PK lookup takes tryFastInitPlanSync),
+      // plus one row with b = NULL (id = 2000).
+      const rows = [
+        ...Array.from({ length: 1600 }, (_, id) => ({ id, b: id % 20 })),
+        { id: 2000, b: null },
+      ];
+      await core.writeBatch("insertBatch", "t_idx", rows);
+      await core.writeBatch("insertBatch", "t_scan", rows);
+
+      const expectedEq = rows.filter((r) => r.b === 539 % 20).map((r) => ({ id: r.id }));
+      const expectedGt10 = rows
+        .filter((r) => r.b !== null && r.b > 10)
+        .sort((a, b) => (a.b ?? 0) - (b.b ?? 0) || a.id - b.id)
+        .slice(0, 1)
+        .map((r) => ({ id: r.id }));
+
+      const verifyAll = async (storageLabel: string) => {
+        for (const capMb of [24, 64, 256]) {
+          const governor = new Governor(capMb * 1024 * 1024);
+          for (const tbl of ["t_idx", "t_scan"]) {
+            // Equality (80 matching rows)
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b = (SELECT b FROM ${tbl} WHERE id = 539) ORDER BY id`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} eq ${String(capMb)}MiB`,
+            ).toEqual(expectedEq);
+
+            // Range > (subquery) with LIMIT 1
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b > (SELECT b FROM ${tbl} WHERE id = 530) ORDER BY b, id LIMIT 1`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} range ${String(capMb)}MiB`,
+            ).toEqual(expectedGt10);
+
+            // Subquery returns NULL
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b = (SELECT b FROM ${tbl} WHERE id = 2000) ORDER BY id`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} null eq ${String(capMb)}MiB`,
+            ).toEqual([]);
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b > (SELECT b FROM ${tbl} WHERE id = 2000) ORDER BY b, id LIMIT 1`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} null range ${String(capMb)}MiB`,
+            ).toEqual([]);
+
+            // Subquery returns 0 rows
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b = (SELECT b FROM ${tbl} WHERE id = 999999) ORDER BY id`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} empty eq ${String(capMb)}MiB`,
+            ).toEqual([]);
+            expect(
+              rowsOf(
+                await core.execute(
+                  `SELECT id FROM ${tbl} WHERE b > (SELECT b FROM ${tbl} WHERE id = 999999) ORDER BY b, id LIMIT 1`,
+                  [],
+                  undefined,
+                  governor,
+                ),
+              ),
+              `${storageLabel} ${tbl} empty range ${String(capMb)}MiB`,
+            ).toEqual([]);
+          }
+          expect(governor.usedBytes, `${storageLabel} ${String(capMb)}MiB leak`).toBe(0);
+        }
+      };
+
+      await verifyAll("memory");
+      await core.harness.path.compact();
+      await verifyAll("stored");
+    } finally {
+      await core.close();
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  }, 60_000);
 });
