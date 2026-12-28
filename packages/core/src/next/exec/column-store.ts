@@ -33,7 +33,7 @@ import { bigintBytes } from "../memory/governor.js";
 import { layoutOf, type Layout, type PhysicalType } from "../types.js";
 import { int128At, setInt128 } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import type { FlatVector, Validity, Vector, VectorData } from "../vector/vector.js";
+import { allocateData, type FlatVector, type Validity, type Vector, type VectorData } from "../vector/vector.js";
 import { frameTransferList } from "./frame-buffers.js";
 
 /** A destructive, terminal drain. Capacities survive irreversible detachment. */
@@ -2336,9 +2336,39 @@ function writeFromStore(
   column.used[k] = used;
 }
 
+const NULL_VALIDITY: Validity = new Uint32Array(1);
+const NULL_DATA_CACHE = new Map<string, VectorData>();
+
+function cachedNullData(type: PhysicalType): VectorData {
+  const layout = layoutOf(type);
+  const key =
+    layout === "decimal"
+      ? type.kind === "decimal" && type.scale !== null
+        ? `decimal:${String(Math.max(0, type.scale))}`
+        : "decimal:var"
+      : layout;
+  let data = NULL_DATA_CACHE.get(key);
+  if (data === undefined) {
+    data = allocateData(type, 1);
+    if (data.layout === "varlen") data.offsets[1] = 0;
+    NULL_DATA_CACHE.set(key, data);
+  }
+  return data;
+}
+
 /** A constant null vector of `type` (one shared slot), for null-extended join sides. */
 export function nullConstant(type: PhysicalType, length: number, charge?: ByteCharge): Vector {
-  const store = new ColumnStore([type], charge ?? { allocate: () => true, free: () => undefined }, {
+  if (charge === undefined) {
+    const value: FlatVector = {
+      form: "flat",
+      type,
+      length: 1,
+      validity: NULL_VALIDITY,
+      data: cachedNullData(type),
+    };
+    return { form: "constant", type, length, value };
+  }
+  const store = new ColumnStore([type], charge, {
     chunkRows: 1,
     varlenBytes: 64,
   });

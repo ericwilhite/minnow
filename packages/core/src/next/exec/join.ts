@@ -762,10 +762,12 @@ class Shared {
   readonly conditioned: boolean;
   /** Whether any phase reads `rowState` (inner and right joins never do). */
   readonly trackRowState: boolean;
-  readonly probeOut: ColumnStore;
+  #probeOut: ColumnStore | null = null;
+  readonly #probeGatherTypes: readonly PhysicalType[];
+  #probeOutOptions: { readonly targetBytes: number; readonly chunkRows: number };
   readonly probeGatherColumns: readonly number[];
   readonly unusedProbe: ReadonlySet<number>;
-  readonly probeDicts: ReadonlyArray<ProbeTextDict | null>;
+  #probeDicts: ReadonlyArray<ProbeTextDict | null> | null = null;
   readonly probeOutColumns: Vector[];
   readonly outColumns: Vector[];
   readonly markOutColumns: Vector[];
@@ -916,9 +918,8 @@ class Shared {
       type: { kind: "bool" },
       length: 0,
       validity: null,
-      data: { layout: "bool", values: new Uint8Array(BATCH_ROWS) },
+      data: { layout: "bool", values: new Uint8Array(spec.kind === "mark" ? BATCH_ROWS : 0) },
     };
-    this.probeNulls = spec.probeTypes.map((type) => nullConstant(type, 0));
     this.buildNulls = spec.buildTypes.map((type) => nullConstant(type, 0));
     this.buildColumns = spec.buildTypes.map((_, c) => c);
     const reuse = spec.buildTypes.map(() => -1);
@@ -985,21 +986,23 @@ class Shared {
       if (!neededByBuild.has(c)) unusedProbe.add(c);
     }
     this.unusedProbe = unusedProbe;
+    this.probeNulls =
+      spec.kind === "right" || spec.kind === "full" || unusedProbe.size > 0
+        ? spec.probeTypes.map((type) => nullConstant(type, 0))
+        : [];
     this.probeGatherColumns = spec.probeTypes.map((_, c) => c).filter((c) => !unusedProbe.has(c));
     const probeGatherTypes = this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c));
-    this.probeOut = new ColumnStore(probeGatherTypes, this.pool, output);
+    this.#probeGatherTypes = probeGatherTypes;
+    this.#probeOutOptions = output;
     this.#tightRows = {
       probeOut: tightOutputRows(probeGatherTypes, NO_COLUMNS, this.buffers),
       buildOut: tightOutputRows(spec.buildTypes, droppedBuild, this.buffers),
       buildPart: tightOutputRows(gatherTypes, NO_COLUMNS, this.buffers),
     };
-    this.probeDicts = this.probeGatherColumns.map((c) => {
-      const type = columnOf(spec.probeTypes, c);
-      return type.kind === "text" ? new ProbeTextDict(type, this.charge) : null;
-    });
     this.probeOutColumns = new Array<Vector>(spec.probeTypes.length);
     this.outColumns = new Array<Vector>(spec.probeTypes.length + spec.buildTypes.length);
-    this.markOutColumns = new Array<Vector>(spec.probeTypes.length + 1);
+    this.markOutColumns =
+      spec.kind === "mark" ? new Array<Vector>(spec.probeTypes.length + 1) : [];
     this.preFilter =
       spec.kind === "inner" && spec.residual?.expr !== undefined
         ? compileResidualPreFilter(
@@ -1031,6 +1034,25 @@ class Shared {
    * More rows are ready than a small store holds: makes the stores full-sized, if the grant has
    * the room. Between batches only: what the stores held is gone.
    */
+  get probeOut(): ColumnStore {
+    return (this.#probeOut ??= new ColumnStore(
+      this.#probeGatherTypes,
+      this.pool,
+      this.#probeOutOptions,
+    ));
+  }
+
+  get probeDicts(): ReadonlyArray<ProbeTextDict | null> {
+    return (this.#probeDicts ??= this.probeGatherColumns.map((c) => {
+      const type = columnOf(this.spec.probeTypes, c);
+      return type.kind === "text" ? new ProbeTextDict(type, this.charge) : null;
+    }));
+  }
+
+  closeProbeOut(): void {
+    this.#probeOut?.close();
+  }
+
   growOutputs(): boolean {
     if (++this.#outgrown < this.#growAfter) return false;
     this.#outgrown = 0;
@@ -1040,7 +1062,10 @@ class Shared {
     }
     this.#missingPool -= this.#missingOutputs;
     this.#missingOutputs = 0;
-    for (const store of [this.probeOut, this.buildOut, this.buildPart]) store.release(BATCH_ROWS);
+    if (this.#probeOut !== null) this.#probeOut.release(BATCH_ROWS);
+    else this.#probeOutOptions = { ...this.#probeOutOptions, chunkRows: BATCH_ROWS };
+    this.buildOut.release(BATCH_ROWS);
+    this.buildPart.release(BATCH_ROWS);
     this.smallOutputs = false;
     return true;
   }
@@ -1052,7 +1077,8 @@ class Shared {
   }
 
   closeProbeDicts(): void {
-    for (const dict of this.probeDicts) dict?.close();
+    if (this.#probeDicts === null) return;
+    for (const dict of this.#probeDicts) dict?.close();
   }
 
   /**
@@ -1172,7 +1198,14 @@ class Shared {
    * are the small ones a tight step can widen.
    */
   releaseOutputs(): void {
-    for (const name of ["probeOut", "buildOut", "buildPart"] as const)
+    if (this.#probeOut !== null)
+      this.#probeOut.release(Math.min(this.#probeOut.chunkRows, this.#tightRows.probeOut));
+    else
+      this.#probeOutOptions = {
+        ...this.#probeOutOptions,
+        chunkRows: Math.min(this.#probeOutOptions.chunkRows, this.#tightRows.probeOut),
+      };
+    for (const name of ["buildOut", "buildPart"] as const)
       this[name].release(Math.min(this[name].chunkRows, this.#tightRows[name]));
     this.resetKeys();
     this.pool.settle();
@@ -1180,11 +1213,16 @@ class Shared {
 
   /** One pair of rows found no room in the pair buffers: empties them, and makes them small ones. */
   tightenPairs(): void {
-    for (const name of ["probeOut", "buildPart"] as const) {
-      const store = this[name];
-      if (store.chunkRows > this.#tightRows[name]) store.release(this.#tightRows[name]);
-      else store.reset(true);
+    if (this.#probeOut !== null) {
+      if (this.#probeOut.chunkRows > this.#tightRows.probeOut)
+        this.#probeOut.release(this.#tightRows.probeOut);
+      else this.#probeOut.reset(true);
+    } else if (this.#probeOutOptions.chunkRows > this.#tightRows.probeOut) {
+      this.#probeOutOptions = { ...this.#probeOutOptions, chunkRows: this.#tightRows.probeOut };
     }
+    if (this.buildPart.chunkRows > this.#tightRows.buildPart)
+      this.buildPart.release(this.#tightRows.buildPart);
+    else this.buildPart.reset(true);
   }
 
   /**
@@ -1216,7 +1254,9 @@ class Shared {
       this.charge.free(missing);
       return;
     }
-    for (const store of [this.probeOut, this.buildOut, this.buildPart]) store.reset(true);
+    if (this.#probeOut !== null) this.#probeOut.reset(true);
+    this.buildOut.reset(true);
+    this.buildPart.reset(true);
   }
 
   /**
@@ -11921,7 +11961,7 @@ export class HashJoin {
       shared.closeProbeDicts();
       this.#level.close();
       for (const filter of this.runtimeFilters) filter.close();
-      shared.probeOut.close();
+      shared.closeProbeOut();
       shared.buildOut.close();
       shared.buildPart.close();
       shared.scratch.encoded?.close();
