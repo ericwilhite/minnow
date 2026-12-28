@@ -15,8 +15,9 @@
  *   suffixes, and non-byte collations stay safe and match scan semantics.
  * - Memory-governor pressure (tight cap + wide text keys + sparse locator spill) and AbortSignal
  *   cancellation with zero leaked bytes.
- * - Paired performance check on a 50,000-row table confirming `WHERE pk = ANY($1)` with 20 keys
- *   is orders of magnitude faster than a full table scan.
+ * - Paired work check on a 50,000-row table confirming `WHERE pk = ANY($1)` with 20 keys
+ *   reads orders of magnitude fewer rows and fewer pages than a full table scan, while
+ *   non-selective batches stay at scan-bounded page and row work.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -25,7 +26,7 @@ import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
 import { Governor } from "../memory/governor.js";
 import { QueryCancelledError, UnsupportedPlanError } from "../exec/errors.js";
-import { directChunkReads } from "../exec/scan.js";
+import { directChunkReads, type ChunkPages, type ChunkReads } from "../exec/scan.js";
 import { checkPlan } from "./ir-check.js";
 import { run as runReference } from "./ir-reference.js";
 import { StandinExecutor, StandinWritePath } from "./owner-standins.js";
@@ -43,6 +44,133 @@ beforeAll(async () => {
 afterAll(async () => {
   await pg.close();
 });
+
+interface ReadWork {
+  pagesLoaded: number;
+  rowsRead: number;
+}
+
+function createCountingReads(): { readonly reads: ChunkReads; readonly work: ReadWork } {
+  const work: ReadWork = { pagesLoaded: 0, rowsRead: 0 };
+  const wrap = (reader: ChunkPages): ChunkPages =>
+    new Proxy(reader, {
+      get(target, prop, receiver) {
+        const value: unknown = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        const fn = value as (...args: unknown[]) => unknown;
+        switch (prop) {
+          case "load":
+            return (pages: readonly number[]) => {
+              work.pagesLoaded += pages.length;
+              return fn.call(target, pages);
+            };
+          case "decodeRange":
+          case "decodeCodes":
+            return (from: number, to: number, ...rest: unknown[]) => {
+              work.rowsRead += to - from;
+              return fn.call(target, from, to, ...rest);
+            };
+          case "gather":
+            return (
+              rows: { readonly length: number },
+              targetVec: unknown,
+              at?: number,
+              start = 0,
+              end = rows.length,
+            ) => {
+              work.rowsRead += end - start;
+              return fn.call(target, rows, targetVec, at, start, end);
+            };
+          case "gatherCodes":
+            return (
+              rows: { readonly length: number },
+              codes: unknown,
+              validity: unknown,
+              at?: number,
+              start = 0,
+              end = rows.length,
+            ) => {
+              work.rowsRead += end - start;
+              return fn.call(target, rows, codes, validity, at, start, end);
+            };
+          case "consumePage":
+            return (
+              page: number,
+              rows: { readonly start: number; readonly end: number } | null,
+              from: number,
+              to: number,
+              state: unknown,
+              kernel: unknown,
+            ) => {
+              work.rowsRead += rows === null ? to - from : rows.end - rows.start;
+              return fn.call(target, page, rows, from, to, state, kernel);
+            };
+          case "select":
+          case "selectMask":
+            return (compiled: unknown, from: number, to: number, ...rest: unknown[]) => {
+              work.rowsRead += to - from;
+              return fn.call(target, compiled, from, to, ...rest);
+            };
+          case "refine":
+            return (
+              compiled: unknown,
+              rows: unknown,
+              start: number,
+              end: number,
+              ...rest: unknown[]
+            ) => {
+              work.rowsRead += end - start;
+              return fn.call(target, compiled, rows, start, end, ...rest);
+            };
+          default:
+            return (...args: unknown[]): unknown => {
+              const res = fn.apply(target, args);
+              return res === target ? (receiver as unknown) : res;
+            };
+        }
+      },
+    });
+  const reads: ChunkReads = {
+    open(pages, chunk, options) {
+      const opened = directChunkReads.open(pages, chunk, options);
+      return opened instanceof Promise ? opened.then(wrap) : wrap(opened);
+    },
+  };
+  return { reads, work };
+}
+
+async function runPreparedWork(
+  core: StorageCore,
+  prepared: ReturnType<StorageCore["prepare"]>,
+  params: readonly unknown[],
+): Promise<{ readonly rows: number; readonly pagesLoaded: number; readonly rowsRead: number }> {
+  const { reads, work } = createCountingReads();
+  const snapshot = core.harness.path.pin();
+  try {
+    const execution = prepared.execute({
+      snapshot,
+      statement: null,
+      parameters: params as never,
+      statementTime: core.statementTime,
+      governor: core.harness.governor,
+      spill: core.spill,
+      queryId: 1,
+      reads,
+      sequences: null,
+      sequenceSession: null,
+      returning: "atExecuted",
+    });
+    for (;;) {
+      const frame = await execution.results.next();
+      if (frame === null) break;
+      frame.release();
+    }
+    const done = await execution.executed;
+    return { rows: done.rowCount, pagesLoaded: work.pagesLoaded, rowsRead: work.rowsRead };
+  } finally {
+    snapshot.release();
+  }
+}
 
 async function openMinnow(memoryLimitBytes?: number): Promise<MinnowDatabase> {
   return MinnowDatabase.open({
@@ -710,60 +838,6 @@ describe("dynamic index lookup for col = ANY($1)", () => {
       const prepTen = core.prepare(tenSql);
       const prepTenScan = core.prepare(tenScanSql);
 
-      const runPrepared = async (
-        prepared: ReturnType<StorageCore["prepare"]>,
-        params: readonly unknown[],
-      ) => {
-        const { execution, release } = core.start(prepared, params as never);
-        try {
-          for (;;) {
-            const frame = await execution.results.next();
-            if (frame === null) break;
-            frame.release();
-          }
-          const done = await execution.executed;
-          return done.rowCount;
-        } finally {
-          release();
-        }
-      };
-
-      const measurePair = async (
-        idx: ReturnType<StorageCore["prepare"]>,
-        scan: ReturnType<StorageCore["prepare"]>,
-        params: readonly unknown[],
-        rounds = 7,
-      ): Promise<{ readonly idxMs: number; readonly scanMs: number }> => {
-        const idxSamples: number[] = [];
-        const scanSamples: number[] = [];
-        // Neither side is timed on code that has not run yet.
-        for (let r = 0; r < 2; r++) {
-          await runPrepared(idx, params);
-          await runPrepared(scan, params);
-        }
-        for (let r = 0; r < rounds; r++) {
-          if (r % 2 === 0) {
-            const t0 = performance.now();
-            await runPrepared(idx, params);
-            idxSamples.push(performance.now() - t0);
-            const t1 = performance.now();
-            await runPrepared(scan, params);
-            scanSamples.push(performance.now() - t1);
-          } else {
-            const t1 = performance.now();
-            await runPrepared(scan, params);
-            scanSamples.push(performance.now() - t1);
-            const t0 = performance.now();
-            await runPrepared(idx, params);
-            idxSamples.push(performance.now() - t0);
-          }
-        }
-        idxSamples.sort((a, b) => a - b);
-        scanSamples.sort((a, b) => a - b);
-        const mid = Math.floor(rounds / 2);
-        return { idxMs: idxSamples[mid] ?? 0, scanMs: scanSamples[mid] ?? 0 };
-      };
-
       const makeIds = (n: number) =>
         Array.from({ length: n }, (_, i) => Math.floor(((i + 1) * total) / (n + 1)));
       const int20 = makeIds(20);
@@ -784,7 +858,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         readonly scan: ReturnType<StorageCore["prepare"]>;
         readonly params: readonly unknown[];
         readonly expectedRows: number;
-        readonly expectFaster?: boolean;
+        readonly expectSelective?: boolean;
       }> = [
         {
           label: "PK id n=20",
@@ -792,7 +866,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
           scan: prepIntScan,
           params: [int20],
           expectedRows: 20,
-          expectFaster: true,
+          expectSelective: true,
         },
         {
           label: "PK id n=200",
@@ -821,7 +895,7 @@ describe("dynamic index lookup for col = ANY($1)", () => {
           scan: prepTxtScan,
           params: [txt20],
           expectedRows: 20,
-          expectFaster: true,
+          expectSelective: true,
         },
         {
           label: "text k n=2000",
@@ -867,21 +941,25 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         },
       ];
 
-      const report: string[] = ["[perf 50k stored rows, adaptive = ANY($1)]"];
+      const report: string[] = ["[work 50k stored rows, adaptive = ANY($1)]"];
       for (const c of cases) {
-        // Warm up & verify exact row count parity.
-        expect(await runPrepared(c.scan, c.params), c.label).toBe(c.expectedRows);
-        expect(await runPrepared(c.idx, c.params), c.label).toBe(c.expectedRows);
-        const { idxMs, scanMs } = await measurePair(c.idx, c.scan, c.params);
-        const ratio = idxMs / Math.max(scanMs, 0.001);
+        const scanWork = await runPreparedWork(core, c.scan, c.params);
+        const idxWork = await runPreparedWork(core, c.idx, c.params);
+        expect(scanWork.rows, c.label).toBe(c.expectedRows);
+        expect(idxWork.rows, c.label).toBe(c.expectedRows);
         report.push(
-          `  ${c.label.padEnd(18)} any=${idxMs.toFixed(2)}ms | scan=${scanMs.toFixed(2)}ms | ${ratio.toFixed(2)}x`,
+          `  ${c.label.padEnd(18)} any=(pages=${String(idxWork.pagesLoaded)}, rows=${String(idxWork.rowsRead)}) | scan=(pages=${String(scanWork.pagesLoaded)}, rows=${String(scanWork.rowsRead)})`,
         );
-        if (c.expectFaster === true) {
-          expect(idxMs, c.label).toBeLessThan(scanMs);
+        if (c.expectSelective === true) {
+          // Selective lookup reads far fewer rows and strictly fewer pages than a full scan.
+          expect(idxWork.rowsRead, `${c.label} rowsRead`).toBeLessThan(scanWork.rowsRead / 10);
+          expect(idxWork.pagesLoaded, `${c.label} pagesLoaded`).toBeLessThan(scanWork.pagesLoaded);
         } else {
-          // Adaptive fallback must stay near scan speed (never 3x-137x slower!).
-          expect(ratio, c.label).toBeLessThan(2.0);
+          // Adaptive fallback stays at scan-bounded work (never scattered multi-pass fetches).
+          expect(idxWork.pagesLoaded, `${c.label} pagesLoaded`).toBeLessThanOrEqual(
+            scanWork.pagesLoaded,
+          );
+          expect(idxWork.rowsRead, `${c.label} rowsRead`).toBeLessThanOrEqual(scanWork.rowsRead);
         }
       }
       console.log(report.join("\n"));
@@ -1002,167 +1080,150 @@ describe("dynamic index lookup for col = ANY($1)", () => {
         expect(bigG.rows()).toHaveLength(60_100);
       });
 
-      // Back-to-back interleaved paired timing check: non-unique low-cardinality literal and
-      // parameter `g = ANY(...)` (100 rows/key on 100k rows -> 200-400 matched rows) fall back
-      // to scan rather than paying 2-3x scattered-fetch overhead, while selective
-      // `k = ANY('{k5,k77}')` stays fast. Pairing each candidate directly against its baseline
-      // scan within every round and taking the median per-round ratio cancels shared CPU
-      // contention bursts from sibling Vitest workers on hosted CI runners.
-      type QuerySpec = readonly [string] | readonly [string, readonly unknown[]];
-      /**
-       * Other work on the machine can slow one side of a comparison for a while, so a ratio past the
-       * limit is measured again. A plan that is really slower stays past it every time.
-       */
-      const measureAgainstScan = async (candidate: QuerySpec, baseline: QuerySpec) => {
-        let best = await measureRounds(candidate, baseline);
-        for (let again = 0; again < 4 && best.ratio >= 1.8; again++) {
-          const next = await measureRounds(candidate, baseline);
-          if (next.ratio < best.ratio) best = next;
-        }
-        return best;
-      };
-      const measureRounds = async (
-        candidate: QuerySpec,
-        baseline: QuerySpec,
-        rounds = 9,
-      ): Promise<{ ms: number; scanMs: number; ratio: number; rows: number; scanRows: number }> => {
-        for (let w = 0; w < 2; w++) {
-          await db.query(candidate[0], (candidate[1] ?? []) as never);
-          await db.query(baseline[0], (baseline[1] ?? []) as never);
-        }
-        const candSamples: number[] = [];
-        const scanSamples: number[] = [];
-        const ratios: number[] = [];
-        let rows = 0;
-        let scanRows = 0;
-        for (let r = 0; r < rounds; r++) {
-          let cMs: number;
-          let sMs: number;
-          if (r % 2 === 0) {
-            const t0 = performance.now();
-            rows = (await db.query(candidate[0], (candidate[1] ?? []) as never)).rows().length;
-            cMs = performance.now() - t0;
-            const t1 = performance.now();
-            scanRows = (await db.query(baseline[0], (baseline[1] ?? []) as never)).rows().length;
-            sMs = performance.now() - t1;
-          } else {
-            const t1 = performance.now();
-            scanRows = (await db.query(baseline[0], (baseline[1] ?? []) as never)).rows().length;
-            sMs = performance.now() - t1;
-            const t0 = performance.now();
-            rows = (await db.query(candidate[0], (candidate[1] ?? []) as never)).rows().length;
-            cMs = performance.now() - t0;
-          }
-          candSamples.push(cMs);
-          scanSamples.push(sMs);
-          ratios.push(cMs / Math.max(sMs, 0.001));
-        }
-        candSamples.sort((a, b) => a - b);
-        scanSamples.sort((a, b) => a - b);
-        ratios.sort((a, b) => a - b);
-        const mid = Math.floor(rounds / 2);
-        return {
-          ms: candSamples[mid] ?? 0,
-          scanMs: scanSamples[mid] ?? 0,
-          ratio: ratios[mid] ?? 0,
-          rows,
-          scanRows,
+      await db.close();
+
+      // Deterministic work-count check over the same stored 100k-row backend: non-unique
+      // low-cardinality literal and parameter `g = ANY(...)` and threshold-crossing batches
+      // stay at scan-bounded work (never paying scattered-fetch overhead), while selective
+      // `k = ANY('{k5,k77}')` reads far fewer rows and pages than a full scan.
+      const prodCore = new StorageCore();
+      Object.assign(prodCore.harness, { backend });
+      await prodCore.open();
+      try {
+        type QuerySpec = readonly [string] | readonly [string, readonly unknown[]];
+        const measureWorkAgainstScan = async (candidate: QuerySpec, baseline: QuerySpec) => {
+          const cand = await runPreparedWork(
+            prodCore,
+            prodCore.prepare(candidate[0]),
+            candidate[1] ?? [],
+          );
+          const scan = await runPreparedWork(
+            prodCore,
+            prodCore.prepare(baseline[0]),
+            baseline[1] ?? [],
+          );
+          return { cand, scan };
         };
-      };
-      const scanG4Spec: QuerySpec = ["SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')"];
-      const litG1 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3}')"],
-        scanG4Spec,
-      );
-      const litG2 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')"],
-        scanG4Spec,
-      );
-      const litG4 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')"],
-        scanG4Spec,
-      );
-      const paramG4 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE g = ANY($1)", [[3, 4, 5, 6]]],
-        scanG4Spec,
-      );
-      const ids66 = Array.from({ length: 66 }, (_, i) => 1 + i * 37);
-      const ids67 = Array.from({ length: 67 }, (_, i) => 1 + i * 37);
-      const ids200 = Array.from({ length: 200 }, (_, i) => 1 + i * 37);
-      const scanPk200Spec: QuerySpec = [
-        "SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)",
-        [ids200],
-      ];
-      const pk66 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids66]],
-        scanPk200Spec,
-      );
-      const pk67 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids67]],
-        scanPk200Spec,
-      );
-      const pk200 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids200]],
-        scanPk200Spec,
-      );
-      const hs8 = Array.from({ length: 8 }, (_, i) => 3 + i * 7);
-      const hs14 = Array.from({ length: 14 }, (_, i) => 3 + i * 7);
-      const hs40 = Array.from({ length: 40 }, (_, i) => 3 + i * 7);
-      const scanH40Spec: QuerySpec = ["SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)", [hs40]];
-      const h8 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs8]],
-        scanH40Spec,
-      );
-      const h14 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]],
-        scanH40Spec,
-      );
-      const h40 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]],
-        scanH40Spec,
-      );
-      const litK2 = await measureAgainstScan(
-        ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')"],
-        ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false"],
-      );
-      expect(litG1.rows).toBe(100);
-      expect(litG2.rows).toBe(200);
-      expect(litG4.rows).toBe(400);
-      expect(paramG4.rows).toBe(400);
-      expect(litG4.scanRows).toBe(400);
-      expect(pk66.rows).toBe(66);
-      expect(pk67.rows).toBe(67);
-      expect(pk200.rows).toBe(200);
-      expect(pk200.scanRows).toBe(200);
-      expect(h8.rows).toBe(40);
-      expect(h14.rows).toBe(70);
-      expect(h40.rows).toBe(200);
-      expect(h40.scanRows).toBe(200);
-      expect(litK2.rows).toBe(2);
-      expect(litK2.scanRows).toBe(2);
-      console.log(
-        `[perf 100k MinnowDatabase, non-unique literal, boundary & param]\n` +
-          `  g = ANY('{3}')        ${litG1.ms.toFixed(2)}ms vs scan ${litG1.scanMs.toFixed(2)}ms (median ratio ${litG1.ratio.toFixed(2)}x)\n` +
-          `  g = ANY('{3,4}')      ${litG2.ms.toFixed(2)}ms vs scan ${litG2.scanMs.toFixed(2)}ms (median ratio ${litG2.ratio.toFixed(2)}x)\n` +
-          `  g = ANY('{3,4,5,6}')  ${litG4.ms.toFixed(2)}ms vs scan ${litG4.scanMs.toFixed(2)}ms (median ratio ${litG4.ratio.toFixed(2)}x)\n` +
-          `  g = ANY($1 [4 keys])  ${paramG4.ms.toFixed(2)}ms vs scan ${paramG4.scanMs.toFixed(2)}ms (median ratio ${paramG4.ratio.toFixed(2)}x)\n` +
-          `  id = ANY($1 [66])     ${pk66.ms.toFixed(2)}ms vs scan ${pk66.scanMs.toFixed(2)}ms (median ratio ${pk66.ratio.toFixed(2)}x)\n` +
-          `  id = ANY($1 [67])     ${pk67.ms.toFixed(2)}ms vs scan ${pk67.scanMs.toFixed(2)}ms (median ratio ${pk67.ratio.toFixed(2)}x)\n` +
-          `  id = ANY($1 [200])    ${pk200.ms.toFixed(2)}ms vs scan ${pk200.scanMs.toFixed(2)}ms (median ratio ${pk200.ratio.toFixed(2)}x)\n` +
-          `  h = ANY($1 [8k])      ${h8.ms.toFixed(2)}ms vs scan ${h8.scanMs.toFixed(2)}ms (median ratio ${h8.ratio.toFixed(2)}x)\n` +
-          `  h = ANY($1 [14k])     ${h14.ms.toFixed(2)}ms vs scan ${h14.scanMs.toFixed(2)}ms (median ratio ${h14.ratio.toFixed(2)}x)\n` +
-          `  h = ANY($1 [40k])     ${h40.ms.toFixed(2)}ms vs scan ${h40.scanMs.toFixed(2)}ms (median ratio ${h40.ratio.toFixed(2)}x)\n` +
-          `  k = ANY('{k5,k77}')   ${litK2.ms.toFixed(2)}ms vs scan ${litK2.scanMs.toFixed(2)}ms (median ratio ${litK2.ratio.toFixed(2)}x)`,
-      );
-      expect(litG1.ratio).toBeLessThan(1.8);
-      expect(litG4.ratio).toBeLessThan(1.8);
-      expect(paramG4.ratio).toBeLessThan(1.8);
-      expect(pk67.ratio).toBeLessThan(1.9);
-      expect(pk200.ratio).toBeLessThan(1.8);
-      expect(h8.ratio).toBeLessThan(1.8);
-      expect(h14.ratio).toBeLessThan(1.8);
-      expect(h40.ratio).toBeLessThan(1.8);
-      expect(litK2.ratio).toBeLessThan(1.0);
+        const scanG4Spec: QuerySpec = [
+          "SELECT id, pad FROM prod_big WHERE g + 0 = ANY('{3,4,5,6}')",
+        ];
+        const litG1 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE g = ANY('{3}')"],
+          scanG4Spec,
+        );
+        const litG2 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4}')"],
+          scanG4Spec,
+        );
+        const litG4 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE g = ANY('{3,4,5,6}')"],
+          scanG4Spec,
+        );
+        const paramG4 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE g = ANY($1)", [[3, 4, 5, 6]]],
+          scanG4Spec,
+        );
+        const ids66 = Array.from({ length: 66 }, (_, i) => 1 + i * 37);
+        const ids67 = Array.from({ length: 67 }, (_, i) => 1 + i * 37);
+        const ids200 = Array.from({ length: 200 }, (_, i) => 1 + i * 37);
+        const scanPk200Spec: QuerySpec = [
+          "SELECT id, pad FROM prod_big WHERE id + 0 = ANY($1)",
+          [ids200],
+        ];
+        const pk66 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids66]],
+          scanPk200Spec,
+        );
+        const pk67 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids67]],
+          scanPk200Spec,
+        );
+        const pk200 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE id = ANY($1)", [ids200]],
+          scanPk200Spec,
+        );
+        const hs8 = Array.from({ length: 8 }, (_, i) => 3 + i * 7);
+        const hs14 = Array.from({ length: 14 }, (_, i) => 3 + i * 7);
+        const hs40 = Array.from({ length: 40 }, (_, i) => 3 + i * 7);
+        const scanH40Spec: QuerySpec = [
+          "SELECT id, pad FROM prod_big WHERE h + 0 = ANY($1)",
+          [hs40],
+        ];
+        const h8 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs8]],
+          scanH40Spec,
+        );
+        const h14 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs14]],
+          scanH40Spec,
+        );
+        const h40 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE h = ANY($1)", [hs40]],
+          scanH40Spec,
+        );
+        const litK2 = await measureWorkAgainstScan(
+          ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}')"],
+          ["SELECT id, pad FROM prod_big WHERE k = ANY('{k5,k77}') OR false"],
+        );
+        expect(litG1.cand.rows).toBe(100);
+        expect(litG2.cand.rows).toBe(200);
+        expect(litG4.cand.rows).toBe(400);
+        expect(paramG4.cand.rows).toBe(400);
+        expect(litG4.scan.rows).toBe(400);
+        expect(pk66.cand.rows).toBe(66);
+        expect(pk67.cand.rows).toBe(67);
+        expect(pk200.cand.rows).toBe(200);
+        expect(pk200.scan.rows).toBe(200);
+        expect(h8.cand.rows).toBe(40);
+        expect(h14.cand.rows).toBe(70);
+        expect(h40.cand.rows).toBe(200);
+        expect(h40.scan.rows).toBe(200);
+        expect(litK2.cand.rows).toBe(2);
+        expect(litK2.scan.rows).toBe(2);
+        const fmt = (
+          label: string,
+          r: {
+            readonly cand: { readonly pagesLoaded: number; readonly rowsRead: number };
+            readonly scan: { readonly pagesLoaded: number; readonly rowsRead: number };
+          },
+        ) =>
+          `  ${label.padEnd(20)} any=(pages=${String(r.cand.pagesLoaded)}, rows=${String(r.cand.rowsRead)}) | scan=(pages=${String(r.scan.pagesLoaded)}, rows=${String(r.scan.rowsRead)})`;
+        console.log(
+          [
+            "[work 100k prod_big, non-unique literal, boundary & param]",
+            fmt("g = ANY('{3}')", litG1),
+            fmt("g = ANY('{3,4}')", litG2),
+            fmt("g = ANY('{3,4,5,6}')", litG4),
+            fmt("g = ANY($1 [4 keys])", paramG4),
+            fmt("id = ANY($1 [66])", pk66),
+            fmt("id = ANY($1 [67])", pk67),
+            fmt("id = ANY($1 [200])", pk200),
+            fmt("h = ANY($1 [8k])", h8),
+            fmt("h = ANY($1 [14k])", h14),
+            fmt("h = ANY($1 [40k])", h40),
+            fmt("k = ANY('{k5,k77}')", litK2),
+          ].join("\n"),
+        );
+        for (const [label, pair] of [
+          ["litG1", litG1],
+          ["litG4", litG4],
+          ["paramG4", paramG4],
+          ["pk67", pk67],
+          ["pk200", pk200],
+          ["h8", h8],
+          ["h14", h14],
+          ["h40", h40],
+        ] as const) {
+          expect(pair.cand.pagesLoaded, `${label} pagesLoaded`).toBeLessThanOrEqual(
+            pair.scan.pagesLoaded,
+          );
+          expect(pair.cand.rowsRead, `${label} rowsRead`).toBeLessThanOrEqual(pair.scan.rowsRead);
+        }
+        expect(litK2.cand.rowsRead, "litK2 rowsRead").toBeLessThan(litK2.scan.rowsRead / 100);
+        expect(litK2.cand.pagesLoaded, "litK2 pagesLoaded").toBeLessThan(litK2.scan.pagesLoaded);
+      } finally {
+        await prodCore.close();
+      }
     } finally {
       await db.close();
     }
