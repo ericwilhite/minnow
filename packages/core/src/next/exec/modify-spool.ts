@@ -1,7 +1,7 @@
 /** Bounded modification-input spool: retire read reservations before the writer can wait. */
 import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch } from "../vector/vector.js";
+import type { Batch, Vector } from "../vector/vector.js";
 import type { SpillService } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { releaseIdle } from "./admission.js";
@@ -47,16 +47,16 @@ export function stepSpoolRows(types: readonly PhysicalType[]): number {
     : SPOOL_ROWS;
 }
 
+const RESOLVED: Promise<void> = Promise.resolve();
+
 export class ModifySpool implements Operator {
   readonly #grant: Grant;
   readonly #pool: Pool;
-  readonly #files: SpillFiles;
-  readonly #pages: PageWriter;
-  readonly #io: SpillIo;
-  readonly #tape: RecursiveTape;
+  readonly #makeSpill: () => readonly [SpillFiles, PageWriter, SpillIo, RecursiveTape];
+  #spill: readonly [SpillFiles, PageWriter, SpillIo, RecursiveTape] | null = null;
   readonly #store: ColumnStore;
   readonly #views: number;
-  #pending: Promise<void> = Promise.resolve();
+  #pending: Promise<void> | null = null;
   #closing: Promise<void> | null = null;
   #sealed = false;
   /** Rows appended; a producer-phase handoff requires none (see handoff). */
@@ -76,74 +76,101 @@ export class ModifySpool implements Operator {
   ) {
     this.#grant = grant;
     const charge = new Charge(grant);
-    this.#pool = sharedPool ?? new Pool(charge, modifySpoolBytes(types.length));
+    const pool = sharedPool ?? new Pool(charge, modifySpoolBytes(types.length));
+    this.#pool = pool;
     this.#ownsPool = sharedPool === undefined;
     this.#readMultiplier = readMultiplier;
-    // Fund spill write batching from reserved/free grant credit first; if a bounded grant has
-    // none left, borrow idle base-pool surplus (never while a progress loan is active, and
-    // keeping working room for ColumnStore + PageWriter so normal steps do not borrow loans).
-    let poolBatchBytes = 0;
-    const pool = this.#pool;
-    const spillBudget: ByteCharge = {
-      allocate(bytes: number): boolean {
-        if (charge.allocate(bytes)) return true;
-        if (!pool.owes && pool.allocate(bytes, SPOOL_POOL_KEEP_BYTES)) {
-          poolBatchBytes += bytes;
-          return true;
-        }
-        return false;
-      },
-      free(bytes: number): void {
-        const fromPool = Math.min(bytes, poolBatchBytes);
-        if (fromPool > 0) {
-          poolBatchBytes -= fromPool;
-          pool.free(fromPool);
-        }
-        const fromGrant = bytes - fromPool;
-        if (fromGrant > 0) charge.free(fromGrant);
-      },
+    this.#makeSpill = () => {
+      // Fund spill write batching from reserved/free grant credit first; if a bounded grant has
+      // none left, borrow idle base-pool surplus (never while a progress loan is active, and
+      // keeping working room for ColumnStore + PageWriter so normal steps do not borrow loans).
+      let poolBatchBytes = 0;
+      const spillBudget: ByteCharge = {
+        allocate(bytes: number): boolean {
+          if (charge.allocate(bytes)) return true;
+          if (!pool.owes && pool.allocate(bytes, SPOOL_POOL_KEEP_BYTES)) {
+            poolBatchBytes += bytes;
+            return true;
+          }
+          return false;
+        },
+        free(bytes: number): void {
+          const fromPool = Math.min(bytes, poolBatchBytes);
+          if (fromPool > 0) {
+            poolBatchBytes -= fromPool;
+            pool.free(fromPool);
+          }
+          const fromGrant = bytes - fromPool;
+          if (fromGrant > 0) charge.free(fromGrant);
+        },
+      };
+      const files = new SpillFiles(spill, queryId, spillBudget);
+      const pages = new PageWriter(pool, 16384);
+      const io = new SpillIo(
+        pool,
+        files,
+        pages,
+        {
+          grant,
+          queryId,
+          signal,
+          ...(onRefuse === undefined
+            ? {}
+            : { need: (bytes) => ensurePoolRoom(pool, grant, bytes, signal, onRefuse) }),
+        },
+        () => signal.throwIfAborted(),
+      );
+      return [files, pages, io, new RecursiveTape(io, 0)] as const;
     };
-    this.#files = new SpillFiles(spill, queryId, spillBudget);
-    this.#pages = new PageWriter(this.#pool, 16384);
-    this.#io = new SpillIo(
-      this.#pool,
-      this.#files,
-      this.#pages,
-      {
-        grant,
-        queryId,
-        signal,
-        ...(onRefuse === undefined
-          ? {}
-          : { need: (bytes) => ensurePoolRoom(this.#pool, grant, bytes, signal, onRefuse) }),
-      },
-      () => signal.throwIfAborted(),
-    );
-    this.#tape = new RecursiveTape(this.#io, 0);
-    this.#store = new ColumnStore(types, this.#pool, { chunkRows, targetBytes: 65536 });
+    this.#store = new ColumnStore(types, pool, { chunkRows, targetBytes: 65536 });
     this.#views = types.length * SORT_ROW_VIEW_BYTES;
-    if (!this.#pool.allocate(this.#views))
+    if (!pool.allocate(this.#views))
       throw new RangeError("Modification input views were not admitted");
   }
-  push(batch: Batch, transfer?: Transfer): "blocked" {
-    this.#pending = this.#append(batch).finally(() => transfer?.release());
+  #ensureSpill() {
+    return (this.#spill ??= this.#makeSpill());
+  }
+  push(batch: Batch, transfer?: Transfer): "ready" | "blocked" {
+    const count = batch.selection?.count ?? batch.length;
+    let start = 0;
+    if (!this.#sealed && this.#pending === null && !this.signal.aborted) {
+      start =
+        count === 0
+          ? 0
+          : this.#store.append(batch.columns, batch.selection?.rows ?? null, 0, count);
+      if (start === count) {
+        this.#rows += count;
+        transfer?.release();
+        return "ready";
+      }
+      this.#rows += start;
+    }
+    const prev = this.#pending;
+    const tracked = (
+      prev ? prev.then(() => this.#append(batch, start, count)) : this.#append(batch, start, count)
+    ).finally(() => {
+      if (this.#pending === tracked) this.#pending = null;
+      transfer?.release();
+    });
+    this.#pending = tracked;
     return "blocked";
   }
   ready(): Promise<void> {
-    return this.#pending;
+    return this.#pending ?? RESOLVED;
   }
   async #flush(): Promise<void> {
     if (this.#store.rows === 0) return;
+    const [, pages, io, tape] = this.#ensureSpill();
     const oversized = PageWriter.encodedBytes(this.#store.vectors(), this.#store.rows) > 65536;
-    await this.#tape.append(this.#store.vectors(), this.#store.rows);
-    this.#io.reset(this.#store);
-    this.#pages.shrinkIf(oversized || this.#pool.owes);
+    await tape.append(this.#store.vectors(), this.#store.rows);
+    io.reset(this.#store);
+    pages.shrinkIf(oversized || this.#pool.owes);
   }
-  async #append(batch: Batch): Promise<void> {
+  async #append(batch: Batch, start: number, count: number): Promise<void> {
     if (this.#sealed) throw new TypeError("Modification input spool is sealed");
-    const count = batch.selection?.count ?? batch.length;
-    this.#rows += count;
-    let at = 0;
+    this.#rows += count - start;
+    let at = start;
+    if (start > 0) await this.#flush();
     while (at < count) {
       this.signal.throwIfAborted();
       const copied = this.#store.append(
@@ -159,42 +186,57 @@ export class ModifySpool implements Operator {
       await this.#flush();
       const row = batch.selection?.rows[at] ?? at;
       if (this.#store.appendNeed(batch.columns, row) > 65536) {
+        const [, pages, io, tape] = this.#ensureSpill();
         const views = batch.columns.map((column) => sortRowView(column, row));
         // Preflight the complete encode step before borrowing: a wide row gets one loan.
-        await this.#io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
-        await this.#tape.append(views, 1);
-        this.#pages.shrinkIf(true);
+        await io.need(2 * PageWriter.encodedBytes(views, 1) + 65536);
+        await tape.append(views, 1);
+        pages.shrinkIf(true);
         at++;
       } else if (copied === 0) {
         // A denied small row must obtain a complete step before retry, never spin.
-        await this.#io.need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
+        await this.#ensureSpill()[2].need(2 * this.#store.appendNeed(batch.columns, row) + 65536);
       }
     }
   }
   async finish(): Promise<void> {
     await this.#pending;
-    await this.#flush();
-    this.#store.close();
-    this.#pages.shrinkIf(true);
+    if (this.#spill !== null) {
+      await this.#flush();
+      this.#store.close();
+      this.#spill[1].shrinkIf(true);
+    } else if (this.#store.rows === 0) {
+      this.#store.close();
+    }
     this.#sealed = true;
   }
   async drain(sink: Operator, trimBeforePush = false): Promise<void> {
     if (!this.#sealed) throw new TypeError("Modification input spool is not sealed");
-    this.#pending = this.#tape.each(
-      this.types,
-      async (columns, length) => {
-        if (trimBeforePush) {
-          this.#pool.trimStep();
-          releaseIdle(this.#grant);
-        }
-        await pushAndWait(sink, { columns, length, selection: null });
-        return true;
-      },
-      this.#readMultiplier === 1
-        ? undefined
-        : (bytes) => this.#io.need(Math.ceil(this.#readMultiplier * bytes)),
-    );
-    await this.#pending;
+    const emit = async (columns: readonly Vector[], length: number) => {
+      if (trimBeforePush) {
+        this.#pool.trimStep();
+        releaseIdle(this.#grant);
+      }
+      await pushAndWait(sink, { columns, length, selection: null });
+      return true;
+    };
+    const spill = this.#spill;
+    if (spill === null) {
+      try {
+        if (this.#store.rows > 0) await emit(this.#store.vectors(), this.#store.rows);
+      } finally {
+        this.#store.close();
+      }
+    } else {
+      await (this.#pending = spill[3].each(
+        this.types,
+        emit,
+        this.#readMultiplier === 1
+          ? undefined
+          : (bytes) => spill[2].need(Math.ceil(this.#readMultiplier * bytes)),
+      ));
+      this.#pending = null;
+    }
     await sink.finish();
   }
   /**
@@ -214,13 +256,15 @@ export class ModifySpool implements Operator {
   }
   close(): Promise<void> {
     return (this.#closing ??= (async () => {
-      await this.#pending.catch(() => undefined);
+      await this.#pending?.catch(() => undefined);
       try {
-        await this.#tape.close();
-        await this.#files.closeAll();
+        if (this.#spill !== null) {
+          await this.#spill[3].close();
+          await this.#spill[0].closeAll();
+        }
       } finally {
         this.#store.close();
-        this.#pages.close();
+        this.#spill?.[1].close();
         this.#pool.free(this.#views);
         if (this.#ownsPool) this.#pool.close();
       }
