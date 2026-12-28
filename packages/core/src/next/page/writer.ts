@@ -59,6 +59,7 @@ import {
   type ExtentRef,
   type ExtentWriter,
   type PendingBlob,
+  type WrittenExtent,
 } from "../storage/extents.js";
 import { samePhysicalType, type ColumnStatistics, type PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -1832,6 +1833,14 @@ export class GroupWriter {
       this.work.signal?.throwIfAborted();
       const chunks: Array<ColumnChunk | null> = [];
       const inline: ColumnWriter[] = [];
+      const streamed: Array<{
+        readonly index: number;
+        readonly column: ColumnWriter;
+        readonly builder: ExtentBuilder;
+        readonly directory: PendingBlob;
+        readonly sketchLength: number;
+        readonly sketchChecksum: number;
+      }> = [];
       for (const column of this.#columns) {
         const pause = pauseIfDue(this.work);
         if (pause !== undefined) await pause;
@@ -1843,7 +1852,50 @@ export class GroupWriter {
           chunks.push(null);
           continue;
         }
-        chunks.push(await this.#finishStreamed(column));
+        const sink = column.sink;
+        const { directory, sketchLength, sketchChecksum } = await this.#tail(
+          column,
+          (parts) => sink.appendParts(parts, true),
+          0,
+        );
+        const builder = sink.builder;
+        if (builder === null) throw new Error("A streamed chunk has no builder");
+        streamed.push({
+          index: chunks.length,
+          column,
+          builder,
+          directory,
+          sketchLength,
+          sketchChecksum,
+        });
+        chunks.push(null);
+      }
+      if (streamed.length > 0) {
+        const builders = streamed.map((item) => item.builder);
+        // Let go of builders first: a failed seal is the extent writer's to clean up, and
+        // abort's second seal would replace the failure's reason with "The builder is sealed".
+        for (const item of streamed) item.column.sink.builder = null;
+        let sealedList: Array<WrittenExtent | null>;
+        if (builders.length > 1 && this.extents.sealMany !== undefined) {
+          sealedList = await this.extents.sealMany(builders);
+        } else {
+          sealedList = [];
+          for (const builder of builders) sealedList.push(await builder.seal());
+        }
+        for (let i = 0; i < streamed.length; i++) {
+          const item = streamed[i];
+          const written = sealedList[i];
+          if (item === undefined || written === null || written === undefined)
+            throw new Error("A streamed chunk sealed empty");
+          this.#sealed.push(written.extent);
+          chunks[item.index] = this.#chunk(
+            item.column,
+            { extent: written.extent, offset: 0, length: written.extent.length },
+            item.directory,
+            item.sketchLength,
+            item.sketchChecksum,
+          );
+        }
       }
       if (inline.length > 0) await this.#pack(inline, chunks);
       const columns = chunks.map((chunk) => {
@@ -1946,30 +1998,6 @@ export class GroupWriter {
     if (blob === undefined) throw new Error("The directory was not appended");
     // Packs keep only descriptors; neither serialized buffer escapes this frame.
     return { directory: blob, sketchLength, sketchChecksum, bytes };
-  }
-
-  async #finishStreamed(column: ColumnWriter): Promise<ColumnChunk> {
-    const sink = column.sink;
-    const { directory, sketchLength, sketchChecksum } = await this.#tail(
-      column,
-      (parts) => sink.appendParts(parts, true),
-      0,
-    );
-    const builder = sink.builder;
-    if (builder === null) throw new Error("A streamed chunk has no builder");
-    // Let go of first: a failed seal is the extent writer's to clean up, and the abort's second
-    // seal would replace the failure's reason with "The builder is sealed".
-    sink.builder = null;
-    const written = await builder.seal();
-    if (written === null) throw new Error("A streamed chunk sealed empty");
-    this.#sealed.push(written.extent);
-    return this.#chunk(
-      column,
-      { extent: written.extent, offset: 0, length: written.extent.length },
-      directory,
-      sketchLength,
-      sketchChecksum,
-    );
   }
 
   /** Packs every small chunk into one shared extent, column after column. */

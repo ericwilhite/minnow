@@ -975,4 +975,98 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     }
     await space.audit();
   });
+
+  it("7: sealMany coalesces tail releases across many builders into one releaseData call", async () => {
+    let releaseCalls = 0;
+    const { space, budget: reader } = await openOver(new MemoryBackend(), {
+      wrap: (session) =>
+        new Proxy(session, {
+          get(target, key) {
+            if (key === "releaseData")
+              return (ranges: Parameters<StoreSession["releaseData"]>[0]) => {
+                releaseCalls += 1;
+                return target.releaseData(ranges);
+              };
+            const value: unknown = Reflect.get(target, key);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }),
+    });
+    const writer = space.beginWrite("batch-seal");
+    // Open 12 builders with over-reserved capacity (plus 1 empty builder).
+    const builders = Array.from({ length: 12 }, () => writer.open(64 * 1024));
+    const expected: Array<Uint8Array | null> = [];
+    for (let i = 0; i < builders.length; i++) {
+      if (i === 5) {
+        expected.push(null);
+        continue;
+      }
+      const data = bytesOf(5_000 + i * 701, i + 1);
+      await at(builders, i).append([data]);
+      expected.push(data);
+    }
+    releaseCalls = 0;
+    if (writer.sealMany === undefined) throw new Error("missing sealMany");
+    // Rejecting a duplicate builder leaves earlier builders open and usable.
+    await expect(writer.sealMany([at(builders, 0), at(builders, 0)])).rejects.toThrow(
+      "Duplicate builder in sealMany",
+    );
+    const sealed = await writer.sealMany(builders);
+    expect(releaseCalls).toBe(1);
+    // Single-builder sealMany also succeeds.
+    const single = writer.open(8192);
+    const singleData = bytesOf(5000, 99);
+    await single.append([singleData]);
+    const [singleSealed] = await writer.sealMany([single]);
+    if (singleSealed === null || singleSealed === undefined)
+      throw new Error("missing single extent");
+    const extents: ExtentRef[] = [];
+    for (let i = 0; i < builders.length; i++) {
+      const want = expected[i];
+      const got = sealed[i];
+      if (want === null) {
+        expect(got).toBeNull();
+      } else {
+        if (got === null || got === undefined) throw new Error(`missing extent ${String(i)}`);
+        extents.push(got.extent);
+      }
+    }
+    extents.push(singleSealed.extent);
+    await space.publish(rootOf([], extents), { writers: [writer], retired: [] });
+    for (let i = 0, e = 0; i < builders.length; i++) {
+      const want = expected[i];
+      if (want === null || want === undefined) continue;
+      const extent = at(extents, e++);
+      const lease = await space.read(
+        [{ extent, offset: 0, length: want.length, checksum: xxHash32(want) }],
+        { budget: reader },
+      );
+      expectBytes(lease.bytes[0], want, `builder ${String(i)}`);
+      lease.release();
+    }
+    await space.audit();
+  });
+
+  it("8: sealMany works after WriterInventory has spilled across chunks", async () => {
+    const { space } = await openOver(new MemoryBackend());
+    const writer = space.beginWrite("spill-seal-many");
+    if (writer.sealMany === undefined) throw new Error("missing sealMany");
+    // Seal enough extents to spill WriterInventory beyond its resident tail capacity, then sealMany.
+    const allExtents: ExtentRef[] = [];
+    for (let round = 0; round < 6; round++) {
+      const builders = Array.from({ length: 64 }, () => writer.open(8192));
+      for (let i = 0; i < builders.length; i++)
+        await at(builders, i).append([bytesOf(5000, round * 64 + i + 1)]);
+      const sealed = await writer.sealMany(builders);
+      for (const item of sealed) {
+        if (item === null) throw new Error("unexpected empty extent");
+        allExtents.push(item.extent);
+      }
+    }
+    expect(allExtents).toHaveLength(384);
+    await space.publish(rootOf([], allExtents), { writers: [writer], retired: [] });
+    await space.audit();
+  });
 });

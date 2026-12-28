@@ -2350,6 +2350,81 @@ class Writer implements ExtentWriter {
     return written;
   }
 
+  async sealMany(input: readonly ExtentBuilder[]): Promise<Array<WrittenExtent | null>> {
+    if (input.length === 0) return [];
+    const seen = new Set<Builder>();
+    const builders: Builder[] = [];
+    for (const item of input) {
+      if (!(item instanceof Builder) || item.writer !== this)
+        throw new TypeError(`Builder does not belong to writer ${this.label}`);
+      if (seen.has(item)) throw new TypeError("Duplicate builder in sealMany");
+      seen.add(item);
+      item.checkSealable();
+      builders.push(item);
+    }
+    for (const builder of builders) builder.beginSeal();
+    return this.sealChecked(builders);
+  }
+
+  async sealChecked(builders: readonly Builder[]): Promise<Array<WrittenExtent | null>> {
+    const results: Array<WrittenExtent | null> = [];
+    let at = 0;
+    try {
+      while (at < builders.length) {
+        const batch = await this.sealTurn(() =>
+          this.space.writeLock.run(() =>
+            this.space.mutate(async (guard) => {
+              const room = Math.max(1, this.inventory.freeSlots);
+              const slice = builders.slice(at, at + room);
+              const emptyRelease: DataRange[] = [];
+              const ready: Array<{
+                readonly index: number;
+                readonly builder: Builder;
+                readonly plan: SealPlan;
+              }> = [];
+              const batchResults: Array<WrittenExtent | null> = new Array<WrittenExtent | null>(
+                slice.length,
+              ).fill(null);
+              try {
+                for (let i = 0; i < slice.length; i++) {
+                  const builder = slice[i];
+                  if (builder === undefined) continue;
+                  const plan = await builder.prepareSeal();
+                  if (plan === null) {
+                    for (const range of builder.reservation.abort()) emptyRelease.push(range);
+                    this.sealed(builder, null);
+                  } else {
+                    ready.push({ index: i, builder, plan });
+                  }
+                }
+              } catch (error) {
+                if (emptyRelease.length > 0)
+                  await this.space.freeGuarded(emptyRelease, guard).catch(() => undefined);
+                throw error;
+              }
+              const allRelease: DataRange[] = [...emptyRelease];
+              for (const { index, builder, plan } of ready) {
+                batchResults[index] = builder.commitSeal(plan);
+                for (const range of plan.release) allRelease.push(range);
+              }
+              if (allRelease.length > 0) await this.space.freeGuarded(allRelease, guard);
+              if (ready.length > 0 && this.abortRequested)
+                throw new TypeError(`Writer ${this.label} was aborted during the seal`);
+              return batchResults;
+            }),
+          ),
+        );
+        for (const item of batch) results.push(item);
+        at += batch.length;
+      }
+      return results;
+    } catch (error) {
+      for (const written of results)
+        if (written !== null) await this.discard(written.extent).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async discard(extent: ExtentRef): Promise<void> {
     this.usable();
     await this.track(() =>
@@ -2546,6 +2621,64 @@ class Builder implements ExtentBuilder {
     return blobs;
   }
 
+  checkSealable(): void {
+    this.#usable();
+    if (this.#appending) throw new TypeError("seal during an append");
+  }
+
+  beginSeal(): void {
+    this.#state = "sealed";
+  }
+
+  /**
+   * Flushes staged/tail/own bytes, seals the reservation and relocates if needed, keeping
+   * `#leftover` owning all ranges until `commitSeal` transfers them synchronously.
+   */
+  async prepareSeal(): Promise<SealPlan | null> {
+    const space = this.writer.space;
+    if (this.#length === 0) {
+      if (space.staged?.builder === this) space.staged = null;
+      this.releaseBuffer();
+      return null;
+    }
+    try {
+      if (space.staged?.builder === this) await space.flushStaged(false, true);
+      else await space.flushTail(this);
+      await space.flushOwn(this);
+      if (this.failure !== null) throw this.failure;
+      this.releaseBuffer();
+      const sealed = this.reservation.seal(this.#length);
+      this.#leftover = [
+        { offset: sealed.extent.offset, length: space.map.sizeOf(sealed.extent.length) },
+        ...sealed.release,
+      ];
+      if (sealed.moves.length > 0) {
+        // Relocation: the slab carries every segment's bytes to the contiguous extent.
+        if (space.staged !== null) await space.flushStaged(false);
+        for (const move of sealed.moves)
+          for (let done = 0; done < move.length; done += MAX_SLAB) {
+            const chunk = space.writeSlab.subarray(0, Math.min(MAX_SLAB, move.length - done));
+            await space.sessionRead(move.from + done, chunk);
+            await space.sessionWrite(move.to + done, chunk);
+          }
+        space.relocated();
+      }
+      this.tail = null;
+      return sealed;
+    } catch (error) {
+      this.failure ??= error instanceof Error ? error : new Error(String(error));
+      throw error;
+    }
+  }
+
+  /** Moves sealed ownership from `#leftover` into `Writer` synchronously; caller frees `plan.release`. */
+  commitSeal(plan: SealPlan): WrittenExtent {
+    this.#leftover = null;
+    this.writer.sealed(this, plan.extent);
+    const extent: ExtentRef = plan.extent;
+    return { extent, blobs: this.#pending.map((blob) => ({ extent, ...blob })) };
+  }
+
   /**
    * The whole seal is one tracked call (abort waits for it), and ownership moves in single
    * synchronous steps: the reservation is the builder's until the plan is made; then the plan's
@@ -2554,60 +2687,10 @@ class Builder implements ExtentBuilder {
    * the writer's abort.
    */
   async seal(): Promise<WrittenExtent | null> {
-    this.#usable();
-    if (this.#appending) throw new TypeError("seal during an append");
-    this.#state = "sealed";
-    const space = this.writer.space;
-    return this.writer.sealTurn(() =>
-      space.writeLock.run(() =>
-        space.mutate(async (guard) => {
-          if (this.#length === 0) {
-            if (space.staged?.builder === this) space.staged = null;
-            this.releaseBuffer();
-            const ranges = this.reservation.abort();
-            this.writer.sealed(this, null);
-            await space.freeGuarded(ranges, guard);
-            return null;
-          }
-          let plan: SealPlan;
-          try {
-            if (space.staged?.builder === this) await space.flushStaged(false, true);
-            else await space.flushTail(this);
-            await space.flushOwn(this);
-            if (this.failure !== null) throw this.failure;
-            this.releaseBuffer();
-            const sealed = this.reservation.seal(this.#length);
-            this.#leftover = [
-              { offset: sealed.extent.offset, length: space.map.sizeOf(sealed.extent.length) },
-              ...sealed.release,
-            ];
-            if (sealed.moves.length > 0) {
-              // Relocation: the slab carries every segment's bytes to the contiguous extent.
-              if (space.staged !== null) await space.flushStaged(false);
-              for (const move of sealed.moves)
-                for (let done = 0; done < move.length; done += MAX_SLAB) {
-                  const chunk = space.writeSlab.subarray(0, Math.min(MAX_SLAB, move.length - done));
-                  await space.sessionRead(move.from + done, chunk);
-                  await space.sessionWrite(move.to + done, chunk);
-                }
-              space.relocated();
-            }
-            this.#leftover = null;
-            this.tail = null;
-            this.writer.sealed(this, sealed.extent);
-            plan = sealed;
-          } catch (error) {
-            this.failure ??= error instanceof Error ? error : new Error(String(error));
-            throw error;
-          }
-          await space.freeGuarded(plan.release, guard);
-          if (this.writer.abortRequested)
-            throw new TypeError(`Writer ${this.writer.label} was aborted during the seal`);
-          const extent: ExtentRef = plan.extent;
-          return { extent, blobs: this.#pending.map((blob) => ({ extent, ...blob })) };
-        }),
-      ),
-    );
+    this.checkSealable();
+    this.beginSeal();
+    const [written = null] = await this.writer.sealChecked([this]);
+    return written;
   }
 }
 

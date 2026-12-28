@@ -508,6 +508,11 @@ export interface ExtentWriter {
    * most `MAX_BLOB_BYTES`.
    */
   write(parts: readonly Uint8Array[]): Promise<WrittenExtent>;
+  /**
+   * Seals several of this writer's open builders together, coalescing their trimmed tail releases
+   * into one barrier. Results match `builders` in order.
+   */
+  sealMany?(builders: readonly ExtentBuilder[]): Promise<Array<WrittenExtent | null>>;
   /** Frees one of this writer's sealed extents before publication (an intermediate it dropped). */
   discard(extent: ExtentRef): Promise<void>;
   /**
