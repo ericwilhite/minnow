@@ -1827,11 +1827,12 @@ export class StatementImpl implements Statement {
     table: TableSnapshotImpl,
     rowIds: readonly number[],
     read: ReadonlySet<number>,
+    unchanged?: ReadonlySet<number>,
   ): MaybePromise<Vector[]> {
     const known = new KnownReadBytes();
     return this.readWithBudget(
       (checkKnown) => readRowColumns(table, rowIds, read, undefined, true, known, checkKnown),
-      () => known.total,
+      () => (unchanged === undefined ? known.total : known.totalFor(unchanged)),
     );
   }
 
@@ -5987,12 +5988,13 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
-  read(locators: readonly number[]): MaybePromise<FlatVector[]> {
+  read(locators: readonly number[], columns?: ReadonlySet<number>): MaybePromise<Vector[]> {
     const table = (this.#inputView ?? this.statement.view).internalTable(this.tableId);
-    return this.statement.readRows(
-      table,
-      locators.map((locator) => table.rowId(locator)),
-    );
+    const rowIds = locators.map((locator) => table.rowId(locator));
+    if (columns === undefined || columns.size >= this.def.columns.length) {
+      return this.statement.readRows(table, rowIds);
+    }
+    return this.statement.readRowColumns(table, rowIds, columns);
   }
 
   update(
@@ -6019,7 +6021,12 @@ export class TableWriterImpl implements TableWriter {
           vector: need(batch.columns[k + 1]),
           rows,
         }));
-        const old = this.#prefetchedOld(batch, rows, prefetched);
+        const old = this.#prefetchedOld(
+          batch,
+          rows,
+          prefetched,
+          this.#updateOldColumnIds(this.#assigned, false),
+        );
         const update = (from: number, to: number) =>
           to - from === rowIds.length
             ? this.#update(rowIds, this.#assigned, sources, false)
@@ -6059,18 +6066,22 @@ export class TableWriterImpl implements TableWriter {
     batch: Batch,
     rows: Uint16Array,
     prefetched: PrefetchedRows | undefined,
-  ): FlatVector[] | undefined {
+    neededIds: ReadonlySet<number>,
+  ): Vector[] | undefined {
     if (prefetched === undefined) return undefined;
     const locators = batch.columns[0];
     if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
     const { columns } = this.def;
-    const { columnIds, values } = prefetched;
+    const { columnIds, values, readColumns } = prefetched;
     if (
       columnIds.length !== columns.length ||
       values.length !== columns.length ||
       columns.some((column, c) => columnIds[c] !== column.id)
     )
       return undefined;
+    if (readColumns !== undefined) {
+      for (const id of neededIds) if (!readColumns.has(id)) return undefined;
+    }
     const found = new Uint16Array(rows.length);
     let at = -1;
     for (const [k, row] of rows.entries()) {
@@ -6085,14 +6096,45 @@ export class TableWriterImpl implements TableWriter {
     if (
       this.#handedOn(this.#assigned, false).size === 0 &&
       found.length === prefetched.locators.length &&
-      values.every((vector) => vector.form === "flat")
+      columns.every(
+        (column, c) =>
+          (readColumns !== undefined && !neededIds.has(column.id)) || values[c]?.form === "flat",
+      )
     )
-      return values as FlatVector[];
+      return values as Vector[];
     return columns.map((column, c) => {
+      if (readColumns !== undefined && !neededIds.has(column.id)) return need(values[c]);
       const chunk = new ColumnChunk(column.type);
       chunk.append(need(values[c]), found, 0, found.length);
       return chunk.view();
     });
+  }
+
+  /**
+   * Old-row columns an update actually needs: unassigned columns (carried forward into the new
+   * row), every index's key columns (tombstones, parent-key checks, unique-swap checks, live
+   * rekeys), enforced foreign-key columns (old-vs-new key comparison in `insertRows`),
+   * trigger-read OLD columns, and generated targets when `generate` runs inside `#update`.
+   */
+  #updateOldColumnIds(columnIds: readonly number[], generate: boolean): Set<number> {
+    const assignedIds = new Set(columnIds);
+    const needed = new Set<number>();
+    for (const column of this.def.columns) {
+      if (!assignedIds.has(column.id) || (generate && column.generatedSql !== null)) {
+        needed.add(column.id);
+      }
+    }
+    for (const index of this.def.indexes) {
+      for (const id of index.columnIds) needed.add(id);
+    }
+    for (const fk of this.def.foreignKeys) {
+      if (fk.enforced) for (const id of fk.columnIds) needed.add(id);
+    }
+    const triggerOld = this.statement.triggers?.oldColumns(this.tableId, "update");
+    if (triggerOld != null) {
+      for (const id of triggerOld) needed.add(id);
+    }
+    return needed;
   }
 
   /**
@@ -6192,7 +6234,7 @@ export class TableWriterImpl implements TableWriter {
     sources: ReadonlyArray<{ readonly vector: Vector; readonly rows: Uint16Array }>,
     generate: boolean,
     /** The old rows when the caller read them already (`#prefetchedOld`). */
-    prefetched?: FlatVector[],
+    prefetched?: Vector[],
   ): MaybePromise<void> {
     const halves = (from: number, to: number) =>
       this.#update(
@@ -6210,9 +6252,14 @@ export class TableWriterImpl implements TableWriter {
         unchangedIds.add(column.id);
       }
     }
+    const readIds = this.#updateOldColumnIds(columnIds, generate);
     return this.#readStep(
       rowIds.length,
-      () => prefetched ?? this.statement.readRows(table, rowIds, unchangedIds),
+      () =>
+        prefetched ??
+        (readIds.size >= this.def.columns.length
+          ? this.statement.readRows(table, rowIds, unchangedIds)
+          : this.statement.readRowColumns(table, rowIds, readIds, unchangedIds)),
       halves,
       (old) => {
         const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
@@ -6222,6 +6269,7 @@ export class TableWriterImpl implements TableWriter {
           // for deletion, parent-key comparisons and rollback; underlying bytes stay borrowed.
           if (k === undefined) {
             const previous = need(old[c]);
+            if (previous.form !== "flat") throw new TypeError("Missing flat old column");
             return generate && column.generatedSql !== null ? { ...previous } : previous;
           }
           const source = need(sources[k]);

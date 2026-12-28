@@ -22,7 +22,6 @@ import {
   BATCH_TARGET_BYTES,
   newDictionaryId,
   type Batch,
-  type FlatVector,
   type Selection,
   type Vector,
 } from "../vector/vector.js";
@@ -326,7 +325,7 @@ function hasInvalidClosedSet(
 
 /** The rows an update writes, their values by assignment, and the rows it read. */
 interface Updates {
-  readonly old: PrefetchedRows & { readonly values: readonly FlatVector[] };
+  readonly old: PrefetchedRows;
   readonly selection: Selection;
   readonly values: readonly Vector[];
   readonly before: readonly Vector[];
@@ -334,12 +333,13 @@ interface Updates {
 }
 
 function wrapOldColumn(
-  dictionary: FlatVector,
+  dictionary: Vector | undefined,
   rows: Uint16Array,
   codes: Int32Array | null,
   length: number,
   words: number,
 ): Vector {
+  if (dictionary?.form !== "flat") throw new TypeError("Missing old column");
   if (codes === null) return dictionary;
   const validity = dictionary.validity === null ? null : new Uint32Array(words);
   if (validity !== null)
@@ -412,6 +412,12 @@ export class UpsertWriter implements Operator {
   #togetherRows = BATCH_ROWS;
   /** Positions of the old row's columns the update reads. */
   readonly #oldColumns: ReadonlySet<number>;
+  /** Positions of the old row's columns WHERE alone reads. */
+  readonly #whereOldColumns: ReadonlySet<number>;
+  /** Catalog column ids fetched from old rows during batched DO UPDATE. */
+  readonly #readOldColumnIds: ReadonlySet<number>;
+  /** Catalog column ids fetched from old rows during WHERE-only filtering. */
+  readonly #whereOldColumnIds: ReadonlySet<number>;
   readonly #assignmentPositions: readonly number[];
   readonly #generatedPositions: readonly number[];
   readonly #unassignedPositions: readonly number[];
@@ -558,6 +564,36 @@ export class UpsertWriter implements Operator {
       table.columns.length,
     );
     this.#oldColumns = oldColumns;
+    const whereOldColumns = conflict?.where
+      ? analyzeConflictExprs([conflict.where], table.columns.length).oldColumns
+      : new Set<number>();
+    this.#whereOldColumns = whereOldColumns;
+    const readOldColumnIds = new Set<number>();
+    for (const pos of oldColumns) {
+      const col = table.columns[pos];
+      if (col !== undefined) readOldColumnIds.add(col.id);
+    }
+    for (const pos of this.#unassignedPositions) {
+      const col = table.columns[pos];
+      if (col !== undefined) readOldColumnIds.add(col.id);
+    }
+    for (const index of table.indexes) {
+      for (const id of index.columnIds) readOldColumnIds.add(id);
+    }
+    for (const fk of table.foreignKeys) {
+      if (fk.enforced) for (const id of fk.columnIds) readOldColumnIds.add(id);
+    }
+    const triggerOld = statement.triggers?.oldColumns(table.id, "update");
+    if (triggerOld != null) {
+      for (const id of triggerOld) readOldColumnIds.add(id);
+    }
+    this.#readOldColumnIds = readOldColumnIds;
+    const whereOldColumnIds = new Set<number>();
+    for (const pos of whereOldColumns) {
+      const col = table.columns[pos];
+      if (col !== undefined) whereOldColumnIds.add(col.id);
+    }
+    this.#whereOldColumnIds = whereOldColumnIds;
     this.#readsExcludedGenerated = this.#generatedPositions.some((pos) => excludedColumns.has(pos));
     const hasUncheckableUpdateIndexKey = this.#updateIndexLimitSpecs.some(
       (spec) =>
@@ -749,9 +785,7 @@ export class UpsertWriter implements Operator {
             nextCols[at] = existing;
             continue;
           }
-          const dictionary = old.values[at];
-          if (dictionary === undefined) throw new TypeError("Missing old column");
-          nextCols[at] = wrapOldColumn(dictionary, rows, codes, length, words);
+          nextCols[at] = wrapOldColumn(old.values[at], rows, codes, length, words);
         }
         for (let j = 0; j < this.#assignmentPositions.length; j++) {
           const at = this.#assignmentPositions[j] ?? -1;
@@ -834,7 +868,8 @@ export class UpsertWriter implements Operator {
     this.pool.trimStep();
     releaseIdle(this.grant);
     const locators = Array.from(rows, (row) => this.#batchConflicts.locators[row] ?? -1);
-    const read = await this.#update.read(locators);
+    const readCols = whereOnly ? this.#whereOldColumnIds : this.#readOldColumnIds;
+    const read = await this.#update.read(locators, readCols);
     if (tooLarge(read, null)) return null;
     // Row k of what was read belongs where the row proposed for it is.
     const identity = rows.length === length;
@@ -842,17 +877,16 @@ export class UpsertWriter implements Operator {
     if (codes !== null) for (const [k, row] of rows.entries()) codes[row] = k;
     const words = Math.ceil(length / 32);
     const bytes = read.reduce(
-      (sum, column) => sum + flatBytes(column) + (codes === null ? 0 : 4 * words),
+      (sum, column) =>
+        column.form === "flat" ? sum + flatBytes(column) + (codes === null ? 0 : 4 * words) : sum,
       codes?.byteLength ?? 0,
     );
     await ensurePoolRoom(this.pool, this.grant, bytes, this.signal, this.#rowHost?.onRefuse);
     if (!this.pool.allocate(bytes)) throw new ExpressionMemoryError(bytes);
     charge.bytes = bytes;
     const before = proposed.columns.slice(0, n);
-    for (const at of this.#oldColumns) {
-      const dictionary = read[at];
-      if (dictionary === undefined) throw new TypeError("Missing old column");
-      before[at] = wrapOldColumn(dictionary, rows, codes, length, words);
+    for (const at of whereOnly ? this.#whereOldColumns : this.#oldColumns) {
+      before[at] = wrapOldColumn(read[at], rows, codes, length, words);
     }
     const { where, assignments } = this.#kernels;
     const input: Batch = {
@@ -886,7 +920,12 @@ export class UpsertWriter implements Operator {
         if (!whereOnly && selection.count > 0)
           for (const kernel of assignments)
             values.push(await this.#evaluate(kernel, input, selection));
-        const old = { locators, columnIds: this.#columnIds, values: read };
+        const old: PrefetchedRows = {
+          locators,
+          columnIds: this.#columnIds,
+          values: read,
+          readColumns: readCols,
+        };
         return tooLarge(values, selection) ? null : { selection, values, old, before, codes };
       },
     );

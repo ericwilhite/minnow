@@ -18,8 +18,10 @@
  *    errors (22012, 23514, 23502, 23505, 21000).
  * 2. Generated-column tables: text, numeric and jsonb inputs; generated column indexed, UNIQUE,
  *    checked by CHECK, referenced in ON CONFLICT WHERE (both table and excluded), returned by
- *    RETURNING, partly conflicting batches, and BEFORE/AFTER triggers, plus a work counter verifying
- *    that non-failing multi-row batches update together rather than one row at a time.
+ *    RETURNING, partly conflicting batches, and BEFORE/AFTER triggers, plus work counters verifying
+ *    that non-failing multi-row batches update together rather than one row at a time and that
+ *    UPDATE / ON CONFLICT DO UPDATE open only the old columns needed from durable groups (indexed,
+ *    unassigned, OLD-referenced, trigger-read, and enforced foreign-key columns).
  *
  * Limits: one PGlite session, no concurrent writers. UNIQUE is checked when the statement ends and
  * in PostgreSQL at each row, so a statement with a duplicate of the second key has no other error.
@@ -32,6 +34,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import type { FlatVector } from "../vector/vector.js";
 import { ColumnStore } from "../exec/column-store.js";
+import { ChunkReader } from "../page/reader.js";
 import { TableWriterImpl } from "../write/transaction.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
@@ -106,9 +109,10 @@ it.each(seedsFor("next-upsert-together", [0xd201, 0xd202, 0xd203, 0xd204]))(
     vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
       this: TableWriterImpl,
       locators,
+      columns,
     ) {
       reads.push(locators.length);
-      return read.call(this, locators);
+      return read.call(this, locators, columns);
     });
 
     for (let table = 0; table < TABLES; table++) {
@@ -336,9 +340,10 @@ it.each(seedsFor("next-upsert-together-generated", [0xd211, 0xd212, 0xd213, 0xd2
     vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
       this: TableWriterImpl,
       locators,
+      columns,
     ) {
       reads.push(locators.length);
-      return read.call(this, locators);
+      return read.call(this, locators, columns);
     });
     vi.spyOn(TableWriterImpl.prototype, "update").mockImplementation(function (
       this: TableWriterImpl,
@@ -672,9 +677,10 @@ it("skips batch halving when an updated composite index keeps an unassigned dyna
     vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
       this: TableWriterImpl,
       locators,
+      columns,
     ) {
       batchReadRows += locators.length;
-      return read.call(this, locators);
+      return read.call(this, locators, columns);
     });
 
     const sql =
@@ -717,9 +723,10 @@ it("evaluates ON CONFLICT WHERE in batch when an updated composite index keeps a
     vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
       this: TableWriterImpl,
       locators,
+      columns,
     ) {
       batchReadRows += locators.length;
-      return read.call(this, locators);
+      return read.call(this, locators, columns);
     });
     vi.spyOn(TableWriterImpl.prototype, "update").mockImplementation(function (
       this: TableWriterImpl,
@@ -853,6 +860,174 @@ it("retains proposed generated values in a live store across update retirements 
     const checkSql = "SELECT id, u, a, b, g FROM fence ORDER BY id";
     expect((await db.query(checkSql)).tuples()).toEqual(
       (await pg.query<unknown[]>(checkSql, [], { rowMode: "array" })).rows,
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+it("reads only needed old columns from durable groups during UPDATE and ON CONFLICT DO UPDATE", async () => {
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 32 << 20,
+  });
+  try {
+    await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const extraCols = Array.from({ length: 17 }, (_, i) => `c${String(i + 1)} TEXT`);
+    const ddl = `CREATE TABLE wide_sel (id INT PRIMARY KEY, k TEXT, g TEXT GENERATED ALWAYS AS (coalesce(k, '') || '-' || id::text) STORED, ${extraCols.join(", ")})`;
+    await db.execute(ddl);
+    await db.execute("CREATE INDEX idx_wide_sel_g ON wide_sel (g)");
+    await pg.exec(ddl);
+    await pg.exec("CREATE INDEX idx_wide_sel_g ON wide_sel (g)");
+
+    const makeRows = (prefix: string) =>
+      Array.from({ length: 120 }, (_, i) => {
+        const row: Record<string, string | number> = {
+          id: i + 1,
+          k: `${prefix}_k_${String(i + 1)}`,
+        };
+        for (let c = 1; c <= 17; c++)
+          row[`c${String(c)}`] = `${prefix}_c${String(c)}_${String(i + 1)}`;
+        return row;
+      });
+    await db.insert("wide_sel", makeRows("init"));
+    const pgInitCols = ["id", "k", ...Array.from({ length: 17 }, (_, i) => `c${String(i + 1)}`)];
+    const pgInitVals = makeRows("init")
+      .map(
+        (r) =>
+          `(${String(r.id)}, '${String(r.k)}', ${Array.from({ length: 17 }, (_, i) => `'${String(r[`c${String(i + 1)}`])}'`).join(", ")})`,
+      )
+      .join(", ");
+    await pg.exec(`INSERT INTO wide_sel (${pgInitCols.join(", ")}) VALUES ${pgInitVals}`);
+    await db.compact();
+
+    const openedColIds = new Set<number>();
+    const origOpen = ChunkReader.open.bind(ChunkReader);
+    vi.spyOn(ChunkReader, "open").mockImplementation((space, stored, options) => {
+      openedColIds.add(stored.columnId);
+      return origOpen(space, stored, options);
+    });
+
+    // 1. Full-row upsert on durable rows: only indexed old columns (id, g) should be opened.
+    openedColIds.clear();
+    const upd1 = makeRows("u1").slice(0, 40);
+    await db.upsert("wide_sel", upd1);
+    const pgUpd1Vals = upd1
+      .map(
+        (r) =>
+          `(${String(r.id)}, '${String(r.k)}', ${Array.from({ length: 17 }, (_, i) => `'${String(r[`c${String(i + 1)}`])}'`).join(", ")})`,
+      )
+      .join(", ");
+    const pgSetAll = ["k", ...Array.from({ length: 17 }, (_, i) => `c${String(i + 1)}`)]
+      .map((name) => `${name} = excluded.${name}`)
+      .join(", ");
+    await pg.exec(
+      `INSERT INTO wide_sel (${pgInitCols.join(", ")}) VALUES ${pgUpd1Vals} ON CONFLICT (id) DO UPDATE SET ${pgSetAll}`,
+    );
+    expect(openedColIds.size).toBe(2);
+
+    // 2. Partial DO UPDATE reading OLD.c3 and assigning c1, c2: skips assigned unindexed c1, c2.
+    await db.compact();
+    openedColIds.clear();
+    const partialSql =
+      "INSERT INTO wide_sel (id, c1, c2) SELECT x, 'p1_' || x::text, 'p2_' || x::text FROM generate_series(1, 30) AS s(x) ON CONFLICT (id) DO UPDATE SET c1 = excluded.c1, c2 = wide_sel.c3 || '/' || excluded.c2";
+    await db.execute(partialSql);
+    await pg.exec(partialSql);
+    // 20 total columns minus 2 assigned non-indexed columns (c1, c2) = 18 columns opened.
+    expect(openedColIds.size).toBe(18);
+
+    // 3. AFTER UPDATE trigger reading OLD.c5 during full-row upsert: opens id, g, and c5 (3 columns).
+    await db.compact();
+    const auditDdl = "CREATE TABLE wide_sel_audit (id INT, old_c5 TEXT, new_g TEXT)";
+    const trigDdl =
+      "CREATE TRIGGER wide_sel_au AFTER UPDATE ON wide_sel FOR EACH ROW BEGIN INSERT INTO wide_sel_audit (id, old_c5, new_g) VALUES (OLD.id, OLD.c5, NEW.g); END";
+    await db.execute(auditDdl);
+    await db.execute(trigDdl);
+    await pg.exec(auditDdl);
+    await pg.exec(
+      "CREATE FUNCTION wide_sel_au_fn() RETURNS trigger AS $$ BEGIN INSERT INTO wide_sel_audit (id, old_c5, new_g) VALUES (OLD.id, OLD.c5, NEW.g); RETURN NEW; END; $$ LANGUAGE plpgsql; CREATE TRIGGER wide_sel_au AFTER UPDATE ON wide_sel FOR EACH ROW EXECUTE FUNCTION wide_sel_au_fn();",
+    );
+    openedColIds.clear();
+    const updTrig = makeRows("u2").slice(80, 100);
+    await db.upsert("wide_sel", updTrig);
+    const pgUpdTrigVals = updTrig
+      .map(
+        (r) =>
+          `(${String(r.id)}, '${String(r.k)}', ${Array.from({ length: 17 }, (_, i) => `'${String(r[`c${String(i + 1)}`])}'`).join(", ")})`,
+      )
+      .join(", ");
+    await pg.exec(
+      `INSERT INTO wide_sel (${pgInitCols.join(", ")}) VALUES ${pgUpdTrigVals} ON CONFLICT (id) DO UPDATE SET ${pgSetAll}`,
+    );
+    expect(openedColIds.size).toBe(3);
+
+    const checkAll = `SELECT ${pgInitCols.join(", ")}, g FROM wide_sel ORDER BY id`;
+    expect((await db.query(checkAll)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkAll, [], { rowMode: "array" })).rows,
+    );
+    const checkAudit = "SELECT id, old_c5, new_g FROM wide_sel_audit ORDER BY id";
+    expect((await db.query(checkAudit)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkAudit, [], { rowMode: "array" })).rows,
+    );
+    const checkIdx = "SELECT id, g FROM wide_sel WHERE g = 'u2_k_85-85' ORDER BY id";
+    expect((await db.query(checkIdx)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkIdx, [], { rowMode: "array" })).rows,
+    );
+
+    // 4. Direct UPDATE on a plain table with an enforced FK and a NOT ENFORCED FK:
+    // the enforced FK column is read (so insertRows compares real old vs new FK keys), while
+    // NOT ENFORCED FK and assigned unindexed columns are skipped.
+    await db.execute("CREATE TABLE wide_parent (id INT PRIMARY KEY)");
+    await pg.exec("CREATE TABLE wide_parent (id INT PRIMARY KEY)");
+    await db.execute("INSERT INTO wide_parent VALUES (1), (2)");
+    await pg.exec("INSERT INTO wide_parent VALUES (1), (2)");
+    const fkChildCols = Array.from({ length: 12 }, (_, i) => `v${String(i + 1)} TEXT`).join(", ");
+    await db.execute(
+      `CREATE TABLE wide_fk_child (id INT PRIMARY KEY, enf_p INT REFERENCES wide_parent(id), lax_p INT REFERENCES wide_parent(id) NOT ENFORCED, ${fkChildCols})`,
+    );
+    await pg.exec(
+      `CREATE TABLE wide_fk_child (id INT PRIMARY KEY, enf_p INT REFERENCES wide_parent(id), lax_p INT, ${fkChildCols})`,
+    );
+    const childSeedVals = Array.from(
+      { length: 20 },
+      (_, i) =>
+        `(${String(i + 1)}, 1, 777, ${Array.from({ length: 12 }, (_, c) => `'s${String(c + 1)}_${String(i + 1)}'`).join(", ")})`,
+    ).join(", ");
+    await db.execute(`INSERT INTO wide_fk_child VALUES ${childSeedVals}`);
+    await pg.exec(`INSERT INTO wide_fk_child VALUES ${childSeedVals}`);
+    await db.compact();
+
+    // Updating all columns to valid parent 2 opens only id + enf_p (2 cols), skipping lax_p and v1..v12.
+    openedColIds.clear();
+    const fkValidSet = [
+      "lax_p = 888",
+      "enf_p = 2",
+      ...Array.from({ length: 12 }, (_, i) => `v${String(i + 1)} = 'n${String(i + 1)}'`),
+    ].join(", ");
+    await db.execute(`UPDATE wide_fk_child SET ${fkValidSet} WHERE id <= 10`);
+    await pg.exec(`UPDATE wide_fk_child SET ${fkValidSet} WHERE id <= 10`);
+    expect(openedColIds.size).toBe(2);
+
+    // Updating enf_p to deleted parent 999 must still fail with 23503 (never treated as unchanged).
+    const fkBadSet = [
+      "lax_p = 888",
+      "enf_p = 999",
+      ...Array.from({ length: 12 }, (_, i) => `v${String(i + 1)} = 'b${String(i + 1)}'`),
+    ].join(", ");
+    const badActual = await db.execute(`UPDATE wide_fk_child SET ${fkBadSet} WHERE id = 11`).then(
+      () => "ok",
+      (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+    );
+    const badExpected = await pg.query(`UPDATE wide_fk_child SET ${fkBadSet} WHERE id = 11`).then(
+      () => "ok",
+      (error: unknown) => (error as { code?: string }).code ?? String(error),
+    );
+    expect(badActual).toBe(badExpected);
+    expect(badActual).toBe("23503");
+
+    const checkFk = "SELECT id, lax_p, enf_p, v1, v12 FROM wide_fk_child ORDER BY id";
+    expect((await db.query(checkFk)).tuples()).toEqual(
+      (await pg.query<unknown[]>(checkFk, [], { rowMode: "array" })).rows,
     );
   } finally {
     await db.close();
