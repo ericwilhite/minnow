@@ -18,6 +18,13 @@ import { LIVE_IMAGE_ROW_LIMIT } from "../access/live-images.js";
 import type { Param } from "../owner/api.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
+import { createLowerer } from "../lower/create.js";
+import { chunkReads } from "../exec/scan.js";
+import { composeEngine } from "../owner/compose.js";
+import { ProtocolClient } from "../owner/client.js";
+import { OwnerServer } from "../owner/server.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import { Harness, batch, ints, rules, texts } from "../write/test-support.js";
 import { setup, until, WITHOUT_FORWARDS } from "./live-runtime.test-support.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -315,17 +322,39 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
       await until(() => watched.every((w) => w.store.getSnapshot().status === "ready"));
       await verifyAll(db, active, watched, "initial");
 
-      // Track per-shape ran/skipped using single-query probe commits + live.skipStats.
+      // Track per-shape and per-plan-kind ran/skipped across all commits using live.skipStats.byShape.
+      const byPlanKind = new Map<string, { skipped: number; ran: number }>();
+      const accumulateByShape = (
+        byShape: Readonly<Record<string, { readonly skipped: number; readonly ran: number }>>,
+      ) => {
+        for (const [kind, counts] of Object.entries(byShape)) {
+          let total = byPlanKind.get(kind);
+          if (total === undefined) {
+            total = { skipped: 0, ran: 0 };
+            byPlanKind.set(kind, total);
+          }
+          total.skipped += counts.skipped;
+          total.ran += counts.ran;
+        }
+      };
+
       const runStep = async (
         label: string,
         fn: () => Promise<void>,
-        checkSkip?: (stats: { skipped: number; ran: number }) => void,
+        checkSkip?: (stats: {
+          readonly skipped: number;
+          readonly ran: number;
+          readonly byShape: Readonly<
+            Record<string, { readonly skipped: number; readonly ran: number }>
+          >;
+        }) => void,
       ) => {
         live.resetSkipStats();
         const updatesBefore = watched.map((w) => w.updates);
         await fn();
         await verifyAll(db, active, watched, label);
         const stats = live.skipStats;
+        accumulateByShape(stats.byShape);
         checkSkip?.(stats);
         for (let i = 0; i < watched.length; i++) {
           const w = watched[i];
@@ -335,17 +364,56 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
         }
       };
 
-      // 1. Unread column `pad` update on table `a`: EVERY shape reading `a` skips!
+      // 1. Unread column `pad` update on table `a`: EVERY gated shape reading `a` skips, verified
+      //    per plan kind via `live.skipStats.byShape` (not just whole-commit totals).
       await runStep(
         "unread-pad-update",
         () => db.execute("UPDATE a SET pad = 'changed' WHERE id = 2").then(() => undefined),
         (stats) => {
-          expect(stats.skipped).toBeGreaterThanOrEqual(12);
           expect(stats.ran).toBe(0);
+          expect(stats.skipped).toBeGreaterThanOrEqual(12);
+          const observedKinds = Object.keys(stats.byShape);
+          expect(observedKinds.length).toBeGreaterThanOrEqual(5);
+          for (const kind of observedKinds) {
+            const counts = stats.byShape[kind];
+            expect(
+              counts?.skipped ?? 0,
+              `expected ${kind} to skip on unread-pad-update`,
+            ).toBeGreaterThan(0);
+            expect(counts?.ran ?? 0, `expected ${kind} not to run on unread-pad-update`).toBe(0);
+          }
+          for (const kind of [
+            "keyLookup",
+            "indexRange",
+            "scan",
+            "join",
+            "join:left",
+            "aggregate",
+          ]) {
+            expect(
+              stats.byShape[kind]?.skipped ?? 0,
+              `expected ${kind} in byShape on unread-pad-update`,
+            ).toBeGreaterThan(0);
+          }
           for (const w of watched) {
             if (w.spec.trackShapeReach) {
               reach.reach(`${w.spec.shape}:skipped` as (typeof LIVE_SKIP_REACH)[number]);
             }
+          }
+        },
+      );
+
+      // 1b. Read-column update on non-matching row (id = 4, g = 4, v = 5 -> 6): queries filtered
+      //     to other `g` values or `id = 1` must skip via filter evaluation, counted per plan kind.
+      await runStep(
+        "filter-rejected-update",
+        () => db.execute("UPDATE a SET v = 6 WHERE id = 4").then(() => undefined),
+        (stats) => {
+          for (const kind of ["keyLookup", "indexRange", "scan", "join", "aggregate"]) {
+            expect(
+              stats.byShape[kind]?.skipped ?? 0,
+              `expected ${kind} to skip via filter on non-matching row`,
+            ).toBeGreaterThan(0);
           }
         },
       );
@@ -477,12 +545,14 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
 
       // 10. Randomized seeded workload covering more skips and runs across every shape
       let nextId = 500 + (seed % 1000);
-      for (let step = 0; step < 12; step++) {
-        const op = int(0, 5);
+      const insertedIds: number[] = [];
+      for (let step = 0; step < 40; step++) {
+        const op = int(0, 7);
         if (op === 0) {
           const g = int(1, 6);
           const v = int(1, 100);
           const id = nextId++;
+          insertedIds.push(id);
           await runStep(`rand-ins-${String(step)}`, () =>
             db
               .execute(
@@ -514,12 +584,30 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
               .execute(`UPDATE a SET v = ${String(int(1, 120))} WHERE id = 3`)
               .then(() => undefined),
           );
-        } else {
+        } else if (op === 5) {
           await runStep(`rand-upd-a4-${String(step)}`, () =>
             db
               .execute(`UPDATE a SET g = 4, v = ${String(int(1, 120))} WHERE id = 4`)
               .then(() => undefined),
           );
+        } else if (op === 6 && insertedIds.length > 0) {
+          const delId = insertedIds.pop();
+          if (delId !== undefined) {
+            await runStep(`rand-del-${String(step)}`, () =>
+              db.execute(`DELETE FROM a WHERE id = ${String(delId)}`).then(() => undefined),
+            );
+          }
+        } else {
+          await runStep(`rand-sp-${String(step)}`, async () => {
+            await db.execute("BEGIN");
+            await db.execute(`UPDATE a SET pad = 'sp${String(step)}' WHERE id = 2`);
+            await db.execute("SAVEPOINT rs");
+            await db.execute(
+              `INSERT INTO a VALUES (${String(90000 + step)}, 1, 99, 1, 0.0, 1.0, 's', 2, 's')`,
+            );
+            await db.execute("ROLLBACK TO SAVEPOINT rs");
+            await db.execute("COMMIT");
+          });
         }
       }
 
@@ -552,6 +640,18 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
       });
       reach.reach("boundExceeded");
 
+      // Every gated plan kind tracked in live.skipStats.byShape must reach both skipped and ran.
+      expect(byPlanKind.size).toBeGreaterThanOrEqual(5);
+      for (const [kind, totals] of byPlanKind) {
+        if (kind === "alwaysRun") continue;
+        expect(totals.skipped, `plan kind ${kind} skipped count`).toBeGreaterThan(0);
+        expect(totals.ran, `plan kind ${kind} ran count`).toBeGreaterThan(0);
+      }
+      for (const kind of ["keyLookup", "indexRange", "scan", "join", "join:left", "aggregate"]) {
+        expect(byPlanKind.get(kind)?.skipped ?? 0, `plan kind ${kind} skipped`).toBeGreaterThan(0);
+        expect(byPlanKind.get(kind)?.ran ?? 0, `plan kind ${kind} ran`).toBeGreaterThan(0);
+      }
+
       expect(live.auditTotals().tracked).toEqual(live.auditTotals().scanned);
     } finally {
       for (const w of watched) await w.store.close();
@@ -559,6 +659,459 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
     }
   });
 }
+
+it("handles generated columns computed from foreign keys across ON UPDATE CASCADE and DELETE actions", async () => {
+  reach.beginHistory();
+  for (const retentionMs of [0, 10 * 86_400_000]) {
+    const active = await setup(
+      undefined,
+      undefined,
+      retentionMs === 0 ? WITHOUT_FORWARDS : { now: () => Date.now(), retentionMs },
+    );
+    const db = new MinnowDatabaseClient(active.client, { ready: Promise.resolve() });
+    const live = active.engine.live;
+    if (live === undefined) throw new Error("Live runtime missing");
+
+    const stores: Array<{ sql: string; store: LiveStore<Record<string, unknown>> }> = [];
+    try {
+      await db.execute("CREATE TABLE par (id INTEGER PRIMARY KEY, v INTEGER)");
+      await db.execute("INSERT INTO par SELECT i, i FROM generate_series(0, 60) s(i)");
+      const actions = [
+        "ON UPDATE CASCADE ON DELETE SET NULL",
+        "ON UPDATE CASCADE ON DELETE SET DEFAULT",
+        "ON UPDATE CASCADE ON DELETE CASCADE",
+        "ON UPDATE SET NULL ON DELETE CASCADE",
+      ];
+      for (let i = 0; i < actions.length; i++) {
+        await db.execute(
+          `CREATE TABLE ch${String(i)} (id INTEGER PRIMARY KEY, pid INTEGER DEFAULT 60 REFERENCES par(id) ${actions[i] ?? ""}, z INTEGER, gen INTEGER GENERATED ALWAYS AS (coalesce(pid, -5) * 2 + z) STORED)`,
+        );
+        await db.execute(
+          `INSERT INTO ch${String(i)} (id, pid, z) SELECT i, i % 40, i % 3 FROM generate_series(0, 119) s(i)`,
+        );
+        if (i % 2 === 1) await db.execute(`CREATE INDEX g${String(i)} ON ch${String(i)} (gen)`);
+      }
+
+      // Queries reading ONLY `gen` (not `pid`) catch any bug that omits generated columns from
+      // UPDATE's changed-column predicate during an ON UPDATE CASCADE of `pid`.
+      const [cascSeed = 904201] = seedsFor("next-live-skip-cascade", [904201]);
+      const random = mulberry32(cascSeed + (retentionMs > 0 ? 1 : 0));
+      const ri = (n: number) => Math.floor(random() * n);
+      for (let i = 0; i < actions.length; i++) {
+        const queries = [
+          `SELECT id, gen FROM ch${String(i)} WHERE gen > 90 ORDER BY id`,
+          `SELECT id FROM ch${String(i)} WHERE gen < 20 ORDER BY id`,
+          `SELECT sum(gen) AS s FROM ch${String(i)}`,
+          `SELECT id, gen FROM ch${String(i)} WHERE gen = ${String(2 * ri(35))} ORDER BY id`,
+          `SELECT id, z FROM ch${String(i)} WHERE z = 1 ORDER BY id`,
+        ];
+        for (const sql of queries) {
+          const store = db.liveQuery<Record<string, unknown>>(sql);
+          store.subscribe(() => undefined);
+          stores.push({ sql, store });
+        }
+      }
+      await until(() => stores.every((s) => s.store.getSnapshot().status === "ready"));
+
+      const verify = async (why: string) => {
+        await waitQuiet(active);
+        for (const entry of stores) {
+          const snap = entry.store.getSnapshot();
+          expect(snap.status, `${why}: ${entry.sql}`).toBe("ready");
+          const fresh = (await db.query<Record<string, unknown>>(entry.sql)).rows();
+          expect(canonicalResult(snap.rows, true), `${why}: ${entry.sql}`).toEqual(
+            canonicalResult(fresh, true),
+          );
+        }
+      };
+
+      await verify("initial");
+      live.resetSkipStats();
+
+      // Directed ON UPDATE CASCADE: par.id 5 -> 75 pushes child rows with pid=5 from gen=10..12
+      // across both thresholds (leaves gen < 20, enters gen > 90) without assigning `gen` directly.
+      await db.execute("UPDATE par SET id = 75 WHERE id = 5");
+      await verify("directed-cascade-5-to-75");
+
+      // Randomized cascade, delete, and direct updates
+      let nextId = 100;
+      for (let step = 0; step < 30; step++) {
+        const ids = (
+          await db.query<{ id: number }>("SELECT id FROM par WHERE id <> 60 ORDER BY id")
+        )
+          .rows()
+          .map((r) => r.id);
+        const a = ids[ri(ids.length)] ?? 0;
+        const b = ids[ri(ids.length)] ?? 0;
+        const choice = ri(6);
+        let sql: string;
+        if (step % 9 === 8) {
+          sql = `DELETE FROM par WHERE id = ${String(a)}`;
+        } else if (choice === 0) {
+          sql = `UPDATE par SET id = ${String(nextId++)} WHERE id = ${String(a)}`;
+        } else if (choice === 1) {
+          sql = `UPDATE par SET id = ${String(ri(60))} WHERE id = ${String(a)}`;
+        } else if (choice === 2) {
+          sql = `UPDATE par SET v = v + 1 WHERE id = ${String(a)}`;
+        } else if (choice === 3) {
+          sql = `UPDATE ch${String(ri(4))} SET pid = ${String(b)} WHERE id = ${String(ri(120))}`;
+        } else if (choice === 4) {
+          sql = `UPDATE ch${String(ri(4))} SET z = z + 1 WHERE id = ${String(ri(120))}`;
+        } else {
+          sql = `INSERT INTO par VALUES (${String(nextId++)}, 1)`;
+        }
+        try {
+          await db.execute(sql);
+        } catch {
+          // Constraint violations (e.g. duplicate target key) are expected in random steps.
+        }
+        await verify(`step-${String(step)}: ${sql}`);
+      }
+      expect(live.skipStats.skipped).toBeGreaterThan(0);
+      expect(live.skipStats.ran).toBeGreaterThan(0);
+    } finally {
+      for (const s of stores) await s.store.close();
+      await active.close();
+    }
+  }
+  reach.reach("cascadeGenerated");
+});
+
+it("re-runs queries naming an old key across new-key writes, expiry, and reuse while other tables keep skipping", async () => {
+  reach.beginHistory();
+  let now = 1_000_000;
+  const retentionMs = 1_000;
+  const active = await setup(undefined, undefined, {
+    now: () => now,
+    retentionMs,
+  });
+  const ch2 = new MessageChannel();
+  const c2 = new ProtocolClient();
+  active.server.accept(ch2.port2);
+  await c2.connect(ch2.port1);
+
+  const db = new MinnowDatabaseClient(active.client, { ready: Promise.resolve() });
+  const db2 = new MinnowDatabaseClient(c2, { ready: Promise.resolve() });
+  const live = active.engine.live;
+  if (live === undefined) throw new Error("Live runtime missing");
+
+  const stores: Array<{
+    sql: string;
+    params: readonly Param[];
+    store: LiveStore<Record<string, unknown>>;
+  }> = [];
+  try {
+    await db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER, g INTEGER)");
+    await db.execute(
+      "CREATE TABLE c (id INTEGER PRIMARY KEY, aid INTEGER REFERENCES a(id) ON UPDATE CASCADE ON DELETE CASCADE, q INTEGER)",
+    );
+    await db.execute("CREATE TABLE s (id TEXT PRIMARY KEY, v INTEGER)");
+    await db.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER)");
+    for (let i = 0; i < 12; i += 2) {
+      await db.execute(`INSERT INTO a VALUES (${String(i)}, ${String(i * 10)}, ${String(i % 3)})`);
+      await db.execute(`INSERT INTO c VALUES (${String(i)}, ${String(i)}, ${String(i + 1)})`);
+      await db.execute(`INSERT INTO s VALUES ('k${String(i)}', ${String(i)})`);
+    }
+    await db.execute("INSERT INTO other VALUES (1, 10), (2, 20)");
+
+    const queries: Array<[string, readonly Param[], boolean]> = [
+      ["SELECT id, v FROM a WHERE id = 2", [], true],
+      ["SELECT id, v FROM a WHERE id = $1", [2], true],
+      ["SELECT id, v FROM a WHERE id IN ($1, $2) ORDER BY id", [2, 4], true],
+      ["SELECT id, v FROM a WHERE id = ANY($1) ORDER BY id", [[2, 4]], false],
+      ["SELECT id, q FROM c WHERE aid = $1 ORDER BY id", [2], false],
+      ["SELECT c.id, a.v FROM c JOIN a ON a.id = c.aid WHERE a.id = $1 ORDER BY 1", [2], false],
+      [
+        "SELECT c.id, a.v FROM c LEFT JOIN a ON a.id = c.aid WHERE c.aid = $1 ORDER BY 1",
+        [2],
+        false,
+      ],
+      ["SELECT id, v FROM s WHERE id = $1", ["k2"], false],
+      ["SELECT (SELECT v FROM a WHERE id = $1) AS v", [2], false],
+      [
+        "SELECT a.id, b.id AS o FROM a JOIN a b ON b.g = a.g WHERE a.id = $1 ORDER BY 2",
+        [2],
+        false,
+      ],
+      ["SELECT id, v FROM a WHERE g = 1 ORDER BY id", [], false],
+      ["SELECT id, v FROM other WHERE id = 1", [], false],
+    ];
+    for (const [sql, params, keyed] of queries) {
+      const store = keyed
+        ? (db.liveQuery<{ id: number; v: number }>(sql, params, {
+            key: "id",
+            table: "a",
+          }) as unknown as LiveStore<Record<string, unknown>>)
+        : db.liveQuery<Record<string, unknown>>(sql, params);
+      store.subscribe(() => undefined);
+      stores.push({ sql, params, store });
+    }
+    await until(() => stores.every((s) => s.store.getSnapshot().status === "ready"));
+
+    let forwardsUsed = 0;
+    const verify = async (why: string) => {
+      await waitQuiet(active);
+      for (const entry of stores) {
+        const snap = entry.store.getSnapshot();
+        expect(snap.status, `${why}: ${entry.sql}`).toBe("ready");
+        const fresh = (await db.query<Record<string, unknown>>(entry.sql, entry.params)).rows();
+        if (
+          entry.sql === "SELECT id, v FROM a WHERE id = $1" &&
+          fresh.length > 0 &&
+          Number(fresh[0]?.id) !== Number(entry.params[0])
+        ) {
+          forwardsUsed++;
+        }
+        expect(canonicalResult(snap.rows, true), `${why}: ${entry.sql}`).toEqual(
+          canonicalResult(fresh, true),
+        );
+      }
+    };
+
+    await verify("initial");
+    live.resetSkipStats();
+
+    // 1. Move key 2 -> 20 (forwarding resolves queries naming 2 to row 20).
+    await db.execute("UPDATE a SET id = 20 WHERE id = 2");
+    await verify("rekey-2-to-20");
+    expect(forwardsUsed).toBeGreaterThan(0);
+
+    // 1b. Write to the row under its NEW key (20): every query naming 2 must see v = 201!
+    await db.execute("UPDATE a SET v = 201 WHERE id = 20");
+    await verify("write-new-key-20");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 20, v: 201 }]);
+    reach.reach("forwardNewKeyWrite");
+
+    // 1c. Table `other` has no forwards: updating a non-matching row in `other` MUST still skip!
+    live.resetSkipStats();
+    await db.execute("UPDATE other SET v = 21 WHERE id = 2");
+    await verify("other-table-still-skips");
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(1);
+    expect(live.skipStats.ran).toBe(0);
+    reach.reach("forwardOtherTableStillSkips");
+
+    // 2. Expire forward 2 -> 20 between commits, compact it away, then write ANOTHER row in `a`
+    //    (id = 6) and ANOTHER row in `c` (id = 6): queries naming 2 must re-run (becoming empty
+    //    for `id = 2`), then re-enable their gate once the last forward on `a` is gone so a
+    //    subsequent write to id = 6 skips!
+    now += retentionMs + 1;
+    await active.h.path.compact();
+    await db.execute("UPDATE a SET v = 601 WHERE id = 6");
+    await waitQuiet(active);
+    // All queries reading `a` have already dropped stale row 20 on the write to `a` alone!
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([]);
+    expect(stores[1]?.store.getSnapshot().rows).toEqual([]);
+    // Now a write to another row in `c` updates `SELECT id, q FROM c WHERE aid = $1` too.
+    await db.execute("UPDATE c SET q = 601 WHERE id = 6");
+    await verify("expired-forward-other-row-write");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([]);
+    live.resetSkipStats();
+    await db.execute("UPDATE a SET v = 602 WHERE id = 6");
+    await verify("gate-restored-after-last-forward-ends");
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(1);
+    reach.reach("forwardExpiredOtherRowWrite");
+
+    // 3. UPSERT and MERGE taking old key `2` again (and rekey -> expire -> reuse while 20 lives).
+    await db2.execute(
+      "INSERT INTO a VALUES (2, 777, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    );
+    await verify("upsert-old-key-2");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 2, v: 777 }]);
+    await db.execute("UPDATE a SET id = 21 WHERE id = 2");
+    await verify("rekey-2-to-21");
+    now += retentionMs + 1;
+    await db2.execute(
+      "MERGE INTO a USING (SELECT 2 AS id, 888 AS v, 1 AS g) AS src ON a.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT (id, v, g) VALUES (src.id, src.v, src.g)",
+    );
+    await verify("merge-reuses-old-key-2");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 2, v: 888 }]);
+    reach.reach("forwardUpsertMergeReuse");
+
+    // 4. Update and delete the reused row, then rekey + reuse text primary key.
+    await db.execute("UPDATE a SET v = 889 WHERE id = 2");
+    await verify("update-reused-key-2");
+    await db2.execute("DELETE FROM a WHERE id = 2");
+    await verify("delete-reused-key-2");
+
+    await db.execute("UPDATE s SET id = 'k20' WHERE id = 'k2'");
+    await verify("rekey-text-k2-to-k20");
+    now += retentionMs + 1;
+    await db2.execute("INSERT INTO s VALUES ('k2', 999)");
+    await verify("reuse-text-k2-by-insert");
+
+    // 5. Seeded randomized rekeys, swaps, chains, expiry, other-row writes, and reuses
+    const [fwdSeed = 904301] = seedsFor("next-live-skip-forward-reuse", [904301]);
+    const random = mulberry32(fwdSeed);
+    const ri = (n: number) => Math.floor(random() * n);
+    for (let step = 0; step < 30; step++) {
+      if (step % 8 === 7) {
+        now += retentionMs + 1;
+        // Touch an unrelated row in each forwarded table so expired forwards must re-evaluate.
+        await db.execute("UPDATE a SET v = v WHERE id = 6");
+        await db.execute("UPDATE c SET q = q WHERE id = 6");
+        await db.execute("UPDATE s SET v = v WHERE id = 'k6'");
+      }
+      const conn = step % 2 === 0 ? db : db2;
+      const op = ri(7);
+      const id1 = ri(12);
+      const id2 = ri(12);
+      let sql: string;
+      if (op === 0) sql = `UPDATE a SET id = ${String(id2)} WHERE id = ${String(id1)}`;
+      else if (op === 1)
+        sql = `INSERT INTO a VALUES (${String(id1)}, ${String(ri(50))}, ${String(ri(3))})`;
+      else if (op === 2) sql = `UPDATE a SET v = ${String(ri(50))} WHERE id = ${String(id1)}`;
+      else if (op === 3) sql = `DELETE FROM a WHERE id = ${String(id1)}`;
+      else if (op === 4)
+        sql = `UPDATE a SET id = CASE WHEN id = ${String(id1)} THEN ${String(id2)} ELSE ${String(id1)} END WHERE id IN (${String(id1)}, ${String(id2)})`;
+      else if (op === 5) sql = `UPDATE s SET id = 'k${String(id2)}' WHERE id = 'k${String(id1)}'`;
+      else sql = `UPDATE other SET v = ${String(ri(50))} WHERE id = 2`;
+      try {
+        await conn.execute(sql);
+      } catch {
+        // Duplicate/missing key violations are expected in random steps.
+      }
+      await verify(`rand-fwd-${String(step)}: ${sql}`);
+    }
+    expect(live.skipStats.skipped).toBeGreaterThan(0);
+    expect(live.skipStats.ran).toBeGreaterThan(0);
+    reach.reach("reusedForwardedKey");
+  } finally {
+    for (const s of stores) await s.store.close();
+    c2.close();
+    ch2.port1.close();
+    ch2.port2.close();
+    await active.close();
+  }
+});
+
+it("handles two commits to the same table coalesced into one feed step", async () => {
+  reach.beginHistory();
+  // Relaxed durability lets consecutive commits settle in microtasks so ChangeFeed coalesces them
+  // into a single dispatched event carrying multiple row-image batches for the same table.
+  const h = new Harness("relaxed", "memory");
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const server = new OwnerServer(engine, { ownerId: "live-coalesce", epoch: 1, build: "test" });
+  const client = new ProtocolClient();
+  const ch = new MessageChannel();
+  server.accept(ch.port1);
+  await client.connect(ch.port2);
+
+  const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+  const live = engine.live;
+  if (live === undefined) throw new Error("Live runtime missing");
+
+  let coalescedSameTableEvents = 0;
+  let stopObserve: (() => void) | null = null;
+  const stores: Array<{ sql: string; store: LiveStore<Record<string, unknown>> }> = [];
+  try {
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, pad TEXT)");
+    await db.execute("INSERT INTO t VALUES (1, 1, 10, 'p1'), (2, 2, 20, 'p2'), (3, 3, 30, 'p3')");
+
+    for (const sql of [
+      "SELECT id, v FROM t WHERE g = 1 ORDER BY id",
+      "SELECT id, v FROM t WHERE g = 2 ORDER BY id",
+      "SELECT id, v FROM t WHERE id = 3",
+    ]) {
+      const store = db.liveQuery<Record<string, unknown>>(sql);
+      store.subscribe(() => undefined);
+      stores.push({ sql, store });
+    }
+    await until(() => stores.every((s) => s.store.getSnapshot().status === "ready"));
+    const waitQuietLocal = async () => {
+      await until(() => {
+        const { dirty, running, waiting } = live.stats;
+        return live.seenLsn === live.feed.probe() && dirty === 0 && running === 0 && waiting === 0;
+      });
+    };
+    await waitQuietLocal();
+
+    stopObserve = h.path.changes.observe((event) => {
+      if (event.lsn - event.previousLsn < 2 || event.rowImages == null) return;
+      for (const img of event.rowImages.values()) {
+        if (img.kind === "rows" && img.batches.length >= 2) {
+          coalescedSameTableEvents++;
+          break;
+        }
+      }
+    });
+
+    const verify = async (why: string) => {
+      await waitQuietLocal();
+      for (const entry of stores) {
+        const snap = entry.store.getSnapshot();
+        expect(snap.status, `${why}: ${entry.sql}`).toBe("ready");
+        const fresh = (await db.query<Record<string, unknown>>(entry.sql)).rows();
+        expect(canonicalResult(snap.rows, true), `${why}: ${entry.sql}`).toEqual(
+          canonicalResult(fresh, true),
+        );
+      }
+    };
+
+    const tDef = h.path.catalog.tableByName("t");
+    if (tDef === undefined) throw new Error("Missing table t");
+    const tId = tDef.id;
+
+    const insertCommit = async (id: number, g: number, v: number, pad: string) => {
+      const tx = await h.path.begin();
+      const st = tx.statement({ rules });
+      await st.table(tId).insert(batch(ints([id]), ints([g]), ints([v]), texts([pad])), null);
+      await st.end();
+      return tx.commit(null);
+    };
+
+    // Warm commit buffers once so back-to-back relaxed commits stay in microtasks and coalesce
+    // inside ChangeFeed before its setImmediate delivery fires.
+    const warm = await insertCommit(100, 9, 0, "warm");
+    await warm.durable;
+    await waitQuietLocal();
+
+    // Case A: Two non-matching commits to table `t` coalesced into one dispatch -> all 3 skip.
+    live.resetSkipStats();
+    const rA1 = await insertCommit(10, 9, 100, "a1");
+    const rA2 = await insertCommit(11, 9, 110, "a2");
+    await Promise.all([rA1.durable, rA2.durable]);
+    await verify("coalesced-both-skip");
+    expect(live.skipStats.ran).toBe(0);
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(3);
+
+    // Case B: One non-matching commit + one matching commit (g = 2) to table `t` coalesced into
+    // one step -> g = 2 runs and sees row 13, while g = 1 and id = 3 skip!
+    live.resetSkipStats();
+    const rB1 = await insertCommit(12, 9, 120, "b1");
+    const rB2 = await insertCommit(13, 2, 200, "b2");
+    await Promise.all([rB1.durable, rB2.durable]);
+    await verify("coalesced-skip-plus-match");
+    expect(live.skipStats.ran).toBe(1);
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(2);
+
+    // Case C: Two matching commits (g = 1 and g = 2) to table `t` coalesced into one step.
+    const rC1 = await insertCommit(14, 1, 140, "c1");
+    const rC2 = await insertCommit(15, 2, 150, "c2");
+    await Promise.all([rC1.durable, rC2.durable]);
+    await verify("coalesced-both-match");
+
+    expect(coalescedSameTableEvents).toBeGreaterThanOrEqual(2);
+    reach.reach("coalescedSameTable");
+  } finally {
+    stopObserve?.();
+    for (const s of stores) await s.store.close();
+    client.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    ch.port1.close();
+    ch.port2.close();
+    await engine.close();
+    await h.close();
+  }
+});
 
 it("enforces late registration, watermark advancement, and small memory cap soundness", async () => {
   reach.beginHistory();
