@@ -464,7 +464,7 @@ export const copyLimits = {
 
 /** The CTE copies of the statement that is compiled. */
 export interface CteCopies {
-  /** None: every CTE that the text reads in several places is computed once. */
+  /** None: a CTE that the text reads in several places is computed once. */
   readonly none?: true;
   /** What the rewrites of correlated subqueries may copy (`withRewriteCloneBudget`) beside one. */
   readonly rewrites?: number;
@@ -472,8 +472,14 @@ export interface CteCopies {
   made?: true;
   /** The first CTE whose copies pass the limit. */
   large?: string;
+  /** Set when such a CTE has a name that is not in it: it may be a column of an outer row. */
+  unclear?: true;
 }
 let statementCteCopies: CteCopies | null = null;
+
+export function markUnclearCte(): void {
+  if (statementCteCopies !== null) statementCteCopies.unclear = true;
+}
 
 /** Runs `compile` by the rule of `copies`, which then tells whether a CTE was copied. */
 export function withCteCopies<T>(copies: CteCopies, compile: () => T): T {
@@ -5705,6 +5711,8 @@ class Parser {
   rowLockingCtes: CompiledQuery[] = [];
   readonly #cteRefCounts = new WeakMap<CompiledQuery, number>();
   readonly #cteReads = new WeakMap<CompiledQuery, CteReads>();
+  /** The CTEs that are NOT MATERIALIZED. */
+  readonly #notMaterialized = new WeakSet<CompiledQuery>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
   /** The WITH clause of each CTE, by the query `#ctes` or `#recursiveCtes` holds. */
@@ -5750,10 +5758,10 @@ class Parser {
   ) {
     this.text = text;
     const forText = copyLimits.ctePerCharacter * text.length;
-    this.#cteNodesLeft =
-      statementCteCopies?.none === true
-        ? { many: 0, one: 0 }
-        : { many: copyLimits.cte + forText, one: copyLimits.cteReadOnce + forText };
+    this.#cteNodesLeft = {
+      many: copyLimits.cte + forText,
+      one: copyLimits.cteReadOnce + forText,
+    };
   }
 
   #withClause(scope: WithScope): CompiledQuery[] {
@@ -5815,6 +5823,7 @@ class Parser {
       const body = this.#ctes.get(name) ?? recursiveBody?.base;
       if (body !== undefined) {
         this.#withScopes.set(body, scope);
+        if (inlined) this.#notMaterialized.add(body);
         // Retain both members under the declaration's external reference count. Its
         // self-reference alone does not plan it; an unused sibling's reference does.
         if (recursiveBody !== undefined)
@@ -5853,10 +5862,12 @@ class Parser {
             alias: name,
             recursive,
           });
+    const depth = this.#withScopes.get(declared)?.depth ?? 0;
     const shared: SharedCte = {
       ...registerSharedCte(name, body),
       ...(large === undefined ? {} : { large }),
-      ...((this.#withScopes.get(declared)?.depth ?? 0) > 0 ? {} : { alone: true }),
+      ...(depth > 0 ? {} : { alone: true }),
+      ...(depth > 1 ? { deep: true } : {}),
     };
     this.#sharedCtes.set(declared, shared);
     if (large === true && statementCteCopies !== null) statementCteCopies.large ??= name;
@@ -5881,8 +5892,21 @@ class Parser {
   }
 
   /** A copy of a CTE's query for one reference, or undefined if it would pass `copyLimits`. */
-  #copyCte<T extends object>(name: string, declared: CompiledQuery, cte: T): T | undefined {
-    const uses = this.#readOnce(name, declared) ? "one" : "many";
+  #copyCte<T extends CompiledQuery | RecursiveCte>(
+    name: string,
+    declared: CompiledQuery,
+    cte: T,
+  ): T | undefined {
+    let uses: "one" | "many" = this.#readOnce(name, declared) ? "one" : "many";
+    if (statementCteCopies?.none === true && uses === "many") {
+      const recursive = "step" in cte;
+      if (!recursive && !this.#notMaterialized.has(declared)) return undefined;
+      // Each copy of a subquery is rewritten again: that is what made the plan large.
+      const queries = recursive ? [cte.base, cte.step] : [declared];
+      if (queries.some(blockHasSubqueries)) return undefined;
+      // An endless recursion ends with the LIMIT of its reader, so its copies are the last to go.
+      if (recursive) uses = "one";
+    }
     const left = this.#cteNodesLeft[uses];
     const budget: CloneBudget = { remaining: left, limit: left };
     try {

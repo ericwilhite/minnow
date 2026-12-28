@@ -155,11 +155,51 @@ describe("CTEs that read the one before them several times", () => {
     expect(nodes).toBeLessThan(120_000);
   });
 
-  it("name a column that is nowhere", () => {
-    const { state } = refusalOf(
-      `WITH ${joined(9, 5).replace("a > 0", "nowhere > 0")} SELECT * FROM c9`,
-    );
-    expect(state).toBe("42703");
+  it.each([
+    ["42703", "a > 0", "nowhere > 0"],
+    ["42P01", "FROM t WHERE", "FROM nowhere WHERE"],
+    ["42702", "FROM t WHERE", "FROM t CROSS JOIN t t2 WHERE"],
+  ])("name what is wrong in the first of them: %s", (code, right, wrong) => {
+    const ctes = joined(9, 5).replace(right, wrong);
+    for (const sql of [
+      `WITH ${ctes} SELECT * FROM c9`,
+      `SELECT (WITH ${ctes} SELECT count(*) FROM c9) FROM d o`,
+      `SELECT o.id FROM d o WHERE EXISTS (WITH ${ctes} SELECT 1 FROM c9)`,
+    ])
+      expect(refusalOf(sql).state, sql).toBe(code);
+  });
+
+  it("leave the CTEs beside them as they are written", () => {
+    const wide = `rec AS (SELECT t.id, t.a, t.b${list(6, (at) => `, l${String(at)}.name AS n${String(at)}`, "")} FROM t ${list(6, (at) => `LEFT JOIN d l${String(at)} ON l${String(at)}.id = t.a + ${String(at)}`, " ")})`;
+    const main = `SELECT r.id FROM rec r JOIN d ON d.id = r.id WHERE ${list(12, (at) => `(SELECT count(*) FROM rec x WHERE x.a = r.a AND x.id < d.id + ${String(at)} AND EXISTS (SELECT 1 FROM t q WHERE q.id = x.id AND q.b > r.b - 9)) >= 0`, " AND ")}`;
+    const days = "days AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM days)";
+    const base = planOf(`WITH RECURSIVE ${wide} ${main}`).ctes;
+    // The wide one, and the rows of all conditions but the last.
+    expect(base).toBe(12);
+    for (const [cte, from] of [
+      ["q AS (SELECT id, 6 / b AS v FROM t)", "JOIN q ON q.id = z.id"],
+      [
+        "q AS NOT MATERIALIZED (SELECT id, 6 / b AS v FROM t)",
+        "JOIN q ON q.id = z.id JOIN q p ON p.id = z.id",
+      ],
+      // It ends with the LIMIT of each reader, as it does alone.
+      [
+        days,
+        "JOIN (SELECT n FROM days LIMIT 5) q ON q.n = z.id JOIN (SELECT n FROM days LIMIT 9) p ON p.n = z.id",
+      ],
+    ] as const)
+      expect(
+        planOf(`WITH RECURSIVE ${cte}, ${wide} SELECT z.id FROM (${main}) z ${from}`).ctes,
+        cte,
+      ).toBe(base);
+    // Not so where each copy holds a subquery, which is planned again with it.
+    const holds =
+      "q AS NOT MATERIALIZED (SELECT id FROM t WHERE EXISTS (SELECT 1 FROM d WHERE d.id > t.a AND d.g < t.b))";
+    expect(
+      planOf(
+        `WITH ${holds}, ${wide} SELECT z.id FROM (${main}) z JOIN q ON q.id = z.id JOIN q p ON p.id = z.id`,
+      ).ctes,
+    ).toBe(base + 1);
   });
 });
 

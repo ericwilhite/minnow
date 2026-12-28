@@ -13,7 +13,12 @@
  * A CTE that reads a row of the query around it has other rows for each of those. That is refused.
  */
 import type { SharedCte } from "../../plan/model.js";
-import { clonePlanRoot, forgetJoinScopes, LARGE_CTE_OF_OUTER_ROW } from "../../engine/query.js";
+import {
+  clonePlanRoot,
+  forgetJoinScopes,
+  LARGE_CTE_OF_OUTER_ROW,
+  markUnclearCte,
+} from "../../engine/query.js";
 import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
@@ -70,7 +75,10 @@ export class SharedCtes {
         : columns.filter((column) => !isMinted(column.name));
     } catch (error) {
       // `scan` meets the same error, where it can be told what the query is inside of.
-      if (mayReadOuterRow(entry.cte, error)) return undefined;
+      if (mayReadOuterRow(entry.cte, nameErrorOf(error))) {
+        if (entry.cte.large === true) markUnclearCte();
+        return undefined;
+      }
       throw error;
     }
   }
@@ -83,8 +91,10 @@ export class SharedCtes {
     try {
       lowered = this.#lower(entry);
     } catch (error) {
-      if (outer !== undefined) this.#refuseOuterRows(cte, outer);
-      throw error;
+      if (outer === undefined) throw error;
+      this.#refuseOuterRows(cte, outer);
+      // The query around it has not got the name either.
+      throw nameErrorOf(error);
     }
     const { slot, rel } = lowered;
     return {
@@ -112,8 +122,11 @@ export class SharedCtes {
       );
       return (entry.lowered = { slot: --this.#lastSlot, rel });
     } catch (failure) {
-      const large = entry.cte.large === true && mayReadOuterRow(entry.cte, failure);
+      const large = entry.cte.large === true && mayReadOuterRow(entry.cte, nameErrorOf(failure));
       const error = large ? outerRowsRefusal(entry.cte) : failure;
+      // Of several queries around it, one that became a join no longer shows the rows around it, so
+      // the name may be there.
+      if (large && entry.cte.deep !== true) nameErrors.set(error as object, nameErrorOf(failure));
       entry.failed = { error };
       throw error;
     }
@@ -178,6 +191,10 @@ export class SharedCtes {
 
 /** A name that is not in the query of a CTE, or not clear there. */
 const NAME_ERRORS: ReadonlySet<string> = new Set(["42P01", "42703", "42702"]);
+
+/** The refusals of large CTEs, with the name error of each: it stands if no outer row has the name. */
+const nameErrors = new WeakMap<object, unknown>();
+const nameErrorOf = (error: unknown): unknown => nameErrors.get(error as object) ?? error;
 
 /** Whether the query of a CTE failed, on its own, for a name that queries around it may have. */
 function mayReadOuterRow(cte: SharedCte, failure: unknown): boolean {

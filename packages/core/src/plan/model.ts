@@ -412,6 +412,8 @@ export interface SharedCte {
   readonly ofJoin?: true;
   /** Its WITH stands in no subquery, so there is no outer row it could read. */
   readonly alone?: true;
+  /** Its WITH stands in a subquery of a subquery. */
+  readonly deep?: true;
 }
 
 export interface JoinPlan extends TableSource {

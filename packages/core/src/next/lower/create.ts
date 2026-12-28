@@ -979,7 +979,7 @@ function lowerWithinLimits(text: string, context: LoweringContext): LoweredState
   try {
     return withCteCopies(copies, () => lowerStatementWithFallback(text, context));
   } catch (error) {
-    if (copies.made !== true || !isTooLarge(error)) throw error;
+    if (copies.made !== true || !isTooLarge(error, copies)) throw error;
   }
   try {
     return withCteCopies({ none: true }, () => lowerStatementWithFallback(text, context));
@@ -988,7 +988,7 @@ function lowerWithinLimits(text: string, context: LoweringContext): LoweredState
     try {
       return withCteCopies(whole, () => lowerStatementWithFallback(text, context));
     } catch (error) {
-      if (whole.large === undefined || !isTooLarge(error)) throw error;
+      if (whole.large === undefined || !isTooLarge(error, whole)) throw error;
       const name = `"${whole.large.replaceAll('"', '""')}"`;
       throw new PlanningError(
         `SQL plan exceeds maximum AST size: CTE ${name} is read too many times`,
@@ -998,9 +998,11 @@ function lowerWithinLimits(text: string, context: LoweringContext): LoweredState
   }
 }
 
-const isTooLarge = (error: unknown): boolean => {
+/** Where the columns of a large CTE are not clear, a rewrite that needs them is refused instead. */
+const isTooLarge = (error: unknown, copies: CteCopies): boolean => {
   const refusal = frontEndError(error);
-  return refusal instanceof PlanningError && refusal.sqlState === "54001";
+  const state = refusal instanceof PlanningError ? refusal.sqlState : undefined;
+  return state === "54001" || (state === "0A000" && copies.unclear === true);
 };
 
 /**
