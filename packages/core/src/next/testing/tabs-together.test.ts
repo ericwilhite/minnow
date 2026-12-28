@@ -13,7 +13,7 @@ import { FakeLockRegistry } from "./fake-locks.js";
 it.each([
   { tabs: 2, deadPorts: 0 },
   { tabs: 3, deadPorts: 0 },
-  // The first tab's broker script fails to load: its owner cannot register, and must make way.
+  // The owner's broker port is dead: it cannot register, and must make way.
   { tabs: 2, deadPorts: 1 },
 ])(
   "connects $tabs tabs that open together ($deadPorts dead broker ports)",

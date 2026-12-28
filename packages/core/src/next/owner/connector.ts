@@ -844,13 +844,12 @@ export class OwnerConnector {
   /**
    * Takes the host lock if it is free, so that a page's first connection loads its owner while the
    * broker's SharedWorker is still starting. The browser grants it to one page only. Null: another
-   * page holds the lock or waits for it, or this page may no longer host; the broker knows more.
+   * page holds the lock or waits for it; the broker knows more.
    */
   async #claimHost(): Promise<HeldLock | null> {
     const claim = claimLock(this.#options.locks, hostLockName(this.#options.database));
-    let lock: HeldLock | null;
     try {
-      lock = await this.#untilClosed(claim);
+      return await this.#untilClosed(claim);
     } catch {
       // Closed, out of time, or refused by the browser. A grant that still comes goes back.
       void claim.then(
@@ -859,9 +858,6 @@ export class OwnerConnector {
       );
       return null;
     }
-    if (lock === null || canHost(this.#options.context())) return lock;
-    lock.release();
-    return null;
   }
 
   /** Waits for the host lock. Null: another context registered an owner meanwhile. */
@@ -938,7 +934,13 @@ export class OwnerConnector {
       this.#throwIfClosed();
       return false;
     }
-    starting.lock = lock;
+    starting.lock = lock; // From here a failure releases it (`start`).
+    // The page may have been hidden while it claimed the lock.
+    if (how === "claim" && !canHost(this.#options.context())) {
+      this.#starting = null;
+      lock.release();
+      return false;
+    }
     const channel = new MessageChannel();
     let handle: OwnerHandle;
     // From here until ready or failure, startup is bounded by its progress (`ConnectorStatus`).

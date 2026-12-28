@@ -147,3 +147,18 @@ it("starts no owner in a phone page hidden while it looked for one", async () =>
   await pause(150);
   expect(hosted.filter((m) => (m as { t?: string }).t === "minnow:host")).toEqual([]);
 });
+
+it("lets go of the host lock when the app cannot say whether the page may host", async () => {
+  const registry = new FakeLockRegistry();
+  let asked = 0;
+  const { client, hosted } = page({
+    locks: registry.context(),
+    visible: () => {
+      if (asked++ > 0) throw new Error("no context");
+      return true;
+    },
+  });
+  await expect(client.ready()).rejects.toThrow();
+  expect(hosted).toEqual([]);
+  expect(registry.held(hostLockName("discovery"))).toBe(false);
+});

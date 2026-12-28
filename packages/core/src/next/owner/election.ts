@@ -19,7 +19,8 @@
  *   discarded (`OwnerUnresponsiveError`).
  * - The host lock is the election. It is requested (queued; or, on a page's first connection,
  *   claimed with `ifAvailable` before the broker is asked) only by a client that is eligible to
- *   host (`canHost`) and currently needs an owner: it has requests in flight or is connecting. So the queue is empty when no one is waiting (pages keep bfcache), a dead host
+ *   host (`canHost`) and currently needs an owner: it has requests in flight or is connecting.
+ *   So the queue is empty when no one is waiting (pages keep bfcache), a dead host
  *   is replaced by the first waiter at once (no silence deadline), and a live host's lock blocks a
  *   waiting page, which exempts it from Chrome's Energy Saver freezing exactly when it matters.
  *   A waiter whose work completes aborts its request.
