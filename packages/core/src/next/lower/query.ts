@@ -44,9 +44,11 @@ import {
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
+  ambiguousCall,
   canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  noSuchCall,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
@@ -110,6 +112,11 @@ export {
   type LoweredRel,
   type RelColumn,
 } from "./plan.js";
+
+/** PostgreSQL's refusal of an aggregate over arguments that no overload takes. */
+function noAggregate(name: string, args: readonly Typed[]): PlanningError {
+  return noSuchCall({ kind: "function", name }, args);
+}
 
 /** A front-end aggregate call as an IR aggregate over the pre-aggregation projection. */
 interface AggregateDraft {
@@ -257,8 +264,7 @@ function aggregateDraft(
         ? coerce(raw, { kind: "bool" }, "implicit", builder.parameters)
         : raw;
     const result = aggregateResult(fn, [arg.expr.type]);
-    if (result === null)
-      throw new PlanningError(`function ${fn}(${arg.expr.type.kind}) does not exist`, "42883");
+    if (result === null) throw noAggregate(fn, [arg]);
     return {
       fn,
       args: [arg],
@@ -282,7 +288,10 @@ function aggregateDraft(
       if (value.expr.type.kind === "interval")
         throw unsupported("aggregate", "interval percentile_cont");
       if (input.pending === undefined && !canImplicitlyCast(input.expr.type, { kind: "float64" }))
-        throw new PlanningError("function percentile_cont does not exist for these types", "42883");
+        throw noAggregate(fn, [
+          ...expression.arguments.slice(1, 2).map((arg) => lowerExpression(arg, scope, state)),
+          input,
+        ]);
       value = coerce(input, { kind: "float64" }, "implicit", builder.parameters);
     } else value = settle(input, builder.parameters);
     sortCollation(value);
@@ -298,7 +307,7 @@ function aggregateDraft(
         rawFraction.pending === undefined &&
         !canImplicitlyCast(rawFraction.expr.type, { kind: "float64" })
       )
-        throw new PlanningError(`function ${fn} does not exist for these types`, "42883");
+        throw noAggregate(fn, [rawFraction, input]);
       const direct = coerce(rawFraction, { kind: "float64" }, "implicit", builder.parameters);
       // Direct arguments are evaluated once per group, not over the input projection.
       // Correlated/group-key direct arguments require a group scope, which is not wired yet.
@@ -314,8 +323,7 @@ function aggregateDraft(
       args.map((arg) => arg.expr.type),
       value.expr.type,
     );
-    if (result === null)
-      throw new PlanningError(`function ${fn} does not exist for these types`, "42883");
+    if (result === null) throw noAggregate(fn, [...args, value]);
     return {
       fn,
       args,
@@ -335,7 +343,8 @@ function aggregateDraft(
   }
   if (first === undefined)
     throw new PlanningError(`${name.toLowerCase()} needs an argument`, "42601");
-  const settled = settleArg(first);
+  const written = lowerExpression(first, scope, state);
+  const settled = settle(written, builder.parameters);
   // An argument no overload takes as is casts implicitly to the one that does (sum(time) is
   // sum(interval), as PostgreSQL resolves it).
   const resolved =
@@ -348,12 +357,16 @@ function aggregateDraft(
       : coerce(settled, resolved, "implicit", builder.parameters);
   const type = arg.expr.type;
   const ordered = (fn: string) => aggregateOrder(expression, fn, arg, scope, state);
+  // An untyped argument could be any of their types: none is the better match.
+  const noTotal = (fn: "sum" | "avg") =>
+    written.pending !== undefined && settled.expr.type.kind === "text"
+      ? ambiguousCall({ kind: "function", name: fn }, [written])
+      : noAggregate(fn, [settled]);
   switch (name) {
     case "SUM": {
       // ir/functions.ts AGGREGATES types every aggregate.
       const result = aggregateResult("sum", [type]);
-      if (result === null)
-        throw new PlanningError(`function sum(${type.kind}) does not exist`, "42883");
+      if (result === null) throw noTotal("sum");
       // SUM(int8) is exact and renders bigint; SUM(int2/int4) renders number.
       return {
         fn: "sum",
@@ -367,8 +380,7 @@ function aggregateDraft(
     }
     case "AVG": {
       const result = aggregateResult("avg", [type]);
-      if (result === null)
-        throw new PlanningError(`function avg(${type.kind}) does not exist`, "42883");
+      if (result === null) throw noTotal("avg");
       return {
         fn: "avg",
         args: [arg],
@@ -385,8 +397,7 @@ function aggregateDraft(
       // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). Numeric drops its
       // typmod (numeric(p,s) -> numeric) and varchar resolves to min/max(text).
       const result = aggregateResult(fn, [type]);
-      if (result === null)
-        throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
+      if (result === null) throw noAggregate(fn, [settled]);
       const outType: PhysicalType =
         type.kind === "decimal" || (type.kind === "text" && type.fixed !== true)
           ? result
@@ -407,13 +418,15 @@ function aggregateDraft(
       const [, separator] = expression.arguments;
       if (separator === undefined) throw new PlanningError("string_agg needs a delimiter", "42601");
       const text: PhysicalType = type.kind === "bytes" ? type : { kind: "text" };
+      const between = lowerExpression(separator, scope, state);
+      if (
+        [arg, between].some(
+          (typed) => typed.pending === undefined && !canImplicitlyCast(typed.expr.type, text),
+        )
+      )
+        throw noAggregate("string_agg", [written, between]);
       const value = coerce(arg, text, "implicit", builder.parameters);
-      const delimiter = coerce(
-        lowerExpression(separator, scope, state),
-        text,
-        "implicit",
-        builder.parameters,
-      );
+      const delimiter = coerce(between, text, "implicit", builder.parameters);
       const orderBy = (expression.aggregateOrderBy ?? []).map((order) => ({
         typed: settleArg(order.expression),
         argument: expression.arguments
@@ -689,8 +702,7 @@ class Grouping {
       };
       if (!exactVarianceInput(type)) {
         const result = aggregateResult(fn, [type]);
-        if (result === null)
-          throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
+        if (result === null) throw noAggregate(fn, [raw]);
         this.#add(`${key} ${fn}`, { ...draft, fn, type: result, nullable: true });
         return this.#variance(fn, expression);
       }

@@ -257,7 +257,7 @@ describe("handshake negotiation", () => {
       port1.close();
       port2.close();
     });
-    await expect(client.connect(port2)).rejects.toThrow(/outside \[12, 13\]/u);
+    await expect(client.connect(port2)).rejects.toThrow(`outside [${String(V)}, ${String(V + 1)}]`);
     expect(client.negotiatedProtocol).toBeNull();
   });
 

@@ -32,10 +32,14 @@ import { TriggerBatches, triggerBatchTuning, triggerBatchWork } from "../owner/t
 import { MemoryBackend } from "../storage/memory-store.js";
 import { StatementImpl } from "../write/transaction.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
+const TEST_TIMEOUT_MS = heavyTestTimeout(240_000);
+vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
 
-/** A transaction waits here while the other databases run the same statement, also a slow one. */
-const transactionIdleTimeoutMs = 600_000;
+/**
+ * The engines run a statement one after the other, so the transaction of one is idle while the
+ * others work. On a busy machine that takes longer than the default idle time.
+ */
+const transactionIdleTimeoutMs = TEST_TIMEOUT_MS;
 
 const reach = createReach("referential batches", REFERENTIAL_BATCH_REACH);
 type State = Parameters<typeof reach.reach>[0];

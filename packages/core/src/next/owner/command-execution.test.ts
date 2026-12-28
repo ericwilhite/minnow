@@ -144,6 +144,7 @@ async function fixture(frames = 3) {
       prepare: async (command, signal) => {
         await following?.(command, signal);
       },
+      wrote: () => undefined,
       movesPending: () => false,
       close: async () => undefined,
     },

@@ -164,7 +164,7 @@ export function referenceUpdates(
   for (const [child, references] of byTable) {
     const each = [...references.keys()];
     if (child.id !== table.id) {
-      updates.push(...each.map((n) => update(child, references, n, null)));
+      for (const n of each) updates.push(update(child, references, n, null));
       continue;
     }
     const key = primary.map((c) => ({
@@ -172,7 +172,7 @@ export function referenceUpdates(
       value: valueReader(need(target[c]).type)(need(target[c]), 0),
     }));
     for (const ofTarget of [true, false])
-      updates.push(...each.map((n) => update(child, references, n, { key, ofTarget })));
+      for (const n of each) updates.push(update(child, references, n, { key, ofTarget }));
   }
   return updates;
 }

@@ -2433,6 +2433,25 @@ export class ViewIndex implements IndexReader {
     return new StreamingRangeCursor(this, range, direction);
   }
 
+  /** The first live row ids of `range`, at most `count`; memory it takes is given back at the end. */
+  async first(range: KeyRange, count: number): Promise<number[]> {
+    if (this.withRoom !== undefined)
+      return this.withRoom(() => new ViewIndex(this.def, this.table).first(range, count));
+    const cursor = this.range(range, "asc");
+    try {
+      const out = new Float64Array(count);
+      let found = 0;
+      while (found < count) {
+        const more = await cursor.next(out.subarray(found));
+        if (more === 0) break;
+        found += more;
+      }
+      return Array.from(out.subarray(0, found), (locator) => this.table.rowId(locator));
+    } finally {
+      cursor.close();
+    }
+  }
+
   /** Every live (key, rowId) in `range`, resolved, sorted by key then row id. */
   async collect(range: KeyRange): Promise<Array<{ key: Uint8Array; rowId: number }>> {
     if (this.withRoom !== undefined)

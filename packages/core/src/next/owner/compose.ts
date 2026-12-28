@@ -33,11 +33,27 @@ import {
   type MergeKeys,
   type MergeUpdate,
 } from "./merge-keys.js";
-import { followBatchKeys, followKeys, followKeysBytes, keyLiteral } from "./follow-keys.js";
+import {
+  followBatchKeys,
+  followKeys,
+  followKeysBytes,
+  keyLiteral,
+  type CurrentKey,
+} from "./follow-keys.js";
 import { batchInputMinimumBytes } from "../exec/batch-input.js";
 import { keyTypes, tablesInKeys } from "../write/key-forwards.js";
 import { need } from "../write/bytes.js";
-import { keyUses, rewritten, withViews, type KeyUses } from "../lower/key-uses.js";
+import {
+  constantUses,
+  followedBody,
+  keyUses,
+  rewritten,
+  rewrittenBody,
+  withViews,
+  type FollowedBodies,
+  type FollowedBody,
+  type KeyUses,
+} from "../lower/key-uses.js";
 import { forwardsOf, type KeyForwards } from "../access/key-forwards.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { KeyChangeView } from "../live/key-stream.js";
@@ -768,8 +784,11 @@ class ComposedEngine implements CatalogOwnerEngine {
     plan: PhysicalPlan,
     catalog: CatalogView,
     rules: (tableId: number) => TableRules,
+    bodies: FollowedBodies | null = null,
   ): TriggerBatchPlan | null {
     if (!triggerBatchTuning.enabled) return null;
+    // Its plan is good for this statement only.
+    if (bodies !== null) return this.#planTriggerBatches(plan, catalog, rules, bodies);
     const known = this.#triggerBatches.get(plan);
     if (known?.catalog === catalog) return known.plan;
     const batches = this.#planTriggerBatches(plan, catalog, rules);
@@ -781,28 +800,31 @@ class ComposedEngine implements CatalogOwnerEngine {
     plan: PhysicalPlan,
     catalog: CatalogView,
     rules: (tableId: number) => TableRules,
+    followed: FollowedBodies | null = null,
   ): TriggerBatchPlan | null {
-    let bodies = this.#triggerBodies.get(catalog);
-    if (bodies === undefined) {
-      bodies = new Map<TriggerBody, PhysicalPlan | null>();
-      this.#triggerBodies.set(catalog, bodies);
+    let plans = this.#triggerBodies.get(catalog);
+    if (plans === undefined || followed !== null) {
+      plans = new Map<TriggerBody, PhysicalPlan | null>(plans);
+      if (followed === null) this.#triggerBodies.set(catalog, plans);
+      else for (const body of followed.keys()) plans.delete(body);
     }
-    const plans = bodies;
+    const known = plans;
     try {
       return triggerBatchPlan(plan, {
         catalog,
         rules,
         defaults: (table) => this.#options.planner.lowerTableRules(table, catalog).defaults ?? [],
         lower: (body) => {
-          let lowered = plans.get(body);
+          let lowered = known.get(body);
           if (lowered === undefined) {
-            const result = this.#options.planner.lower(body.sql, {
-              ...this.#context(catalog),
+            const { sql, catalog: read } = followedBody(followed, body, catalog);
+            const result = this.#options.planner.lower(sql, {
+              ...this.#context(read),
               parameterTypes: body.bindings.map((binding) => binding.type),
             });
             lowered = result.kind === "modify" ? result.plan : null;
             if (lowered !== null) checkPlan(lowered);
-            plans.set(body, lowered);
+            known.set(body, lowered);
           }
           return lowered;
         },
@@ -969,6 +991,25 @@ class ComposedEngine implements CatalogOwnerEngine {
   closePrivatePlans(cache: PlanCache<PlannedStatement>): void {
     cache.close();
     this.#sessionPlans.delete(cache);
+  }
+
+  readonly #bodyUses = new WeakMap<CatalogView, ReadonlyMap<TriggerBody, KeyUses>>();
+
+  /** Where the trigger bodies of `catalog` compare keys with constants that no row binds. */
+  bodyKeyUses(catalog: CatalogView): ReadonlyMap<TriggerBody, KeyUses> {
+    let known = this.#bodyUses.get(catalog);
+    if (known === undefined) {
+      const named = new Map<TriggerBody, KeyUses>();
+      for (const { statements } of catalog.triggers)
+        for (const body of statements) {
+          const types = body.bindings.map(({ type }) => type);
+          const uses = keyUses(body.sql, catalog, types);
+          const constant = uses === null ? null : constantUses(uses);
+          if (constant !== null) named.set(body, constant);
+        }
+      this.#bodyUses.set(catalog, (known = named));
+    }
+    return known;
   }
 
   readSet(statement: PlannedStatement): readonly number[] {
@@ -1385,6 +1426,11 @@ class ComposedSession implements EngineSession {
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
   readonly #runTimes = new WeakMap<RunContext, number>();
+  /** Per run, for the transaction of its last attempt (`#followBodies`). */
+  readonly #bodiesOf = new WeakMap<
+    RunContext,
+    { readonly tx: WriteTransaction; readonly bodies: FollowedBodies | null }
+  >();
   /** Runs of `mergeKey`, whose references get their keys from its target. */
   readonly #merging = new WeakSet<RunContext>();
   /**
@@ -2001,6 +2047,43 @@ class ComposedSession implements EngineSession {
     writer: boolean,
     context: RunContext,
   ): Promise<Followed> {
+    const replaced = await this.#currentKeys(uses, params, forwards, view, writer, context);
+    if (replaced.size === 0) return { statement, params };
+    const { text, parameters, views } = rewritten(
+      uses,
+      new Map(
+        [...replaced].map(([at, key]) => [
+          at,
+          uses.constants[at]?.view == null ? "" : keyLiteral(key),
+        ]),
+      ),
+    );
+    const slots = parameters.map((slot) => {
+      if ("constant" in slot) return need(replaced.get(slot.constant));
+      return {
+        type: need(uses.parameterTypes[slot.parameter]),
+        value: params[slot.parameter] ?? null,
+      };
+    });
+    const types = slots.map(({ type }) => type);
+    return {
+      statement:
+        views.size === 0
+          ? this.#planAt(text, view.catalog, types)
+          : this.#engine.lower(text, withViews(view.catalog, views), types),
+      params: slots.map(({ value }) => value),
+    };
+  }
+
+  /** The current keys for the retired ones among the constants of `uses` (follow-keys.ts). */
+  async #currentKeys(
+    uses: KeyUses,
+    params: readonly WireValue[],
+    forwards: KeyForwards,
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<ReadonlyMap<number, CurrentKey>> {
     const { governor } = this.#engine.options;
     const { signal } = context;
     const grant = await this.#followingGrant(followKeysBytes(uses), view, writer, signal);
@@ -2017,31 +2100,7 @@ class ComposedSession implements EngineSession {
         signal,
       });
       signal.throwIfAborted();
-      if (replaced.size === 0) return { statement, params };
-      const { text, parameters, views } = rewritten(
-        uses,
-        new Map(
-          [...replaced].map(([at, key]) => [
-            at,
-            uses.constants[at]?.view == null ? "" : keyLiteral(key),
-          ]),
-        ),
-      );
-      const slots = parameters.map((slot) => {
-        if ("constant" in slot) return need(replaced.get(slot.constant));
-        return {
-          type: need(uses.parameterTypes[slot.parameter]),
-          value: params[slot.parameter] ?? null,
-        };
-      });
-      const types = slots.map(({ type }) => type);
-      return {
-        statement:
-          views.size === 0
-            ? this.#planAt(text, view.catalog, types)
-            : this.#engine.lower(text, withViews(view.catalog, views), types),
-        params: slots.map(({ value }) => value),
-      };
+      return replaced;
     } finally {
       grant.close();
     }
@@ -2067,6 +2126,46 @@ class ComposedSession implements EngineSession {
     };
     const now = governor.tryAdmit(options);
     return now === null ? governor.admit({ ...options, signal }) : Promise.resolve(now);
+  }
+
+  /** What `#followBodies` found for a statement; null when its bodies run as they are. */
+  #bodies(context: RunContext): FollowedBodies | null {
+    return this.#bodiesOf.get(context)?.bodies ?? null;
+  }
+
+  /**
+   * Has the trigger bodies that `root` fires name current keys: those that they compare with an old
+   * key as they were written, by the forwards there are before the statement. Null when there is
+   * nothing to do, or it is done.
+   */
+  #followBodies(
+    tx: WriteTransaction,
+    { root }: PhysicalPlan,
+    context: RunContext,
+  ): Promise<void> | null {
+    if (root.op !== "modify" || this.#bodiesOf.get(context)?.tx === tx) return null;
+    if (!this.#writePath().hasKeyForwards) return null;
+    const named = this.#engine.bodyKeyUses(tx.catalog);
+    if (named.size === 0 || !statementRuleReach(tx.catalog, root.tableId, root).triggers)
+      return null;
+    const followed = this.#atTransaction(tx, context, (view) => {
+      const forwards = this.#writePath().keyForwards(view);
+      if (forwards === null) return null;
+      return (async () => {
+        const bodies = new Map<TriggerBody, FollowedBody>();
+        for (const [body, uses] of named) {
+          const params = body.bindings.map(() => null);
+          const replaced = await this.#currentKeys(uses, params, forwards, view, true, context);
+          if (replaced.size > 0)
+            bodies.set(
+              body,
+              rewrittenBody(uses, new Map([...replaced].map(([at, key]) => [at, keyLiteral(key)]))),
+            );
+        }
+        return bodies.size === 0 ? null : bodies;
+      })();
+    });
+    return followed?.then((bodies) => void this.#bodiesOf.set(context, { tx, bodies })) ?? null;
   }
 
   /** What `follow` gives at the state the open transaction is in; null when it gives nothing. */
@@ -2314,6 +2413,12 @@ class ComposedSession implements EngineSession {
             }),
           );
       }
+      const bodies = this.#followBodies(tx, lowered.plan, context);
+      if (bodies !== null)
+        return deferredRun(
+          lowered.columns,
+          bodies.then(() => this.#modify(lowered, params, context, batchInput, relower)),
+        );
       let active: LoweredModify;
       let activeParams: readonly WireValue[];
       let openRoot: Extract<PhysicalPlan["root"], { op: "modify" }>;
@@ -2330,11 +2435,9 @@ class ComposedSession implements EngineSession {
         this.#state = "failed";
         return failedRun(error);
       }
-      if (!(openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)) {
-        const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
-        if (reach.triggers || reach.unsupportedReferentialActions)
-          return this.#nativeModify(active, activeParams, context, batchInput);
-      }
+      const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
+      if (reach.triggers || reach.unsupportedReferentialActions)
+        return this.#nativeModify(active, activeParams, context, batchInput);
       const writePath = this.#writePath();
       const canRetryClean =
         Object.values(this.#txCounts).every((n) => n === 0) &&
@@ -2357,8 +2460,6 @@ class ComposedSession implements EngineSession {
           signal: context.signal,
         });
         try {
-          if (openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
-            this.#fireRowTriggers(statement, rowRules, active.plan, context);
           const execution = this.#execute(
             active.plan,
             activeParams,
@@ -2475,22 +2576,28 @@ class ComposedSession implements EngineSession {
         commits: false,
       };
     }
-    const start = (tx: WriteTransaction, bound: Bound<LoweredModify>): StartedWrite =>
-      this.#startModify(
-        tx,
-        batchInput === undefined ? bound : { input: batchInput, ...bound },
-        context,
-      );
+    const start = (
+      tx: WriteTransaction,
+      bound: Bound<LoweredModify>,
+    ): StartedWrite | Promise<StartedWrite> => {
+      const begin = () =>
+        this.#startModify(
+          tx,
+          batchInput === undefined ? bound : { input: batchInput, ...bound },
+          context,
+        );
+      return this.#followBodies(tx, bound.lowered.plan, context)?.then(begin) ?? begin();
+    };
     return this.#autocommit(
       lowered.columns,
       (tx) => {
         const followed = follow === undefined ? null : this.#atTransaction(tx, context, follow);
         if (followed !== null)
-          return followed.then((active) => {
+          return followed.then(async (active) => {
             const { release } = active;
             if (release === undefined) return start(tx, active);
             try {
-              const started = start(tx, active);
+              const started = await start(tx, active);
               void Promise.allSettled([started.executed, started.settled?.()]).then(release);
               return started;
             } catch (error) {
@@ -2518,10 +2625,7 @@ class ComposedSession implements EngineSession {
   ): StartedWrite {
     const activeRoot = active.plan.root;
     if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-    if (
-      firesTriggers &&
-      !(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)
-    ) {
+    if (firesTriggers) {
       const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
       if (reach.triggers || reach.unsupportedReferentialActions)
         return this.#startNative(active, activeParams, context, tx, input);
@@ -2540,10 +2644,7 @@ class ComposedSession implements EngineSession {
       ...(firesTriggers ? {} : { skipsTriggers: true }),
     });
     let execution: Execution;
-    let tables: readonly number[] | null = null;
     try {
-      if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
-      if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
       execution = this.#execute(
         active.plan,
         activeParams,
@@ -2562,7 +2663,7 @@ class ComposedSession implements EngineSession {
         command: active.command,
         rowCount: summary.rowCount,
         counts: countsOf(summary, active, statement.catalog),
-        tables: tables ?? active.writes,
+        tables: active.writes,
       })),
       results: execution.results,
       columns: active.columns,
@@ -2615,6 +2716,7 @@ class ComposedSession implements EngineSession {
     if (!(statement instanceof StatementImpl))
       throw new TypeError("Row triggers need the native statement");
     const { options } = this.#engine;
+    const bodies = this.#bodies(context);
     registerRowHooks(
       statement,
       rowTriggerHooks({
@@ -2632,8 +2734,9 @@ class ComposedSession implements EngineSession {
         ),
         sequenceSession: this.sequences,
         lower: (body) => {
-          const lowered = options.planner.lower(body.sql, {
-            catalog: statement.catalog,
+          const { sql, catalog } = followedBody(bodies, body, statement.catalog);
+          const lowered = options.planner.lower(sql, {
+            catalog,
             statistics: this.#engine.statistics,
             costs: options.costs ?? EXECUTOR_COSTS,
             parameterTypes: body.bindings.map((b) => b.type),
@@ -2679,6 +2782,7 @@ class ComposedSession implements EngineSession {
       lowered.plan,
       tx.catalog,
       this.#rules(() => tx.catalog),
+      this.#bodies(context),
     );
     let rowLimit: RowLimit | null = null;
     /** What stopped the batches. */
@@ -2745,7 +2849,11 @@ class ComposedSession implements EngineSession {
     if (root.op === "modify" && hookTables !== null) {
       if (root.returning !== null || root.onConflict !== null) return byRow(hookTables, root);
       const table = tx.catalog.table(root.tableId);
-      const plan = table === undefined ? null : withOldRow(lowered.plan, table);
+      // (MERGE reads the whole row anyway.)
+      const plan =
+        table === undefined || root.kind === "merge"
+          ? lowered.plan
+          : withOldRow(lowered.plan, table);
       if (plan?.root.op === "modify" && rowHooksTuning.enabled) {
         try {
           return await byRow(hookTables, plan.root, plan);
@@ -2784,6 +2892,7 @@ class ComposedSession implements EngineSession {
       signal: context.signal,
       forwarding: this.#forwarding(context),
       rowLimit,
+      bodies: this.#bodies(context),
       execution: {
         reads: options.reads,
         spill: options.spill,
@@ -3622,6 +3731,8 @@ class ComposedSession implements EngineSession {
           parameterTypes: update.types,
         });
         if (lowered.kind !== "modify") throw kindChanged();
+        const bodies = this.#followBodies(tx, lowered.plan, context);
+        if (bodies !== null) await bodies;
         const started = this.#startModify(
           tx,
           { lowered, params: update.params },

@@ -76,15 +76,15 @@ Generated columns are computed again, and `CHECK`s are checked again, in the row
 
 ## What the old key does
 
-| With the old key `-1`                                   | Result                                      |
-| ------------------------------------------------------- | ------------------------------------------- |
-| `SELECT`, `UPDATE`, `DELETE` with `WHERE order_id = -1` | Uses row `900001`                           |
-| `db.update()`, `db.delete()`                            | Uses row `900001`                           |
-| `db.upsert()`, `ON CONFLICT (order_id) DO UPDATE`       | Updates row `900001`, never adds a second   |
-| `INSERT ... ON CONFLICT DO NOTHING`                     | Skips the row                               |
-| A plain `INSERT` of an order with the key `-1`          | Fails with `UniqueViolationError` (`23505`) |
-| An `UPDATE` that sets the key of an order to `-1`       | Fails with `UniqueViolationError` (`23505`) |
-| A new order item with `order_id = -1`                   | Stored with `order_id = 900001`             |
+| With the old key `-1`                                    | Result                                      |
+| -------------------------------------------------------- | ------------------------------------------- |
+| `SELECT`, `UPDATE`, `DELETE` with `WHERE order_id = -1`  | Uses row `900001`                           |
+| `db.update()`, `db.delete()`                             | Uses row `900001`                           |
+| `db.upsert()`, `ON CONFLICT (order_id) DO UPDATE`        | Updates row `900001`, never adds a second   |
+| `ON CONFLICT (order_id) DO NOTHING`, or without a target | Skips the row                               |
+| A plain `INSERT` of an order with the key `-1`           | Fails with `UniqueViolationError` (`23505`) |
+| An `UPDATE` that sets the key of an order to `-1`        | Fails with `UniqueViolationError` (`23505`) |
+| A new order item with `order_id = -1`                    | Stored with `order_id = 900001`             |
 
 A row whose key changes several times is found by each key it had. Each old key has its own 10 days.
 
@@ -112,19 +112,31 @@ It does not follow an old key in these cases:
 - A range (`<`, `BETWEEN`), `LIKE`, or a comparison with an expression of the column (`order_id + 0 = -1`).
 - A comparison with another column or with the result of a subquery. Stored references always hold
   current keys, so joins work.
+- The keys in the rows of a `MERGE` or `UPDATE ... FROM (VALUES ...)` source, which are compared as
+  columns. There an old key matches no row, so `WHEN NOT MATCHED THEN DO NOTHING` changes nothing. Ask
+  `resolveKeys` for the current keys first.
 - A `SELECT` list, `ORDER BY`, the value in a `SET`, a `CHECK`, or a generated column.
 - A trigger body that compares a key with `NEW.x` or `OLD.x`. What a trigger writes into a foreign key
   column is still changed to the current key.
 
 ### Limits
 
-- When rows swap keys in one statement, both keys stay in use, so neither becomes an old key.
+- One statement holds its key changes in memory until it commits, with those of the older keys of the same
+  rows. With a small `memoryLimitBytes`, change the keys of a large table in batches: with 24 MiB, 1,000
+  rows at a time.
+- When rows swap keys in one statement, both keys stay in use, so neither becomes an old key. The same
+  goes for a key that a `MERGE` takes from one row and gives to another: it finds the row that has it now.
+- A trigger body that names an old key, as in `WHERE order_id = -1`, finds the row if the key changed
+  before the statement that fires the trigger. A key that this same statement changes is not old yet.
 - When one statement changes the key of a row more than once, for example through a trigger, only the
   key before the statement becomes an old key.
 - If a row is deleted and another row later gets its key, an old key of the first row finds the other
   row. Use temporary keys that are never used twice.
 - When a parent's key changes, `ON UPDATE` can give a child a key that another row had before. This is
   allowed, and that key then finds the child again.
+- A `NOT ENFORCED` reference to a row that is not in this database, whose key contains a reference of its
+  own, keeps the old key when that reference changes; it is brought up to date when a statement writes
+  it again, as in `UPDATE notes SET order_id = order_id, line = line` after the row has arrived.
 
 ## Keys outside the database
 
@@ -204,7 +216,8 @@ old key of `900001`. The row `900001` keeps its values.
 tabs. An old key keeps the time it got when it was stored, also if you change the option later.
 
 After that time, the old key finds nothing and a new row may use it. Later changes of keys remove a few
-expired ones each, and `db.compact()` removes all of them.
+expired ones each, and `db.compact()` removes the rest. They are removed in the order they were stored:
+if you made the time shorter, expired ones can stay until the older ones have expired too.
 
 Old keys are stored in the database, so they are there after a reload and in a
 [snapshot](/docs/storage/snapshots). They are not synced to other devices. A database that never

@@ -776,6 +776,21 @@
   },
   {
     "file": "query.ts",
+    "message": "UNNEST supports only one ARRAY constructor",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "UNNEST supports only an ARRAY constructor",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "UNNEST of members that refer to table rows is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "JSON_TABLE currently requires a constant document",
     "state": "0A000"
   },
@@ -858,6 +873,11 @@
     "file": "query.ts",
     "message": "Unsupported function: X",
     "state": "42883"
+  },
+  {
+    "file": "query.ts",
+    "message": "X is only supported in FROM",
+    "state": "0A000"
   },
   {
     "file": "query.ts",

@@ -21,6 +21,7 @@ import {
   type CompiledStatement,
   type ParsedOperands,
 } from "../../engine/query.js";
+import { NUL } from "../../engine/minted-names.js";
 import { expressionHasVolatileOrSequenceCall } from "../../engine/optimizer.js";
 import type { CompiledQuery, Expression, Predicate, TableSource } from "../../plan/model.js";
 import type {
@@ -30,7 +31,9 @@ import type {
   ViewDef,
   ViewSourceSchema,
 } from "../access/catalog.js";
+import type { TriggerBody } from "../access/trigger-def.js";
 import type { ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import type { PhysicalType } from "../types.js";
 import { ParameterTypes, type Typed } from "./coerce.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
@@ -121,7 +124,7 @@ function members(expression: Expression, operator: "and" | "or"): Expression[] {
 }
 
 /** The parser tells two outputs of one name apart behind a NUL. */
-const spelled = (name: string): string => name.split("\u0000", 1)[0] ?? name;
+const spelled = (name: string): string => name.split(NUL, 1)[0] ?? name;
 
 class Reader {
   readonly pins: Pin[][] = [];
@@ -251,7 +254,7 @@ class Reader {
       }
       const starred = this.#star(block, expression.table);
       if (starred === null) return null;
-      outputs.push(...starred);
+      for (const output of starred) outputs.push(output);
     }
     const listed = block.pendingOutputAliases?.columns ?? [];
     const named = outputs.map((output, at) => ({ ...output, name: listed[at] ?? output.name }));
@@ -310,7 +313,7 @@ class Reader {
       for (const source of sources) {
         const outputs = this.#sourceOutputs(source);
         if (outputs === null) return null;
-        found.push(...outputs.filter(({ name }) => is(last, name)));
+        for (const output of outputs) if (is(last, output.name)) found.push(output);
       }
       if (found.length === 0 && last === 0) continue;
       const [first] = found;
@@ -518,7 +521,8 @@ class Reader {
       if (statement.query !== undefined) this.#block(statement.query, null);
       sources.push({ table: statement.table, alias: "excluded" });
     } else if (statement.from !== undefined) {
-      sources.push(statement.from.base, ...statement.from.joins);
+      sources.push(statement.from.base);
+      for (const join of statement.from.joins) sources.push(join);
       this.#sources(sources.slice(1), null);
     }
     const names: Names = { sources, outer: null };
@@ -702,7 +706,7 @@ export function keyUses(
       if (named.size === 0) continue;
       const pinned = [...byColumn].filter(([id]) => named.has(id));
       // `id = 1 AND id = 2` names two keys.
-      const times = Math.max(...pinned.map(([, same]) => same.length));
+      const times = pinned.reduce((most, [, same]) => Math.max(most, same.length), 0);
       for (let time = 0; time < times; time++) {
         const columnIds: number[] = [];
         const at: number[] = [];
@@ -725,6 +729,48 @@ export function keyUses(
     uses,
     views: constants.views,
   };
+}
+
+const readsParameter = (expr: ScalarExpr, count: number): boolean =>
+  (expr.op === "param" && expr.slot < count) ||
+  operandsOf(expr).some((operand) => readsParameter(operand, count));
+
+/** `uses` without those that a parameter takes part in; null when none is left. */
+export function constantUses(uses: KeyUses): KeyUses | null {
+  const count = uses.parameterTypes.length;
+  const constant = uses.uses.filter(({ constants }) =>
+    constants.every((at) => {
+      const known = uses.constants[at];
+      return known !== undefined && !readsParameter(known.value, count);
+    }),
+  );
+  return constant.length === 0 ? null : { ...uses, uses: constant };
+}
+
+/** The text of a trigger body, and of the views it reads, with other keys for some constants. */
+export interface FollowedBody {
+  readonly sql: string;
+  readonly views: ReadonlyMap<string, string>;
+}
+
+/**
+ * As `rewritten`, with every current key written into the text: a trigger body has the parameters
+ * that its row binds, and no others.
+ */
+export function rewrittenBody(uses: KeyUses, literals: ReadonlyMap<number, string>): FollowedBody {
+  const parts = new Map<string | null, Part[]>();
+  for (const [at, text] of literals) {
+    const constant = uses.constants[at];
+    if (constant === undefined) continue;
+    const { view, start, end } = constant;
+    const others = parts.get(view) ?? [];
+    parts.set(view, others);
+    others.push({ start, end, text });
+  }
+  const views = new Map<string, string>();
+  for (const [view, inView] of parts)
+    if (view !== null) views.set(view, spliced(uses.views.get(view) ?? "", inView));
+  return { sql: spliced(uses.text, parts.get(null) ?? []), views };
 }
 
 /** A parameter of a rewritten statement: one of the original's, or a current key. */
@@ -799,6 +845,21 @@ export function withViews(catalog: CatalogView, bodies: ReadonlyMap<string, stri
     tableByName: (name) => catalog.tableByName(name),
     sequence: (id) => catalog.sequence(id),
   };
+}
+
+/** The bodies that name an old key; the others are as the catalog has them. */
+export type FollowedBodies = ReadonlyMap<TriggerBody, FollowedBody>;
+
+/** What a trigger body is lowered from. */
+export function followedBody(
+  bodies: FollowedBodies | null | undefined,
+  body: TriggerBody,
+  catalog: CatalogView,
+): { readonly sql: string; readonly catalog: CatalogView } {
+  const followed = bodies?.get(body);
+  return followed === undefined
+    ? { sql: body.sql, catalog }
+    : { sql: followed.sql, catalog: withViews(catalog, followed.views) };
 }
 
 interface Part {

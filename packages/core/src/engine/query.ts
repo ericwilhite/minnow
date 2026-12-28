@@ -9222,13 +9222,15 @@ class Parser {
       if (upper === "UNNEST") {
         this.#expectPunctuation("(");
         const operand = this.#expression();
+        if (this.#peek().text === ",")
+          throw new TypeError("UNNEST supports only one ARRAY constructor");
         this.#expectPunctuation(")");
         // A cast of the constructor to T[] is each member's cast to T.
         const cast = operand.kind === "call" && operand.name === "MINNOW_ARRAY_CAST";
         const array = cast ? operand.arguments[0] : operand;
         const element = cast ? operand.arguments[1] : undefined;
         if (array?.kind !== "call" || array.name !== "ARRAY")
-          throw new TypeError("UNNEST currently requires an ARRAY constructor");
+          throw new TypeError("UNNEST supports only an ARRAY constructor");
         if (
           array.arguments.some(
             (argument) =>
@@ -9237,7 +9239,7 @@ class Parser {
               containsWindow(argument),
           )
         )
-          throw new TypeError("UNNEST ARRAY members cannot refer to table rows");
+          throw new TypeError("UNNEST of members that refer to table rows is not supported");
         let ordinality = false;
         if (this.#isKeyword("WITH")) {
           this.#keyword("WITH");
@@ -10818,6 +10820,8 @@ class Parser {
       ) {
         throw new TypeError(`Unsupported function: ${identifier}`);
       }
+      if (upper === "UNNEST" || upper === "GENERATE_SERIES" || jsonRowsFunctions.has(upper))
+        throw new TypeError(`${identifier} is only supported in FROM`);
       if (!aggregateNames.has(name as AggregateName) && !scalarFunctionNames.has(name))
         throw new TypeError(`Unsupported function: ${identifier}`);
       if (name === "NEXTVAL" || name === "CURRVAL")

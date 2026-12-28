@@ -5,6 +5,7 @@ import {
   updateAction,
   type CatalogView,
   type ForeignKeyDef,
+  type IndexDef,
   type TableDef,
 } from "../access/catalog.js";
 import type {
@@ -15,6 +16,7 @@ import type {
 import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { SpillCorruptionError } from "../spill/contract.js";
+import { reusedKeyRefusal } from "../write/referential-order.js";
 import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryTargets } from "./registry-targets.js";
@@ -50,7 +52,7 @@ export interface RegistryFollowingScope {
   readonly targets: RegistryTargets;
   readonly checks: Pick<
     NativeCommandChecks,
-    "captureChildren" | "parentKeyHolder" | "sameParentKeyLeft"
+    "captureChildren" | "parentKeyHolder" | "sameParentKeyLeft" | "takenKeyRefusal"
   >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
@@ -76,9 +78,10 @@ export class RegistryFollowing {
   #nextVisited = 0;
   /** Whether `#reserve` recorded any key. */
   #leftLateOnce = false;
+  /** Tables with rows the statement wrote: only these may hold a key that a deleted row left. */
+  readonly #written = new Set<number>();
   /** Per child table, the actions still to run that move children off a key left late. */
   readonly #toMove = new Map<number, number>();
-  readonly #writtenOnce = new Map<number, boolean>();
   readonly #apart = new Map<number, boolean>();
   readonly #bytes: number;
   #keys: Float64Array | null = null;
@@ -220,7 +223,9 @@ export class RegistryFollowing {
    * Every new follow range is sealed before any RI writer runs. Subsequent checkpoints
    * visit NEW accepted rows only; re-probing an old key after follow writes is wrong.
    * The children of a key that its row left late (`#leftLate`) are recorded here too, whatever its
-   * action does with them: from the first action on, the key has the children of both rows. */
+   * action does with them: from the first action on, the key has the children of both rows.
+   * A deleted row whose key another one took leaves children that its action is to change, but the
+   * key has those of the other row too: refused, as by transaction.ts `#refuseReusedKeys`. */
   prepare(command: CommandToken, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (command.rootId !== this.scope.rootId) invalid();
@@ -235,6 +240,8 @@ export class RegistryFollowing {
           )) {
             this.#check(inner);
             if (entry.kind !== "follow") {
+              if (entry.event === "parentDelete" && entry.kind !== "noAction")
+                await this.#keyTaken(entry, row, inner);
               if (entry.event === "parentUpdate" && entry.kind !== "noAction")
                 if (await this.#leftLate(entry, row, first, inner)) {
                   await this.#reserve(entry, row, null, inner);
@@ -312,6 +319,33 @@ export class RegistryFollowing {
         stop,
       );
     });
+  }
+  /** A row of the table was written. */
+  wrote(tableId: number): void {
+    this.#written.add(tableId);
+  }
+  /**
+   * What the key of a deleted row calls for where another row holds it now. With children, the
+   * statement is refused, by RESTRICT in its own turn. Children that come to the key with the other
+   * row are not this action's: they come with ON UPDATE CASCADE only.
+   */
+  async #keyTaken(
+    entry: ReferentialEntry,
+    row: AcceptedCommandRow,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.#written.has(row.tableId)) return;
+    const { catalog, checks, targets } = this.scope,
+      { child, fk } = this.#parentKey(entry),
+      holder = await checks.parentKeyHolder(row, fk.parentIndexId, signal);
+    this.#check(signal);
+    if (holder === null) return;
+    const range = await checks.captureChildren(row, child.id, fk.id, targets, signal);
+    this.#check(signal);
+    if (range.count > 0 && entry.kind !== "restrict")
+      throw reusedKeyRefusal(catalog.table(row.tableId) ?? invalid(), child);
+    if (["cascade", "follow"].includes(updateAction(fk)))
+      await this.#reserve(entry, row, range, signal);
   }
   /** Resolve active origin first; stale IDs cannot read a binding from an earlier command. */
   require(id: number, signal: AbortSignal): Promise<RowTargetRange> {
@@ -505,7 +539,15 @@ export class RegistryFollowing {
     const holder = await this.scope.checks.parentKeyHolder(row, fk.parentIndexId, signal);
     this.#check(signal);
     // Row IDs ascend in the order the versions are written.
-    return holder !== null && holder < (row.newRowId ?? invalid());
+    if (holder === null || holder >= (row.newRowId ?? invalid())) return false;
+    // It must hold the key until the action of `row` has run. Where an action may write it again,
+    // the statement is refused, as by PostgreSQL.
+    const parent = this.scope.catalog.table(row.tableId) ?? invalid(),
+      key = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid();
+    // (A trigger may well write another column of the parent.)
+    if (!this.#keyWrittenOnce(parent, key, false))
+      throw await this.scope.checks.takenKeyRefusal(row, key.id, signal);
+    return true;
   }
   #moves(entry: ReferentialEntry, by: 1 | -1): void {
     const { child } = this.#parentKey(entry);
@@ -514,7 +556,7 @@ export class RegistryFollowing {
   /**
    * Whether two rows of `table` may hold one key for a while and still keep their own children. A
    * row that took a key must hold it until the row before it leaves (`#leftLate` looks for it), so
-   * each row there, and in every table that follows it, is written once.
+   * each unique key there, and in every table that follows it, is written once.
    */
   #staysApart(table: TableDef): boolean {
     let apart = this.#apart.get(table.id);
@@ -532,23 +574,47 @@ export class RegistryFollowing {
     this.#apart.set(table.id, apart);
     return apart;
   }
-  /** Whether foreign-key actions write each row of `table` at most once, and no trigger does. */
+  /**
+   * Whether foreign-key actions write the columns of each unique key of `table` at most once in a
+   * row, and no trigger does. A write of other columns leaves the row with its key: that of a table
+   * that references itself, for one, which changes the reference and not the key.
+   */
   #isWrittenOnce(table: TableDef): boolean {
-    const known = this.#writtenOnce.get(table.id);
-    if (known !== undefined) return known;
-    // (A cycle of foreign keys meets this answer.)
-    this.#writtenOnce.set(table.id, false);
+    return table.indexes.every(
+      (index) => !index.unique || this.#keyWrittenOnce(table, index, true),
+    );
+  }
+  /**
+   * The same for one unique key; with `noTrigger`, triggers count too. `below`: the tables whose
+   * keys take their value from this one.
+   */
+  #keyWrittenOnce(
+    table: TableDef,
+    index: IndexDef,
+    noTrigger: boolean,
+    below: readonly number[] = [],
+  ): boolean {
     const { catalog } = this.scope,
-      writers = table.foreignKeys.filter((fk) => !asks(fk.onDelete) || !asks(updateAction(fk))),
-      parent = writers[0] && catalog.table(writers[0].parentTableId),
-      once =
-        writers.length < 2 &&
-        !catalog.triggers.some(({ statements }) =>
+      writers = table.foreignKeys.filter(
+        (fk) =>
+          (!asks(fk.onDelete) || !asks(updateAction(fk))) &&
+          fk.columnIds.some((id) => index.columnIds.includes(id)),
+      ),
+      [writer] = writers;
+    if (
+      writers.length > 1 ||
+      (noTrigger &&
+        catalog.triggers.some(({ statements }) =>
           statements.some(({ targetTableId }) => targetTableId === table.id),
-        ) &&
-        (parent === undefined || this.#isWrittenOnce(parent));
-    this.#writtenOnce.set(table.id, once);
-    return once;
+        ))
+    )
+      return false;
+    if (writer === undefined) return true;
+    const tables = [...below, table.id],
+      parent = catalog.table(writer.parentTableId) ?? invalid(),
+      key = parent.indexes.find(({ id }) => id === writer.parentIndexId) ?? invalid();
+    // The statement itself may write a table it meets again.
+    return !tables.includes(parent.id) && this.#keyWrittenOnce(parent, key, noTrigger, tables);
   }
   /** Whether rows of `tableId` may hold a key that another one is still to leave: its unique keys
    * are not to be checked yet. */
@@ -655,7 +721,7 @@ export class RegistryFollowing {
       viewOf(record).setUint8(24, 1);
       await this.scope.directory.put(LATE_KEY, entry.id, record);
       this.#check(stop);
-      if (entry.kind === "cascade") this.#moves(entry, -1);
+      if (entry.kind === "cascade" && entry.event === "parentUpdate") this.#moves(entry, -1);
     });
   }
   completeGroup(id: number, signal: AbortSignal): Promise<void> {

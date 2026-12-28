@@ -17,6 +17,7 @@ import { updateAction, type CatalogView, type TableDef } from "../access/catalog
 import type { Snapshot } from "../access/snapshot.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
+import { statementRuleReach } from "../exec/statement-reach.js";
 import type { Execution } from "../exec/executor.js";
 import { bindParameter } from "../exec/parameters.js";
 import {
@@ -111,6 +112,8 @@ export function rowHookTables(
       assigned: body.kind === "update" ? body.assignedColumnIds : null,
     })),
   );
+  const needsActions = (): boolean =>
+    statementRuleReach(catalog, root.tableId, root).unsupportedReferentialActions;
   const tables = new Set<number>();
   const seen = new Set<string>();
   const pending = [...own, ...caused];
@@ -160,7 +163,7 @@ export function rowHookTables(
         const index = table.indexes.find(({ id }) => id === reference.parentIndexId);
         if (index?.columnIds.some(moves) === false) continue;
         const action = updateAction(reference);
-        if (action !== "follow" && !actions) return null;
+        if (action !== "follow" && !actions && needsActions()) return null;
         if (action !== "restrict" && action !== "noAction") assigns();
       }
   }

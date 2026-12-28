@@ -137,7 +137,8 @@ export class EnginePeer implements Peer {
     return [sql, values.params];
   }
   found(asked: Asked): Promise<readonly number[]> {
-    return this.world.found(...this.statement(asked), this.#executor);
+    const [sql, params] = this.statement(asked);
+    return this.world.found(sql, params, this.#executor);
   }
   async byKey(table: Shaped, keys: readonly Key[]): Promise<ReadonlyArray<readonly number[]>> {
     const sql = `SELECT n FROM ${table.name} WHERE ${table.key

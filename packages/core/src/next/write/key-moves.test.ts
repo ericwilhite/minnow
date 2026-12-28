@@ -142,12 +142,15 @@ class Model {
   forwards: Forward[] = [];
   /** References by child row. */
   children = new Map<number, number | null>();
+  /** The same for the rows of the key that is not enforced. */
+  loose = new Map<number, number | null>();
   notices: Notice[] = [];
   copy(): Model {
     const copy = new Model();
     copy.rows = new Map(this.rows);
     copy.forwards = this.forwards.map((forward) => ({ ...forward }));
     copy.children = new Map(this.children);
+    copy.loose = new Map(this.loose);
     copy.notices = [...this.notices];
     return copy;
   }
@@ -180,8 +183,9 @@ class Model {
     if (retentionMs > 0 && changed.some(([, key]) => this.resolve(key, now) !== key)) return false;
     const names = new Map(changed);
     for (const forward of this.forwards) forward.to = names.get(forward.to) ?? forward.to;
-    for (const [child, ref] of this.children)
-      if (ref !== null) this.children.set(child, names.get(ref) ?? ref);
+    for (const references of [this.children, this.loose])
+      for (const [child, ref] of references)
+        if (ref !== null) references.set(child, names.get(ref) ?? ref);
     this.rows = rows;
     const live = this.keys();
     this.free();
@@ -206,7 +210,11 @@ type Step =
   | { readonly kind: "delete"; readonly key: number }
   | { readonly kind: "rekey"; readonly moves: ReadonlyArray<readonly [number, number]> }
   | { readonly kind: "shuffle"; readonly by: number }
-  | { readonly kind: "child"; readonly refs: ReadonlyArray<number | null> }
+  | {
+      readonly kind: "child";
+      readonly refs: ReadonlyArray<number | null>;
+      readonly enforced: boolean;
+    }
   | { readonly kind: "savepoint" }
   | { readonly kind: "rollbackTo" };
 type Op =
@@ -246,9 +254,10 @@ const step: fc.Arbitrary<Step> = fc.oneof(
     }),
   },
   {
-    weight: 2,
+    weight: 3,
     arbitrary: fc.record({
       kind: fc.constant("child" as const),
+      enforced: fc.boolean(),
       refs: fc.array(fc.option(key), { minLength: 1, maxLength: 3 }),
     }),
   },
@@ -288,6 +297,7 @@ class World {
   path!: WritePathImpl;
   parent = 0;
   child = 0;
+  loose = 0;
   model = new Model();
   now = 1_700_000_000_000;
   retentionMs = DAY;
@@ -302,9 +312,14 @@ class World {
       this.path,
       tableInput("p", [column("id", this.kind.type, false), column("n", INT)]),
     );
-    this.child = await create(
+    this.child = await this.#createChild("c", true);
+    this.loose = await this.#createChild("l", false);
+  }
+
+  #createChild(name: string, enforced: boolean): Promise<number> {
+    return create(
       this.path,
-      tableInput("c", [column("id", INT, false), column("p", this.kind.type)], {
+      tableInput(name, [column("id", INT, false), column("p", this.kind.type)], {
         foreignKeys: [
           {
             name: "fk",
@@ -312,7 +327,7 @@ class World {
             parentTableId: this.parent,
             parentIndexId: "primary",
             onDelete: "setNull",
-            enforced: true,
+            enforced,
           },
         ],
       }),
@@ -430,7 +445,7 @@ class World {
 
   /** Runs the step in the statement, and in the model; false when `end` must refuse it. */
   async #apply(statement: Statement, step: Step, model: Model): Promise<boolean> {
-    const { kind, parent, child } = this;
+    const { kind, parent } = this;
     if (step.kind === "insert") {
       const rows = step.keys.map((k) => [this.#next++, k] as const);
       const accepted = model.insert(rows, this.now, this.retentionMs > 0);
@@ -443,13 +458,13 @@ class World {
       const rows = step.refs.map((ref) => [this.#next++, ref] as const);
       let accepted = true;
       await statement
-        .table(child)
+        .table(step.enforced ? this.child : this.loose)
         .insert(batch(ints(rows.map(([n]) => n)), kind.vector(rows.map(([, ref]) => ref))), null);
       for (const [n, ref] of rows) {
         const current = ref === null || this.retentionMs === 0 ? ref : model.resolve(ref, this.now);
         if (current !== ref) reach.reach("reference followed");
-        model.children.set(n, current);
-        accepted &&= current === null || model.keys().has(current);
+        (step.enforced ? model.children : model.loose).set(n, current);
+        accepted &&= !step.enforced || current === null || model.keys().has(current);
       }
       return accepted;
     }
@@ -468,6 +483,9 @@ class World {
     if (moves.length === 0) return true;
     if (step.kind === "shuffle" && moves.length > 1) reach.reach("swap");
     if (moves.some(([from]) => model.forwards.some(({ to }) => to === from))) reach.reach("chain");
+    const names = new Map(moves);
+    if ([...model.loose.values()].some((ref) => ref !== null && (names.get(ref) ?? ref) !== ref))
+      reach.reach("unchecked reference moved");
     const accepted = model.rekey(moves, this.now, this.retentionMs);
     await rekey(statement, kind, parent, moves);
     return accepted;
@@ -479,8 +497,16 @@ class World {
     try {
       const rows = await rowsOf(view, this.parent);
       expect(new Map(rows.map(([k, n]) => [n, kind.read(k)]))).toEqual(model.rows);
-      const children = await rowsOf(view, this.child);
-      expect(new Map(children.map(([n, ref]) => [n, kind.read(ref)]))).toEqual(model.children);
+      for (const [table, references] of [
+        [this.child, model.children],
+        [this.loose, model.loose],
+      ] as const) {
+        const children = await rowsOf(view, table);
+        expect(new Map(children.map(([n, ref]) => [n, kind.read(ref)]))).toEqual(references);
+      }
+      const keys = model.keys();
+      if ([...model.loose.values()].some((ref) => ref !== null && !keys.has(ref)))
+        reach.reach("unchecked reference without a row");
       const forwards = forwardsAt(view);
       if (forwards.any) {
         const held: Uint8Array[] = [];
@@ -501,7 +527,7 @@ class World {
     await this.#checkNotices();
     const report = await path.checkIntegrity();
     expect(report.issues).toEqual([]);
-    expect(report.checkedTables).toBe(2);
+    expect(report.checkedTables).toBe(3);
   }
 
   /** The changes after each ordinal: all of them, or a gap that says it lost some. */
@@ -567,6 +593,97 @@ describe("key forwards", () => {
 
   it("reaches every declared state", () => {
     reach.assertReached();
+  });
+
+  it("a large batch finds a retired key that is stored by its digest", async () => {
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => 0, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", TEXT, false)]));
+      const long = "k".repeat(300);
+      const insert = (keys: readonly string[]) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(texts(keys)), null));
+      await insert([long]);
+      await autocommit(path, async (statement) => {
+        const [row] = await locatedRowsOf(statement.view, table);
+        const id = statement.catalog.table(table)?.columns[0]?.id ?? 0;
+        await statement
+          .table(table, { assigned: [id] })
+          .update(batch(locators([row?.locator ?? NaN], table), texts(["short"])), null);
+      });
+      const others = Array.from({ length: 99 }, (_, k) => String(k));
+      await expect(insert([...others, long])).rejects.toThrow(UniqueViolationError);
+      await insert(others);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("a key taken after it expired leaves a gap in the history", async () => {
+    let now = 0;
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => now, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", INT, false)]));
+      const insert = (key: number) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(ints([key])), null));
+      await insert(1);
+      await autocommit(path, (statement) => rekey(statement, INTEGERS, table, [[1, 2]]));
+      now = 2 * DAY;
+      await insert(1);
+      const view = path.pin();
+      expect((await path.keyChanges.after(view, 0)).gap).toBe(true);
+      view.release();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("a gap in the history stays when older changes expire after it", async () => {
+    let now = 0;
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => now, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", INT, false)]));
+      const insert = (keys: readonly number[]) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(ints(keys)), null));
+      const move = (keys: readonly number[]) =>
+        autocommit(path, (statement) =>
+          rekey(
+            statement,
+            INTEGERS,
+            table,
+            keys.map((key) => [key, key + 1000]),
+          ),
+        );
+      const keys = Array.from({ length: 300 }, (_, k) => k + 1);
+      await insert(keys);
+      await move(keys);
+      /** Whether one who heard the first 200 changes is told that others are missing. */
+      const isGap = async (): Promise<boolean> => {
+        const view = path.pin();
+        try {
+          return (await path.keyChanges.after(view, 200)).gap;
+        } finally {
+          view.release();
+        }
+      };
+      expect(await isGap()).toBe(false);
+      now = 2 * DAY;
+      // Change 250 goes with its key; those before it are deleted later, some by each statement.
+      await insert([250]);
+      expect(await isGap()).toBe(true);
+      for (const key of [2001, 2002, 2003]) {
+        await insert([key]);
+        await move([key]);
+        expect(await isGap(), `after the change of ${String(key)}`).toBe(true);
+      }
+    } finally {
+      await harness.close();
+    }
   });
 
   it("names a key by its table, its form and its bytes", () => {

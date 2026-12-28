@@ -13,22 +13,22 @@
   },
   "snapshot": {
     "bytes": 464408,
-    "sha256": "ef9b28e72d558dd24ded9c615211fcef80ef81afbedd0e14173f87e82ac1a151",
-    "tableCount": 12,
-    "rowCount": 61506
+    "sha256": "9a374d599f8bda2083549f37afea1e3cfbd041f7f15728765ce1d15080e11688",
+    "tableCount": 11,
+    "rowCount": 61493
   },
   "files": {
     "opfs-v1.json.gz": {
-      "bytes": 62072,
-      "sha256": "59e8f633ade5cc76f661db3cad94ed838868ac187d8327949ceb6e3d17efa013"
+      "bytes": 61545,
+      "sha256": "3933581ade897a763c6b38efb349abfe9119270638cca2c3d7041e52aff90b9d"
     },
     "indexeddb-v1.json.gz": {
-      "bytes": 54042,
-      "sha256": "284d6aec78e3a3e7c2df2018c181440465466f7d5bc7241a821bc02ee10066cb"
+      "bytes": 54047,
+      "sha256": "98ac5af597b4b445034c4849f6e1b31f6522a8d7b2e50ee7953e03d6b37fdf52"
     },
     "snapshot-v1.minnow.gz": {
-      "bytes": 42809,
-      "sha256": "714ce7eeddb1ba89e8b46177fb8e3c80d53754cf8e12436076b8c9013264a2cd"
+      "bytes": 42808,
+      "sha256": "6afb21624c54c3241c3185ca35b9148df6561920792c544b01252565c4938cfd"
     }
   }
 }

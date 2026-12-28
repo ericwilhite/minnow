@@ -27,6 +27,7 @@ import {
   eachKey,
   encodeKeyValues,
   followedReferences,
+  forwardBytes,
   ForwardView,
   isSpent,
   keyColumns,
@@ -37,6 +38,8 @@ import {
   refTable,
   sameBytes,
   spentRef,
+  STEP_BYTES,
+  STEP_FORWARDS,
   withRows,
   type ForwardLedger,
   type KeyRow,
@@ -46,10 +49,6 @@ import {
 } from "./key-forwards.js";
 import type { SnapshotImpl } from "./view.js";
 
-/** Forwards read or written in one step. */
-const STEP_FORWARDS = 512;
-/** Bytes of keys written in one step (a key may be 16 KiB). */
-const STEP_BYTES = 256 * 1024;
 /** A changed key that no forward records, besides its bytes. */
 const WATCHED_KEY_BYTES = 256;
 /** Expired forwards a recording statement clears beyond twice those it adds. */
@@ -320,7 +319,7 @@ export class KeyMoves {
     }
     const left = await this.#again(free);
     for (const { ordinal } of left) this.#lost = Math.max(this.#lost, ordinal);
-    await this.#steps(left, sizeOf, (part) => this.#writer().delete(part));
+    await this.#steps(left, forwardBytes, (part) => this.#writer().delete(part));
     if (taken.length > 0) await this.#spend(taken);
   }
 
@@ -364,7 +363,7 @@ export class KeyMoves {
   ): Promise<void> {
     return this.#steps(
       forwards.map((old) => ({ old, next: next(old) })),
-      (change) => sizeOf(change.next),
+      (change) => forwardBytes(change.next),
       (part) => this.#writer().update(part),
     );
   }
@@ -426,7 +425,7 @@ export class KeyMoves {
         noticedTo: null,
         expiresAt,
       }));
-    await this.#steps(added, sizeOf, (part) => this.#writer().insert(part));
+    await this.#steps(added, forwardBytes, (part) => this.#writer().insert(part));
   }
 
   /** Holds changed keys for live results, which follow their rows without forwards too. */
@@ -499,10 +498,12 @@ export class KeyMoves {
         .map((rowId) => ({ rowId, change })),
     );
     // A row that moved often has many old keys.
-    for (let from = 0; from < moving.length; from += STEP_FORWARDS) {
+    for (let from = 0; from < moving.length;) {
       const step = moving.slice(from, from + STEP_FORWARDS);
       const now = this.#now();
-      const forwards = await now.rows(step.map(({ rowId }) => rowId));
+      const rowIds = step.map(({ rowId }) => rowId);
+      const forwards = await now.rows(rowIds, STEP_BYTES);
+      from += forwards.length;
       const moves = forwards.flatMap((old, k): ForwardChange[] => {
         const { fromKey, toRef, to } = need(step[k]).change;
         if (!now.endsAt(table.id, old, fromKey)) return [];
@@ -512,7 +513,7 @@ export class KeyMoves {
       });
       await this.#steps(
         moves,
-        ({ next }) => sizeOf(next),
+        ({ next }) => forwardBytes(next),
         (part) => this.#writer().update(part),
       );
       await pause();
@@ -528,15 +529,17 @@ export class KeyMoves {
     const before = await this.#start();
     let { last } = before;
     const through = before.last + this.#given;
-    for (let from = before.last + 1; from <= through; from += STEP_FORWARDS) {
+    for (let from = before.last + 1; from <= through;) {
       const inUse: StoredForward[] = [];
-      for (const forward of await this.#now().byOrdinal(range(from, through))) {
+      const { forwards, next } = await this.#now().step(from, through);
+      from = next;
+      for (const forward of forwards) {
         const table = need(this.stored.catalog.table(refTable(forward.fromRef)));
         if ((await this.#statement.holders(table, this.#keyFrom(table, forward))) > 0)
           inUse.push(forward);
         else last = forward.ordinal;
       }
-      await this.#steps(inUse, sizeOf, (part) => this.#writer().delete(part));
+      await this.#steps(inUse, forwardBytes, (part) => this.#writer().delete(part));
       await pause();
     }
     const { cleaned, lost } = await this.#clean(before, last, 2 * this.#given + CLEANED_FORWARDS);
@@ -564,13 +567,13 @@ export class KeyMoves {
   ): Promise<Pick<ForwardLedger, "cleaned" | "lost">> {
     const through = Math.min(last, cleaned + budget);
     while (cleaned < through) {
-      const ordinals = range(cleaned + 1, through);
-      const forwards = await this.#now().byOrdinal(ordinals);
+      const { forwards, next } = await this.#now().step(cleaned + 1, through);
       const kept = forwards.findIndex(({ expiresAt }) => expiresAt > this.clock.now);
       const expired = kept < 0 ? forwards : forwards.slice(0, kept);
-      await this.#steps(expired, sizeOf, (part) => this.#writer().delete(part));
-      lost = expired.at(-1)?.ordinal ?? lost;
-      cleaned = kept < 0 ? need(ordinals.at(-1)) : need(forwards[kept]).ordinal - 1;
+      await this.#steps(expired, forwardBytes, (part) => this.#writer().delete(part));
+      // (A key that was taken may have ended a later one already.)
+      lost = Math.max(lost, expired.at(-1)?.ordinal ?? 0);
+      cleaned = kept < 0 ? next - 1 : need(forwards[kept]).ordinal - 1;
       if (kept >= 0) break;
       await pause();
     }
@@ -592,11 +595,12 @@ export class KeyMoves {
   /** The table is dropped, and its forwards with it. */
   async forget(tableId: number): Promise<void> {
     if (!this.stored.any) return;
-    const { cleaned, last } = await this.#start();
-    for (let from = cleaned + 1; from <= last; from += STEP_FORWARDS) {
-      const forwards = await this.#now().byOrdinal(range(from, last));
-      const own = forwards.filter(({ fromRef }) => refTable(fromRef) === tableId);
-      await this.#steps(own, sizeOf, (part) => this.#writer().delete(part));
+    let last: StoredForward | null = null;
+    for (;;) {
+      const own: StoredForward[] = await this.stored.after(tableId, last);
+      if (own.length === 0) return;
+      last = need(own.at(-1));
+      await this.#steps(own, forwardBytes, (part) => this.#writer().delete(part));
       await pause();
     }
   }
@@ -626,13 +630,6 @@ export class KeyMoves {
     }
   }
 }
-
-const sizeOf = (forward: NewForward): number =>
-  2 * (forward.from.length + forward.to.length) + (forward.noticedTo?.length ?? 0) + 64;
-
-/** `from` to `through`, at most a step of them. */
-const range = (from: number, through: number): number[] =>
-  Array.from({ length: Math.min(STEP_FORWARDS, through - from + 1) }, (_, k) => from + k);
 
 /** Copies of the keys of the active rows, by row. */
 function keysOf(

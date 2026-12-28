@@ -103,12 +103,13 @@ if (!report.ok) {
     storageChecked: report.storageChecked,
     invalidIndexes: report.invalidIndexes,
     corruptIndexes: report.corruptIndexes,
+    brokenKeyForwards: report.brokenKeyForwards,
     issues: report.issues,
   });
 }
 ```
 
-`checkIntegrity()` verifies storage health — including streaming checksum verification of live table data blobs — and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check).
+`checkIntegrity()` verifies storage health — including streaming checksum verification of live table data blobs — and streams every valid index against live table rows within your memory cap (pass `{ verifyIndexes: false }` for a fast storage-only check). It also checks the old keys that Minnow keeps after [a primary key changes](/docs/sql/changing-keys): `brokenKeyForwards` names the tables where a kept key is wrong, for example because a row still holds that key.
 
 - The check does not start over when your app writes. It checks the data as it was when the check began, and writes go on beside it, so it takes longer in an app that writes all the time. Space that those writes free is reused after the check has let go of it.
 - The check reads each table and index page a small, fixed number of times, even when only a few of them fit in memory. Its time grows with the amount of stored data.

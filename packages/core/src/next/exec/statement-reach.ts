@@ -5,7 +5,11 @@ import type { Rel } from "../ir/ir.js";
 export interface RuleReach {
   readonly tables: readonly number[];
   readonly triggers: boolean;
-  /** New action descriptors must not fall through to legacy follow/delete behavior. */
+  /**
+   * An action in reach that the ordinary writer does not run by itself. ON UPDATE CASCADE is one
+   * only beside another of them: which of the two writes a row first may show. Alone it does what
+   * a key without the clause does.
+   */
   readonly unsupportedReferentialActions: boolean;
 }
 interface Work {
@@ -100,9 +104,8 @@ export function statementRuleReach(
         } else {
           const index = own.indexes.find((i) => i.id === fk.parentIndexId);
           if (assigned !== null && !index?.columnIds.some((id) => assigned.has(id))) continue;
-          // The existing executor implements omitted-update follow only.
-          // Explicit modes need the bounded RI driver.
-          if (updateAction(fk) !== "follow") unsupportedReferentialActions = true;
+          const action = updateAction(fk);
+          if (action !== "follow" && action !== "cascade") unsupportedReferentialActions = true;
           // Conservative reach until the RI driver consumes exact action descriptors.
           const columns = [
             ...fk.columnIds,

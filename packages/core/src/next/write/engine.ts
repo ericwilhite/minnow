@@ -24,6 +24,7 @@ import {
   KEY_FORWARDS_TABLE_ID,
   type KeyForwards,
 } from "../access/key-forwards.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
 import { keyChanges } from "./key-changes.js";
 import { brokenKeyForwards } from "./key-forward-check.js";
 import { forwardsAt } from "./key-forwards.js";
@@ -8827,7 +8828,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Forwards are read through the indexes just compared.
       if (corruptIndexes.length === 0) {
         try {
-          brokenForwards.push(...(await brokenKeyForwards(snapshot, signal)));
+          for (const broken of await brokenKeyForwards(snapshot, signal))
+            brokenForwards.push(broken);
         } catch (error) {
           if (!(error instanceof StoreCorruptionError)) throw error;
           issues.push(error.message);
@@ -13301,7 +13303,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         !this.#halted &&
         signal?.aborted !== true;
       const report = {
-        tablesCompacted: touchedTables.size,
+        tablesCompacted: [...touchedTables].filter((id) => id < RESERVED_TABLE_IDS).length,
         groupsDropped,
         groupsRewritten,
         groupsCreated,

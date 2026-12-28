@@ -2,11 +2,13 @@
  * A rekey is one commit with its references and its forward, whatever ends the owner, and it runs
  * once however often its answer is lost. Bulk writes do not look up forwards row by row.
  */
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { UniqueViolationError } from "../access/modify.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { MinnowClient } from "../owner/api.js";
+import { ForwardView } from "../write/key-forwards.js";
 import { World } from "./mutable-keys-world.test-support.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -124,30 +126,94 @@ it("mergeKey and a bulk rekey whose answers were lost are not run twice", async 
   }
 });
 
-it("many rows into a table with a few forwards cost about what they cost without", async () => {
-  const ROWS = 50_000;
-  const ids = Int32Array.from({ length: ROWS }, (_, k) => k + 1);
-  const time = async (forwards: boolean): Promise<number> => {
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-    try {
-      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
-      await db.execute("INSERT INTO t SELECT -i, 0 FROM generate_series(1, 10) AS i");
-      // Without forwards the same rows are written, and no key is retired.
-      await db.execute(forwards ? "UPDATE t SET id = id - 100" : "UPDATE t SET v = 1");
-      const start = process.cpuUsage();
-      await db.insert("t", { columns: { id: ids, v: ids } });
-      const { user, system } = process.cpuUsage(start);
-      expect((await db.query("SELECT count(*) FROM t")).tuples()).toEqual([[ROWS + 10]]);
-      return user + system;
-    } finally {
-      await db.close();
-    }
+describe("what a statement reads of the stored forwards", () => {
+  let db: MinnowDatabase;
+  /** Forwards read, the most at once, and keys looked up one by one. */
+  const work = { read: 0, most: 0, probed: 0 };
+  beforeEach(async () => {
+    db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+    const { rows, from } = ForwardView.prototype;
+    vi.spyOn(ForwardView.prototype, "rows").mockImplementation(async function (
+      this: ForwardView,
+      ...args
+    ) {
+      const found = await rows.apply(this, args);
+      work.read += found.length;
+      work.most = Math.max(work.most, found.length);
+      return found;
+    });
+    vi.spyOn(ForwardView.prototype, "from").mockImplementation(function (
+      this: ForwardView,
+      table,
+      keys,
+    ) {
+      work.probed += keys.length;
+      return from.call(this, table, keys);
+    });
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await db.close();
+  });
+  const worked = async (statement: Promise<unknown>) => {
+    Object.assign(work, { read: 0, most: 0, probed: 0 });
+    await statement;
+    return { ...work };
   };
-  const times: Record<"plain" | "forwards", number[]> = { plain: [], forwards: [] };
-  for (let round = 0; round < 4; round++) {
-    times.plain.push(await time(false));
-    times.forwards.push(await time(true));
-  }
-  // The quickest of each: what else the machine does only adds.
-  expect(Math.min(...times.forwards) / Math.min(...times.plain)).toBeLessThan(1.6);
+  /** A table of `rows` rows 2,000 keys apart, of which every `n`th left its key. */
+  const filled = async (name: string, rows: number, n: number): Promise<void> => {
+    await db.execute(`CREATE TABLE ${name} (id INTEGER PRIMARY KEY, v INTEGER)`);
+    const ids = Int32Array.from({ length: rows }, (_, k) => -2_000 * k);
+    await db.insert(name, { columns: { id: ids, v: ids } });
+    await db.execute(`UPDATE ${name} SET id = id - 1 WHERE id % ${String(2_000 * n)} = 0`);
+  };
+
+  it.each([
+    ["apart from the retired keys", (k: number) => k + 1],
+    ["between them", (k: number) => -4 * k - 2],
+  ])("many rows with keys %s look none up", async (_, key) => {
+    await filled("t", 100, 10);
+    const ids = Int32Array.from({ length: 50_000 }, (_, k) => key(k));
+    expect(await worked(db.insert("t", { columns: { id: ids, v: ids } }))).toEqual({
+      read: 0,
+      most: 0,
+      probed: 0,
+    });
+    await expect(db.insert("t", [{ id: -20_000, v: 0 }])).rejects.toThrow(UniqueViolationError);
+  });
+
+  it("long keys are held a few at a time, short ones by the hundred", async () => {
+    const rekeyed = async (name: string, length: number) => {
+      await db.execute(`CREATE TABLE ${name} (id TEXT PRIMARY KEY)`);
+      const ids = Array.from({ length: 300 }, (_, k) => "k".repeat(length) + String(k));
+      await db.insert(name, { columns: { id: ids } });
+      await db.execute(`UPDATE ${name} SET id = id || 'a'`);
+      return [
+        await worked(db.execute(`UPDATE ${name} SET id = id || 'b'`)),
+        await worked(db.execute(`DROP TABLE ${name}`)),
+      ].map(({ most }) => most);
+    };
+    expect(Math.max(...(await rekeyed("long", 7_000)))).toBeLessThanOrEqual(32);
+    expect(Math.min(...(await rekeyed("short", 7)))).toBeGreaterThan(200);
+    expect(await db.checkIntegrity()).toMatchObject({ ok: true });
+  });
+
+  it("DROP TABLE reads the forwards of its own table alone", async () => {
+    await filled("big", 2_000, 1);
+    await filled("small", 1_200, 2);
+    await db.execute("CREATE TABLE plain (id INTEGER)");
+    await db.execute("CREATE TABLE fresh (id INTEGER PRIMARY KEY)");
+    // Besides them the record of how many there were, twice, and 64 that may have expired.
+    const others = 66;
+    expect((await worked(db.execute("DROP TABLE plain"))).read).toBeLessThanOrEqual(1);
+    expect((await worked(db.execute("DROP TABLE fresh"))).read).toBeLessThanOrEqual(1);
+    const small = await worked(db.execute("DROP TABLE small"));
+    expect(small.read).toBeLessThanOrEqual(600 + others);
+    const big = await worked(db.execute("DROP TABLE big"));
+    expect(big.read).toBeLessThanOrEqual(2_000 + others);
+    expect(await db.checkIntegrity()).toMatchObject({ ok: true });
+    await db.execute("CREATE TABLE big (id INTEGER PRIMARY KEY)");
+    await db.execute("INSERT INTO big VALUES (0), (-2000)");
+  });
 });

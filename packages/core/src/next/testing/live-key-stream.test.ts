@@ -260,7 +260,7 @@ describe("the stream of key changes", () => {
         await sql("UPDATE p SET id = 6");
         const third = new Page(server).open(seen);
         await until(() => third.opened !== null);
-        expect(third.opened).toBe(second.through);
+        expect(third.opened).toBe(last + 1);
         await sql("UPDATE p SET id = 7");
         for (const page of [second, ahead, third]) {
           await until(() => page.changes.at(-1)?.to === 7);

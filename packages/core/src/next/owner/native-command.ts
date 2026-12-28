@@ -27,6 +27,7 @@ import {
 import { nativeParameterMinimumBytes } from "../exec/native-parameters.js";
 import { StatementImpl, type RowLimit } from "../write/transaction.js";
 import { pauseIfDue } from "../task.js";
+import { nativeMerge } from "./native-merge.js";
 import { NativeCommandReach, nativeCommandReachBytes } from "./command-reach.js";
 import {
   NativeCommandRoot,
@@ -52,6 +53,7 @@ import { MemoryAdmissionError } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
+import { followedBody, type FollowedBodies } from "../lower/key-uses.js";
 
 export interface NativeCommandRequest {
   readonly forwarding?: StatementForwarding;
@@ -66,6 +68,8 @@ export interface NativeCommandRequest {
   readonly signal: AbortSignal;
   /** Set where only a want of memory brings the statement here. */
   readonly rowLimit?: RowLimit | null;
+  /** Trigger bodies that name an old key, with the current one. */
+  readonly bodies?: FollowedBodies | null;
 }
 export interface NativeCommandResult {
   readonly rowCount: number;
@@ -134,10 +138,9 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
 /** What no row trigger runtime supports: 0A000. Also asked of a body before a batched run. */
 export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
-  if (root.op === "modify" && root.kind === "merge") refuse(rowHooksRefusal("MERGE"));
   if (
     root.op !== "modify" ||
-    !["insert", "update", "delete"].includes(root.kind) ||
+    !["insert", "update", "delete", "merge"].includes(root.kind) ||
     root.onConflict ||
     root.returning ||
     plan.columns.length
@@ -146,6 +149,17 @@ export function checkPlan(plan: PhysicalPlan): void {
   // The memory of one query at a time is prepaid.
   if (plan.ftsQueries?.length || plan.initPlans.length)
     refuse(rowHooksRefusal("MATCH, or a subquery that reads no outer column,"));
+}
+/** The plan the command runs: MERGE has its own (native-merge.ts). */
+function commandPlan(plan: PhysicalPlan, catalog: CatalogView): PhysicalPlan {
+  const { root } = plan;
+  if (root.op !== "modify" || root.kind !== "merge") return plan;
+  const table = catalog.table(root.tableId);
+  if (table === undefined) throw new TypeError("Missing MERGE table");
+  return (
+    nativeMerge(plan, table) ??
+    refuse(rowHooksRefusal("MERGE that takes values from one sequence in two places,"))
+  );
 }
 interface Want {
   readonly metadata: number;
@@ -162,16 +176,17 @@ const PREPARATION_SHORT = new Error("Native preparation reservation exceeded");
 /** Lowers one stored trigger body with its base share and every copy metered (shared with the
  * calibration tests, so they check the same path). */
 export function lowerBodyMetered(
-  request: Pick<NativeCommandRequest, "planner" | "context">,
+  request: Pick<NativeCommandRequest, "planner" | "context" | "bodies">,
   catalog: NativeCommandRequest["context"]["catalog"],
   body: TriggerBody,
   meter: CopyMeter,
 ): ReturnType<StatementPlanner["lower"]> {
-  meter.charge(bodyPreparationBound(body, catalog));
+  const { sql, ...followed } = followedBody(request.bodies, body, catalog);
+  meter.charge(bodyPreparationBound({ ...body, sql }, followed.catalog));
   const lowered = withCopyMeter(meter, () =>
-    request.planner.lower(body.sql, {
+    request.planner.lower(sql, {
       ...request.context,
-      catalog,
+      ...followed,
       parameterTypes: body.bindings.map((binding) => binding.type),
     }),
   );
@@ -252,12 +267,13 @@ async function executeNativeCommandAttempt(
   request: NativeCommandRequest,
   maskedInvalid: ReadonlySet<number>,
 ): Promise<NativeCommandResult | { readonly retryInvalidated: readonly number[] }> {
-  const { transaction, signal, plan, governor } = request;
+  const { transaction, signal, governor } = request;
   signal.throwIfAborted();
-  checkPlan(plan);
+  checkPlan(request.plan);
   const catalog = transaction.catalog;
-  if (catalog !== request.context.catalog || catalog.version !== plan.catalogVersion)
+  if (catalog !== request.context.catalog || catalog.version !== request.plan.catalogVersion)
     throw new TypeError("Stale native command catalog");
+  const plan = commandPlan(request.plan, catalog);
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,

@@ -341,7 +341,8 @@ export class ChangeFeed {
     const rekeys: KeyChangeRun[] = [];
     for (let i = 0; i < this.#historyCount; i++) {
       const commit = this.#history[i];
-      if (commit && commit.lsn > after && commit.lsn <= through) rekeys.push(...commit.runs);
+      if (commit && commit.lsn > after && commit.lsn <= through)
+        for (const run of commit.runs) rekeys.push(run);
     }
     return { reset: false, rekeys };
   }

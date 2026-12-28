@@ -65,6 +65,7 @@ const factories: Record<string, ErrorFactory> = {
   LogCorruptionError: () => new clientBarrel.LogCorruptionError("bad crc"),
   ManifestCorruptionError: () => new clientBarrel.ManifestCorruptionError("bad root"),
   MemoryAdmissionError: () => new clientBarrel.MemoryAdmissionError("sort", 1024, 512),
+  MissingKeyError: () => new clientBarrel.MissingKeyError("orders", 7, "from"),
   NoActiveTransactionError: () => new clientBarrel.NoActiveTransactionError("SAVEPOINT"),
   NotNullViolationError: () => new clientBarrel.NotNullViolationError(1, 2, 0),
   NumericOutOfRangeError: () => new clientBarrel.NumericOutOfRangeError("overflow"),

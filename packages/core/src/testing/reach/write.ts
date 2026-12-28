@@ -2559,6 +2559,8 @@ export const WRITE_KEY_MOVES_STATES = [
   "expired",
   "old key resolved",
   "reference followed",
+  "unchecked reference moved",
+  "unchecked reference without a row",
   "retired key refused",
   "row of a forward deleted",
   "savepoint rollback",

@@ -40,8 +40,16 @@ const stores: ReadonlyArray<{ name: StoreKind }> = [
 
 /** With unique columns, whose upserts name the primary key beside another arbiter. */
 const campaigns = [
-  { constraints: false, seeds: [0x4e4b, 0xbeef], reached: DECLARED_REACH },
-  { constraints: true, seeds: [4, 14], reached: [...DECLARED_REACH, "retired-key-proposed"] },
+  {
+    constraints: false,
+    seeds: seedsFor("interaction-simulator-rekeying", [0x4e4b, 0xbeef]),
+    reached: DECLARED_REACH,
+  },
+  {
+    constraints: true,
+    seeds: seedsFor("interaction-simulator-rekeying-constraints", [4, 14]),
+    reached: [...DECLARED_REACH, "retired-key-proposed"],
+  },
 ] as const;
 
 const cases = stores.flatMap(({ name }) => campaigns.map((campaign) => ({ name, ...campaign })));
@@ -49,12 +57,14 @@ const cases = stores.flatMap(({ name }) => campaigns.map((campaign) => ({ name, 
 describe.each(cases)(
   "interaction simulator with rekeying over $name, constraints $constraints",
   ({ name, constraints, seeds, reached }) => {
-    const suite = `interaction-simulator-rekeying${constraints ? "-constraints" : ""}`;
-    const reach = createReach<InteractionReachState>(`${suite} over ${name}`, reached);
+    const reach = createReach<InteractionReachState>(
+      `rekeying simulator over ${name}, constraints ${String(constraints)}`,
+      reached,
+    );
     afterAll(() => {
       reach.assertReached();
     });
-    it.each(seedsFor(suite, [...seeds]))("seed %i", async (seed) => {
+    it.each(seeds)("seed %i", async (seed) => {
       const driver = await createNextInteractionDriver(name);
       try {
         const plan = generateInteractionPlan(seed, {

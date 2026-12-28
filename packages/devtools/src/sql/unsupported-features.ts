@@ -168,7 +168,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "json.arrow-untyped",
-    error: "function json_get(unknown, unknown) is not unique",
+    error: "operator is not unique: unknown -> unknown",
     notes:
       "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
   },
