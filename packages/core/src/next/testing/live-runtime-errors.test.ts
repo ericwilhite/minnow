@@ -54,7 +54,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
           let status = "loading";
           const sql = rekey
             ? "SELECT id, 10 / divisor AS n FROM live_errors ORDER BY id"
-            : "SELECT count(*) AS n FROM live_errors WHERE divisor > 0";
+            : "SELECT count(*) FILTER (WHERE divisor > 0) AS n FROM live_errors";
           const model = new Map<number, number>();
           const stats = () => {
             const runtime = active.engine.live;
@@ -226,7 +226,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
       let status = "loading";
       const values: unknown[][][] = [];
       const errors: Error[] = [];
-      const sql = "SELECT count(*) AS n FROM same_error WHERE divisor > 0";
+      const sql = "SELECT count(*) FILTER (WHERE divisor > 0) AS n FROM same_error";
       const idle = () => {
         const stats = active.engine.live?.stats;
         return stats?.running === 0 && stats.dirty === 0 && stats.waiting === 0;
