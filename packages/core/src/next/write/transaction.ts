@@ -492,6 +492,8 @@ export class TransactionImpl implements WriteTransaction {
   readonly #touchedMarks = new Set<MarkTable>();
   readonly #touchedBuilds = new Set<IndexBuild>();
   readonly #deltaUndoRange = new WeakMap<KeyDelta, { first: number; last: number }>();
+  /** Latest `"rows"` (`count > 0`) or `"deletes"` undo index per tableId; `-2` means stale after pop. */
+  readonly #lastFtsUndo = new Map<number, number>();
 
   /** Appends an undo entry and updates O(1) commit/restamp/remap/preflight trackers. */
   pushUndo(entry: Undo): void {
@@ -501,6 +503,7 @@ export class TransactionImpl implements WriteTransaction {
     switch (entry.kind) {
       case "rows":
         this.#touchedMemtables.add(entry.memtable);
+        if (entry.count > 0) this.#lastFtsUndo.set(entry.tableId, index);
         break;
       case "delta": {
         this.#touchedDeltas.add(entry.delta);
@@ -512,6 +515,7 @@ export class TransactionImpl implements WriteTransaction {
       }
       case "deletes":
         this.#deleteUndos++;
+        this.#lastFtsUndo.set(entry.tableId, index);
         break;
       case "freeze":
         if (entry.created.built !== null) this.#touchedBuilds.add(entry.created.built);
@@ -723,8 +727,50 @@ export class TransactionImpl implements WriteTransaction {
       if (statement >= savepoint.statement) this.#savepoints.delete(statement);
   }
 
+  /**
+   * Index of the latest `"rows"` (`count > 0`) or `"deletes"` undo entry for `tableId` at or
+   * after `from`, or -1 when none exists. O(1) while all undo mutations go through
+   * `pushUndo`/`undoTo`, with an exact scan fallback after a pop or direct test mutation.
+   */
+  lastFtsUndoIndex(tableId: number, from: number): number {
+    if (this.#trackedUndoLen === this.undo.length) {
+      const tracked = this.#lastFtsUndo.get(tableId);
+      if (tracked === undefined) return -1;
+      if (tracked >= 0) return tracked >= from ? tracked : -1;
+      for (let i = this.undo.length - 1; i >= 0; i--) {
+        const e = this.undo[i];
+        if (
+          (e?.kind === "rows" && e.tableId === tableId && e.count > 0) ||
+          (e?.kind === "deletes" && e.tableId === tableId)
+        ) {
+          this.#lastFtsUndo.set(tableId, i);
+          return i >= from ? i : -1;
+        }
+      }
+      this.#lastFtsUndo.delete(tableId);
+      return -1;
+    }
+    for (let i = this.undo.length - 1; i >= from; i--) {
+      const e = this.undo[i];
+      if (
+        (e?.kind === "rows" && e.tableId === tableId && e.count > 0) ||
+        (e?.kind === "deletes" && e.tableId === tableId)
+      )
+        return i;
+    }
+    return -1;
+  }
+
   #undoPopped(entry: Undo): void {
     if (this.#trackedUndoLen === this.undo.length + 1) this.#trackedUndoLen = this.undo.length;
+    if (entry.kind === "rows" || entry.kind === "deletes") {
+      if (this.undo.length === 0) this.#lastFtsUndo.clear();
+      else {
+        const tracked = this.#lastFtsUndo.get(entry.tableId);
+        if (tracked !== undefined && tracked >= this.undo.length)
+          this.#lastFtsUndo.set(entry.tableId, -2);
+      }
+    }
     if (entry.kind === "truncate") this.#truncateUndos--;
     else if (entry.kind === "deletes") this.#deleteUndos--;
     else if (entry.kind === "catalog") this.#catalogUndos--;
@@ -1864,14 +1910,10 @@ export class StatementImpl implements Statement {
         throw new TypeError("Unknown FTS mutation kind");
     }
     if (!this.catalog.table(tableId)) throw new RangeError("Unknown FTS mutation table");
-    for (let i = this.tx.undo.length - 1; i >= this.#start; i--) {
-      const e = this.tx.undo[i];
-      if (e?.kind === "rows" && e.tableId === tableId && e.count > 0) {
-        e.ftsKeyed = true;
-        return;
-      }
-      if (e?.kind === "deletes" && e.tableId === tableId) return;
-    }
+    const index = this.tx.lastFtsUndoIndex(tableId, this.#start);
+    if (index < 0) return;
+    const e = this.tx.undo[index];
+    if (e?.kind === "rows" && e.tableId === tableId && e.count > 0) e.ftsKeyed = true;
     // No accepted row in this statement (including DO NOTHING): no history or allocation.
   }
 
