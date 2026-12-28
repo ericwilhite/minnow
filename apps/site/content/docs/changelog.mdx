@@ -424,7 +424,10 @@ written by 0.x or a beta are refused and left unchanged.
   tables have more than about 500 rows.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
-  nested `EXISTS` no longer doubles with each level.
+  nested `EXISTS` no longer doubles with each level, and CTEs that read each other several times no
+  longer take seconds to plan: they are [computed once](/docs/sql/select#common-table-expressions-ctes--series) when
+  their copies would make a very large plan. More than about ten subqueries over a join that each read
+  two of its tables now run, where they failed with `54001`.
 - **Large writes (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to three times
   faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row.
   Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several

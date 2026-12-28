@@ -436,10 +436,64 @@ export function sharedCtesParsed(): boolean {
   return sharedCtes > 0;
 }
 
-/** Creates a shared CTE programmatically (e.g. a materialized LATERAL prefix) and marks it active. */
+/** Creates a shared CTE and marks it active: a materialized LATERAL prefix, or one of a WITH. */
 export function registerSharedCte(label: string, body: CompiledQuery): SharedCte {
   return { name: mint("shared cte", ++sharedCtes, label), body };
 }
+
+/**
+ * How many AST nodes one statement copies before its plan takes another shape, with the same rows.
+ * Planning costs 3 to 6 µs for each. (Mutable for the tests.)
+ */
+export const copyLimits = {
+  /**
+   * For the CTEs it reads, plus `ctePerCharacter` of its text. A CTE is copied to each place that
+   * reads it, so each use has its own filters and columns. But where every CTE reads the one before
+   * it k times, the copies grow as k^n. A CTE whose copy would pass the limit is computed once,
+   * like a volatile one (`SharedCte`). Five uses of a CTE with 300 joins copy 15,000 nodes.
+   */
+  cte: 20_000,
+  /**
+   * The same for the CTEs that the text reads in one place, which are counted apart. PostgreSQL
+   * plans such a CTE as a subquery, so an error in a row that a join leaves out is not raised.
+   * They pass this limit only in a long chain: the last of n copies all before it.
+   */
+  cteReadOnce: 50_000,
+  ctePerCharacter: 4,
+  /**
+   * For the filters of probe sources. The probe source of a correlated subquery leaves out the
+   * outer rows that earlier subqueries of the WHERE reject, by a copy of the joins those became.
+   * Each of these holds a probe source of its own, so for n subqueries that is 2^n copies. After
+   * the limit a probe source keeps such rows: it has keys that no row of the statement asks for.
+   */
+  probeFilters: 3_000,
+};
+
+/** The CTE copies of the statement that is compiled. */
+export interface CteCopies {
+  /** None: every CTE is computed once. */
+  readonly none?: true;
+  /** What the rewrites of correlated subqueries may copy (`withRewriteCloneBudget`) beside one. */
+  readonly rewrites?: number;
+  /** Set when a CTE is copied. */
+  made?: true;
+}
+let statementCteCopies: CteCopies | null = null;
+
+/** Runs `compile` by the rule of `copies`, which then tells whether a CTE was copied. */
+export function withCteCopies<T>(copies: CteCopies, compile: () => T): T {
+  const outer = statementCteCopies;
+  statementCteCopies = copies;
+  try {
+    return compile();
+  } finally {
+    statementCteCopies = outer;
+  }
+}
+
+/** Such a CTE has other rows for each outer row, so it can be neither copied nor computed once. */
+export const LARGE_CTE_OF_OUTER_ROW =
+  "SQL plan exceeds maximum AST size for the copies of a CTE that reads an outer row";
 
 /** PostgreSQL's longest VARCHAR(n) and CHAR(n) (MaxAttrSize). */
 const MAX_CHARACTER_LENGTH = 10_485_760;
@@ -2103,9 +2157,9 @@ const MAX_CLONED_AST_NODES = 1_000_000;
 
 interface CloneBudget {
   remaining: number;
-  readonly limit?: number;
-  position?: number;
-  length?: number;
+  readonly limit: number;
+  /** What `copyLimits.probeFilters` bounds. */
+  probeFilters?: number;
 }
 
 let activeCloneBudget: CloneBudget | null = null;
@@ -2115,7 +2169,7 @@ let rewriteCloneBudget: CloneBudget | null = null;
 export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
   const previous = activeCloneBudget;
   const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
-  const current = { remaining, limit: maxNodes };
+  const current = { remaining, limit: remaining };
   activeCloneBudget = current;
   try {
     return fn();
@@ -2136,7 +2190,7 @@ export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
 export function withRewriteCloneBudget<T>(maxNodes: number, fn: () => T): T {
   const previous = rewriteCloneBudget;
   const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
-  const current = { remaining, limit: maxNodes };
+  const current = { remaining, limit: remaining };
   rewriteCloneBudget = current;
   try {
     return fn();
@@ -2161,6 +2215,21 @@ export function chargeRewriteClones<T>(fn: () => T): T {
   }
 }
 
+/** Whether a probe source may still copy the joins that earlier subqueries became. */
+export function mayCopyProbeFilters(): boolean {
+  return (activeCloneBudget?.probeFilters ?? 0) < copyLimits.probeFilters;
+}
+
+/** Runs `copy`, which copies such joins, and counts its nodes. */
+export function copyingProbeFilters<T>(copy: () => T): T {
+  const budget = activeCloneBudget;
+  if (budget === null) return copy();
+  const before = budget.remaining;
+  const copied = copy();
+  budget.probeFilters = (budget.probeFilters ?? 0) + before - budget.remaining;
+  return copied;
+}
+
 export function clonePlanTree<T>(value: T): T {
   return countedClone(
     value,
@@ -2176,12 +2245,6 @@ function countedClone<T>(value: T, budget: CloneBudget): T {
   } finally {
     planCloneStats.nodes += memo.size;
   }
-}
-
-function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
-  budget.position = position;
-  budget.length = length;
-  return countedClone(value, budget);
 }
 
 /** A whole-plan pass copy (the pass returns it in place of its input). Metered at its own size. */
@@ -2633,9 +2696,9 @@ function cloneTreeValue(
   if (existing !== undefined) return existing;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
-      `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
-      budget.position ?? 0,
-      budget.length ?? 0,
+      `SQL plan exceeds maximum AST size (${String(budget.limit)} nodes)`,
+      0,
+      0,
     );
   }
   if (value instanceof Date) {
@@ -5683,7 +5746,10 @@ class Parser {
   #hasInvalidNumericTarget = false;
   #declarationScopes?: Map<object, readonly CompiledQuery[]>;
   #expressionDepth = 0;
-  readonly #cteCloneBudget: CloneBudget = { remaining: MAX_CLONED_AST_NODES };
+  /** The nodes that this statement may still copy, of CTEs it reads in many places and in one. */
+  readonly #cteNodesLeft: { many: number; one: number };
+  /** Where the text goes on after the query of a CTE. */
+  readonly #cteEnds = new Map<object, number>();
 
   #checkExpressionDepth(
     token: Token,
@@ -5705,6 +5771,11 @@ class Parser {
     private readonly parsingTypeModifiers = false,
   ) {
     this.text = text;
+    const forText = copyLimits.ctePerCharacter * text.length;
+    this.#cteNodesLeft =
+      statementCteCopies?.none === true
+        ? { many: 0, one: 0 }
+        : { many: copyLimits.cte + forText, one: copyLimits.cteReadOnce + forText };
   }
 
   #withClause(scope: WithScope): CompiledQuery[] {
@@ -5775,20 +5846,10 @@ class Parser {
         withRowLockCtes(body, this.rowLockingCtes);
         withRowLock(body, expandRowLockCteViews(body));
         declarations.push(body);
+        this.#cteEnds.set(body, this.#index);
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Parsing the query sets it.
         if (this.#volatileCte)
-          this.#sharedCtes.set(body, {
-            name: mint("shared cte", ++sharedCtes, name),
-            body:
-              recursiveBody === undefined || this.#ctes.has(name)
-                ? body
-                : wholeSourceBlock({
-                    table: mint("recursive source", this.nextDerivedSequence(), name),
-                    alias: name,
-                    recursive: recursiveBody,
-                  }),
-            ...(scope.depth > 0 ? {} : { alone: true }),
-          });
+          this.#shareCte(name, body, this.#ctes.has(name) ? undefined : recursiveBody);
       }
       // The rows of a volatile CTE are the same for every reader, so its readers are not volatile.
       this.#volatileCte = outerVolatile;
@@ -5797,6 +5858,68 @@ class Parser {
       if (!this.#punctuation(",")) break;
     }
     return declarations;
+  }
+
+  /** From here on every reference to the CTE `declared` reads the rows of one run. */
+  #shareCte(
+    name: string,
+    declared: CompiledQuery,
+    recursive: RecursiveCte | undefined,
+    large?: true,
+  ): SharedCte {
+    const body =
+      recursive === undefined
+        ? declared
+        : wholeSourceBlock({
+            table: mint("recursive source", this.nextDerivedSequence(), name),
+            alias: name,
+            recursive,
+          });
+    const shared: SharedCte = {
+      ...registerSharedCte(name, body),
+      ...(large === undefined ? {} : { large }),
+      ...((this.#withScopes.get(declared)?.depth ?? 0) > 0 ? {} : { alone: true }),
+    };
+    this.#sharedCtes.set(declared, shared);
+    return shared;
+  }
+
+  /** Whether the text reads the CTE `declared` in one place: too many are counted, never too few. */
+  #readOnce(name: string, declared: object): boolean {
+    let places = 0,
+      depth = 0;
+    // The name is known up to the parenthesis that ends the query with the WITH.
+    for (let at = this.#cteEnds.get(declared) ?? 0; at < this.tokens.length && depth >= 0; at++) {
+      const token = this.tokens[at];
+      if (token?.kind === "punctuation") {
+        if (token.text === "(") depth++;
+        else if (token.text === ")") depth--;
+      } else if (token?.kind === "identifier" && this.tokens[at + 1]?.text !== ".")
+        if ((token.quoted === true ? token.text : token.text.toLowerCase()) === name)
+          if (++places > 1) return false;
+    }
+    return true;
+  }
+
+  /** A copy of a CTE's query for one reference, or undefined if it would pass `copyLimits`. */
+  #copyCte<T extends object>(name: string, declared: CompiledQuery, cte: T): T | undefined {
+    const uses = this.#readOnce(name, declared) ? "one" : "many";
+    const left = this.#cteNodesLeft[uses];
+    const budget: CloneBudget = { remaining: left, limit: left };
+    try {
+      const copy = countedClone(cte, budget);
+      this.#cteNodesLeft[uses] = budget.remaining;
+      const copies = statementCteCopies;
+      if (copies !== null && copies.made !== true) {
+        copies.made = true;
+        if (copies.rewrites !== undefined && rewriteCloneBudget !== null)
+          rewriteCloneBudget.remaining = Math.min(rewriteCloneBudget.remaining, copies.rewrites);
+      }
+      return copy;
+    } catch (error) {
+      if (budget.remaining < 0) return undefined;
+      throw error;
+    }
   }
 
   /** PG skips a SELECT CTE only at refcount zero, even when its referrer is unused. */
@@ -9308,12 +9431,13 @@ class Parser {
       this.rowLocking = strongestRowLock([this.rowLocking, cte.rowLocking]);
       const shared = this.#sharedCtes.get(cte);
       if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
-      const source = clonePlanTreeBudgeted(
-        cte,
-        this.#cteCloneBudget,
-        tableToken.start,
-        Math.max(1, tableToken.end - tableToken.start),
-      );
+      const source = this.#copyCte(table, cte, cte);
+      if (source === undefined)
+        return this.#sharedCteSource(
+          this.#shareCte(table, cte, undefined, true),
+          table,
+          parsedAlias,
+        );
       this.#cteReferences.add(source);
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
@@ -9337,15 +9461,17 @@ class Parser {
       ]);
       const shared = this.#sharedCtes.get(recursive.base);
       if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
+      const copy = this.#copyCte(table, recursive.base, recursive);
+      if (copy === undefined)
+        return this.#sharedCteSource(
+          this.#shareCte(table, recursive.base, recursive, true),
+          table,
+          parsedAlias,
+        );
       const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
-        recursive: clonePlanTreeBudgeted(
-          recursive,
-          this.#cteCloneBudget,
-          tableToken.start,
-          Math.max(1, tableToken.end - tableToken.start),
-        ),
+        recursive: copy,
       };
       this.#markCteScope(recSource, recursive.base);
       if (this.#punctuation("(")) recSource.columnAliases = this.#columnAliases();

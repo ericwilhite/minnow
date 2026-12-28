@@ -9,7 +9,7 @@
  *   lexer, lowerParameterized direct literal classification, and zero-alloc columnsIn.
  */
 import { describe, expect, it } from "vitest";
-import { compileQuery, parsedNamedPlaceholders } from "../../engine/query.js";
+import { compileQuery, parsedNamedPlaceholders, planCloneStats } from "../../engine/query.js";
 import { SqlCompileError } from "../../engine/errors.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import { columnsIn, PlanBuilder } from "../lower/plan.js";
@@ -384,14 +384,19 @@ describe("Reliability 6: quoted identifier provenance in optimizer rewrites", ()
 });
 
 describe("Reliability 7: CTE O(2^k) AST DoS & parenthesis-free deep expression stack overflow", () => {
-  it("rejects exponential CTE self-join blowup with SqlCompileError", () => {
+  it("copies a bounded number of nodes for CTEs that each join the one before to itself", () => {
     const defs = ["c0 AS (SELECT 1 AS x)"];
     for (let i = 1; i <= 20; i += 1) {
       const prev = `c${String(i - 1)}`;
       defs.push(`c${String(i)} AS (SELECT a.x FROM ${prev} a JOIN ${prev} b ON a.x = b.x)`);
     }
-    const sql = `WITH ${defs.join(", ")} SELECT * FROM c20`;
-    expect(() => compileQuery(sql)).toThrow(SqlCompileError);
+    const before = planCloneStats.nodes;
+    const plan = compileQuery(`WITH ${defs.join(", ")} SELECT * FROM c20`);
+    let copies = 0;
+    for (let at = plan.base; at.derived !== undefined; at = at.derived.base) copies += 1;
+    // One CTE on the way down is computed once: the reference to it holds no copy.
+    expect(copies).toBeLessThan(20);
+    expect(planCloneStats.nodes - before).toBeLessThan(200_000);
   });
 
   it("rejects parenthesis-free deep recursive NOT, unary +/-, and CASE with SqlCompileError", () => {
@@ -1044,27 +1049,10 @@ describe("combineDerivedLimit, UUID constantExprKey, PlanCopier & CTE token", ()
     }
   });
 
-  it("PlanCopier refuses functions and CTE clone budget reports the CTE token position", () => {
+  it("PlanCopier refuses functions", () => {
     expect(() => copyPlan((() => undefined) as never)).toThrow(TypeError);
     expect(() => copyPlan({ root: { fn: () => undefined } } as never)).toThrow(TypeError);
     expect(() => copyPlan({ items: [() => undefined] } as never)).toThrow(TypeError);
-
-    const defs = ["c0 AS (SELECT 1 AS x)"];
-    for (let i = 1; i <= 20; i += 1) {
-      const prev = `c${String(i - 1)}`;
-      defs.push(`c${String(i)} AS (SELECT a.x FROM ${prev} a JOIN ${prev} b ON a.x = b.x)`);
-    }
-    const sql = `WITH ${defs.join(", ")} SELECT * FROM c20`;
-    try {
-      compileQuery(sql);
-      expect.unreachable("expected SqlCompileError");
-    } catch (error) {
-      expect(error).toBeInstanceOf(SqlCompileError);
-      if (error instanceof SqlCompileError) {
-        expect(error.offset).toBeGreaterThan(0);
-        expect(error.length).toBeGreaterThan(0);
-      }
-    }
   });
 
   it("refuses BOOL_AND/BOOL_OR window use cleanly with 0A000 and handles quoted columns in nested DML subqueries", async () => {

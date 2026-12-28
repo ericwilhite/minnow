@@ -13,6 +13,8 @@ import {
   compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
+  type CteCopies,
+  withCteCopies,
   withPlanCloneBudget,
   withRewriteCloneBudget,
   type CompiledStatement,
@@ -928,7 +930,18 @@ export function resetLateralRewriteFallbackCounts(): void {
   lateralRewriteFallbacks.equalityDecorrelation = 0;
 }
 
-const MAX_STATEMENT_CLONE_NODES = 300_000;
+/**
+ * AST nodes the rewrites of correlated subqueries may copy for one statement, before it is refused
+ * (54001): this many, or 16 for each character of a longer text. The copies take about 0.2 s then.
+ * Twenty subqueries that each read two of 100 joined tables copy 25,000.
+ */
+const MAX_STATEMENT_CLONE_NODES = 100_000;
+/**
+ * The same beside copies of CTEs, or 4 for each character, before the CTEs are computed once
+ * (`lowerWithinLimits`). Statements of 1,000 characters that copied 30,000 ran for 1 to 5 s over
+ * tables of 5 rows, for the thousands of operators alone, and for 0.1 s with the CTEs computed once.
+ */
+const MAX_CTE_REWRITE_NODES = 12_000;
 const MAX_FALLBACK_CLONE_NODES = 60_000;
 
 function mentionsRewriteArtifact(message: string): boolean {
@@ -957,13 +970,37 @@ function isRewriteFallbackError(error: unknown): boolean {
 }
 
 /**
+ * Lowers `text`. Each rewrite of a correlated subquery copies again what the CTEs around it hold.
+ * Where that is much, the CTEs are computed once instead: a tenth of the operators, or less, give
+ * the same rows. The copies stay where that is no plan, as for a CTE that reads an outer row.
+ */
+function lowerWithinLimits(text: string, context: LoweringContext): LoweredStatement {
+  const copies: CteCopies = { rewrites: Math.max(MAX_CTE_REWRITE_NODES, text.length * 4) };
+  try {
+    return withCteCopies(copies, () => lowerStatementWithFallback(text, context));
+  } catch (error) {
+    if (copies.made !== true || !isTooLarge(error)) throw error;
+  }
+  try {
+    return withCteCopies({ none: true }, () => lowerStatementWithFallback(text, context));
+  } catch {
+    return withCteCopies({}, () => lowerStatementWithFallback(text, context));
+  }
+}
+
+const isTooLarge = (error: unknown): boolean => {
+  const refusal = frontEndError(error);
+  return refusal instanceof PlanningError && refusal.sqlState === "54001";
+};
+
+/**
  * Lowers `text` once with optional LATERAL prefix-sharing and equality-decorrelation rewrites
  * enabled. If a rewrite fired and raises a rewrite-attributable `0A000` or internal-alias error,
  * retries without that rewrite under a tight clone-node budget so an optimization never breaks a
  * valid query and never blocks on an exponential retry.
  */
 function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
-  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 4);
+  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 16);
   const fallbackBudget = Math.max(MAX_FALLBACK_CLONE_NODES, text.length * 4);
   if (isLateralRewriteModeForced()) {
     return withRewriteCloneBudget(rewriteBudget, () => lowerStatement(text, context));
@@ -1023,7 +1060,7 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
         evalScalar === undefined ? undefined : createAstConstEvaluator(evalScalar, context.catalog);
       try {
         return withScalarConstEvaluator(evalScalar, () =>
-          withConstEvaluator(astEval, () => lowerStatementWithFallback(text, context)),
+          withConstEvaluator(astEval, () => lowerWithinLimits(text, context)),
         );
       } catch (error) {
         throw frontEndError(error);
@@ -1096,7 +1133,7 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
           ];
           let lowered: LoweredStatement;
           try {
-            lowered = lowerStatementWithFallback(parameterized.text, {
+            lowered = lowerWithinLimits(parameterized.text, {
               ...context,
               parameterTypes,
             });

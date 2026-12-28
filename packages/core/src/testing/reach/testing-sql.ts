@@ -6066,6 +6066,31 @@ export const REPEATED_NAMES_REACH = [
   "t.*",
 ] as const;
 
+/** next/testing/plan-growth-pglite.test.ts: what the statements are, and what their plans copied. */
+export const PLAN_GROWTH_REACH = [
+  "nothing copied",
+  "a part copied",
+  "CTEs copied, no filters",
+  "ordinary",
+  "a CTE read three times",
+  "a WITH in a subquery",
+  "a recursion",
+  "groups",
+  "a set operation",
+  "a window",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "a nested EXISTS",
+  "a scalar subquery",
+  "a scalar subquery of one row",
+  "a range leaves out a row of 21000",
+  "EXISTS of equal keys",
+  "a count",
+  "reads two outer entries",
+  "three subqueries beside each other",
+] as const;
+
 /** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
 export const NAME_SCOPES_LIVE_REACH = [
   "changed by INSERT",

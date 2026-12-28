@@ -397,14 +397,17 @@ export interface TableSource {
 }
 
 /**
- * A CTE that calls a volatile function. PostgreSQL computes it once and never inlines it, so a
- * reference is a source of its own, named by `name`, with no copy of the query: every reference,
- * and every copy of one, holds the same `body`.
+ * A CTE that calls a volatile function, or whose copies would make the plan too large. PostgreSQL
+ * computes a volatile one once and never inlines it, so a reference is a source of its own, named
+ * by `name`, with no copy of the query: every reference, and every copy of one, holds the same
+ * `body`.
  */
 export interface SharedCte {
   /** Unique in the process (engine/minted-names.ts). */
   readonly name: string;
   readonly body: CompiledQuery;
+  /** Computed once for the size of its copies (`copyLimits`): it calls no volatile function. */
+  readonly large?: true;
   /** Its WITH stands in no subquery, so there is no outer row it could read. */
   readonly alone?: true;
 }
