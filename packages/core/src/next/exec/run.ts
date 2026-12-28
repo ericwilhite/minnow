@@ -3932,7 +3932,7 @@ export interface InnerPlan {
   readonly program: Program;
   readonly referencedSlots: readonly number[];
   /** Optional synchronous fast-path evaluator for simple scalar initPlans. */
-  readonly tryFastScalar?: (parent: QueryRuntime) => "ok" | "bail";
+  readonly tryFastScalar?: (parent: QueryRuntime) => MaybePromise<"ok" | "bail">;
 }
 
 /** Where the rows of an inner plan go. */
@@ -4233,7 +4233,9 @@ export async function admitInner(
 export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promise<void> {
   const { slot } = inner;
   parent.signal.throwIfAborted();
-  if (inner.tryFastScalar?.(parent) === "ok") return;
+  const fast = inner.tryFastScalar?.(parent);
+  if (fast === "ok") return;
+  if (fast !== undefined && fast !== "bail" && (await fast) === "ok") return;
   const type = parent.plan.parameters[slot];
   if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;

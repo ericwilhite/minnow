@@ -1692,8 +1692,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       ...(fastInitSpec === null
         ? {}
         : {
-            tryFastScalar: (parent: QueryRuntime): "ok" | "bail" =>
-              tryFastInitPlanSync(parent, subPlan, fastInitSpec, entry.slot, referencedSlots),
+            tryFastScalar: (parent: QueryRuntime) =>
+              tryFastInitPlanSync(parent, subPlan, fastInitSpec, entry.slot, referencedSlots, true),
           }),
     };
   };

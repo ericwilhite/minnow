@@ -76,7 +76,7 @@ type AggRel = Extract<Rel, { op: "aggregate" }>;
 
 const FAST_MAX_ROWS = 64;
 /** Index entries a longer count passes at a time. */
-const COUNT_STEP_ROWS = 65_536;
+const COUNT_STEP_ROWS = 16_384;
 const FAST_MAX_KEYS = 16;
 const FAST_MAX_VARLEN_BYTES = 32 * 1024;
 const FAST_SCRATCH_BASE_BYTES = 128 * 1024;
@@ -1095,8 +1095,27 @@ function isOneChunk(locators: Float64Array, count: number): boolean {
   return true;
 }
 
+function isMemoryBorrowing(seg: MemorySegment): boolean {
+  return (seg as MemorySegment & { readonly borrowing?: boolean }).borrowing === true;
+}
+
 function endMemoryBorrow(seg: MemorySegment): void {
   (seg as MemorySegment & { endBorrow?: () => void }).endBorrow?.();
+}
+
+const bailedInitSlots = new WeakMap<QueryRuntime, Set<number>>();
+
+function isInitSlotBailed(runtime: QueryRuntime, slot: number): boolean {
+  return bailedInitSlots.get(runtime)?.has(slot) === true;
+}
+
+function noteInitSlotBailed(runtime: QueryRuntime, slot: number): void {
+  let set = bailedInitSlots.get(runtime);
+  if (set === undefined) {
+    set = new Set();
+    bailedInitSlots.set(runtime, set);
+  }
+  set.add(slot);
 }
 
 function planFastRange(
@@ -1408,20 +1427,22 @@ function countAccessSync(
   | { kind: "done"; count: number }
   | { kind: "bail" }
   | { kind: "async"; cursor: IndexCursor; count: number; next: MaybePromise<number> } {
-  if (access.probes !== null) {
+  const singlePlan =
+    preRangePlan ??
+    (access.plans !== null && access.plans.length === 1 ? (access.plans[0] ?? null) : null);
+  if (access.probes !== null && (index.def.unique || singlePlan === null || grant === null)) {
     const probed = probesSync(index, access.probes);
     if (probed >= 0) return { kind: "done", count: probed };
-    if (leafOp === "keyLookup") return { kind: "bail" };
+    if (leafOp === "keyLookup" && singlePlan === null) return { kind: "bail" };
   }
-  const rangePlan = preRangePlan ?? access.plans?.[0] ?? null;
   if (
-    rangePlan === null ||
+    singlePlan === null ||
     grant === null ||
-    grant.held - grant.allocated < rangePlan.minimumBytes
+    grant.held - grant.allocated < singlePlan.minimumBytes
   ) {
     return { kind: "bail" };
   }
-  const cursor = rangePlan.open({ budget: grant, signal });
+  const cursor = singlePlan.open({ budget: grant, signal });
   setCursor(cursor);
   const skipped = skipCursorSync(cursor, signal);
   if (skipped.kind === "async") {
@@ -1469,10 +1490,12 @@ function fastResultBytes(plan: PhysicalPlan, runtime: QueryRuntime, rows = 1, pa
 }
 
 /**
- * Evaluates a simple uncorrelated initPlan synchronously against `parent.view` (same snapshot),
- * installing the resolved scalar value onto `parent` with an admitted governor grant.
- * Throws `CardinalityError` (21000) when a scalar subquery produces more than one row, installs
- * `NULL` for zero rows, and returns `"bail"` without side effects on any async or unsupported case.
+ * Evaluates a simple uncorrelated initPlan against `parent.view` (same snapshot), installing the
+ * resolved scalar value onto `parent` with an admitted governor grant. Completes synchronously
+ * when cached/in-memory; when a count initPlan yields on the shared slice clock or index I/O,
+ * hands the already-open cursor straight to an async continuation so the count is never restarted.
+ * Uses an isolated `AbortController` so any bail aborts in-flight index/page reads before closing
+ * `scratchGrant`. Throws `CardinalityError` (21000) for >1 row and installs `NULL` for 0 rows.
  */
 export function tryFastInitPlanSync(
   parent: QueryRuntime,
@@ -1480,22 +1503,35 @@ export function tryFastInitPlanSync(
   spec: FastInitPlanSpec,
   slot: number,
   slotToParent: readonly number[] | null,
-): "ok" | "bail" {
+  allowAsync = false,
+): MaybePromise<"ok" | "bail"> {
   if (parent.initPlanValue(slot) !== undefined) return "ok";
+  if (isInitSlotBailed(parent, slot)) return "bail";
   parent.signal.throwIfAborted();
   if (parent.nativeParameters !== null) return "bail";
   const slotType = parent.plan.parameters[slot];
   if (slotType === undefined) return "bail";
 
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}/scalar`;
+  const attempt = new AbortController();
+  const onParentAbort = () => attempt.abort(parent.signal.reason);
+  if (parent.signal.aborted) attempt.abort(parent.signal.reason);
+  else parent.signal.addEventListener("abort", onParentAbort, { once: true });
+
   let scratchGrant: Grant | null = null;
   const keyBatches: KeyBatch[] = [];
   const openReaders: ChunkPages[] = [];
   const openedRoots: Array<Held<GroupRoot>> = [];
   const borrowedMemSegs: MemorySegment[] = [];
   let activeCursor: { close(): void } | null = null;
+  let held = false;
+  let released = false;
 
-  const releaseScratch = () => {
+  const releaseScratch = (abortAttempt: boolean) => {
+    if (released) return;
+    released = true;
+    if (abortAttempt && !attempt.signal.aborted) attempt.abort();
+    parent.signal.removeEventListener("abort", onParentAbort);
     activeCursor?.close();
     activeCursor = null;
     releaseFastScratch(openReaders, openedRoots, borrowedMemSegs, keyBatches, true);
@@ -1505,9 +1541,14 @@ export function tryFastInitPlanSync(
     }
   };
 
+  const bailOut = (): "bail" => {
+    noteInitSlotBailed(parent, slot);
+    return "bail";
+  };
+
   const installScalar = (vec: FlatVector | null): "ok" | "bail" => {
-    releaseScratch();
-    if (vec === null) return "bail";
+    releaseScratch(vec === null);
+    if (vec === null) return bailOut();
     const varlen = vec.data.layout === "varlen" ? vec.data.bytes.byteLength : 0;
     const bytes = Math.max(512, columnStoreFixedBytes([vec.type], 1, 64) + varlen + 128);
     const grant = parent.request.governor.tryAdmit({
@@ -1515,10 +1556,10 @@ export function tryFastInitPlanSync(
       minimumBytes: bytes,
       spillable: false,
     });
-    if (grant === null) return "bail";
+    if (grant === null) return bailOut();
     if (!grant.allocate(bytes)) {
       grant.close();
-      return "bail";
+      return bailOut();
     }
     parent.setInitPlanValue(slot, { vector: vec, bytes }, grant, () => {
       grant.free(bytes);
@@ -1543,7 +1584,7 @@ export function tryFastInitPlanSync(
     const index = parent.view.index(leaf.tableId, leaf.indexId);
     const indexWidth = index.def.columnIds.length;
     if (leaf.op === "keyLookup" && !leaf.keys.every((t) => t.length === indexWidth)) {
-      return "bail";
+      return bailOut();
     }
 
     let grant: Grant | null = null;
@@ -1559,9 +1600,9 @@ export function tryFastInitPlanSync(
           ? cursorMinimum(parent, leaf)
           : 0;
       grant = acquireScratch(Math.max(FAST_SCRATCH_BASE_BYTES, baseMin + 65536));
-      if (grant === null) return "bail";
+      if (grant === null) return bailOut();
       const bound = bindFastParams(subPlan, parent, grant, slotToParent, true);
-      if (bound === null) return "bail";
+      if (bound === null) return bailOut();
       slots = bound;
     }
 
@@ -1569,7 +1610,7 @@ export function tryFastInitPlanSync(
     let offsetVal = 0;
     if (accessTarget.kind === "rows") {
       const bounds = evalLimitOffset(accessTarget.lim, accessTarget.off, slots);
-      if (bounds === null) return "bail";
+      if (bounds === null) return bailOut();
       limitVal = bounds.limit;
       offsetVal = bounds.offset;
       if (limitVal === 0) return installScalar(nullParameter(slotType));
@@ -1583,22 +1624,62 @@ export function tryFastInitPlanSync(
       grant ?? (DENY_ALL as unknown as Grant),
       keyBatches,
     );
-    if (access === null) return "bail";
-    if (!access.empty && access.plans !== null && grant === null) {
-      grant = acquireScratch(Math.max(FAST_SCRATCH_BASE_BYTES, access.planMin + 65536));
-      if (grant === null) return "bail";
+    if (access === null) return bailOut();
+    if (!access.empty && access.plans !== null) {
+      if (grant === null) {
+        grant = acquireScratch(Math.max(FAST_SCRATCH_BASE_BYTES, access.planMin + 65536));
+        if (grant === null) return bailOut();
+      } else if (grant.held - grant.allocated < access.planMin) {
+        const deficit = access.planMin + 65536 - (grant.held - grant.allocated);
+        if (!grant.tryGrow(deficit)) return bailOut();
+      }
     }
     if (accessTarget.kind === "count") {
       let count = 0;
       if (!access.empty) {
-        const counted = countAccessSync(access, index, leaf.op, grant, parent.signal, null, (c) => {
-          activeCursor = c;
-        });
+        const counted = countAccessSync(
+          access,
+          index,
+          leaf.op,
+          grant,
+          attempt.signal,
+          null,
+          (c) => {
+            activeCursor = c;
+          },
+        );
         if (counted.kind === "async") {
-          if (isPromise(counted.next)) counted.next.catch(() => undefined);
-          return "bail";
+          if (!allowAsync) {
+            if (isPromise(counted.next)) counted.next.catch(() => undefined);
+            return bailOut();
+          }
+          held = true;
+          return (async (): Promise<"ok" | "bail"> => {
+            try {
+              const read = await counted.next;
+              attempt.signal.throwIfAborted();
+              const total =
+                read === 0
+                  ? counted.count
+                  : await countOn(counted.cursor, counted.count + read, attempt.signal);
+              const vecs = materializeCountOutputs(
+                accessTarget.outputs,
+                accessTarget.cType,
+                total,
+                slots,
+                parent,
+              );
+              return installScalar(vecs?.[0] ?? null);
+            } catch (error) {
+              releaseScratch(true);
+              if (isFatalFastError(error, parent.signal)) throw error;
+              return bailOut();
+            } finally {
+              releaseScratch(true);
+            }
+          })();
         }
-        if (counted.kind !== "done") return "bail";
+        if (counted.kind !== "done") return bailOut();
         count = counted.count;
       }
       const vecs = materializeCountOutputs(
@@ -1614,7 +1695,7 @@ export function tryFastInitPlanSync(
     if (access.empty) return installScalar(nullParameter(slotType));
 
     const rowsSpec = accessTarget;
-    if (rowsSpec.sorts.length > 0 && !access.ordered) return "bail";
+    if (rowsSpec.sorts.length > 0 && !access.ordered) return bailOut();
     const maxPull = access.ordered
       ? limitVal === null
         ? 2
@@ -1622,13 +1703,13 @@ export function tryFastInitPlanSync(
       : Math.min(FAST_MAX_ROWS + 1, offsetVal + (limitVal === null ? 2 : Math.min(limitVal, 2)));
     const skipCount = access.ordered && offsetVal > 0 ? offsetVal : 0;
 
-    const collected = collectAccess(access, index, grant, parent.signal, skipCount, maxPull);
-    if (collected === null) return "bail";
+    const collected = collectAccess(access, index, grant, attempt.signal, skipCount, maxPull);
+    if (collected === null) return bailOut();
     if (isPromise(collected)) {
       collected.catch(() => undefined);
-      return "bail";
+      return bailOut();
     }
-    if (collected.kind !== "ok") return "bail";
+    if (collected.kind !== "ok") return bailOut();
 
     const win = access.ordered
       ? { start: 0, end: collected.count }
@@ -1637,7 +1718,7 @@ export function tryFastInitPlanSync(
     const finalCount = Math.max(0, win.end - win.start);
     if (finalCount === 0) return installScalar(nullParameter(slotType));
     if (finalCount > 1) {
-      releaseScratch();
+      releaseScratch(true);
       throw new CardinalityError();
     }
 
@@ -1650,16 +1731,24 @@ export function tryFastInitPlanSync(
     const tableMaybe = parent.view.table(leaf.tableId, { budget: DENY_ALL });
     if (isPromise(tableMaybe)) {
       tableMaybe.catch(() => undefined);
-      return "bail";
+      return bailOut();
     }
     if (grant === null) {
       grant = acquireScratch(FAST_SCRATCH_BASE_BYTES);
-      if (grant === null) return "bail";
+      if (grant === null) return bailOut();
     }
     const loc = collected.locators[activeStart] ?? 0;
     const seg = tableSegment(tableMaybe, locatorSegment(loc));
     const pos = locatorPosition(loc);
-    if (seg === undefined || pos >= seg.rowCount) return "bail";
+    if (seg === undefined || pos >= seg.rowCount) return bailOut();
+    if (seg.kind === "group" && parent.view.pages.peek(seg.group.root) === null) return bailOut();
+    const attemptPages: QueryRuntime["view"]["pages"] | undefined =
+      seg.kind === "group"
+        ? {
+            peek: (r, o) => parent.view.pages.peek(r, o),
+            read: (r, o) => parent.view.pages.read(r, { ...o, signal: attempt.signal }),
+          }
+        : undefined;
     const fetched = fetchFromOneSegment(
       seg,
       rowsSpec.fIds,
@@ -1672,18 +1761,19 @@ export function tryFastInitPlanSync(
       openReaders,
       openedRoots,
       borrowedMemSegs,
+      attemptPages,
     );
     if (isPromise(fetched)) {
       fetched.catch(() => undefined);
-      return "bail";
+      return bailOut();
     }
     return installScalar(fetched === null ? null : at(fetched, outExpr.fetchCol));
   } catch (error) {
-    releaseScratch();
+    releaseScratch(true);
     if (error instanceof CardinalityError || isFatalFastError(error, parent.signal)) throw error;
-    return "bail";
+    return bailOut();
   } finally {
-    releaseScratch();
+    if (!held) releaseScratch(true);
   }
 }
 
@@ -1691,14 +1781,41 @@ function resolveFastInitSlots(
   iPlans: ReadonlyMap<number, FastInitPlanSpec>,
   slotsToRun: readonly number[],
   runtime: QueryRuntime,
-): boolean {
-  for (const slot of slotsToRun) {
-    if (runtime.initPlanValue(slot) !== undefined) continue;
-    const spec = iPlans.get(slot);
-    if (spec === undefined) return false;
-    if (tryFastInitPlanSync(runtime, spec.innerPlan, spec, slot, null) !== "ok") return false;
+): MaybePromise<boolean> {
+  const step = (i: number): MaybePromise<boolean> => {
+    for (; i < slotsToRun.length; i++) {
+      const slot = at(slotsToRun, i);
+      if (runtime.initPlanValue(slot) !== undefined) continue;
+      const spec = iPlans.get(slot);
+      if (spec === undefined) return false;
+      const res = tryFastInitPlanSync(runtime, spec.innerPlan, spec, slot, null, true);
+      if (res === "ok") continue;
+      if (res === "bail") return false;
+      return res.then((r) => (r === "ok" ? step(i + 1) : false));
+    }
+    return true;
+  };
+  return step(0);
+}
+
+function withFastInitSlots(
+  iPlans: ReadonlyMap<number, FastInitPlanSpec>,
+  slotsToRun: readonly number[],
+  runtime: QueryRuntime,
+  wentAsync: boolean,
+  fallback: () => MaybePromise<void>,
+  cont: (asyncNow: boolean) => MaybePromise<void> | false,
+): MaybePromise<void> | false {
+  if (slotsToRun.length === 0) return cont(wentAsync);
+  const res = resolveFastInitSlots(iPlans, slotsToRun, runtime);
+  if (isPromise(res)) {
+    return res.then((ok) => {
+      if (!ok) return fallback();
+      const r = cont(true);
+      return r === false ? fallback() : r;
+    });
   }
-  return true;
+  return res ? cont(wentAsync) : wentAsync ? fallback() : false;
 }
 
 function emitFastSingleRow(
@@ -1996,6 +2113,7 @@ function residentSegmentFitsFast(
   retained: boolean,
 ): boolean {
   if (!spec.varlen || seg.portableChunk === undefined) return true;
+  const alreadyBorrowing = isMemoryBorrowing(seg);
   let borrowed = false;
   try {
     for (let c = 0; c < spec.fTypes.length; c++) {
@@ -2026,7 +2144,7 @@ function residentSegmentFitsFast(
     }
     return true;
   } finally {
-    if (borrowed && !retained) endMemoryBorrow(seg);
+    if (borrowed && !retained && !alreadyBorrowing) endMemoryBorrow(seg);
   }
 }
 
@@ -2318,43 +2436,42 @@ function tryFastValues(
   sink: Operator,
   fallback: () => MaybePromise<void>,
 ): MaybePromise<void> | false {
-  if (spec.initSlots.length > 0 && !resolveFastInitSlots(spec.iPlans, spec.initSlots, runtime)) {
-    return false;
-  }
-  const scratchBytes = plan.placeholderCount === 0 ? 4096 : FAST_SCRATCH_BASE_BYTES;
-  return reserveSingleRow(
-    plan,
-    runtime,
-    scratchBytes,
-    null,
-    fallback,
-    (scratch, result, onTransfer, onCommit, state) => {
-      try {
-        const slots = bindFastParams(plan, runtime, scratch);
-        return emitFastSingleRow(
-          runtime,
-          sink,
-          plan,
-          slots === null
-            ? null
-            : materializeCountOutputs(spec.outputs, { kind: "int64" }, 0, slots, runtime),
-          result,
-          onTransfer,
-          onCommit,
-          () => {
-            recordProfile(runtime, spec.inVals, 1);
-            recordProfile(runtime, spec.root, 1);
-            runtime.pipeline();
-          },
-        );
-      } catch (error) {
-        if (state.done || isFatalFastError(error, runtime.signal)) throw error;
-        return "bail";
-      } finally {
-        closeGrant(scratch);
-      }
-    },
-  );
+  return withFastInitSlots(spec.iPlans, spec.initSlots, runtime, false, fallback, () => {
+    const scratchBytes = plan.placeholderCount === 0 ? 4096 : FAST_SCRATCH_BASE_BYTES;
+    return reserveSingleRow(
+      plan,
+      runtime,
+      scratchBytes,
+      null,
+      fallback,
+      (scratch, result, onTransfer, onCommit, state) => {
+        try {
+          const slots = bindFastParams(plan, runtime, scratch);
+          return emitFastSingleRow(
+            runtime,
+            sink,
+            plan,
+            slots === null
+              ? null
+              : materializeCountOutputs(spec.outputs, { kind: "int64" }, 0, slots, runtime),
+            result,
+            onTransfer,
+            onCommit,
+            () => {
+              recordProfile(runtime, spec.inVals, 1);
+              recordProfile(runtime, spec.root, 1);
+              runtime.pipeline();
+            },
+          );
+        } catch (error) {
+          if (state.done || isFatalFastError(error, runtime.signal)) throw error;
+          return "bail";
+        } finally {
+          closeGrant(scratch);
+        }
+      },
+    );
+  });
 }
 
 function tryFastCount(
@@ -2366,49 +2483,46 @@ function tryFastCount(
   indexWidth: number,
   fallback: () => MaybePromise<void>,
 ): MaybePromise<void> | false {
-  if (
-    (spec.lInit.length > 0 && !resolveFastInitSlots(spec.iPlans, spec.lInit, runtime)) ||
-    (spec.oInit.length > 0 && !resolveFastInitSlots(spec.iPlans, spec.oInit, runtime))
-  ) {
-    return false;
-  }
-
-  let preRangePlan: IndexRangePlan | null = null;
-  let scratchBytes =
-    plan.placeholderCount === 0 && spec.lInit.length === 0 ? 4096 : FAST_SCRATCH_BASE_BYTES;
-  const { leaf, encoded } = spec;
-  if (leaf.op === "indexRange" && encoded?.kind === "range" && !encoded.empty) {
-    const { lower, upper } = encoded;
-    const planned = planFastRange(spec, leaf, index, lower, upper);
-    if (planned !== null) preRangePlan = planned.plan;
-    else if (!isExactFullRangeEq(leaf, indexWidth, lower, upper)) return false;
-  }
-  if (leaf.op === "indexRange" && index.planRange !== undefined) {
-    const cursor = preRangePlan?.minimumBytes ?? cursorMinimum(runtime, leaf);
-    scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, cursor + FAST_SCRATCH_BASE_BYTES / 2);
-  }
-  return reserveSingleRow(
-    plan,
-    runtime,
-    scratchBytes,
-    spec.leaf,
-    fallback,
-    (scratch, result, onTransfer, onCommit, state, bail) =>
-      executeFastCountBody(
+  return withFastInitSlots(spec.iPlans, spec.lInit, runtime, false, fallback, (a1) =>
+    withFastInitSlots(spec.iPlans, spec.oInit, runtime, a1, fallback, () => {
+      let preRangePlan: IndexRangePlan | null = null;
+      let scratchBytes =
+        plan.placeholderCount === 0 && spec.lInit.length === 0 ? 4096 : FAST_SCRATCH_BASE_BYTES;
+      const { leaf, encoded } = spec;
+      if (leaf.op === "indexRange" && encoded?.kind === "range" && !encoded.empty) {
+        const { lower, upper } = encoded;
+        const planned = planFastRange(spec, leaf, index, lower, upper);
+        if (planned !== null) preRangePlan = planned.plan;
+        else if (!isExactFullRangeEq(leaf, indexWidth, lower, upper)) return false;
+      }
+      if (leaf.op === "indexRange" && index.planRange !== undefined) {
+        const cursor = preRangePlan?.minimumBytes ?? cursorMinimum(runtime, leaf);
+        scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, cursor + FAST_SCRATCH_BASE_BYTES / 2);
+      }
+      return reserveSingleRow(
         plan,
-        spec,
         runtime,
-        sink,
-        index,
-        indexWidth,
-        scratch,
-        result,
-        onTransfer,
-        onCommit,
-        state,
-        preRangePlan,
-        bail,
-      ),
+        scratchBytes,
+        spec.leaf,
+        fallback,
+        (scratch, result, onTransfer, onCommit, state, bail) =>
+          executeFastCountBody(
+            plan,
+            spec,
+            runtime,
+            sink,
+            index,
+            indexWidth,
+            scratch,
+            result,
+            onTransfer,
+            onCommit,
+            state,
+            preRangePlan,
+            bail,
+          ),
+      );
+    }),
   );
 }
 
@@ -2459,7 +2573,8 @@ function executeFastCountBody(
     plan.placeholderCount === 0 &&
     spec.encoded !== null &&
     spec.encoded.kind === "probe" &&
-    spec.leaf.op === "keyLookup"
+    spec.leaf.op === "keyLookup" &&
+    (index.def.unique || index.planProbe === undefined)
   ) {
     try {
       const locatorCount = probesSync(index, spec.encoded.keys);
@@ -2647,88 +2762,87 @@ function tryFastRows(
 
           // Evaluate projection iPlans lazily only when matching rows reach them, BEFORE
           // retaining any source recipe or admitting the outer working set.
-          if (
-            sizingCount > 0 &&
-            ((spec.iInit.length > 0 && !resolveFastInitSlots(spec.iPlans, spec.iInit, runtime)) ||
-              ((sizingOrderSatisfied || sizingOffsetVal < sizingCount) &&
-                spec.oInit.length > 0 &&
-                !resolveFastInitSlots(spec.iPlans, spec.oInit, runtime)))
-          ) {
-            return sizedAsync ? fallback() : false;
-          }
+          const iRun = sizingCount > 0 ? spec.iInit : [];
+          const oRun =
+            sizingCount > 0 && (sizingOrderSatisfied || sizingOffsetVal < sizingCount)
+              ? spec.oInit
+              : [];
+          return withFastInitSlots(spec.iPlans, iRun, runtime, sizedAsync, fallback, (a1) =>
+            withFastInitSlots(spec.iPlans, oRun, runtime, a1, fallback, (initAsync) => {
+              const scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, sizingMaxPlanMin + 65536);
+              if (scratchBytes + resultBytes > runtime.sizingBytes) {
+                return initAsync ? fallback() : false;
+              }
 
-          const scratchBytes = Math.max(FAST_SCRATCH_BASE_BYTES, sizingMaxPlanMin + 65536);
-          if (scratchBytes + resultBytes > runtime.sizingBytes) {
-            return sizedAsync ? fallback() : false;
-          }
+              // Phase 4: Opportunistically retain a single-chunk resident memtable before reservation
+              // (only when sizing covered the full leaf output and fast-point is ready to reserve).
+              const afterRetain = (retained: boolean): MaybePromise<void> | false => {
+                runtime.signal.throwIfAborted();
 
-          // Phase 4: Opportunistically retain a single-chunk resident memtable before reservation
-          // (only when sizing covered the full leaf output and fast-point is ready to reserve).
-          const afterRetain = (retained: boolean): MaybePromise<void> | false => {
-            runtime.signal.throwIfAborted();
-
-            const reserveWithTable = (
-              execTable: TableSnapshot | null,
-            ): MaybePromise<void> | false => {
-              runtime.signal.throwIfAborted();
-              // Phase 5: Admit execution scratch + result grant atomically via `runtime.reserve(...)`.
-              runtime.beginFastReservation(scratchBytes, resultBytes);
-              const reserved = runtime.reserve([{ rel: spec.leaf, minimum: scratchBytes }]);
-
-              const runAfterReserve = (): MaybePromise<void> => {
-                const grants = runtime.takeFastGrants();
-                if (runtime.signal.aborted) {
-                  grants?.scratch.close();
-                  grants?.result?.close();
+                const reserveWithTable = (
+                  execTable: TableSnapshot | null,
+                ): MaybePromise<void> | false => {
                   runtime.signal.throwIfAborted();
+                  // Phase 5: Admit execution scratch + result grant atomically via `runtime.reserve(...)`.
+                  runtime.beginFastReservation(scratchBytes, resultBytes);
+                  const reserved = runtime.reserve([{ rel: spec.leaf, minimum: scratchBytes }]);
+
+                  const runAfterReserve = (): MaybePromise<void> => {
+                    const grants = runtime.takeFastGrants();
+                    if (runtime.signal.aborted) {
+                      grants?.scratch.close();
+                      grants?.result?.close();
+                      runtime.signal.throwIfAborted();
+                    }
+                    if (grants === null) return fallback();
+                    return executeFastRowsAfterReserve(
+                      plan,
+                      spec,
+                      runtime,
+                      sink,
+                      grants.scratch,
+                      grants.result,
+                      execTable,
+                      retained,
+                      sizingLimitVal,
+                      sizingOffsetVal,
+                      sizingLocators,
+                      sizingCount,
+                      sizingOrderSatisfied,
+                      fallback,
+                    );
+                  };
+
+                  return isPromise(reserved) ? reserved.then(runAfterReserve) : runAfterReserve();
+                };
+
+                if (retained) {
+                  // Re-acquire `runtime.sourceView().table(...)` so execution reads from `recipe.table`.
+                  const retainedTableMaybe = runtime
+                    .sourceView()
+                    .table(spec.leaf.tableId, { budget: DENY_ALL });
+                  return isPromise(retainedTableMaybe)
+                    ? retainedTableMaybe.then((t) => reserveWithTable(t) as MaybePromise<void>)
+                    : reserveWithTable(retainedTableMaybe);
                 }
-                if (grants === null) return fallback();
-                return executeFastRowsAfterReserve(
-                  plan,
-                  spec,
-                  runtime,
-                  sink,
-                  grants.scratch,
-                  grants.result,
-                  execTable,
-                  retained,
-                  sizingLimitVal,
-                  sizingOffsetVal,
-                  sizingLocators,
-                  sizingCount,
-                  sizingOrderSatisfied,
-                  fallback,
-                );
+                return reserveWithTable(table);
               };
 
-              return isPromise(reserved) ? reserved.then(runAfterReserve) : runAfterReserve();
-            };
-
-            if (retained) {
-              // Re-acquire `runtime.sourceView().table(...)` so execution reads from `recipe.table`.
-              const retainedTableMaybe = runtime
-                .sourceView()
-                .table(spec.leaf.tableId, { budget: DENY_ALL });
-              return isPromise(retainedTableMaybe)
-                ? retainedTableMaybe.then((t) => reserveWithTable(t) as MaybePromise<void>)
-                : reserveWithTable(retainedTableMaybe);
-            }
-            return reserveWithTable(table);
-          };
-
-          if (
-            sizingCoversFullLeaf &&
-            sizingCount > 0 &&
-            spec.fIds.length > 0 &&
-            isOneChunk(sizingLocators, sizingCount)
-          ) {
-            const firstLoc = sizingLocators[0] ?? -1;
-            const ret = runtime.retainSourceRow(spec.leaf.tableId, firstLoc);
-            return isPromise(ret)
-              ? ret.then((r) => afterRetain(r) as MaybePromise<void>)
-              : afterRetain(ret);
-          }
-          return afterRetain(false);
+              if (
+                sizingCoversFullLeaf &&
+                sizingCount > 0 &&
+                spec.fIds.length > 0 &&
+                isOneChunk(sizingLocators, sizingCount)
+              ) {
+                const firstLoc = sizingLocators[0] ?? -1;
+                const ret = runtime.retainSourceRow(spec.leaf.tableId, firstLoc);
+                return isPromise(ret)
+                  ? ret.then((r) => afterRetain(r) as MaybePromise<void>)
+                  : afterRetain(ret);
+              }
+              return afterRetain(false);
+            }),
+          );
         };
 
         if (table === null || sizingCount === 0 || spec.fIds.length === 0) {
@@ -2852,6 +2966,7 @@ function tryFastRows(
     const continueWithParamGrant = (
       grant: Grant | null,
       wentAsync: boolean,
+      didInit = false,
     ): MaybePromise<void> | false => {
       const fail = (): MaybePromise<void> | false => {
         closeSizingGrant();
@@ -2865,22 +2980,30 @@ function tryFastRows(
       if (grant === null) return fail();
       sizingGrant = grant;
       try {
-        let slots = bindFastParams(plan, runtime, sizingGrant);
+        const slots = bindFastParams(plan, runtime, sizingGrant);
         if (slots === null) return fail();
         const bounds = evalLimitOffset(spec.lim, spec.off, slots);
         if (bounds === null) return fail();
         if (bounds.limit === 0) return empty();
-        if (spec.lInit.length > 0) {
+        if (!didInit && spec.lInit.length > 0) {
           closeSizingGrant();
-          if (!resolveFastInitSlots(spec.iPlans, spec.lInit, runtime)) return fail();
-          sizingGrant = runtime.governor.tryAdmit({
-            label: LOOKUP_SIZING_LABEL,
-            minimumBytes: needBytes,
-            spillable: false,
-          });
-          if (sizingGrant === null) return fail();
-          slots = bindFastParams(plan, runtime, sizingGrant);
-          if (slots === null) return fail();
+          return withFastInitSlots(
+            spec.iPlans,
+            spec.lInit,
+            runtime,
+            wentAsync,
+            fallback,
+            (aNow) => {
+              const g2 = admitSizingGrant(runtime, LOOKUP_SIZING_LABEL, needBytes);
+              if (isPromise(g2)) {
+                return g2.then((g) => {
+                  const r = continueWithParamGrant(g, true, true);
+                  return r === false ? fallback() : r;
+                });
+              }
+              return continueWithParamGrant(g2, aNow, true);
+            },
+          );
         }
         const access = resolveAccess(spec, index, indexWidth, slots, sizingGrant, sizingKeyBatches);
         if (access === null) return fail();
@@ -3303,6 +3426,7 @@ function gatherStoredChunk(
   openReaders: ChunkPages[],
   /** With it, `positions` are the caller's own, never the shared scratch: a read may retry. */
   ahead: FetchAhead | null,
+  pagesOverride?: QueryRuntime["view"]["pages"],
 ): MaybePromise<FlatVector | null> {
   const finishGather = (
     reader: ChunkPages,
@@ -3355,10 +3479,14 @@ function gatherStoredChunk(
   };
 
   const open = (pos: Uint32Array): MaybePromise<FlatVector | null> => {
-    const reader = runtime.request.reads.open(ahead?.pages ?? runtime.view.pages, chunk, {
-      budget: scratchGrant,
-      ...(directories === undefined ? {} : { directories }),
-    });
+    const reader = runtime.request.reads.open(
+      ahead?.pages ?? pagesOverride ?? runtime.view.pages,
+      chunk,
+      {
+        budget: scratchGrant,
+        ...(directories === undefined ? {} : { directories }),
+      },
+    );
     if (isPromise(reader)) {
       return reader.then((opened) => afterOpen(opened, ownPos(pos)));
     }
@@ -3380,15 +3508,16 @@ function fetchFromOneSegment(
   openReaders: ChunkPages[],
   openedRoots: Array<Held<GroupRoot>>,
   borrowedMemSegs: MemorySegment[],
+  pagesOverride?: QueryRuntime["view"]["pages"],
 ): MaybePromise<FlatVector[] | null> {
   const count = positions.length;
   const colCount = fIds.length;
   const out = new Array<FlatVector>(colCount);
 
   if (seg.kind === "group") {
+    const segPages = pagesOverride ?? runtime.view.pages;
     const dirs = directories ?? directoryCacheFor(runtime.view.pages);
-    const meta =
-      metadata ?? new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages));
+    const meta = metadata ?? new MetadataReader(segPages, metadataCachesFor(runtime.view.pages));
     const gatherCols = (
       held: Held<GroupRoot>,
       pos: Uint32Array,
@@ -3430,6 +3559,7 @@ function fetchFromOneSegment(
             dirs,
             openReaders,
             ahead,
+            pagesOverride,
           );
           if (isPromise(target)) {
             const ownedPos = ownPos(activePos);
@@ -3469,6 +3599,7 @@ function fetchFromOneSegment(
 
   // MemorySegment
   if (seg.portableChunk === undefined) return null;
+  const alreadyBorrowing = isMemoryBorrowing(seg);
   let borrowed = false;
   for (let c = 0; c < colCount; c++) {
     const colId = at(fIds, c);
@@ -3493,7 +3624,7 @@ function fetchFromOneSegment(
         // or bounded memory scan path (`genericProgram`).
         return null;
       }
-      if (!borrowed) {
+      if (!borrowed && !alreadyBorrowing) {
         borrowed = true;
         borrowedMemSegs.push(seg);
       }
