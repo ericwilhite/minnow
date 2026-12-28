@@ -46,7 +46,9 @@ import { LiveFingerprinter, sameFingerprint, type LiveFingerprint } from "./fing
 import {
   LIVE_ERROR_ROOM_BYTES,
   LIVE_ERROR_SCRATCH_BYTES,
+  LIVE_HELD_MS,
   LIVE_MOVED_BYTES,
+  LIVE_PROBE_MS,
   LIVE_REFUSAL_GRACE_MS,
   LIVE_TOGETHER_MS,
   LIVE_UNACKED_DROP_MS,
@@ -78,6 +80,17 @@ class LiveTotals {
   pinned = 0;
   /** Open subscriptions whose dependencies are not known: every commit dirties them. */
   readonly unknown = new Set<Entry>();
+  /** The subscribers that have open subscriptions. */
+  readonly peers = new Map<unknown, Peer>();
+}
+
+/** One subscriber with open subscriptions: a tab. */
+interface Peer {
+  open: number;
+  /** When it was last heard of. */
+  heardAt: number;
+  /** While it does not answer: when the next result is due that finds out whether it does. */
+  quietUntil: number | null;
 }
 
 /**
@@ -141,6 +154,7 @@ class Entry {
   waiting: number | null = null;
   waitingResult = false;
 
+  readonly tab: Peer;
   #attached = false;
   #dependencyBytes = 0;
   #failureBytes = 0;
@@ -158,6 +172,7 @@ class Entry {
     readonly metadata: number,
   ) {
     this.params = params;
+    this.tab = totals.peers.get(peer) ?? { open: 0, heardAt: 0, quietUntil: null };
   }
 
   /** What it keeps until it closes. */
@@ -203,12 +218,15 @@ class Entry {
     if (this.#attached) return;
     this.#attached = true;
     this.totals.pinned += this.pinned;
+    this.tab.open++;
+    this.totals.peers.set(this.peer, this.tab);
     if (!this.#dependenciesKnown) this.totals.unknown.add(this);
   }
   /** Stops counting this entry: it left the runtime's set. */
   detach(): void {
     if (!this.#attached) return;
     this.totals.pinned -= this.pinned;
+    if (--this.tab.open === 0) this.totals.peers.delete(this.peer);
     this.totals.unknown.delete(this);
     this.#attached = false;
   }
@@ -444,9 +462,15 @@ export class LiveRuntime {
         }
       }
       const now = performance.now();
+      let back = false;
       for (const entry of this.#entries) {
         if (entry.waiting === null) continue;
-        if (now - entry.sentAt >= LIVE_UNACKED_DROP_MS) {
+        const since = now - entry.sentAt;
+        if (since >= LIVE_HELD_MS && (entry.cloneBytes > 0 || this.#errorRoomOf === entry)) {
+          back = true;
+          this.#takeBack(entry, now);
+        }
+        if (since >= LIVE_UNACKED_DROP_MS) {
           this.#closeEntry(entry);
           try {
             entry.ended();
@@ -455,6 +479,7 @@ export class LiveRuntime {
           }
         }
       }
+      if (back) this.#roomBack();
       this.#tellUnheard();
       this.#retryShort();
       this.#retryRefused();
@@ -642,6 +667,7 @@ export class LiveRuntime {
       if (this.#closed) throw new Error("Live runtime is closed");
       this.#entries.add(entry);
       entry.attach();
+      this.#heard(entry);
     } catch (failure) {
       this.#free(metadata);
       throw failure;
@@ -650,6 +676,7 @@ export class LiveRuntime {
     this.#schedule();
     return {
       ack: (version, accepted = true) => {
+        this.#heard(entry);
         if (!entry.closed && entry.waiting === version) {
           const result = entry.waitingResult;
           // Returning error credit is not accepting any newer data or rekey watermark.
@@ -671,10 +698,14 @@ export class LiveRuntime {
       },
       refresh: () => {
         if (entry.closed) return;
+        this.#heard(entry);
         this.#dirty(entry);
         this.#schedule();
       },
-      close: () => this.#closeEntry(entry),
+      close: () => {
+        this.#heard(entry);
+        this.#closeEntry(entry);
+      },
     };
   }
   #invalidate(event: CommittedChange): void {
@@ -732,6 +763,30 @@ export class LiveRuntime {
       this.#tell(entry, error);
       this.#emitFailure(entry);
     }
+  }
+  /**
+   * The copy that its tab does not acknowledge is on the way to that tab, and no longer paid for
+   * here: a tab that the browser stopped would keep the room from the others for as long as it
+   * likes. The subscription stays as it is. Its next run waits for the answer, however late, so the
+   * tab gets each result after the one before, and what it lacks is counted from the last it took.
+   */
+  #takeBack(entry: Entry, now: number): void {
+    const { cloneBytes, tab } = entry;
+    entry.cloneBytes = 0;
+    this.#freeError(entry, cloneBytes);
+    // Its page may only lack the room for this one, and take others.
+    if (tab.heardAt < entry.sentAt) tab.quietUntil = now + LIVE_PROBE_MS;
+  }
+  /** The tab of `entry` sent something. */
+  #heard({ tab }: Entry): void {
+    tab.heardAt = performance.now();
+    if (tab.quietUntil === null) return;
+    tab.quietUntil = null;
+    this.#schedule();
+  }
+  /** Whether the tab of `entry` does not answer, and no result is due that finds out whether it does. */
+  #isQuiet({ tab }: Entry): boolean {
+    return tab.quietUntil !== null && performance.now() < tab.quietUntil;
   }
   /** Memory of the live share came back. */
   #roomBack(): void {
@@ -837,6 +892,7 @@ export class LiveRuntime {
     // What the open queries keep whether they run or not is never free.
     const most = this.#limit - LIVE_RUNTIME_BASE_BYTES - this.#totals.pinned,
       { share } = this.#left();
+    const now = performance.now();
     // The last place is only for a quick query, unless one has it.
     const last = this.#width > 1 && quick === 0 && this.#places.size === this.#width - 1;
     for (let at = 0; at < queue.length; at++) {
@@ -848,9 +904,20 @@ export class LiveRuntime {
       }
       const alone = entry.tries >= TRIES_BESIDE;
       if (last && !entry.quick && !alone) continue;
+      if (this.#isQuiet(entry)) continue;
       const room = Math.max(0, Math.min(entry.resultBytes, most));
-      // It waits for an acknowledgement. Meanwhile others run whose results have room.
-      if (room > share) continue;
+      if (room > share) {
+        if (entry.tab.quietUntil !== null) continue;
+        // It waits for acknowledgements. Meanwhile others run whose results have room. After a
+        // while its subscriber is told, like that of a query that was refused.
+        entry.refusedSince ??= now;
+        if (entry.told === null && !this.#unheard.has(entry))
+          this.#unheard.set(
+            entry,
+            this.#refusal("live query result", room, entry.metadata + entry.dependencyBytes),
+          );
+        continue;
+      }
       const estimate = this.#estimate(entry, usable);
       // Memory stays free for writes and for the fixed buffers that a plan admits only later. A
       // quick query leaves less of it: it gives its own back soon.
@@ -860,6 +927,7 @@ export class LiveRuntime {
       if (this.#places.size === 0 || (free >= floor && !alone)) {
         queue.splice(at, 1);
         entry.queued = false;
+        if (entry.tab.quietUntil !== null) entry.tab.quietUntil = now + LIVE_PROBE_MS;
         this.#used += room;
         return {
           entry,
@@ -877,7 +945,7 @@ export class LiveRuntime {
         };
       }
       // Smaller ones go before it only for as long as it would run.
-      if (performance.now() >= entry.since + (entry.cost ?? 0)) return null;
+      if (now >= entry.since + (entry.cost ?? 0)) return null;
     }
     return null;
   }
@@ -1121,7 +1189,7 @@ export class LiveRuntime {
     if (this.governor.queued === true) return true;
     const { share } = this.#left();
     for (const entry of this.#queue)
-      if (this.#ready(entry) && entry.resultBytes > share) return true;
+      if (this.#ready(entry) && entry.resultBytes > share && !this.#isQuiet(entry)) return true;
     return false;
   }
   /**
@@ -1142,7 +1210,8 @@ export class LiveRuntime {
     for (const { entry, since, started } of this.#places)
       if (inRound(entry, since)) yield [entry, now - started];
     for (const entry of this.#queue)
-      if (this.#ready(entry) && inRound(entry, entry.since)) yield [entry, 0];
+      if (this.#ready(entry) && inRound(entry, entry.since) && !this.#isQuiet(entry))
+        yield [entry, 0];
   }
   /** Gives the room for the copy back, unless a run just ended whose result is not sent yet. */
   #freeCopy(): void {

@@ -815,8 +815,9 @@ export interface Failure {
 
 /**
  * A new result for subscription `seq`, sent only after the previous version was acknowledged
- * (`liveAck`, which also releases its frames); changes in between coalesce. Unacknowledged subscriptions are dropped after
- * `LIVE_UNACKED_DROP_MS` (election.ts) with `liveEnded`; a client that wakes later resubscribes.
+ * (`liveAck`, which also releases its frames, unless `LIVE_HELD_MS` did before); changes in between coalesce.
+ * Unacknowledged subscriptions are dropped after `LIVE_UNACKED_DROP_MS` (election.ts) with
+ * `liveEnded`; a client that wakes later resubscribes.
  */
 export interface Live {
   readonly reset?: boolean;

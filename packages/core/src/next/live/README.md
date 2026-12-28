@@ -21,6 +21,13 @@ follows are recorded by `write/live-rekeys.ts`.
   reconnect bypass the 4,096 / 256 caps so already-open live queries are never dropped).
   `onResult` and `onError` promises backpressure delivery; a 60 s unacknowledged delivery ends the
   owner handle and triggers client re-subscription.
+- **Tabs that do not answer:** Two seconds after it was sent (`LIVE_HELD_MS`), the live share no
+  longer pays for an unacknowledged result. The subscription stays, and its next run still waits for
+  the acknowledgement, so a tab gets results in order and none is skipped without the owner knowing.
+  A tab that was not heard of since then gets one result each `LIVE_PROBE_MS`, to see whether it
+  answers.
+- **Waiting for room:** Smaller queries go before one whose result has no room in the live share.
+  After 5 s it says that other live queries hold the memory, like one that was refused.
 - **Request slot:** Initial `done` settles the ordinary request slot. Later `live` updates use their
   own handle and acknowledgement token.
 - **Acknowledgement:** `onResult` resolves once the rows are installed, all or nothing, and rejects
