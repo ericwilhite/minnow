@@ -124,7 +124,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^CREATE TABLE has two PRIMARY KEYs$/u, "42P16"],
   [/^FOREIGN KEY and REFERENCES must name the same number of columns$/u, "42830"],
   [
-    /^(?:CHECK .+|A generated column) cannot take a parameter$|^Parameter numbers start at /u,
+    /^(?:CHECK .+|A generated column) cannot take a parameter$|^Parameter numbers start at /su,
     "42P02",
   ],
   [/^table name ".+" specified more than once$/su, "42712"],
