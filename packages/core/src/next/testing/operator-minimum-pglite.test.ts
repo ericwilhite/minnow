@@ -213,9 +213,14 @@ const statement: fc.Arbitrary<Statement> = fc.oneof(
     sql: `SELECT ${list(on.map((c) => shown(c)))} FROM (SELECT ${on.join(",")} FROM t WHERE id%5<>$x ${op} SELECT ${on.join(",")} FROM t WHERE id%3<2) q`,
   })),
 );
-/** The plan around the statement: on its own, once per row, or beside another nested plan. */
+/**
+ * The plan around the statement: on its own, the first rows of a recursion (which no phase can cut),
+ * once per row, or beside another nested plan.
+ */
 const AROUND = {
   alone: (sql: string) => sql.replaceAll("$x", "1"),
+  "first term of a recursion": (sql: string) =>
+    `WITH RECURSIVE q AS ((${sql.replaceAll("$x", "1")}) UNION ALL SELECT q.* FROM q WHERE false) SELECT * FROM q`,
   "once per row": (sql: string) =>
     `SELECT x.id xid,q.* FROM (SELECT id FROM t WHERE id<=4) x CROSS JOIN LATERAL (${sql.replaceAll("$x", "x.id%5")}) q`,
   "beside another nested plan": (sql: string) =>
@@ -226,7 +231,11 @@ const nested = fc
   .tuple(statement, fc.constantFrom(...(Object.keys(AROUND) as Array<keyof typeof AROUND>)))
   // An ordered or collecting aggregate beside a nested plan is refused with 0A000 at every size.
   .filter(
-    ([{ sql }, around]) => !(around === "beside another nested plan" && sql.includes("string_agg")),
+    ([{ sql }, around]) =>
+      !(
+        (around === "beside another nested plan" || around === "first term of a recursion") &&
+        sql.includes("string_agg")
+      ),
   );
 
 const bag = (rows: readonly unknown[]): string[] => rows.map((row) => JSON.stringify(row)).sort();

@@ -268,8 +268,8 @@ import {
   keySlotBytes,
   type KeySlotSource,
 } from "./key-slots.js";
-import { runCtePlan } from "./cte-rows.js";
-import { rowsBudget, runSharedPlan } from "./shared-rows.js";
+import { rowsBudget, runCtePlan } from "./cte-rows.js";
+import { runPageAttempt } from "./page-attempt.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
@@ -1664,20 +1664,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     };
   };
   const compiledInitPlans = plan.initPlans.map(compileInner);
-  const compiledSharedPlans = (plan.sharedPlans ?? []).map((entry) => {
-    const { attempt, leastBytes } = entry,
+  const compiledAttempts = (plan.pageAttempts ?? []).map((entry) => {
+    const { attempt } = entry,
       { slotMap, ...compiled } = compileInner(entry);
     return {
       ...compiled,
-      leastBytes,
-      attempt:
-        attempt === undefined
-          ? null
-          : {
-              ...attempt,
-              limit: remapBoundSlot(attempt.limit, slotMap) ?? attempt.limit,
-              outerLimit: remapBoundSlot(attempt.outerLimit, slotMap) ?? attempt.outerLimit,
-            },
+      attempt: {
+        ...attempt,
+        limit: remapBoundSlot(attempt.limit, slotMap) ?? attempt.limit,
+        outerLimit: remapBoundSlot(attempt.outerLimit, slotMap) ?? attempt.outerLimit,
+      },
     };
   });
   const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
@@ -2189,16 +2185,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   const prepare = (rel: Rel, pageScan = false): Recipe => {
     const own = prepareOwn(rel, pageScan);
-    // A window bounded by the ranks its filter keeps is computed no further than those. And values
-    // that grow are computed in phases, whose order counts on each producer to run (`jsonFrontier`).
-    if (!("shared" in rel) || windowBounds.has(rel.id) || jsonDescendants.has(rel.id)) return own;
-    const { slot, columns } = rel.shared;
+    // Values that grow are computed in phases, whose order counts on each producer to run
+    // (`jsonFrontier`).
+    if (rel.op !== "project" || rel.attempt === undefined || jsonDescendants.has(rel.id))
+      return own;
+    const slot = rel.attempt;
     return (runtime, downstream, stops, rowsNeeded) =>
-      then(runtime.sharedRows(slot), (rows) =>
+      then(runtime.pageRows(slot), (rows) =>
         rows === null
           ? own(runtime, downstream, stops, rowsNeeded)
           : rows.read(
-              columns,
               counted(runtime, rel, downstream),
               () => stops.some((stop) => stop()),
               runtime.signal,
@@ -2796,7 +2792,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               const out = counted(runtime, rel, downstream),
                 live = recursions.get(runtime) ?? new Map<number, Recursion>();
               recursions.set(runtime, live);
-              const limitBytes = Math.floor(runtime.governor.capBytes / 8);
+              const levelBytes = Math.floor(runtime.governor.capBytes / 8);
               let recursion: Recursion | null = null;
               const check = () => {
                   if (recursion === null) runtime.signal.throwIfAborted();
@@ -2813,7 +2809,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       spill: runtime.request.spill,
                       queryId: runtime.request.queryId,
                       signal: runtime.signal,
-                      limitBytes,
+                      budget: { bytes: levelBytes },
                       check,
                       pace,
                     }),
@@ -7609,7 +7605,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   const program: Program =
     compiledInitPlans.length === 0 &&
-    compiledSharedPlans.length === 0 &&
+    compiledAttempts.length === 0 &&
     compiledCtePlans.length === 0 &&
     !planHasVolatile &&
     keySlots.size === 0
@@ -7626,13 +7622,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               init.originalRoot,
             );
           }
-          if (compiledSharedPlans.length > 0) {
-            const budget = rowsBudget(runtime.request.governor.capBytes);
-            for (const shared of compiledSharedPlans)
-              runtime.registerSharedPlan(shared.slot, () => runSharedPlan(runtime, shared, budget));
-          }
+          const budget = rowsBudget(runtime.request.governor.capBytes);
+          for (const attempt of compiledAttempts)
+            runtime.registerRowsPlan(attempt.slot, () => runPageAttempt(runtime, attempt, budget));
           for (const cte of compiledCtePlans)
-            runtime.registerSharedPlan(cte.slot, () => runCtePlan(runtime, cte));
+            runtime.registerRowsPlan(cte.slot, () => runCtePlan(runtime, cte, budget));
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
           }
@@ -7769,7 +7763,7 @@ function visitRel(
     expr !== null && expr !== undefined && onExpr(expr);
   const checkAll = (list: readonly ScalarExpr[] | null | undefined): boolean =>
     list?.some(onExpr) === true;
-  if ("shared" in node) onSlot?.(node.shared.slot);
+  if (node.op === "project" && node.attempt !== undefined) onSlot?.(node.attempt);
   if (node.op === "cteScan") onSlot?.(node.slot);
   switch (node.op) {
     case "scan":
@@ -7944,10 +7938,8 @@ function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number
 }
 
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
-  if ("shared" in node) {
-    const { slot, columns } = node.shared;
-    node = { ...node, shared: { slot: slotMap.get(slot) ?? slot, columns } };
-  }
+  if (node.op === "project" && node.attempt !== undefined)
+    node = { ...node, attempt: slotMap.get(node.attempt) ?? node.attempt };
   const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
   const mapR = (rel: Rel) => remapRelParamSlots(rel, slotMap);
   const mapPage = ({ page }: { readonly page?: OrderedPage }): { page?: OrderedPage } => {

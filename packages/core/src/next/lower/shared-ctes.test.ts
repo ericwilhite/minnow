@@ -115,7 +115,7 @@ describe("the query of a CTE with a volatile function", () => {
       [1],
       1,
     ],
-    ["a use in an init plan", `${R} SELECT (SELECT max(x) FROM r),count(*) FROM r`, 1, [2], 1],
+    ["a use in an init plan", `${R} SELECT (SELECT max(x) FROM r),x FROM r`, 1, [2], 1],
     [
       "an INSERT",
       "INSERT INTO p WITH r AS (SELECT id,nextval('s') n FROM o) SELECT a.id,a.n,b.n FROM r a JOIN r b ON a.id=b.id",
@@ -193,17 +193,19 @@ describe("the query of a CTE with a volatile function", () => {
     expect(place(apply(scan(901), root))).toEqual({ root: apply(root, root), initPlans: [] });
   });
 
-  it("counts CTE readers inside sharedPlans (page-first attempts) so shared CTEs are never duplicated (B-1)", () => {
+  it("counts CTE readers inside page attempts so shared CTEs are never duplicated", () => {
     const { root } = planOf("SELECT id FROM o"),
       { output } = root;
     const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output });
+    const one = { kind: "const", value: 1 } as const,
+      attempt = { limit: one, outer: 902, outerLimit: one };
     const sharedOnce = placeCtes(scan(901), [], new Map([[-1, root]]), () => 7, [
-      { slot: 1, plan: scan(902), leastBytes: 0 },
+      { slot: 1, plan: scan(902), attempt },
     ]);
     expect(sharedOnce.ctePlans).toEqual([{ slot: 7, plan: root }]);
     expect(sharedOnce.root).toMatchObject({ op: "cteScan", slot: 7 });
-    expect(sharedOnce.sharedPlans).toHaveLength(1);
-    expect(sharedOnce.sharedPlans?.[0]).toMatchObject({
+    expect(sharedOnce.pageAttempts).toHaveLength(1);
+    expect(sharedOnce.pageAttempts?.[0]).toMatchObject({
       slot: 1,
       plan: { op: "cteScan", slot: 7 },
     });
@@ -219,11 +221,11 @@ describe("the query of a CTE with a volatile function", () => {
           inputs: [scan(904), scan(905)],
           output,
         },
-        leastBytes: 0,
+        attempt,
       },
     ]);
     expect(sharedTwiceOnly.ctePlans).toEqual([{ slot: 9, plan: root }]);
-    expect(sharedTwiceOnly.sharedPlans?.[0]?.plan).toMatchObject({
+    expect(sharedTwiceOnly.pageAttempts?.[0]?.plan).toMatchObject({
       op: "setOp",
       inputs: [
         { op: "cteScan", slot: 9 },

@@ -3502,6 +3502,7 @@ export const OPERATOR_MINIMUM_REACH = [
   "ORDER BY",
   "set operation",
   "alone",
+  "first term of a recursion",
   "once per row",
   "beside another nested plan",
   "a hash aggregate that cannot hand over",
@@ -6014,7 +6015,7 @@ export const IN_LIST_REACH = ["short", "long"].flatMap((length) =>
 
 /**
  * Subqueries a statement names several times (next/testing/shared-rows-pglite.test.ts): how they
- * are written, what their uses do, which rows were kept for all uses, and how the keeping ended.
+ * are written, what their uses do, which rows were kept for all uses, and where.
  */
 export const SHARED_ROWS_REACH = [
   "a CTE",
@@ -6035,10 +6036,10 @@ export const SHARED_ROWS_REACH = [
   "repeated keys kept",
   "repeated distinct keys kept",
   "windows kept",
-  "growing values",
+  "growing values kept",
   "an error",
-  "refused part way",
-  "given back between uses",
+  "all on scratch pages",
+  "some on scratch pages",
   "stops and resumes",
 ] as const;
 
