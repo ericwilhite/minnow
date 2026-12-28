@@ -1001,8 +1001,7 @@ class Shared {
     };
     this.probeOutColumns = new Array<Vector>(spec.probeTypes.length);
     this.outColumns = new Array<Vector>(spec.probeTypes.length + spec.buildTypes.length);
-    this.markOutColumns =
-      spec.kind === "mark" ? new Array<Vector>(spec.probeTypes.length + 1) : [];
+    this.markOutColumns = spec.kind === "mark" ? new Array<Vector>(spec.probeTypes.length + 1) : [];
     this.preFilter =
       spec.kind === "inner" && spec.residual?.expr !== undefined
         ? compileResidualPreFilter(

@@ -770,12 +770,7 @@ class Sorter {
     this.groupKept = new Uint16Array(BATCH_ROWS);
     // Bounded unpartitioned top-N sorts rarely reach radix sorting; construct RadixScratch on
     // first radix use while keeping its bytes admitted in SORTER_SCRATCH_BYTES.
-    if (
-      spec.partition > 0 ||
-      spec.keep === null ||
-      spec.keep <= 0 ||
-      spec.keep > BATCH_ROWS
-    ) {
+    if (spec.partition > 0 || spec.keep === null || spec.keep <= 0 || spec.keep > BATCH_ROWS) {
       this.#radix = new RadixScratch();
     }
     this.files = new SpillFiles(

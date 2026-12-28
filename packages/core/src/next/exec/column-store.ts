@@ -33,7 +33,13 @@ import { bigintBytes } from "../memory/governor.js";
 import { layoutOf, type Layout, type PhysicalType } from "../types.js";
 import { int128At, setInt128 } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { allocateData, type FlatVector, type Validity, type Vector, type VectorData } from "../vector/vector.js";
+import {
+  allocateData,
+  type FlatVector,
+  type Validity,
+  type Vector,
+  type VectorData,
+} from "../vector/vector.js";
 import { frameTransferList } from "./frame-buffers.js";
 
 /** A destructive, terminal drain. Capacities survive irreversible detachment. */
