@@ -62,6 +62,54 @@ async function freeze(context: BrowserContext, page: Page): Promise<() => Promis
   };
 }
 
+/** A page with an open dialog runs no code, and no event says so. */
+async function openDialog(page: Page): Promise<() => Promise<void>> {
+  const opened = page.waitForEvent("dialog");
+  await page.evaluate(() => {
+    setTimeout(() => {
+      alert("Still there?");
+    });
+  });
+  const dialog = await opened;
+  return () => dialog.accept();
+}
+
+/**
+ * Lets the page lose the locks that it holds, as WebKit does with a page in the back/forward
+ * cache: they are free for others, and the page is not told.
+ */
+function canLoseLocks(): void {
+  const { locks } = navigator;
+  const request = locks.request.bind(locks) as (
+    name: string,
+    options: LockOptions,
+    held: LockGrantedCallback<unknown>,
+  ) => Promise<unknown>;
+  const holds = new Set<() => void>();
+  Object.defineProperty(locks, "request", {
+    value: (
+      name: string,
+      ...rest: [LockGrantedCallback<unknown>] | [LockOptions, LockGrantedCallback<unknown>]
+    ) => {
+      const [options, held] = rest.length === 1 ? [{}, rest[0]] : rest;
+      let lost = false;
+      return request(name, options, (lock) => {
+        const lose = new Promise<void>((resolve) => {
+          holds.add(() => {
+            lost = true;
+            resolve();
+          });
+        });
+        return Promise.race([held(lock), lose]);
+      }).then((value) => (lost ? new Promise(() => undefined) : value));
+    },
+  });
+  addEventListener("test:lose-locks", () => {
+    for (const lose of holds) lose();
+    holds.clear();
+  });
+}
+
 /** `old` superseded by an incompatible `new`, after a reload that got the old build again. */
 async function supersedeStale(app: App, tabs: readonly string[], newer: string): Promise<void> {
   for (const tab of tabs) app.site.stale.set(tab, current);
@@ -233,6 +281,64 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await app.audit("new", [current, incompatible]);
     });
   });
+
+  for (const role of ["host", "connected"] as const)
+    test(`${store}: a ${role} tab with an open dialog does not hold up the others`, async ({
+      context,
+    }) => {
+      await withApp(context, store, current, async (app) => {
+        const open = async (tab: string) => {
+          const page = await app.open(tab, { work: "write" });
+          await app.answers(tab, current);
+          return page;
+        };
+        if (role === "connected") await open("first");
+        const page = await open("stopped");
+        await open("other");
+        const accept = await openDialog(page);
+        if (role === "connected") await app.close("first");
+        const closed = Date.now();
+        await app.open("next", { work: "write" });
+        await app.answers("next", current);
+        await app.answersAfter(["other"], closed + 1_000);
+        await accept();
+        await app.answersAfter(["stopped", "other", "next"], Date.now() + 1_000);
+        await app.audit("next", [current]);
+      });
+    });
+
+  // No browser under Playwright keeps a page in the back/forward cache, so the events are the
+  // test's own, and so is what WebKit does to the page's locks meanwhile.
+  for (const role of ["host", "connected"] as const)
+    test(`${store}: a ${role} tab back from the back/forward cache without its locks works at once`, async ({
+      context,
+    }) => {
+      await withApp(context, store, current, async (app) => {
+        await context.addInitScript(canLoseLocks);
+        if (role === "connected") {
+          await app.open("other", { work: "write" });
+          await app.answers("other", current);
+        }
+        const page = await app.open("back", { work: "write" });
+        await app.answers("back", current);
+        await page.evaluate(() => {
+          dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        });
+        if (role === "host") {
+          await app.open("other", { work: "write" });
+          await app.answers("other", current);
+        }
+        await page.evaluate(() => dispatchEvent(new Event("test:lose-locks")));
+        await page.waitForTimeout(500);
+        await page.evaluate(() => {
+          dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        const returned = Date.now();
+        await app.answersAfter(["back", "other"], returned + 3_000, 5_000);
+        expect(longestPause(app, "back", returned), "pause after the return").toBeLessThan(3_000);
+        await app.audit("other", [current]);
+      });
+    });
 
   // A page that the browser froze, or that is in the back/forward cache, was told so and then runs
   // no code. The debugger stops this one: Playwright's browsers keep no page in that cache, and
