@@ -272,7 +272,16 @@ const LOAD_TRIES = 3;
  * How long a page that has had an owner tries a worker file that does not load, before it takes
  * itself for out of date: a server that restarts is back by then. Shorter in tests.
  */
-export const loadTiming = { triesMs: 15_000 };
+export const loadTiming = {
+  triesMs: 15_000,
+  /**
+   * A page that waits for older tabs to close asks the owner so often whether they have. It tries
+   * its own worker file, with which it could run the database, after a pause that doubles from
+   * this one to `longestMs`.
+   */
+  olderTabsMs: 5_000,
+  longestMs: 60_000,
+};
 /** Attempts of a request to a broker that never said a word, before the page goes on without it. */
 const SILENT_BROKER_TRIES = 2;
 /** The longest pause between two starts of this page's own owner. */
@@ -282,6 +291,17 @@ const MAX_START_PAUSE_MS = 5_000;
 class WorkerLoadError extends Error {
   constructor() {
     super("The file of the owner worker could not be loaded");
+  }
+}
+
+/** A tab is open that is too old for this page, which cannot run the database in its place. */
+class OlderTabsError extends OwnerUnreachableError {
+  constructor() {
+    super(
+      "a tab with an older version of this app than `minAppVersion` is open, and it is not asked " +
+        "to leave, because this page's own database worker did not start; this page tries again, " +
+        "and works once the older tabs are closed or reloaded",
+    );
   }
 }
 
@@ -401,7 +421,14 @@ export class OwnerConnector {
   #storageFullAt: number | null = null;
   /** Starts refused in a row by full storage. */
   #fullStarts = 0;
-  /** The next attempt for the live queries alone (`#retryForLive`). */
+  /** The last attempt ended with an `OlderTabsError`. */
+  #olderTabs = false;
+  /** This page's worker file loaded, and its owner did not start: no older tab leaves for it. */
+  #startsBadly = false;
+  /** Tries in a row of a worker file that does not load, beside older tabs, and when it is next. */
+  #loadTries = 0;
+  #loadAt = 0;
+  /** The next attempt without anyone asking (`#retryForLive`). */
   #liveRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** How long an owner started here serves, if full storage fails it (host.ts `serveForMs`). */
   readonly #pace = new RestartPace();
@@ -546,17 +573,22 @@ export class OwnerConnector {
             return;
           }
           const terminal = isTerminalStartupError(error);
-          if (terminal || error instanceof WorkerLoadError) {
+          this.#olderTabs = error instanceof OlderTabsError;
+          if (terminal || error instanceof OlderTabsError || error instanceof WorkerLoadError) {
             const detail = new OwnerUnreachableError(error.message);
+            const cause =
+              error instanceof OlderTabsError
+                ? new SupersededError("workerUnavailable", { cause: error })
+                : error;
             this.#status = "unreachable";
             this.#terminalStartup = terminal;
             this.#disarmUnresponsive();
             this.#lastFailure = detail;
-            this.#client.giveUp(error.message, error);
+            this.#client.giveUp(error.message, cause);
             this.#retryForLive();
             this.#notifyState();
             this.#options.onUnreachable?.(detail);
-            throw error;
+            throw cause;
           }
           const failure =
             error instanceof OwnerUnreachableError
@@ -702,20 +734,22 @@ export class OwnerConnector {
    * Connecting gave up while live queries wait for an owner: nobody sends anything, so a timer
    * tries again. Full storage that refused an owner's start doubles the wait with each refusal, up
    * to `restartMaxMs`. An owner that hung, or whose page was frozen, comes back without announcing
-   * itself: it is asked again every `DEFAULT_UNRESPONSIVE_AFTER_MS`.
+   * itself: it is asked again every `DEFAULT_UNRESPONSIVE_AFTER_MS`. Nor do older tabs say that
+   * they close (`OlderTabsError`): that is asked also without a live query.
    */
   #retryForLive(): void {
     const fullAt = this.#storageFullAt;
     if (this.#status !== "unreachable" || !this.#client.gaveUp) return;
     if (this.#terminalStartup && fullAt === null) return;
-    if (this.#client.liveCount === 0) {
+    if (this.#client.liveCount === 0 && !this.#olderTabs) {
       this.#clearLiveRetryTimer();
       return;
     }
     if (this.#liveRetryTimer !== null) return;
     const { restartMs, restartMaxMs } = fullStorageTiming;
-    const wait =
-      fullAt === null
+    const wait = this.#olderTabs
+      ? loadTiming.olderTabsMs
+      : fullAt === null
         ? DEFAULT_UNRESPONSIVE_AFTER_MS
         : fullAt +
           Math.min(restartMs * 2 ** (this.#fullStarts - 1), restartMaxMs) -
@@ -723,7 +757,7 @@ export class OwnerConnector {
     this.#liveRetryTimer = setTimeout(
       () => {
         this.#liveRetryTimer = null;
-        if (this.#client.liveCount > 0) this.#retryIfUnreachable();
+        if (this.#client.liveCount > 0 || this.#olderTabs) this.#retryIfUnreachable();
       },
       Math.max(0, wait),
     );
@@ -935,10 +969,9 @@ export class OwnerConnector {
           // after a broker died without a word, about to register with this one.
           elsewhere = owner?.broker !== undefined && owner.broker !== this.#brokerInstance;
           await this.#untilClosed(
-            this.#nextRegistration(
-              elsewhere ? Math.min(retryMs, OTHER_BROKER_WAIT_MS) : retryMs,
+            this.#nextRegistration(elsewhere ? Math.min(retryMs, OTHER_BROKER_WAIT_MS) : retryMs, [
               watch.gone,
-            ),
+            ]),
           );
         } finally {
           watch.stop();
@@ -1058,7 +1091,7 @@ export class OwnerConnector {
   ): Promise<boolean> {
     // An owner may make way for this hello (`minAppVersion`), and the other tabs then wait for this
     // client only while it holds its liveness lock (`#yield`).
-    if (this.#client.minAppVersion > 0 && !this.#client.asksNobody) await this.#acquireLiveness();
+    if (this.#client.minAppVersion > 0 && !this.#client.waits) await this.#acquireLiveness();
     // The owner holds the host lock: a grant to this watch means it died mid-handshake.
     const abandon = ownedController();
     const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
@@ -1102,8 +1135,12 @@ export class OwnerConnector {
       this.#ownFailures = 0;
       this.#unloadedSince = null;
       this.#ownStartAt = 0;
-      if (this.#hosting !== null)
+      this.#client.waits = true;
+      this.#loadTries = this.#loadAt = 0;
+      if (this.#hosting !== null) {
         this.#client.asksNobody = (welcome.engine ?? 0) < this.#client.engine;
+        this.#startsBadly = false;
+      }
       this.#fresh = false;
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
@@ -1145,10 +1182,44 @@ export class OwnerConnector {
         await this.#untilClosed(this.#nextRegistration(HANDOVER_RETRY_MS));
         return false;
       }
+      if (error.reason === "olderTabs") {
+        if (!(await this.#loads())) throw new OlderTabsError();
+        this.#client.waits = false;
+        return false;
+      }
       // steppingDown or staleGeneration: try again.
       await this.#untilClosed(this.#nextRegistration(10));
       return false;
     }
+  }
+
+  /**
+   * Whether this page could run the database in the place of older tabs, as far as that shows
+   * before they leave: its worker file loads. The worker is given no name of a database, so it
+   * ends without touching one.
+   */
+  async #loads(): Promise<boolean> {
+    const { startOwner, context } = this.#options;
+    if (this.#startsBadly || performance.now() < this.#loadAt) return false;
+    if (startOwner === null || !canHost(context())) return false;
+    const { port1, port2 } = new MessageChannel();
+    let handle: OwnerHandle | null = null;
+    let loaded = false;
+    try {
+      const probe = { database: "", build: "", clientPort: port2, brokerPort: null, settings: {} };
+      handle = startOwner(probe);
+      await this.#untilClosed(handle.ready);
+    } catch (error) {
+      loaded = handle !== null && !(error instanceof WorkerLoadError);
+    } finally {
+      handle?.terminate();
+      port1.close();
+    }
+    this.#throwIfClosed();
+    const { olderTabsMs, longestMs } = loadTiming;
+    if (!loaded)
+      this.#loadAt = performance.now() + Math.min(olderTabsMs * 2 ** this.#loadTries++, longestMs);
+    return loaded;
   }
 
   /**
@@ -1266,7 +1337,7 @@ export class OwnerConnector {
       channel.port1.close();
       channel.port2.close();
       brokerPort?.close();
-      this.#client.asksNobody = true;
+      this.#client.asksNobody = this.#client.waits = true;
       throw error; // start() releases the pending election and arms the waiting-SQL deadline.
     }
     starting.handle = handle;
@@ -1358,9 +1429,10 @@ export class OwnerConnector {
   #ownStartFailed(error: unknown): Error | null {
     if (this.#asked && !this.#client.asksNobody)
       this.#announcements?.postMessage({ t: "cannotHost" } satisfies SkewSignal);
-    this.#client.asksNobody = true;
-    if (isTerminalStartupError(error)) return error;
+    this.#client.asksNobody = this.#client.waits = true;
     const unloaded = error instanceof WorkerLoadError;
+    this.#startsBadly = !unloaded;
+    if (isTerminalStartupError(error)) return error;
     const pause = Math.min((unloaded ? 500 : 50) * 2 ** this.#ownFailures++, MAX_START_PAUSE_MS);
     this.#ownStartAt =
       performance.now() + (unloaded && this.#asked ? HANDOVER_YIELD_MS + pause : pause);
@@ -1400,61 +1472,40 @@ export class OwnerConnector {
     if (channel === null) return { t: "noOwner" };
     const port = new ChannelPort(channel);
     const watch = watchLock(locks, hostLockName(database));
-    return new Promise((resolve, reject) => {
-      const settle = () => {
-        clearTimeout(timer);
-        ownedSignal(watch.gone).removeEventListener("abort", none);
-        ownedOrNone(signal)?.removeEventListener("abort", none);
-        this.#registered = this.#registered.filter((wake) => wake !== none);
+    const answered = ownedController();
+    let answer = null as LinkAnswer | null;
+    port.onmessage = (event: MessageEvent) => {
+      answer = event.data as LinkAnswer | null;
+      if (answer?.t === "linked" || answer?.t === "versionMismatch") answered.abort();
+    };
+    this.#announcements.postMessage({
+      t: "connect",
+      v: BROKER_PROTOCOL,
+      link,
+    } satisfies SkewSignal);
+    const registeredEpoch = this.#registeredEpoch;
+    const brokered = this.#openBroker !== null;
+    await this.#nextRegistration(
+      brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
+      [watch.gone, answered.signal],
+      () => {
         watch.stop();
-      };
-      const abandon = () => {
-        settle();
         // An owner that opened its end meanwhile ends the connection.
-        leave(port);
-      };
-      const none = () => {
-        abandon();
-        resolve({ t: "noOwner" });
-      };
-      const brokered = this.#openBroker !== null;
-      const timer = setTimeout(
-        () => {
-          if (brokered) {
-            none();
-            return;
-          }
-          abandon();
-          reject(noBrokerError(this.#options.openBroker !== null));
-        },
-        brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
+        if (answer?.t !== "linked") leave(port);
+      },
+    );
+    const silent =
+      !watch.gone.aborted && signal?.aborted !== true && this.#registeredEpoch === registeredEpoch;
+    if (answer?.t === "linked") return { t: "port", port, ownerId: answer.ownerId };
+    if (answer?.t === "versionMismatch") {
+      this.#brokerNewer = answer.supportedMin > BROKER_PROTOCOL;
+      throw new OwnerUnreachableError(
+        brokerMismatchReason(answer.supportedMin, answer.supportedMax) ??
+          "the owner refused this build's connection request",
       );
-      this.#registered.push(none);
-      ownedSignal(watch.gone).addEventListener("abort", none, { once: true });
-      ownedOrNone(signal)?.addEventListener("abort", none, { once: true });
-      port.onmessage = (event: MessageEvent) => {
-        const answer = event.data as LinkAnswer | null;
-        if (answer?.t === "linked") {
-          settle();
-          resolve({ t: "port", port, ownerId: answer.ownerId });
-          return;
-        }
-        if (answer?.t !== "versionMismatch") return;
-        this.#brokerNewer = answer.supportedMin > BROKER_PROTOCOL;
-        abandon();
-        reject(
-          new OwnerUnreachableError(
-            brokerMismatchReason(answer.supportedMin, answer.supportedMax) ??
-              "the owner refused this build's connection request",
-          ),
-        );
-      };
-      this.#announcements?.postMessage({
-        t: "connect",
-        v: BROKER_PROTOCOL,
-        link,
-      } satisfies SkewSignal);
-    });
+    }
+    if (silent && !brokered) throw noBrokerError(this.#options.openBroker !== null);
+    return { t: "noOwner" };
   }
 
   // ---- broker ----
@@ -1697,22 +1748,31 @@ export class OwnerConnector {
     for (const wake of this.#registered.splice(0)) wake();
   }
 
-  /** Resolves on the next owner registration, after `ms`, or when `gone` aborts. */
-  #nextRegistration(ms: number, gone?: AbortSignal): Promise<void> {
+  /**
+   * Resolves on the next owner registration, after `ms`, or when one of `until` aborts. `ended`
+   * runs in the same task, so that `close()` leaves nothing open.
+   */
+  #nextRegistration(
+    ms: number,
+    until: readonly AbortSignal[] = [],
+    ended?: () => void,
+  ): Promise<void> {
     return new Promise((resolve) => {
-      const signal = this.#attempt?.signal;
+      // close() aborts the attempt: no timer of it may stay.
+      const attempt = this.#attempt?.signal;
+      const signals = attempt === undefined ? until : [attempt, ...until];
       const done = () => {
         clearTimeout(timer);
-        ownedOrNone(gone)?.removeEventListener("abort", done);
-        ownedOrNone(signal)?.removeEventListener("abort", done);
+        for (const signal of signals) ownedSignal(signal).removeEventListener("abort", done);
         this.#registered = this.#registered.filter((wake) => wake !== done);
+        ended?.();
         resolve();
       };
       const timer = setTimeout(done, ms);
       this.#registered.push(done);
-      ownedOrNone(signal)?.addEventListener("abort", done, { once: true });
-      ownedOrNone(gone)?.addEventListener("abort", done, { once: true });
-      if (signal?.aborted || gone?.aborted) done();
+      for (const signal of signals)
+        ownedSignal(signal).addEventListener("abort", done, { once: true });
+      if (signals.some((signal) => signal.aborted)) done();
     });
   }
 
@@ -1805,43 +1865,25 @@ export class OwnerConnector {
    * superseded by a newer one. Nobody owns once `gone` aborts.
    */
   async #settleSkew(gone: AbortSignal): Promise<OwnerSignal | null> {
-    const signal = this.#attempt?.signal;
-    if (signal === undefined) return null;
     this.#throwIfClosed();
+    const signal = this.#attempt?.signal;
+    if (signal === undefined || gone.aborted) return null;
     const channel = openChannel(skewChannelName(this.#options.database));
     if (channel === null) return null;
-    const owner = await new Promise<OwnerSignal | null>((resolve) => {
-      let finished = false;
-      const finish = (owner: OwnerSignal | null) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        ownedSignal(signal).removeEventListener("abort", cancel);
-        ownedSignal(gone).removeEventListener("abort", cancel);
-        this.#registered = this.#registered.filter((wake) => wake !== cancel);
-        channel.close();
-        resolve(owner);
-      };
-      const cancel = () => finish(null);
-      const timer = setTimeout(cancel, 200);
-      this.#registered.push(cancel);
-      // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
-      // this timer and channel alive until the discovery timeout.
-      ownedSignal(signal).addEventListener("abort", cancel, { once: true });
-      ownedSignal(gone).addEventListener("abort", cancel, { once: true });
-      if (signal.aborted || gone.aborted) {
-        cancel();
-        return;
-      }
-      channel.onmessage = (event: MessageEvent) => {
-        const message = event.data as SkewSignal;
-        if (message.t === "owner") finish(message);
-      };
-      channel.postMessage({
-        t: "whoOwns",
-        protocol: this.#client.protocol,
-        broker: this.#brokerInstance,
-      } satisfies SkewSignal);
+    const answered = ownedController();
+    let owner = null as OwnerSignal | null;
+    channel.onmessage = ({ data }: MessageEvent<SkewSignal | null>) => {
+      if (owner !== null || data?.t !== "owner") return;
+      owner = data;
+      answered.abort();
+    };
+    channel.postMessage({
+      t: "whoOwns",
+      protocol: this.#client.protocol,
+      broker: this.#brokerInstance,
+    } satisfies SkewSignal);
+    await this.#nextRegistration(200, [gone, answered.signal], () => {
+      channel.close();
     });
     if (owner === null || signal.aborted || this.#status === "closed") return null;
     // Overlapping ranges can talk (the handshake negotiates): only a disjoint owner is skew.

@@ -350,12 +350,12 @@ export class OwnerServer {
     return this.#steppingDown;
   }
 
-  /** The newer build this owner makes way for (`handOver`). */
   /** The oldest version of the app that this owner welcomes. */
   get minAppVersion(): number {
     return this.#minAppVersion;
   }
 
+  /** The newer build this owner makes way for (`handOver`). */
   get successor(): Successor | null {
     return this.#successor;
   }
@@ -515,21 +515,23 @@ export class OwnerServer {
   /**
    * What a client of these app versions must make way for, or null if it may connect. If this
    * page, or a tab that is connected, is too old for it, the owner hands the database over: every
-   * tab then ends what it does and learns whether it may connect again.
+   * tab then ends what it does and learns whether it may connect again. A client that `waits` is
+   * told `olderTabs` instead, and changes nothing.
    */
   tooOldFor(client: {
     readonly clientId: string;
     readonly appVersion: number;
     readonly minAppVersion: number;
-  }): Successor | null {
+    readonly waits: boolean;
+  }): Successor | "olderTabs" | null {
     const least = client.minAppVersion;
     if (least > this.#minAppVersion) {
-      this.#minAppVersion = least;
-      if (
+      const older =
         appVersionOf(this.#options.appVersion) < least ||
-        [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least)
-      )
-        this.#options.makeWay?.({ ...this.#ownBuild(), clientId: client.clientId });
+        [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least);
+      if (older && client.waits) return "olderTabs";
+      this.#minAppVersion = least;
+      if (older) this.#options.makeWay?.({ ...this.#ownBuild(), clientId: client.clientId });
     }
     return this.#successor ?? (client.appVersion < this.#minAppVersion ? this.#ownBuild() : null);
   }
@@ -1117,8 +1119,19 @@ class Connection {
       clientId: hello.clientId,
       appVersion: appVersionOf(hello.appVersion),
       minAppVersion: appVersionOf(hello.minAppVersion),
+      waits: hello.waits === true,
     };
     const successor = server.tooOldFor(app);
+    if (successor === "olderTabs") {
+      this.post({
+        t: "refused",
+        reason: "olderTabs",
+        ownerProtocol: protocol,
+        ownerBuild: server.options.build,
+      });
+      this.end("refused");
+      return;
+    }
     if (successor !== null) {
       this.#refuseSuperseded(successor);
       return;

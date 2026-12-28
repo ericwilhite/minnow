@@ -389,17 +389,15 @@ it("a newer tab that cannot host leaves the database to the old build", async ()
   await old().db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
   const next = open(null, [], { appVersion: 2, minAppVersion: 2 });
   next.unloaded = true;
-  const write = next.db.execute("INSERT INTO t VALUES (1)");
-  await write;
-  await until(() => old().db.status === "ready");
-  const reloads = page.reloads;
-  expect(reloads).toBeLessThanOrEqual(2);
   for (let i = 0; i < 20; i++) {
-    await next.db.query("SELECT 1");
-    expect((await old().db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
-    await sleep(50);
+    await expect(next.db.execute("INSERT INTO t VALUES (1)")).rejects.toMatchObject({
+      code: "MINNOW_SUPERSEDED",
+      reason: "workerUnavailable",
+    });
+    expect((await old().db.query("SELECT id FROM t")).rows()).toEqual([]);
+    await sleep(20);
   }
-  expect([page.reloads, old().hosts.length]).toEqual([reloads, 1]);
+  expect([page.reloads, old().hosts.length]).toEqual([0, 1]);
 });
 
 it("a free database is no news to a page that found nobody there", async () => {

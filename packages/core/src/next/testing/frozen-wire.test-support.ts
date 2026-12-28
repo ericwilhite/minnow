@@ -153,19 +153,30 @@ export const FROZEN_WORKER_STATUS = {
   },
 } as const;
 
-/** Why an owner refuses a `hello`. An unknown reason makes 1.0.0 connect again. */
+/**
+ * Why an owner refuses a `hello`. An unknown reason makes 1.0.0 connect again. `olderTabs` only
+ * answers a hello that `waits`; the others answer any.
+ */
 export const FROZEN_REFUSALS = [
   "version",
   "superseded",
   "steppingDown",
   "staleGeneration",
   "databaseReplaced",
+  "olderTabs",
 ] as const;
 
 /** The successor where a client's version of the app is too old for the database's tabs. */
 export const FROZEN_APP_SUCCESSOR = { ...SUCCESSOR, minAppVersion: 2 } as const;
 
-/** The part of the protocol that every version shares. */
+/**
+ * The part of the protocol that every version shares.
+ *
+ * `waits` in the hello: the owner must not make older tabs leave for `minAppVersion`, and refuses
+ * with `olderTabs` while one is open. An owner takes a hello without it as `false`, and makes them
+ * leave. An owner that does not know the field would do so too: the older tabs then leave for a
+ * tab that may not be able to run the database, and come back when that one says `cannotHost`.
+ */
 export const FROZEN_MESSAGES = {
   hello: {
     t: "hello",
@@ -178,6 +189,7 @@ export const FROZEN_MESSAGES = {
     engine: ENGINE,
     appVersion: 0,
     minAppVersion: 0,
+    waits: true,
     clientId: "00112233445566778899aabbccddeeff",
     livenessLock: FROZEN_NAMES.clientLock,
     previousOwnerId: null,

@@ -386,6 +386,8 @@ export const SUPERSEDED_PAGE_STATES = [
   "a page whose cache keeps the old build",
   "a page that reloads into the newer build",
   "a newer tab that cannot host",
+  "a newer tab waits for the older ones",
+  "a newer tab that waited works",
   "another old tab takes the database",
   "a broker that never answers",
   "a broker of a later build",

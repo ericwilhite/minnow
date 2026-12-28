@@ -2,7 +2,9 @@
  * Generated: tabs of two builds of an app come and go, and pages that are left behind reload. Law
  * (engine/workers.mdx "A tab that is too old", `reloadTiming`): a page reloads at most four times
  * within a minute, whatever happens; and once an owner that it can use has the database, or nobody
- * has it, every page works again soon.
+ * has it, every page works again soon. Law (engine/workers.mdx "Changes that older tabs cannot work
+ * with"): no tab is ready while one that is too old for it uses the database, and older tabs leave
+ * only for a tab whose worker file loads.
  */
 import * as fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
@@ -10,6 +12,7 @@ import { createReach, SUPERSEDED_PAGE_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { sleep, until } from "../async.test-support.js";
 import { loadTiming } from "../owner/connector.js";
+import { SupersededError } from "../owner/errors.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { PROTOCOL_VERSION } from "../owner/protocol.js";
 import { reloadTiming } from "../owner/superseded-page.js";
@@ -22,10 +25,10 @@ const SCALE = 100;
 const RECOVERS_MS = 10_000;
 
 const production = { ...reloadTiming };
-const triesMs = loadTiming.triesMs;
+const loads = { ...loadTiming };
 afterEach(() => {
   Object.assign(reloadTiming, production);
-  loadTiming.triesMs = triesMs;
+  Object.assign(loadTiming, loads);
 });
 
 const BROKERS = {
@@ -48,7 +51,12 @@ const step = fc.oneof(
   },
   {
     weight: 5,
-    arbitrary: fc.record({ t: fc.constant("newer" as const), broker, unloaded: fc.boolean() }),
+    arbitrary: fc.record({
+      t: fc.constant("newer" as const),
+      broker,
+      // The server does not have the newer build's worker file: for good, or for so many ms.
+      unloaded: fc.constantFrom(false, false, true, 50, 100, 150),
+    }),
   },
   // The newer tabs close; another old one opens at once, or later.
   { weight: 3, arbitrary: fc.record({ t: fc.constant("leave" as const), taken: fc.boolean() }) },
@@ -63,7 +71,7 @@ const step = fc.oneof(
   },
 );
 const history = fc.record({
-  skew: fc.constantFrom("protocol", "app" as const),
+  skew: fc.constantFrom("protocol", "app", "app" as const),
   first: fc.record({ broker, cached: fc.boolean() }),
   steps: fc.array(fc.tuple(step, fc.nat(250)), { minLength: 4, maxLength: 10 }),
 });
@@ -71,9 +79,15 @@ const history = fc.record({
 /** What runs in a tab. */
 interface Running {
   readonly status: string;
+  /** What a query of it fails with, or null. */
+  query(): Promise<unknown>;
   close(): Promise<void>;
   /** Takes away the file of its owner worker, or puts it back. */
   unload(gone: boolean): void;
+}
+
+interface Watched extends Running {
+  onStatus(listener: (status: string) => void): void;
 }
 
 /** One tab of the browser: its page, and the build that it runs. */
@@ -95,7 +109,11 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
       settlesMs: production.settlesMs / SCALE,
       askAgainMs: production.askAgainMs.map((ms) => ms / SCALE),
     });
-    loadTiming.triesMs = triesMs / SCALE;
+    Object.assign(loadTiming, {
+      triesMs: loads.triesMs / SCALE,
+      olderTabsMs: loads.olderTabsMs / SCALE,
+      longestMs: loads.longestMs / SCALE,
+    });
     const reach = createReach("next-owner-superseded-pages", SUPERSEDED_PAGE_STATES, {
       minimum: 2,
     });
@@ -110,27 +128,44 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
         const closing: Array<Promise<unknown>> = [];
         const timers: Array<ReturnType<typeof setTimeout>> = [];
         let over = false;
+        // Whether a tab of the newer build was open that could run the database.
+        let couldHost = false;
+        const beside: string[] = [];
         const close = (tab: Running) => {
           closing.push(tab.close().catch(() => undefined));
         };
-        const client = (options: TabOptions): Running => {
+        const client = (options: TabOptions): Watched => {
           const tab = world.tab({ announcements: true, ...options });
           void tab.db.ready().catch(() => undefined);
           return {
             get status() {
               return tab.db.status;
             },
+            query: () =>
+              tab.db.query("SELECT 1").then(
+                () => null,
+                (error: unknown) => error,
+              ),
             close: () => tab.db.close(),
             unload: (gone) => {
               tab.unloaded = gone;
+            },
+            onStatus: (listener) => {
+              tab.db.onStatusChange(listener);
             },
           };
         };
         const open = (newer: boolean, page: Page | null, options: TabOptions, hosts = true) => {
           if (skew === "protocol" && newer && hosts) {
             const build = new NewerBuild(world);
-            return { status: "ready", close: () => build.close(), unload: () => undefined };
+            return {
+              status: "ready",
+              query: () => Promise.resolve(null),
+              close: () => build.close(),
+              unload: () => undefined,
+            };
           }
+          if (newer && hosts) couldHost = true;
           const protocol = PROTOCOL_VERSION + 1;
           const tab = client({
             lifecycleTarget: page?.target ?? null,
@@ -148,7 +183,29 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
                 : {}),
           });
           tab.unload(!hosts);
+          if (newer && skew === "app") watch(tab);
           return tab;
+        };
+        /** Checks each time that a newer tab gets ready that no older one is served beside it. */
+        const watch = (tab: Watched) => {
+          let turn = 0;
+          let waited = false;
+          tab.onStatus((status) => {
+            const now = ++turn;
+            if (status === "unresponsive")
+              void tab.query().then((error) => {
+                if (!(error instanceof SupersededError)) return;
+                waited = true;
+                entered.add("a newer tab waits for the older ones");
+              });
+            if (status !== "ready") return;
+            if (waited) entered.add("a newer tab that waited works");
+            for (const old of pages.filter(({ newer }) => !newer))
+              void old.tab.query().then((error) => {
+                if (error === null && turn === now && !over)
+                  beside.push(`the old tab is ${old.tab.status}`);
+              });
+          });
         };
         const openPage = (options: TabOptions, cached: boolean) => {
           const page = new Page(world);
@@ -204,8 +261,16 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
               if (pages.length < 4) openPage(BROKERS[next.broker], next.cached);
               return;
             case "newer": {
-              if (next.unloaded) entered.add("a newer tab that cannot host");
-              newerTabs.push(open(true, null, BROKERS[next.broker], !next.unloaded));
+              if (next.unloaded !== false) entered.add("a newer tab that cannot host");
+              const tab = open(true, null, BROKERS[next.broker], next.unloaded === false);
+              newerTabs.push(tab);
+              if (typeof next.unloaded === "number")
+                timers.push(
+                  setTimeout(() => {
+                    couldHost = true;
+                    tab.unload(false);
+                  }, next.unloaded),
+                );
               return;
             }
             case "leave":
@@ -242,6 +307,11 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
           for (const [next, ms] of steps) {
             run(next);
             await sleep(ms);
+            if (!couldHost && skew === "app")
+              expect(
+                pages.flatMap(({ reloadedAt }) => reloadedAt),
+                "older tabs left for one that cannot host",
+              ).toEqual([]);
           }
           for (const timer of timers.splice(0)) clearTimeout(timer);
           away(false);
@@ -250,6 +320,7 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
             pages.filter(({ newer }) => newer),
             "a page of the newer build",
           );
+          expect(beside, "an older tab is served beside a newer one").toEqual([]);
           // Every newer tab goes, and the server has the old build again.
           for (const opened of pages) opened.cached = true;
           for (const { tab } of pages.filter(({ newer }) => newer)) close(tab);
@@ -274,7 +345,7 @@ it.each(seedsFor("next-owner-superseded-pages", [0x51de, 0x51df]))(
         }
         reach.recordHistory(entered);
       }),
-      { seed, numRuns: 12, endOnFailure: true },
+      { seed, numRuns: 16, endOnFailure: true },
     );
     reach.assertReached();
   },
