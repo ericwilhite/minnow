@@ -667,7 +667,10 @@ class Sorter {
    * This charged buffer is distinct from keptRows, which full-key filtering overwrites.
    */
   readonly groupKept: Uint16Array;
-  readonly radix: RadixScratch;
+  #radix: RadixScratch | null = null;
+  get radix(): RadixScratch {
+    return (this.#radix ??= new RadixScratch());
+  }
   #groupKeptCount = 0;
   /**
    * Compare mode: the resident rows' decoded operands by row id, charged as the rows arrive, so
@@ -765,7 +768,16 @@ class Sorter {
     this.partLengths = new Int32Array(BATCH_ROWS);
     this.#identity = BATCH_IDENTITY;
     this.groupKept = new Uint16Array(BATCH_ROWS);
-    this.radix = new RadixScratch();
+    // Bounded unpartitioned top-N sorts rarely reach radix sorting; construct RadixScratch on
+    // first radix use while keeping its bytes admitted in SORTER_SCRATCH_BYTES.
+    if (
+      spec.partition > 0 ||
+      spec.keep === null ||
+      spec.keep <= 0 ||
+      spec.keep > BATCH_ROWS
+    ) {
+      this.#radix = new RadixScratch();
+    }
     this.files = new SpillFiles(
       context.spill,
       context.queryId,
