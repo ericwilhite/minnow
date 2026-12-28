@@ -539,6 +539,48 @@ export const MERGE_CHILDREN_REACH = [
   "MERGE, a trigger on rows that reference themselves",
 ] as const;
 
+/** next/testing/reused-key-pglite.test.ts: a MERGE that gives a deleted key to another row. */
+export const REUSED_KEY_REACH = [
+  "refused, the key goes to an UPDATE",
+  "refused, the key goes to an INSERT",
+  "refused, ON DELETE CASCADE",
+  "refused, ON DELETE SET NULL",
+  "refused, ON DELETE SET DEFAULT",
+  "refused, ON UPDATE left out",
+  "refused, ON UPDATE CASCADE",
+  "refused, ON UPDATE SET NULL",
+  "refused, ON UPDATE SET DEFAULT",
+  "refused, ON UPDATE RESTRICT",
+  "refused, ON UPDATE NO ACTION",
+  "refused, two keys",
+  "refused, a grandchild",
+  "refused, a trigger, as it chooses",
+  "refused, a trigger, row by row",
+  "refused, a trigger, native commands",
+  "accepted, the key goes to an UPDATE",
+  "accepted, the key goes to an INSERT",
+  "accepted, ON DELETE CASCADE",
+  "accepted, ON DELETE SET NULL",
+  "accepted, ON DELETE SET DEFAULT",
+  "accepted, ON DELETE RESTRICT",
+  "accepted, ON DELETE NO ACTION",
+  "accepted, ON UPDATE left out",
+  "accepted, ON UPDATE CASCADE",
+  "accepted, ON UPDATE SET NULL",
+  "accepted, ON UPDATE SET DEFAULT",
+  "accepted, ON UPDATE RESTRICT",
+  "accepted, ON UPDATE NO ACTION",
+  "accepted, with children",
+  "accepted, two keys",
+  "accepted, a grandchild",
+  "accepted, a trigger, as it chooses",
+  "accepted, a trigger, row by row",
+  "accepted, a trigger, native commands",
+  "accepted, no deleted key is taken",
+  "accepted, a changed key is taken",
+  "PostgreSQL refuses it",
+] as const;
+
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
 export const REFERENTIAL_FIRST_RULE_REACH = [
   "UPDATE",

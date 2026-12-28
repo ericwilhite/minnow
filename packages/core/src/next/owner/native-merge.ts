@@ -47,8 +47,8 @@ export function clauseAt(columns: readonly Vector[], row: number): number | null
 }
 
 /**
- * `plan`, a MERGE into `table`, over the input described above. Null where a row's values take
- * turns at one sequence: they are computed here column by column.
+ * `plan`, a MERGE into `table`, over the input described above. Null where one sequence
+ * gives values in two places (columns or clauses): they are computed here column by column.
  */
 export function nativeMerge(plan: PhysicalPlan, table: TableDef): PhysicalPlan | null {
   let merge = merges.get(plan);

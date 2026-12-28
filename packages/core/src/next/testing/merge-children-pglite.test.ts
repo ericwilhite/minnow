@@ -16,8 +16,8 @@
  * A join has no order of rows, so a MERGE that breaks several rules may name any that one of its rows
  * breaks alone.
  *
- * Limits: a row that takes a deleted key is only pinned, for a parent without children: Minnow keeps
- * the children of the deleted row, and PostgreSQL deletes or clears them. A key without ON UPDATE
+ * Limits: a row that takes a deleted key is generated in reused-key-pglite.test.ts, and only pinned
+ * here for a parent without children. A key without ON UPDATE
  * follows its parent and is compared with ON UPDATE CASCADE; the two write a child of two keys once and
  * twice, so only children with one key have the CHECK. An upsert has no named action and no trigger of
  * a child: what would need more than one of the engine's ways is refused (0A000). A child of two keys

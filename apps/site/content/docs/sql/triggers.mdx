@@ -73,7 +73,8 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
 - `MATCH`, or a subquery that reads no column of the rows around it (such as
   `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
   trigger body fires another trigger, and so on. Run the subquery first and pass its value.
-- A `MERGE` that takes two values of one row from the same sequence, in the same cases.
+- A `MERGE` that takes values from one sequence in two places, such as two columns or two `WHEN` clauses,
+  in the same cases.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
 

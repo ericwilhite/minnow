@@ -154,7 +154,7 @@ function commandPlan(plan: PhysicalPlan, catalog: CatalogView): PhysicalPlan {
   if (table === undefined) throw new TypeError("Missing MERGE table");
   return (
     nativeMerge(plan, table) ??
-    refuse(rowHooksRefusal("MERGE that takes a row's values from one sequence more than once,"))
+    refuse(rowHooksRefusal("MERGE that takes values from one sequence in two places,"))
   );
 }
 interface Want {

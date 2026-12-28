@@ -34,6 +34,7 @@ it("ends on a cycle of tables", () => {
     refusals: 0,
     refusing: new Set(),
     asksFirst: false,
+    circles: false,
   });
   // Both the statement and the cascade that comes round reach table 1, whose rows key 3 asks for.
   const asked = catalog(
@@ -44,6 +45,19 @@ it("ends on a cycle of tables", () => {
     table(2, [[2, 1, "cascade"]]),
   );
   expect(actionPlan(asked, [1])).toMatchObject({ ordered: true, refusals: 1 });
+});
+
+it("finds a changed key that comes back to itself", () => {
+  const [one, two] = [table(1, [[1, 2, "cascade"]]), table(2, [[2, 1, "cascade"]])];
+  /** The same table with its reference in its own key. */
+  const inKey = (each: TableDef): TableDef => ({
+    ...each,
+    foreignKeys: each.foreignKeys.map((fk) => ({ ...fk, columnIds: [1] })),
+  });
+  const circles = (...tables: TableDef[]) => actionPlan(catalog(...tables), [], [10]).circles;
+  expect(circles(one, two)).toBe(false);
+  expect(circles(one, inKey(two))).toBe(false);
+  expect(circles(inKey(one), inKey(two))).toBe(true);
 });
 
 it("counts the rules of a child table that an action can break", () => {

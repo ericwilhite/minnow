@@ -19,8 +19,8 @@
  * The third generated test follows keys that change to ones no row holds, where the reference is NOT
  * ENFORCED too and the tables have rules that build text, NUMERIC or JSON.
  *
- * Limits: a child with a unique key that two foreign keys or a trigger write is not generated: named
- * actions refuse it as PostgreSQL does (23505). What triggers write is not compared where PostgreSQL
+ * Limits: a child with a unique key that two foreign keys or a trigger write is not generated: native
+ * commands refuse it as PostgreSQL does (23505, pinned in reused-key-pglite.test.ts). What triggers write is not compared where PostgreSQL
  * refuses the statement, as they fire twice in its two steps; those cases are pinned, as are two
  * composite keys that share a column. SET DEFAULT is not generated: PostgreSQL checks the default after
  * each of the two steps.
