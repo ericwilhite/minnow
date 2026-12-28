@@ -141,6 +141,8 @@ export class Site {
   readonly staleOnce = new Map<string, Build>();
   /** Files whose text is replaced, by URL. */
   readonly replaced = new Map<string, string>();
+  /** The Content-Security-Policy of the pages, if any. */
+  policy: string | null = null;
   /** The network is gone: pages and files get no answer. The test's own reports still arrive. */
   away = false;
   /** Files that answer 404. */
@@ -184,7 +186,11 @@ export class Site {
         const served = this.serves(tab);
         this.staleOnce.delete(tab);
         response
-          .writeHead(200, { "content-type": "text/html", "cache-control": "no-store" })
+          .writeHead(200, {
+            "content-type": "text/html",
+            "cache-control": "no-store",
+            ...(this.policy === null ? {} : { "content-security-policy": this.policy }),
+          })
           .end(`<!doctype html><script type="module" src="${served.page}"></script>`);
         return;
       }

@@ -40,6 +40,15 @@ function longestPause(app: App, tab: string, since: number): number {
   return Math.max(...times.map((t, i) => (t > since ? t - Math.max(times[i - 1] ?? 0, since) : 0)));
 }
 
+/** The tabs wait without work of their own: no spinning, neither in one task nor in many. */
+async function expectIdle(app: App, tabs: readonly string[]): Promise<void> {
+  const busy = await Promise.all(tabs.map((tab) => app.busy(tab, 10_000)));
+  for (const [i, { late, share }] of busy.entries()) {
+    expect.soft(late, `longest block of ${tabs[i] ?? ""}, in ms`).toBeLessThan(500);
+    expect.soft(share, `share of the time ${tabs[i] ?? ""} runs`).toBeLessThan(0.25);
+  }
+}
+
 /** `old` superseded by an incompatible `new`, after a reload that got the old build again. */
 async function supersedeStale(app: App, tabs: readonly string[], newer: string): Promise<void> {
   for (const tab of tabs) app.site.stale.set(tab, current);
@@ -57,7 +66,9 @@ for (const store of ["opfs", "indexeddb"] as const) {
     test(`${store}: an old page from a cache beside a newer tab whose worker ${fault} makes no reload loop`, async ({
       context,
     }) => {
-      test.setTimeout(90_000);
+      test.setTimeout(200_000);
+      // Once for longer than two minutes: it then reloads once a minute at most.
+      const seconds = store === "opfs" && fault === "is gone" ? 140 : 40;
       await withApp(context, store, app1, async (app) => {
         await app.open("old", { work: "write" });
         await app.answers("old", app1);
@@ -66,9 +77,24 @@ for (const store of ["opfs", "indexeddb"] as const) {
         if (fault === "is gone") app.site.missing.add(app3.worker);
         else app.site.replaced.set(app3.worker, 'throw new Error("this worker cannot start");');
         const page = await app.open("new", { work: "write" });
-        await page.waitForTimeout(40_000);
-        expect(app.reloads("old"), "reloads of the old tab in 40 s").toBeLessThanOrEqual(4);
-        expect(app.reloads("new"), "reloads of the newer tab in 40 s").toBeLessThanOrEqual(4);
+        // Between the third reload, after 6 s or more, and the fourth, after 36 s or more.
+        await page.waitForTimeout(15_000);
+        await expectIdle(app, ["old", "new"]);
+        await page.waitForTimeout(seconds * 1_000 - 25_000);
+        for (const tab of ["old", "new"]) {
+          const pauses = app.reloadPauses(tab);
+          test.info().annotations.push({
+            type: "pauses between reloads",
+            description: `${tab}: ${pauses.map((ms) => `${String(ms)} ms`).join(", ")}`,
+          });
+          expect(app.reloads(tab), `reloads of ${tab} in ${String(seconds)} s`).toBeLessThanOrEqual(
+            seconds > 60 ? 6 : 4,
+          );
+          pauses.forEach((ms, k) => {
+            const least = [1_000, 5_000, 30_000][k] ?? 60_000;
+            expect(ms, `pause ${String(k + 1)} of ${tab}`).toBeGreaterThan(least - 500);
+          });
+        }
       });
     });
 
@@ -83,6 +109,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.answers(tab, current);
       }
       await supersedeStale(app, first, "new");
+      await expectIdle(app, [...first, "new"]);
       // Each makes its second reload in a row when the minute after the first is over.
       for (const tab of first)
         await expect.poll(() => app.reloads(tab), { timeout: 75_000 }).toBe(2);
@@ -113,6 +140,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.answers("owner", current, 20_000);
         app.site.deploy(redeployed);
         await app.open("other", { work: "write" });
+        await expectIdle(app, ["owner", "other"]);
         await app.answers("other", redeployed, 20_000);
         await app.answersAfter(["owner", "other"], Date.now() + 1_000);
         expect([app.reloads("owner"), app.reloads("other")]).toEqual([0, 0]);
@@ -160,7 +188,8 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.answers("other", current);
         app.site.away = true;
         await app.close("host");
-        await page.waitForTimeout(awayMs);
+        if (awayMs >= 10_000) await expectIdle(app, ["other"]);
+        else await page.waitForTimeout(awayMs);
         const alive = () => (window as TabWindow).minnowTab !== undefined;
         expect(await page.evaluate(alive).catch(() => false), "the page is still there").toBe(true);
         app.site.away = false;
@@ -170,6 +199,27 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.audit("other", [current]);
       });
     });
+
+  test(`${store}: a page whose policy forbids it to ask its own address still reloads`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      // The page may send its reports to this test, and nothing else.
+      app.site.policy = `connect-src ${app.site.origin}/report`;
+      const page = await app.open("old", { work: "write" });
+      await app.answers("old", current);
+      const asked = () =>
+        fetch(location.href).then(String, (error: unknown) => (error as Error).name);
+      expect(await page.evaluate(asked), "the policy is in force").toBe("TypeError");
+      app.site.deploy(incompatible);
+      await app.open("new", { work: "write" });
+      await app.answers("new", incompatible);
+      await app.answers("old", incompatible);
+      expect(app.reloads("old")).toBe(1);
+      expect(app.unsettled("old")).toEqual([]);
+      await app.audit("new", [current, incompatible]);
+    });
+  });
 
   // A page in the back/forward cache, or one that the browser froze, runs no code. The debugger
   // stops this one: Playwright's browsers keep no page in that cache, and Chromium's own command

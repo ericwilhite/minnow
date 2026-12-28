@@ -114,6 +114,51 @@ export class App {
     return this.site.of(tab, "load").length - 1;
   }
 
+  /** The time between two reloads of `tab`, in ms, for each reload after its first. */
+  reloadPauses(tab: string): number[] {
+    const loads = this.site.of(tab, "load").slice(1);
+    return loads.slice(1).map(({ t }, i) => Math.round(t - (loads[i]?.t ?? 0)));
+  }
+
+  /**
+   * How busy the main thread of `tab` is over `ms`: the longest time a 20 ms timer was late, and in
+   * Chromium the share of the time that the page ran something. The page must not reload meanwhile.
+   */
+  async busy(tab: string, ms: number): Promise<{ late: number; share: number }> {
+    const page = this.#pages.get(tab);
+    if (page === undefined) throw new Error(`no tab ${tab}`);
+    const chromium = this.context.browser()?.browserType().name() === "chromium";
+    const session = chromium ? await this.context.newCDPSession(page) : null;
+    await session?.send("Performance.enable");
+    const ran = async () => {
+      const metrics = (await session?.send("Performance.getMetrics"))?.metrics ?? [];
+      return metrics.find(({ name }) => name === "TaskDuration")?.value ?? 0;
+    };
+    const before = await ran();
+    const late = await page.evaluate(
+      (span) =>
+        new Promise<number>((resolve) => {
+          let [last, longest] = [performance.now(), 0];
+          const timer = setInterval(() => {
+            const now = performance.now();
+            [last, longest] = [now, Math.max(longest, now - last - 20)];
+          }, 20);
+          setTimeout(() => {
+            clearInterval(timer);
+            resolve(longest);
+          }, span);
+        }),
+      ms,
+    );
+    const share = ((await ran()) - before) / (ms / 1_000);
+    await session?.detach();
+    test.info().annotations.push({
+      type: "main thread",
+      description: `${tab}: ${String(Math.round(late))} ms late, ${String(Math.round(share * 100))}% busy`,
+    });
+    return { late, share };
+  }
+
   /** Writes that a page sent and never heard of again, though it went away by itself. */
   unsettled(tab: string): string[] {
     const settled = new Set(
