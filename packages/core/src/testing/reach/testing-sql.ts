@@ -635,6 +635,21 @@ export const SHARED_COLUMN_REACH = [
   "a trigger, native commands",
 ] as const;
 
+/** next/testing/constraint-names-pglite.test.ts: the names of a table's constraints. */
+export const CONSTRAINT_NAMES_REACH = [
+  "a CHECK of one column",
+  "a CHECK of two columns",
+  "a CHECK of no column",
+  "a numbered CHECK",
+  "a numbered UNIQUE",
+  "a numbered FOREIGN KEY",
+  "a third FOREIGN KEY of one name",
+  "a name given to another kind",
+  "a UNIQUE that adds no key",
+  "a later name for an unnamed UNIQUE",
+  "a repeated name",
+] as const;
+
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
 export const REFERENTIAL_FIRST_RULE_REACH = [
   "UPDATE",

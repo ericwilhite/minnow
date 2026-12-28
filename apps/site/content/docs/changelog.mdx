@@ -602,6 +602,11 @@ written by 0.x or a beta are refused and left unchanged.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.
   Statements that run during a change in another tab are planned again instead of failing.
+  `CREATE TABLE` takes several constraints without a name on the same columns, such as two foreign keys;
+  before, it failed with `42710`. A constraint without a name now gets PostgreSQL's in more cases:
+  `CHECK (x > 0)` on its own is `t_x_check` and no longer `t_check_1`, and `x INT CONSTRAINT u UNIQUE`
+  is `u`. A second `UNIQUE` over the same columns, or one over the primary key, adds no index. Tables
+  that exist keep their names.
 - **Opening after a crash or a power loss (`@minnowdb/core`).** Several exact moments could leave a
   database that did not open (`LogCorruptionError`, "A logged delete names unknown row"), an index with
   missing or deleted rows, or a table that came back without its rows after an undone `DROP`. Opening a database now first
