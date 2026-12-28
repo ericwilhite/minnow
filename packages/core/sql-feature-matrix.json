@@ -2051,7 +2051,7 @@
       "id": "function.unnest",
       "status": "supported",
       "example": "SELECT x FROM unnest(ARRAY[3, 1, 2]) AS x",
-      "notes": "UNNEST over an ARRAY constructor, with or without a cast to an array type, produces typed rows and supports WITH ORDINALITY and output column aliases. Table-correlated array inputs and arbitrary array expressions are not supported."
+      "notes": "UNNEST over an ARRAY constructor, with or without a cast to an array type, produces typed rows and supports WITH ORDINALITY and output column aliases. An array parameter such as unnest($1::text[]), an array column, several arrays, members that refer to table rows, and UNNEST in the select list are not supported and fail with SQLSTATE 0A000."
     },
     {
       "id": "function.generate-series",

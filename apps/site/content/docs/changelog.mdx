@@ -238,24 +238,26 @@ written by 0.x or a beta are refused and left unchanged.
   IndexedDB database belongs to Minnow 1.0 before they list or delete it.
 - **Changed SQLSTATEs.** These follow PostgreSQL:
 
-  | Statement                                                                             | SQLSTATE now            |
-  | ------------------------------------------------------------------------------------- | ----------------------- |
-  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)   |
-  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)   |
-  | A table's original name after it has an alias                                         | `42P01`                 |
-  | A `GROUP BY` constant that is not a position                                          | `42601`                 |
-  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                 |
-  | An unknown collation                                                                  | `42704`                 |
-  | Text whose collations disagree                                                        | `42P21` or `42P22`      |
-  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                 |
-  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`      |
-  | A stray backslash or brace                                                            | `42601`                 |
-  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                 |
-  | More than one character after `ESCAPE`                                                | `22025`                 |
-  | `reindex()` or `compact()` of a missing table                                         | `42P01`                 |
-  | Dropping or renaming a column that a view uses                                        | `2BP01`                 |
-  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows |
-  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows |
+  | Statement                                                                             | SQLSTATE now                     |
+  | ------------------------------------------------------------------------------------- | -------------------------------- |
+  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)            |
+  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)            |
+  | A table's original name after it has an alias                                         | `42P01`                          |
+  | A `GROUP BY` constant that is not a position                                          | `42601`                          |
+  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                          |
+  | An unknown collation                                                                  | `42704`                          |
+  | Text whose collations disagree                                                        | `42P21` or `42P22`               |
+  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                          |
+  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`               |
+  | A stray backslash or brace                                                            | `42601`                          |
+  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                          |
+  | More than one character after `ESCAPE`                                                | `22025`                          |
+  | `STRING_AGG`, `CONCAT_WS`, `FORMAT` or `DATE_TRUNC` of types they do not take         | `42883` (was `42804`)            |
+  | `UNNEST` of an array parameter or column, or outside `FROM`                           | `0A000` (was `42601` or `42883`) |
+  | `reindex()` or `compact()` of a missing table                                         | `42P01`                          |
+  | Dropping or renaming a column that a view uses                                        | `2BP01`                          |
+  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows          |
+  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows          |
 
 ### Added
 
