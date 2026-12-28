@@ -351,6 +351,11 @@ export class OwnerServer {
   }
 
   /** The newer build this owner makes way for (`handOver`). */
+  /** The oldest version of the app that this owner welcomes. */
+  get minAppVersion(): number {
+    return this.#minAppVersion;
+  }
+
   get successor(): Successor | null {
     return this.#successor;
   }
@@ -512,7 +517,11 @@ export class OwnerServer {
    * page, or a tab that is connected, is too old for it, the owner hands the database over: every
    * tab then ends what it does and learns whether it may connect again.
    */
-  tooOldFor(client: { appVersion: number; minAppVersion: number }): Successor | null {
+  tooOldFor(client: {
+    readonly clientId: string;
+    readonly appVersion: number;
+    readonly minAppVersion: number;
+  }): Successor | null {
     const least = client.minAppVersion;
     if (least > this.#minAppVersion) {
       this.#minAppVersion = least;
@@ -520,7 +529,7 @@ export class OwnerServer {
         appVersionOf(this.#options.appVersion) < least ||
         [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least)
       )
-        this.#options.makeWay?.(this.#ownBuild());
+        this.#options.makeWay?.({ ...this.#ownBuild(), clientId: client.clientId });
     }
     return this.#successor ?? (client.appVersion < this.#minAppVersion ? this.#ownBuild() : null);
   }
@@ -1105,6 +1114,7 @@ class Connection {
       return;
     }
     const app = {
+      clientId: hello.clientId,
       appVersion: appVersionOf(hello.appVersion),
       minAppVersion: appVersionOf(hello.minAppVersion),
     };

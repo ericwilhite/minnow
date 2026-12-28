@@ -7,7 +7,13 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sleep, until } from "../async.test-support.js";
-import { HANDOVER_YIELD_MS, handoverTiming, skewChannelName } from "../owner/election.js";
+import {
+  HANDOVER_YIELD_MS,
+  clientLockName,
+  handoverTiming,
+  hostLockName,
+  skewChannelName,
+} from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -19,7 +25,12 @@ import {
 } from "../owner/protocol.js";
 import { SessionLostError } from "../errors.js";
 import { FROZEN_SIGNALS } from "./frozen-wire.test-support.js";
-import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
+import {
+  FullStorageWorld,
+  deferred,
+  type Tab,
+  type TabOptions,
+} from "./full-storage.test-support.js";
 
 const welcome: Welcome = {
   t: "welcome",
@@ -37,6 +48,9 @@ const welcome: Welcome = {
   },
   lockHolder: null,
 };
+
+/** What a tab of the next build says to an owner of this one. */
+const supersede = { ...FROZEN_SIGNALS.supersede, engine: ENGINE_VERSION + 1 };
 
 const production = { ...handoverTiming };
 let world: FullStorageWorld;
@@ -196,6 +210,119 @@ it.each([
     expect(await n(b, 1)).toBe(0);
   },
 );
+
+it.each([
+  ["lives", true],
+  ["has gone", false],
+])("the older tabs leave the database to the tab that asked while it %s", async (_, lives) => {
+  const a = await older();
+  const b = open(0);
+  await b.db.ready();
+  // It asks, and never comes for the database.
+  const asker = world.registry.context();
+  const held = deferred();
+  void asker
+    .request(clientLockName("db", "asker"), {}, () => {
+      held.resolve();
+      return new Promise(() => undefined);
+    })
+    .catch(() => undefined);
+  await held.promise;
+  const channel = new BroadcastChannel(skewChannelName("db"));
+  channel.postMessage({ ...supersede, clientId: "asker" });
+  await until(() => a.hosts[0]?.server.successor != null);
+  const asked = performance.now();
+  if (!lives) asker.kill();
+  await Promise.all([a, b].map(({ db }) => db.execute("UPDATE t SET n = n + 1 WHERE id = 1")));
+  const waited = performance.now() - asked;
+  channel.close();
+  asker.kill();
+  if (lives) expect(waited).toBeGreaterThanOrEqual(HANDOVER_YIELD_MS - 50);
+  else expect(waited).toBeLessThan(HANDOVER_YIELD_MS / 2);
+  expect(await n(b, 1)).toBe(2);
+});
+
+it("a tab that asks for a later version of the app, and closes: the others wait for it no longer", async () => {
+  const a = open(0, { appVersion: 1 });
+  await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+  const b = open(0, { appVersion: 2 });
+  await b.db.execute("INSERT INTO t VALUES (1, 0)");
+  const release = deferred();
+  const busy = a.db.transaction(async (tx) => {
+    await tx.execute("UPDATE t SET n = 1 WHERE id = 1");
+    await release.promise;
+  });
+  await until(() => (a.hosts[0]?.server.stats.connections ?? 0) === 2);
+  const c = open(0, { appVersion: 2, minAppVersion: 2 });
+  const refused = settled(c.db.ready());
+  await until(() => a.hosts[0]?.server.successor != null);
+  await c.db.close();
+  await refused;
+  release.resolve();
+  await settled(busy);
+  const left = performance.now();
+  await b.db.execute("UPDATE t SET n = n + 1 WHERE id = 1");
+  expect(performance.now() - left).toBeLessThan(HANDOVER_YIELD_MS / 2);
+  expect([b.starts, c.starts]).toEqual([1, 0]);
+});
+
+it("an owner that makes way says no more that it owns the database", async () => {
+  const a = await older();
+  const release = deferred();
+  const busy = a.db.transaction(async (tx) => {
+    await tx.execute("UPDATE t SET n = 1 WHERE id = 1");
+    await release.promise;
+  });
+  const heard: unknown[] = [];
+  const channel = new BroadcastChannel(skewChannelName("db"));
+  channel.onmessage = ({ data }: MessageEvent<{ t: string }>) => heard.push(data.t);
+  const ask = async () => {
+    channel.postMessage(FROZEN_SIGNALS.whoOwns);
+    await sleep(100);
+    return heard.splice(0);
+  };
+  expect(await ask()).toEqual(["owner"]);
+  channel.postMessage(supersede);
+  await until(() => a.hosts[0]?.server.successor != null);
+  expect(await ask()).toEqual([]);
+  release.resolve();
+  await busy;
+  channel.close();
+});
+
+it("a tab hosts as soon as an owner that nobody could reach lets go of the database", async () => {
+  const holder = world.registry.context();
+  const held = deferred();
+  void holder
+    .request(hostLockName("db"), {}, () => {
+      held.resolve();
+      return new Promise(() => undefined);
+    })
+    .catch(() => undefined);
+  await held.promise;
+  const a = open(0);
+  const ready = a.db.ready();
+  // Past its question who the owner is: it waits for a registration, up to a second.
+  await sleep(400);
+  const free = performance.now();
+  holder.kill();
+  await ready;
+  expect(performance.now() - free).toBeLessThan(400);
+});
+
+it("a tab alone, or one whose broker knows the owner, asks nobody else for it", async () => {
+  const heard: unknown[] = [];
+  const channel = new BroadcastChannel(skewChannelName("db"));
+  channel.onmessage = ({ data }: MessageEvent<{ t: string }>) => heard.push(data.t);
+  const a = await older();
+  expect(await n(open(0), 1)).toBe(0);
+  await a.db.close();
+  await sleep(50);
+  channel.close();
+  // Asking comes with a wait (`OTHER_BROKER_WAIT_MS`).
+  expect(heard).toContain("owner");
+  expect(heard).not.toContain("whoOwns");
+});
 
 it("a newer tab whose worker does not load leaves an owner that it cannot talk to alone", async () => {
   await older();

@@ -754,6 +754,8 @@ async function startHost<F>(
       const signal = event.data as SkewSignal | null;
       if (signal?.t === "connect") serveLink(signal);
       else if (signal?.t === "whoOwns") {
+        // One that makes way is nobody's owner any more: the next one announces itself.
+        if (server.successor !== null) return;
         skew.postMessage({
           t: "owner",
           protocol,
@@ -762,6 +764,7 @@ async function startHost<F>(
           engine: engineVersion,
           ownerId,
           epoch,
+          minAppVersion: server.minAppVersion,
           answer: true,
           ...(broker === null ? { broker: null } : instance === null ? {} : { broker: instance }),
         } satisfies SkewSignal);
@@ -791,6 +794,7 @@ async function startHost<F>(
           protocol: signal.protocol,
           minProtocol: signal.minProtocol,
           engine: signal.engine,
+          ...(typeof signal.clientId === "string" ? { clientId: signal.clientId } : {}),
         });
       }
     };
@@ -823,6 +827,7 @@ async function startHost<F>(
     engine: engineVersion,
     ownerId,
     epoch,
+    minAppVersion: server.minAppVersion,
   } satisfies SkewSignal);
 
   /**

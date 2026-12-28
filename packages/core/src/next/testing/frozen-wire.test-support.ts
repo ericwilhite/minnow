@@ -9,6 +9,8 @@
  */
 const ENGINE = 1_000_000;
 const VERSIONS = { protocol: 12, minProtocol: 12, engine: ENGINE };
+/** The build that a client asks the owner to make way for, and that client. */
+const SUCCESSOR = { ...VERSIONS, clientId: "00112233445566778899aabbccddeeff" };
 
 export const FROZEN_NAMES = {
   /** Web Locks of database `db`; a client's id is 32 hex digits. */
@@ -31,8 +33,14 @@ export const FROZEN_LOCKS = {
   "minnow:db:client:*": ["wait"],
 } as const;
 
-/** The value of that note: when the page reloaded, and whether that was the second in a row. */
-export const FROZEN_RELOAD_NOTES = { first: "1766793600000", second: "1766793660000 again" };
+/**
+ * The value of that note: when the page reloaded last, and how many reloads it made since it last
+ * worked. A later build may add fields; it raises `v` then, and `at` and `count` stay as they are.
+ */
+export const FROZEN_RELOAD_NOTES = {
+  first: '{"v":1,"at":1766793600000,"count":1}',
+  second: '{"v":1,"at":1766793660000,"count":2}',
+};
 
 export const FROZEN_TIMES = {
   /** So long an older tab leaves the election to the one that asked the owner to make way. */
@@ -51,9 +59,10 @@ export const FROZEN_SIGNALS = {
     ownerId: "8899aabbccddeeff",
     epoch: 1,
     broker: "0011223344556677",
+    minAppVersion: 0,
     answer: true,
   },
-  supersede: { t: "supersede", ...VERSIONS },
+  supersede: { t: "supersede", ...SUCCESSOR },
   connect: { t: "connect", v: 1, link: "minnow:db:0123456789abcdef" },
   terminated: { t: "terminated", ownerId: "8899aabbccddeeff" },
   cannotHost: { t: "cannotHost" },
@@ -154,7 +163,7 @@ export const FROZEN_REFUSALS = [
 ] as const;
 
 /** The successor where a client's version of the app is too old for the database's tabs. */
-export const FROZEN_APP_SUCCESSOR = { ...VERSIONS, minAppVersion: 2 } as const;
+export const FROZEN_APP_SUCCESSOR = { ...SUCCESSOR, minAppVersion: 2 } as const;
 
 /** The part of the protocol that every version shares. */
 export const FROZEN_MESSAGES = {
@@ -205,7 +214,7 @@ export const FROZEN_MESSAGES = {
     ownerProtocol: 12,
     ownerMinProtocol: 12,
     ownerBuild: "",
-    successor: VERSIONS,
+    successor: SUCCESSOR,
   },
   held: { t: "held", seq: 1 },
   bye: { t: "bye" },
@@ -213,6 +222,6 @@ export const FROZEN_MESSAGES = {
     t: "stepDown",
     reason: "superseded",
     through: 0,
-    successor: VERSIONS,
+    successor: SUCCESSOR,
   },
 } as const;

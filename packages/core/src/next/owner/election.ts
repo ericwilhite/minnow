@@ -51,7 +51,8 @@
  *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
  *   once, never by silence. A client whose broker speaks only later versions goes on as one
  *   without a broker (below); if it finds no owner either, a newer build has the database and the
- *   page is superseded. One that speaks only earlier versions is an `OwnerUnreachableError` naming
+ *   page is superseded. A broker that never says a word is given up after two attempts, and the
+ *   client goes on without one too. One that speaks only earlier versions is an `OwnerUnreachableError` naming
  *   both. The owner tab's own client skips the broker: it talks to its owner worker over a
  *   MessageChannel it creates.
  * - Without a shared broker: no broker at all (`openBroker: null`, a browser with no SharedWorker,
@@ -137,7 +138,7 @@ export const randomId = (): string => {
 export const HANDOVER_RETRY_MS = 100;
 /**
  * How long the other clients leave the election to the one that asked the owner to leave, unless it
- * says before that it `cannotHost`.
+ * says before that it `cannotHost`, or is gone (`Successor.clientId`).
  */
 export const HANDOVER_YIELD_MS = 2_000;
 /**
@@ -425,6 +426,8 @@ export type SkewSignal =
       readonly epoch?: number;
       /** The broker instance the owner registers with, null without a broker, absent if not known yet. */
       readonly broker?: string | null;
+      /** The oldest version of the app that it welcomes; absent means any. */
+      readonly minAppVersion?: number;
       /** This answers a `whoOwns`: no news to anyone else. */
       readonly answer?: true;
     }

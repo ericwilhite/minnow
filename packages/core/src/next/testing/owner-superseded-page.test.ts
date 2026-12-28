@@ -1,17 +1,13 @@
 /**
  * A page that a newer build leaves behind: they share no protocol, or it cannot read what the newer
- * one stored. Law: `whenSuperseded` and
- * `onSuperseded` in client-connect.ts, engine/workers.mdx "Different builds": it reloads by itself,
- * at most once a minute, and otherwise ends in one clear state.
+ * one stored. Law: `whenSuperseded` and `onSuperseded` in client-connect.ts, engine/workers.mdx
+ * "A tab that is too old": it reloads by itself, never in a loop and never into an error page, and
+ * works again as soon as it can use the database.
  */
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sleep, until } from "../async.test-support.js";
-import {
-  BROKER_PROTOCOL,
-  ownerLockName,
-  hostLockName,
-  skewChannelName,
-} from "../owner/election.js";
+import { loadTiming } from "../owner/connector.js";
+import { hostLockName } from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { OwnerUnreachableError, SupersededError } from "../owner/errors.js";
 import { PROTOCOL_VERSION } from "../owner/protocol.js";
@@ -26,8 +22,16 @@ import {
   type Tab,
   type TabOptions,
 } from "./full-storage.test-support.js";
+import { NewerBuild, Page, laterBroker, silentBroker } from "./superseded-page.test-support.js";
 
 const production = { ...reloadTiming };
+const triesMs = loadTiming.triesMs;
+/** The limiter's pauses, `scale` times as fast. */
+const faster = (scale: number): number[] =>
+  (reloadTiming.pausesMs = production.pausesMs.map((pause) => pause / scale));
+/** The note of a page that reloaded `count` times, the last time `ago` ms ago. */
+const reloaded = (count: number, ago = 0): string =>
+  JSON.stringify({ v: 1, at: Date.now() - ago, count });
 let world: FullStorageWorld;
 let tabs: Tab[];
 let newerBuilds: NewerBuild[];
@@ -38,38 +42,18 @@ beforeEach(() => {
 });
 afterEach(async () => {
   Object.assign(reloadTiming, production);
+  loadTiming.triesMs = triesMs;
   await Promise.allSettled([
     ...tabs.map(({ db }) => db.close()),
     ...newerBuilds.map((b) => b.close()),
   ]);
 });
 
-/** What outlives a reload, and the loads of the page. */
-class Page extends EventTarget {
-  readonly document = Object.assign(new EventTarget(), { visibilityState: "visible" });
-  readonly notes = new Map<string, string>();
-  readonly navigator = { onLine: true, serviceWorker: { controller: null as object | null } };
-  reloads = 0;
-  /** Whether no owner had the storage when the page reloaded last. */
-  released: boolean | null = null;
-  readonly sessionStorage = {
-    getItem: (name: string) => this.notes.get(name) ?? null,
-    setItem: (name: string, value: string) => void this.notes.set(name, value),
-  };
-  readonly location = {
-    reload: () => {
-      // As in a browser: the page's running code ends first.
-      setTimeout(() => this.reloads++, 0);
-      this.released = !world.registry.query().held.some(({ name }) => name === ownerLockName("db"));
-    },
-  };
-}
-
 type Events = Array<{ readonly reloading: boolean }>;
 function open(page: Page | null, events: Events, options: TabOptions = {}) {
   const tab = world.tab({
     announcements: true,
-    lifecycleTarget: page as unknown as (Window & typeof globalThis) | null,
+    lifecycleTarget: page?.target ?? null,
     onSuperseded: (event) => events.push(event),
     ...options,
   });
@@ -77,49 +61,20 @@ function open(page: Page | null, events: Events, options: TabOptions = {}) {
   return tab;
 }
 
-/**
- * A tab of a build that shares no protocol with this one, as the others see it: it asks the owner
- * to make way, holds the host lock, and answers who owns the database.
- */
-class NewerBuild {
-  readonly #channel = new BroadcastChannel(skewChannelName("db"));
-  readonly #left = deferred();
-  readonly #lock: Promise<unknown>;
-  readonly #versions = {
-    engine: ENGINE_VERSION + 1,
-    protocol: PROTOCOL_VERSION + 1,
-    minProtocol: PROTOCOL_VERSION + 1,
+/** A page whose server or cache hands out the old build each time. */
+function cached(page: Page, load: () => Tab): () => Tab {
+  let current = load();
+  page.onreload = () => {
+    void current.db.close().catch(() => undefined);
+    current = load();
+    void current.db.ready().catch(() => undefined);
   };
-
-  constructor() {
-    this.#channel.onmessage = ({ data }: MessageEvent<{ t: string }>) => {
-      if (data.t === "whoOwns")
-        this.#post({
-          t: "owner",
-          answer: true,
-          build: "newer",
-          ownerId: "newer",
-          epoch: 9,
-          broker: null,
-        });
-    };
-    this.#lock = world.registry.context().request(hostLockName("db"), {}, () => this.#left.promise);
-    this.#post({ t: "supersede" });
-  }
-
-  #post(message: object): void {
-    this.#channel.postMessage({ ...message, ...this.#versions });
-  }
-
-  async close(): Promise<void> {
-    this.#channel.close();
-    this.#left.resolve();
-    await this.#lock;
-  }
+  void current.db.ready().catch(() => undefined);
+  return () => current;
 }
 
 function newer(): NewerBuild {
-  const build = new NewerBuild();
+  const build = new NewerBuild(world);
   newerBuilds.push(build);
   return build;
 }
@@ -144,7 +99,7 @@ it("reloads once its owner has let go; its live queries keep their rows until th
       },
     });
   };
-  const page = new Page();
+  const page = new Page(world);
   const events: Events = [];
   const old = open(page, events);
   const live = await filled(old);
@@ -163,7 +118,7 @@ it("reloads once its owner has let go; its live queries keep their rows until th
 });
 
 it("a page that hosts stays until its owner has ended another tab's transaction", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const events: Events = [];
   const old = open(page, events);
   await filled(old);
@@ -188,7 +143,7 @@ it("a page that hosts stays until its owner has ended another tab's transaction"
 it("a live query opened afterwards says so in its snapshot; it never throws", async () => {
   reloadTiming.staysMs = 300;
   for (const whenSuperseded of ["prompt", "reload"] as const) {
-    const old = open(new Page(), [], { whenSuperseded });
+    const old = open(new Page(world), [], { whenSuperseded });
     await old.db.ready();
     const next = newer();
     await until(() => old.db.status === "superseded");
@@ -212,7 +167,7 @@ it.each<[string, (db: Tab["db"]) => Promise<unknown>]>([
   ["query()", (db) => db.query("SELECT 1")],
   ["ready()", (db) => db.ready()],
 ])("an app that calls %s again at once, each time, does not stop the reload", async (_, call) => {
-  const page = new Page();
+  const page = new Page(world);
   const superseded = deferred();
   const old = open(page, [], {
     onStatusChange: (status) => {
@@ -230,7 +185,7 @@ it.each<[string, (db: Tab["db"]) => Promise<unknown>]>([
 });
 
 it("the old page comes back within the minute: it stays, superseded, also after a good start", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const events: Events = [];
   await open(page, events).db.ready();
   const next = newer();
@@ -287,7 +242,7 @@ it.each(["OPFS", "IndexedDB"] as const)(
   "%s: a store in a newer format and no newer tab: one reload, then superseded",
   async (store) => {
     world = new FullStorageWorld({ store, durability: "strict" });
-    const page = new Page();
+    const page = new Page(world);
     const events: Events = [];
     const writer = open(null, []);
     await filled(writer);
@@ -310,9 +265,9 @@ it.each(["OPFS", "IndexedDB"] as const)(
   },
 );
 
-const noNotes = (): Page => Object.assign(new Page(), { sessionStorage: null });
+const noNotes = (): Page => Object.assign(new Page(world), { sessionStorage: null });
 it.each<[string, () => Page | null, TabOptions]>([
-  ["whenSuperseded: prompt", () => new Page(), { whenSuperseded: "prompt" }],
+  ["whenSuperseded: prompt", () => new Page(world), { whenSuperseded: "prompt" }],
   ["outside a page", () => null, {}],
   ["a page that cannot keep a note", noNotes, {}],
 ])("%s: nothing reloads, and the app is told", async (_, make, options) => {
@@ -328,30 +283,36 @@ it.each<[string, () => Page | null, TabOptions]>([
 });
 
 it("the note counts for a minute, for its database, whatever the clock does", async () => {
-  const minute = reloadTiming.intervalMs;
-  expect(minute).toBe(60_000);
+  const minute = 60_000;
+  expect(reloadTiming.pausesMs).toEqual([0, 1_000, 5_000, 30_000, minute]);
   const build = newer();
-  // How long ago the page reloaded, by its clock, and whether it reloads now.
-  for (const [ago, reloads] of [
-    [minute - 5_000, 0],
-    [5_000 - minute, 0],
-    [minute, 1],
+  // The note, and whether the page reloads now.
+  for (const [note, reloads] of [
+    [reloaded(1, minute - 5_000), 0],
+    [reloaded(1, 5_000 - minute), 0],
+    [reloaded(1, minute), 1],
     // A clock set back by a day does not end reloads for a day.
-    [-86_400_000, 1],
+    [reloaded(4, -86_400_000), 1],
+    // A page that worked since.
+    [reloaded(0), 1],
+    // One that nobody can read.
+    ["1766793600000 again", 0],
+    ["null", 0],
+    ['{"v":1}', 0],
   ] as const) {
-    const page = new Page();
-    page.notes.set(reloadNoteName("other"), String(Date.now()));
-    page.notes.set(reloadNoteName("db"), String(Date.now() - ago));
+    const page = new Page(world);
+    page.notes.set(reloadNoteName("other"), reloaded(1));
+    page.notes.set(reloadNoteName("db"), note);
     await expect(open(page, []).db.ready()).rejects.toBeInstanceOf(SupersededError);
     await sleep(20);
-    expect(page.reloads, String(ago)).toBe(reloads);
+    expect(page.reloads, note).toBe(reloads);
   }
   await build.close();
 });
 
 it("after the minute it reloads once more, then when the newer build has let go", async () => {
-  reloadTiming.intervalMs = 400;
-  const page = new Page();
+  faster(150);
+  const page = new Page(world);
   const load = async (): Promise<Events> => {
     const events: Events = [];
     await expect(open(page, events).db.ready()).rejects.toBeInstanceOf(SupersededError);
@@ -376,7 +337,7 @@ it("after the minute it reloads once more, then when the newer build has let go"
 
 it("within the minute it reloads when the newer build has let go, not when a further tab of it hosts", async () => {
   reloadTiming.settlesMs = 200;
-  const page = new Page();
+  const page = new Page(world);
   const events: Events = [];
   await open(page, events).db.ready();
   const next = newer();
@@ -384,7 +345,7 @@ it("within the minute it reloads when the newer build has let go, not when a fur
   await expect(open(page, events).db.ready()).rejects.toBeInstanceOf(SupersededError);
   const further = newer();
   await next.close();
-  await sleep(600);
+  await sleep(1_200);
   expect(page.reloads).toBe(1);
   await further.close();
   await until(() => page.reloads === 2);
@@ -392,8 +353,132 @@ it("within the minute it reloads when the newer build has let go, not when a fur
   await open(page, []).db.ready();
 });
 
+it("each further reload waits longer, and a page that worked for a minute starts again", async () => {
+  faster(20);
+  reloadTiming.settlesMs = 0;
+  reloadTiming.worksMs = 200;
+  const page = new Page(world);
+  const at: number[] = [];
+  const old = cached(page, () => {
+    at.push(performance.now());
+    return open(page, []);
+  });
+  // A newer tab comes whenever the old one works, and leaves as soon as that is superseded.
+  for (let i = 0; i < 5; i++) {
+    await until(() => old().db.status === "ready", 5_000);
+    const next = newer();
+    await until(() => old().db.status === "superseded");
+    await next.close();
+    await until(() => page.reloads > i, 5_000);
+  }
+  const pauses = at.slice(1).map((time, i) => time - (at[i] ?? 0));
+  // The first at once; the others after 1 s, 5 s, 30 s and a minute, 20 times as fast.
+  for (const [i, least] of [0, 50, 250, 1_500, 3_000].entries())
+    expect(pauses[i], String(i)).toBeGreaterThanOrEqual(least - 5);
+  await until(() => old().db.status === "ready", 5_000);
+  await sleep(300);
+  const before = page.reloads;
+  newer();
+  await until(() => page.reloads > before, 1_000);
+}, 20_000);
+
+it("a newer tab that cannot host leaves the database to the old build", async () => {
+  const page = new Page(world);
+  const old = cached(page, () => open(page, [], { appVersion: 1 }));
+  await old().db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  const next = open(null, [], { appVersion: 2, minAppVersion: 2 });
+  next.unloaded = true;
+  const write = next.db.execute("INSERT INTO t VALUES (1)");
+  await write;
+  await until(() => old().db.status === "ready");
+  const reloads = page.reloads;
+  expect(reloads).toBeLessThanOrEqual(2);
+  for (let i = 0; i < 20; i++) {
+    await next.db.query("SELECT 1");
+    expect((await old().db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
+    await sleep(50);
+  }
+  expect([page.reloads, old().hosts.length]).toEqual([reloads, 1]);
+});
+
+it("a free database is no news to a page that found nobody there", async () => {
+  faster(60);
+  reloadTiming.settlesMs = 0;
+  const page = new Page(world);
+  const events: Events = [];
+  // A broker of a later build, no owner, and a page that hosts none.
+  const tab = cached(page, () => open(page, events, { openBroker: laterBroker, startOwner: null }));
+  await until(() => page.reloads === 2, 3_000);
+  await sleep(1_500);
+  expect(page.reloads).toBe(2);
+  expect(tab().db.status).toBe("superseded");
+  expect(events.at(-1)).toEqual({ reloading: false });
+  // An owner that it can use is news.
+  await open(null, []).db.ready();
+  await until(() => tab().db.status === "ready", 3_000);
+  expect(page.reloads).toBe(3);
+});
+
+it.each([
+  ["within the moment in which a further newer tab could come", 0],
+  ["while the page was frozen", 1],
+])("another old tab takes the database %s: it reloads too", async (_, frozen) => {
+  const page = new Page(world);
+  page.notes.set(reloadNoteName("db"), reloaded(2, 10_000));
+  const app = { appVersion: 2, minAppVersion: 2 };
+  const next = open(null, [], app);
+  await next.db.ready();
+  const old = cached(page, () => open(page, [], { appVersion: 1 }));
+  await until(() => old().db.status === "superseded");
+  if (frozen) page.document.dispatchEvent(new Event("freeze"));
+  await next.db.close();
+  const third = open(null, [], { appVersion: 1 });
+  await third.db.ready();
+  if (frozen) page.document.dispatchEvent(new Event("resume"));
+  await until(() => old().db.status === "ready", 3_000);
+  expect([page.reloads, third.starts, old().starts]).toEqual([1, 1, 0]);
+});
+
+it("an owner that does not accept this version of the app is no reason to reload", async () => {
+  faster(60);
+  const page = new Page(world);
+  page.notes.set(reloadNoteName("db"), reloaded(2, 500));
+  const app = { appVersion: 2, minAppVersion: 2 };
+  const [next, further] = [open(null, [], app), open(null, [], app)];
+  await next.db.ready();
+  await further.db.ready();
+  const old = open(page, [], { appVersion: 1 });
+  await expect(old.db.ready()).rejects.toMatchObject({ reason: "appVersion" });
+  await sleep(1_200);
+  await next.db.close();
+  await further.db.query("SELECT 1");
+  await sleep(1_200);
+  expect(page.reloads).toBe(0);
+});
+
+it("a frozen page asks for no lock; it looks again when it is back", async () => {
+  const page = new Page(world);
+  page.notes.set(reloadNoteName("db"), reloaded(2));
+  const next = newer();
+  await expect(open(page, []).db.ready()).rejects.toBeInstanceOf(SupersededError);
+  const pending = () => world.registry.query().pending.length;
+  for (const [leave, back] of [
+    [() => page.document.dispatchEvent(new Event("freeze")), "resume"],
+    [() => page.dispatchEvent(new Event("pagehide")), "pageshow"],
+  ] as const) {
+    await until(() => pending() === 1);
+    leave();
+    await until(() => pending() === 0);
+    (back === "resume" ? page.document : page).dispatchEvent(new Event(back));
+  }
+  await until(() => pending() === 1);
+  page.notes.set(reloadNoteName("db"), reloaded(2, 10_000));
+  await next.close();
+  await until(() => page.reloads === 1, 3_000);
+});
+
 it("its last call before the reload still ends", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const old = open(page, []);
   await old.db.ready();
   newer();
@@ -405,9 +490,9 @@ it("its last call before the reload still ends", async () => {
 });
 
 it("a closed client reloads nothing later", async () => {
-  reloadTiming.intervalMs = 200;
-  const page = new Page();
-  page.notes.set(reloadNoteName("db"), String(Date.now()));
+  faster(300);
+  const page = new Page(world);
+  page.notes.set(reloadNoteName("db"), reloaded(1));
   newer();
   const old = open(page, []);
   await expect(old.db.ready()).rejects.toBeInstanceOf(SupersededError);
@@ -416,27 +501,54 @@ it("a closed client reloads nothing later", async () => {
   expect(page.reloads).toBe(0);
 });
 
-it("offline it waits for the network, unless a service worker answers the reload", async () => {
-  const page = new Page();
-  page.navigator.onLine = false;
+it.each<[string, Page["server"]]>([
+  ["does not answer", null],
+  ["answers with an error", { status: 503 }],
+])("it reloads only once its server is back, which %s now", async (_, answer) => {
+  reloadTiming.askAgainMs = [50, 100];
+  const page = new Page(world);
+  page.server = answer;
   const events: Events = [];
   const old = open(page, events);
   const live = await filled(old);
   const next = newer();
   await until(() => old.db.status === "superseded");
-  await sleep(100);
+  await until(() => page.asked >= 3);
   expect([page.reloads, live.getSnapshot().status]).toEqual([0, "ready"]);
   expect(events).toEqual([{ reloading: true }]);
-  page.navigator.onLine = true;
-  page.dispatchEvent(new Event("online"));
+  expect(page.notes.get(reloadNoteName("db"))).toContain('"count":0');
+  page.server = { status: 200 };
   await until(() => page.reloads === 1);
   await next.close();
+});
 
-  const cached = new Page();
-  Object.assign(cached.navigator, { onLine: false, serviceWorker: { controller: {} } });
-  await open(cached, []).db.ready();
+it("back online, it asks its server at once", async () => {
+  reloadTiming.askAgainMs = [60_000, 60_000];
+  const page = new Page(world);
+  page.server = null;
+  const old = open(page, []);
+  await old.db.ready();
   newer();
-  await until(() => cached.reloads === 1);
+  await until(() => page.asked === 1);
+  await sleep(50);
+  page.server = { status: 200 };
+  page.dispatchEvent(new Event("online"));
+  await until(() => page.reloads === 1);
+});
+
+it.each<[string, (page: Page) => void]>([
+  ["a service worker answers the reload", (page) => (page.navigator.serviceWorker.controller = {})],
+  ["its policy forbids the question", (page) => (page.policy = true)],
+  ["it leads elsewhere", (page) => (page.server = { status: 0, type: "opaqueredirect" })],
+  ["the path is unknown to a static host", (page) => (page.server = { status: 404 })],
+])("it reloads without an answer that says more: %s", async (_, change) => {
+  const page = new Page(world);
+  page.server = null;
+  change(page);
+  const old = open(page, []);
+  await old.db.ready();
+  newer();
+  await until(() => page.reloads === 1);
 });
 
 /** A tab of the next build with work, which then hosts. */
@@ -449,7 +561,8 @@ async function hostedByNewer(): Promise<Tab> {
 }
 
 it("its worker file is gone when it has to host again: it reloads", async () => {
-  const page = new Page();
+  loadTiming.triesMs = 1_000;
+  const page = new Page(world);
   const events: Events = [];
   const old = open(page, events);
   const live = await filled(old);
@@ -465,11 +578,11 @@ it("its worker file is gone when it has to host again: it reloads", async () => 
   await until(() => page.reloads === 1);
   expect(events).toEqual([{ reloading: true }]);
   expect(live.getSnapshot().status).toBe("ready");
-  expect(old.starts).toBe(4);
+  expect(old.starts).toBeLessThanOrEqual(5);
 });
 
 it("a file that is back at the next try, or another tab that has its own, needs no reload", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const old = open(page, []);
   await filled(old);
   old.unloaded = true;
@@ -488,8 +601,44 @@ it("a file that is back at the next try, or another tab that has its own, needs 
   expect(page.reloads).toBe(0);
 });
 
+it("a server that is away for a while when it has to host again costs no reload", async () => {
+  expect(loadTiming.triesMs).toBe(15_000);
+  const page = new Page(world);
+  const old = open(page, [], { brokerBoundMs: 1_000 });
+  await filled(old);
+  old.unloaded = true;
+  await (await hostedByNewer()).db.close();
+  setTimeout(() => (old.unloaded = false), 2_500);
+  expect((await old.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 7 }]);
+  expect([page.asked, page.reloads]).toEqual([0, 0]);
+  expect(old.starts).toBeLessThanOrEqual(7);
+});
+
+it("offline, a worker file that does not load says nothing about the page", async () => {
+  loadTiming.triesMs = 600;
+  const page = new Page(world);
+  const old = open(page, []);
+  await filled(old);
+  old.unloaded = true;
+  vi.stubGlobal("navigator", { onLine: false });
+  try {
+    await (await hostedByNewer()).db.close();
+    await expect(old.db.query("SELECT 1")).rejects.toBeInstanceOf(OwnerUnreachableError);
+    expect([old.db.status, page.reloads]).toEqual(["unresponsive", 0]);
+    old.unloaded = false;
+    vi.stubGlobal("navigator", { onLine: true });
+    for (let tries = 0; tries < 100 && old.db.status !== "ready"; tries++) {
+      await old.db.query("SELECT 1").catch(() => undefined);
+      await sleep(50);
+    }
+    expect((await old.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 7 }]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("a worker file that never loaded fails the calls soon, and is tried again by a later one", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const failures: unknown[] = [];
   const tab = open(page, [], { onUnreachable: (error) => failures.push(error) });
   tab.unloaded = true;
@@ -519,7 +668,7 @@ it.each([
 ])(
   "a page %s than the worker file it gets: one start, one reload, then the error",
   async (_, protocolOptions) => {
-    const page = new Page();
+    const page = new Page(world);
     for (const reloading of [true, false]) {
       const events: Events = [];
       const tab = open(page, events, { protocolOptions });
@@ -535,24 +684,8 @@ it.each([
   },
 );
 
-/** The broker of a later build, at the same URL. */
-const laterBroker = (): MessagePort => {
-  const { port1, port2 } = new MessageChannel();
-  const range = { v: BROKER_PROTOCOL + 1, supportedMin: BROKER_PROTOCOL + 1 };
-  port1.onmessage = ({ data }: MessageEvent<{ nonce?: number }>) => {
-    port1.postMessage({
-      t: "versionMismatch",
-      ...range,
-      supportedMax: range.v,
-      nonce: data.nonce,
-    });
-  };
-  port1.postMessage({ t: "instance", ...range, instance: "ffffffffffffffff" });
-  return port2;
-};
-
 it("a broker of a later message format: it asks the owner itself, or hosts", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const owner = open(null, []);
   await filled(owner);
   const tab = open(page, [], { openBroker: laterBroker });
@@ -564,7 +697,7 @@ it("a broker of a later message format: it asks the owner itself, or hosts", asy
 });
 
 it("a broker of a later message format, and no owner that it can talk to: superseded", async () => {
-  const page = new Page();
+  const page = new Page(world);
   const events: Events = [];
   const left = deferred();
   const lock = world.registry.context().request(hostLockName("db"), {}, () => left.promise);
@@ -574,4 +707,61 @@ it("a broker of a later message format, and no owner that it can talk to: supers
   expect(events).toEqual([{ reloading: true }]);
   left.resolve();
   await lock;
+});
+
+it("a broker that never says a word: it goes on without one", async () => {
+  const page = new Page(world);
+  const host = open(page, [], { openBroker: silentBroker });
+  const started = performance.now();
+  await host.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  expect(performance.now() - started).toBeLessThan(5_000);
+  const beside = open(page, [], { openBroker: silentBroker });
+  await beside.db.execute("INSERT INTO t VALUES (1)");
+  // One whose broker works shares the database with them.
+  const usual = open(page, []);
+  expect((await usual.db.query("SELECT id FROM t")).rows()).toEqual([{ id: 1 }]);
+  expect([host.starts, beside.starts, usual.starts, page.reloads]).toEqual([1, 0, 0, 0]);
+});
+
+it("a broker that speaks late: it is used after all, by the owner here too", async () => {
+  let speak: () => void = () => undefined;
+  const lateBroker = (): MessagePort => {
+    const { port1, port2 } = new MessageChannel();
+    speak = () => {
+      world.broker.accept(port1);
+    };
+    return port2;
+  };
+  const host = open(null, [], { openBroker: lateBroker, brokerTimeoutMs: 20 });
+  await host.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  expect(world.broker.registrations.has("db")).toBe(false);
+  const said = speak;
+  said();
+  await until(() => speak !== said);
+  speak();
+  await until(() => world.broker.registrations.has("db"));
+  const usual = open(null, []);
+  await usual.db.execute("INSERT INTO t VALUES (1)");
+  expect([host.starts, usual.starts]).toEqual([1, 0]);
+});
+
+it.each([
+  ["Apple Computer, Inc.", "Minnow uses no broker in this browser (WebKit)", false],
+  ["Google Inc.", "no broker is configured", true],
+])("without a broker, vendor %s: the error says why there is none", async (vendor, why, advice) => {
+  vi.stubGlobal("navigator", { vendor });
+  const left = deferred();
+  const lock = world.registry.context().request(hostLockName("db"), {}, () => left.promise);
+  try {
+    const openBroker = advice ? { openBroker: null } : {};
+    const tab = open(null, [], { ...openBroker, noBrokerHostWaitMs: 50, unresponsiveAfterMs: 50 });
+    const error: unknown = await tab.db.query("SELECT 1").catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(OwnerUnreachableError);
+    expect((error as Error).message).toContain(why);
+    expect((error as Error).message.includes("configure a broker")).toBe(advice);
+  } finally {
+    vi.unstubAllGlobals();
+    left.resolve();
+    await lock;
+  }
 });

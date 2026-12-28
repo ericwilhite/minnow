@@ -98,6 +98,7 @@ import {
   hostLockName,
   openChannel,
   randomId,
+  sharedWorkerHarmful,
   sharedWorkerMissing,
   skewChannelName,
   type BrokerMessage,
@@ -265,8 +266,15 @@ type OwnerAnswer =
   | { readonly t: "noOwner" }
   | { readonly t: "unreachable" };
 
-/** Starts of a worker file that does not load, before the page gives up on it. */
+/** Starts of a worker file that never loaded in this page, before its calls fail. */
 const LOAD_TRIES = 3;
+/**
+ * How long a page that has had an owner tries a worker file that does not load, before it takes
+ * itself for out of date: a server that restarts is back by then. Shorter in tests.
+ */
+export const loadTiming = { triesMs: 15_000 };
+/** Attempts of a request to a broker that never said a word, before the page goes on without it. */
+const SILENT_BROKER_TRIES = 2;
 /** The longest pause between two starts of this page's own owner. */
 const MAX_START_PAUSE_MS = 5_000;
 
@@ -277,12 +285,22 @@ class WorkerLoadError extends Error {
   }
 }
 
-const noBrokerError = (): OwnerUnreachableError =>
-  new OwnerUnreachableError(
-    "no broker is configured and the host lock is held by an owner this context cannot " +
-      "reach: another tab's, or one this context started that has not let go yet; retry once " +
-      "it closes, or configure a broker",
+/** The broker's port never said a word: its script does not load, or is no broker. */
+class SilentBrokerError extends OwnerUnreachableError {}
+
+/** `configured`: whether the app gave this context a broker. */
+const noBrokerError = (configured: boolean): OwnerUnreachableError => {
+  const why = sharedWorkerHarmful()
+    ? "Minnow uses no broker in this browser (WebKit)"
+    : configured
+      ? "the broker is of no use here (it does not answer, or is another build's)"
+      : "no broker is configured";
+  return new OwnerUnreachableError(
+    `${why} and the host lock is held by an owner this context cannot reach: another tab's, or ` +
+      "one this context started that has not let go yet; retry once it closes" +
+      (configured || sharedWorkerHarmful() ? "" : ", or configure a broker"),
   );
+};
 
 /** AbortSignal.reason is untyped at the platform boundary; preserve typed owner/close errors. */
 function attemptFailure(signal: AbortSignal | undefined): Error {
@@ -353,17 +371,20 @@ export class OwnerConnector {
   #asked = false;
   /** Since when it waits for an owner that makes way, or null (`#renewAttemptClock`). */
   #handoverSince: number | null = null;
-  /** This page's own owner did not start, or is of an older build: ask no other to step aside. */
-  #asksNobody = false;
   /** Own starts that failed in a row, and when the next may begin (`#ownStartFailed`). */
   #ownFailures = 0;
+  /** Since when this page's worker file does not load, or null. */
+  #unloadedSince: number | null = null;
   #ownStartAt = 0;
   /** The broker, or the owner, speaks only a later message format than this build. */
   #brokerNewer = false;
   /** Another client asked the owner to step aside: the next election is that client's to win. */
   #ownerMakesWay = false;
-  /** Until when it leaves the election to that client (`performance.now()`). */
+  /** That client, if it said who it is. */
+  #successorId: string | null = null;
+  /** Until when it leaves the election to that client (`performance.now()`), if that one lives. */
   #yieldUntil = 0;
+  #yieldWatch: ReturnType<typeof watchLock> | null = null;
   #connecting: Promise<void> | null = null;
   #attempt: AbortController | null = null;
   #attemptWait: Promise<never> | null = null;
@@ -892,7 +913,10 @@ export class OwnerConnector {
         );
       } catch (error) {
         this.#throwIfClosed();
-        if (this.#openBroker === null || !(this.#brokerNewer || sharedWorkerMissing(error)))
+        if (
+          this.#openBroker === null ||
+          !(this.#brokerNewer || error instanceof SilentBrokerError || sharedWorkerMissing(error))
+        )
           throw error;
         this.#openBroker = null;
         continue;
@@ -901,15 +925,31 @@ export class OwnerConnector {
         this.#deadOwnerId = null;
         this.#deadOwnerSince = null;
         if (this.#registeredEpoch !== registeredEpoch) continue;
-        const owner = await this.#untilClosed(this.#settleSkew());
+        // Whoever has the host lock may let go of it: then there is nothing to wait for.
+        const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
+        let elsewhere: boolean;
+        try {
+          const owner = await this.#untilClosed(this.#settleSkew(watch.gone));
+          if (this.#registeredEpoch !== registeredEpoch) continue;
+          // Registered with another broker (a build whose broker script has another URL), or,
+          // after a broker died without a word, about to register with this one.
+          elsewhere = owner?.broker !== undefined && owner.broker !== this.#brokerInstance;
+          await this.#untilClosed(
+            this.#nextRegistration(
+              elsewhere ? Math.min(retryMs, OTHER_BROKER_WAIT_MS) : retryMs,
+              watch.gone,
+            ),
+          );
+        } finally {
+          watch.stop();
+        }
         if (this.#registeredEpoch !== registeredEpoch) continue;
-        // Registered with another broker (a build whose broker script has another URL), or, after
-        // a broker died without a word, about to register with this one.
-        const elsewhere = owner?.broker !== undefined && owner.broker !== this.#brokerInstance;
-        await this.#untilClosed(
-          this.#nextRegistration(elsewhere ? Math.min(retryMs, OTHER_BROKER_WAIT_MS) : retryMs),
-        );
-        if (!elsewhere || this.#registeredEpoch !== registeredEpoch) continue;
+        if (watch.gone.aborted) {
+          // A broker that knows nothing of that says the same again.
+          await this.#untilClosed(this.#nextRegistration(10));
+          continue;
+        }
+        if (!elsewhere) continue;
         answer = await this.#untilClosed(this.#askOwner());
         if (answer.t !== "port") continue;
       }
@@ -960,8 +1000,7 @@ export class OwnerConnector {
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
-      if (this.#ownerMakesWay && !this.#asked)
-        this.#yieldUntil = performance.now() + HANDOVER_YIELD_MS;
+      if (this.#ownerMakesWay && !this.#asked) this.#yield();
       this.#ownerMakesWay = false;
       const yields = this.#yieldUntil - performance.now();
       if (yields > 0) {
@@ -970,6 +1009,27 @@ export class OwnerConnector {
       }
       if (await this.#host()) return;
     }
+  }
+
+  /** Leaves the election to the client that asked the owner to leave, for as long as it lives. */
+  #yield(): void {
+    this.#endYield();
+    this.#yieldUntil = performance.now() + HANDOVER_YIELD_MS;
+    if (this.#successorId === null) return;
+    const name = clientLockName(this.#options.database, this.#successorId);
+    const watch = watchLock(this.#options.locks, name);
+    this.#yieldWatch = watch;
+    watch.gone.addEventListener("abort", () => {
+      if (this.#yieldWatch !== watch) return;
+      this.#endYield();
+      this.#wakeRegistered();
+    });
+  }
+
+  #endYield(): void {
+    this.#yieldUntil = 0;
+    this.#yieldWatch?.stop();
+    this.#yieldWatch = null;
   }
 
   /**
@@ -996,6 +1056,9 @@ export class OwnerConnector {
     handshakeTimeoutMs?: number,
     abortOnRegistration = false,
   ): Promise<boolean> {
+    // An owner may make way for this hello (`minAppVersion`), and the other tabs then wait for this
+    // client only while it holds its liveness lock (`#yield`).
+    if (this.#client.minAppVersion > 0 && !this.#client.asksNobody) await this.#acquireLiveness();
     // The owner holds the host lock: a grant to this watch means it died mid-handshake.
     const abandon = ownedController();
     const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
@@ -1034,11 +1097,13 @@ export class OwnerConnector {
       this.#everConnected = true;
       this.#asked = false;
       this.#ownerMakesWay = false;
-      this.#yieldUntil = 0;
+      this.#endYield();
       this.#handoverSince = null;
       this.#ownFailures = 0;
+      this.#unloadedSince = null;
       this.#ownStartAt = 0;
-      if (this.#hosting !== null) this.#asksNobody = (welcome.engine ?? 0) < this.#client.engine;
+      if (this.#hosting !== null)
+        this.#client.asksNobody = (welcome.engine ?? 0) < this.#client.engine;
       this.#fresh = false;
       this.#deadOwnerId = null;
       this.#deadOwnerSince = null;
@@ -1134,7 +1199,7 @@ export class OwnerConnector {
     // (`#askOwner`), or one that starts, whose announcement ends this wait: wait only as long as a
     // stepping-down owner takes to let go. This bounds the lock wait alone; startup after the
     // grant keeps the whole-attempt budget.
-    const unreachable = noBrokerError();
+    const unreachable = noBrokerError(this.#options.openBroker !== null);
     const hostWait =
       this.#openBroker === null
         ? setTimeout(() => {
@@ -1201,7 +1266,7 @@ export class OwnerConnector {
       channel.port1.close();
       channel.port2.close();
       brokerPort?.close();
-      this.#asksNobody = true;
+      this.#client.asksNobody = true;
       throw error; // start() releases the pending election and arms the waiting-SQL deadline.
     }
     starting.handle = handle;
@@ -1287,22 +1352,30 @@ export class OwnerConnector {
    * This page's own owner did not start. Returns the error that ends the attempt, or null to try
    * again: after a pause that doubles, so another tab can host meanwhile. A page that asked an
    * older owner to leave lets that one have the database back. A worker file that does not load is
-   * tried `LOAD_TRIES` times: a page that had an owner before is then superseded, as only a reload
-   * gets it a file that is there.
+   * tried for `loadTiming.triesMs` if the page had an owner before: then it is superseded, as only
+   * a reload gets it a file that is there. Offline that is not known, so its calls fail instead.
    */
   #ownStartFailed(error: unknown): Error | null {
-    if (this.#asked && !this.#asksNobody)
+    if (this.#asked && !this.#client.asksNobody)
       this.#announcements?.postMessage({ t: "cannotHost" } satisfies SkewSignal);
-    this.#asksNobody = true;
+    this.#client.asksNobody = true;
     if (isTerminalStartupError(error)) return error;
     const unloaded = error instanceof WorkerLoadError;
     const pause = Math.min((unloaded ? 500 : 50) * 2 ** this.#ownFailures++, MAX_START_PAUSE_MS);
     this.#ownStartAt =
       performance.now() + (unloaded && this.#asked ? HANDOVER_YIELD_MS + pause : pause);
-    if (!unloaded || this.#ownFailures < LOAD_TRIES) return null;
-    return this.#everConnected || this.#asked
-      ? new SupersededError("workerUnavailable", { cause: error })
-      : error;
+    if (!unloaded) return null;
+    if (!this.#everConnected && !this.#asked) return this.#ownFailures < LOAD_TRIES ? null : error;
+    this.#unloadedSince ??= performance.now();
+    if (performance.now() - this.#unloadedSince < loadTiming.triesMs) {
+      this.#attemptBudget.remaining =
+        (this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS) + pause;
+      return null;
+    }
+    this.#unloadedSince = null;
+    if (typeof navigator !== "undefined" && "onLine" in navigator && !navigator.onLine)
+      return error;
+    return new SupersededError("workerUnavailable", { cause: error });
   }
 
   // ---- without a shared broker ----
@@ -1352,7 +1425,7 @@ export class OwnerConnector {
             return;
           }
           abandon();
-          reject(noBrokerError());
+          reject(noBrokerError(this.#options.openBroker !== null));
         },
         brokered ? (this.#options.retryMs ?? 1_000) : this.#noBrokerWaitMs(),
       );
@@ -1444,6 +1517,9 @@ export class OwnerConnector {
       }
       const previous = this.#brokerInstance;
       this.#brokerInstance = message.instance;
+      // Only slow, not silent (`SilentBrokerError`): from now on it is used after all.
+      const late = this.#openBroker === null;
+      this.#openBroker ??= this.#options.openBroker;
       // In WebKit 26.6, when the SharedWorker's creator tab closes and the broker is replaced
       // under existing ports, a surviving tab's reattached port can deliver this `instance`
       // announcement yet silently drop subsequent outbound `postMessage` calls. Rotate to a fresh
@@ -1467,7 +1543,7 @@ export class OwnerConnector {
       // its first announcement is the new instance's, so no id change would show it. The
       // broker answers a request id once, so the repeat costs one message.
       for (const pending of this.#brokerReplies.values()) pending.resend(resendPort);
-      if (previous === null || previous === message.instance) return;
+      if (previous === message.instance || (previous === null && !late)) return;
       // Also refresh the hosted (or starting) owner worker's broker port on replacement if the page
       // saw the new instance before (or even if) the owner worker's reattached port did (WebKit 26.6).
       const ownerHandle = this.#hosting?.handle ?? this.#starting?.handle ?? null;
@@ -1566,6 +1642,11 @@ export class OwnerConnector {
           reject(new ClientClosedError());
           return;
         }
+        if (attempt >= SILENT_BROKER_TRIES && this.#brokerInstance === null) {
+          finish();
+          reject(new SilentBrokerError("the broker never answered"));
+          return;
+        }
         if (attempt > 0 && plannedAt >= boundMs) {
           finish();
           reject(
@@ -1616,12 +1697,13 @@ export class OwnerConnector {
     for (const wake of this.#registered.splice(0)) wake();
   }
 
-  /** Resolves on the next owner registration, or after `ms`. */
-  #nextRegistration(ms: number): Promise<void> {
+  /** Resolves on the next owner registration, after `ms`, or when `gone` aborts. */
+  #nextRegistration(ms: number, gone?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       const signal = this.#attempt?.signal;
       const done = () => {
         clearTimeout(timer);
+        ownedOrNone(gone)?.removeEventListener("abort", done);
         ownedOrNone(signal)?.removeEventListener("abort", done);
         this.#registered = this.#registered.filter((wake) => wake !== done);
         resolve();
@@ -1629,7 +1711,8 @@ export class OwnerConnector {
       const timer = setTimeout(done, ms);
       this.#registered.push(done);
       ownedOrNone(signal)?.addEventListener("abort", done, { once: true });
-      if (signal?.aborted) done();
+      ownedOrNone(gone)?.addEventListener("abort", done, { once: true });
+      if (signal?.aborted || gone?.aborted) done();
     });
   }
 
@@ -1642,7 +1725,7 @@ export class OwnerConnector {
       welcome.ownerId === this.#askedToLeave ||
       this.#announcements === null ||
       this.#hosting !== null ||
-      this.#asksNobody ||
+      this.#client.asksNobody ||
       this.#options.startOwner === null ||
       !canHost(this.#options.context())
     )
@@ -1653,18 +1736,23 @@ export class OwnerConnector {
   }
 
   #supersedeOlderOwner(): void {
-    if (this.#asksNobody) throw new SupersededError("workerUnavailable");
+    if (this.#client.asksNobody) throw new SupersededError("workerUnavailable");
     this.#asked = true;
     this.#renewAttemptClock();
-    const channel = openChannel(skewChannelName(this.#options.database));
-    if (channel === null) return;
-    channel.postMessage({
-      t: "supersede",
-      protocol: this.#client.protocol,
-      minProtocol: this.#client.minProtocol,
-      engine: this.#client.engine,
-    } satisfies SkewSignal);
-    channel.close();
+    // The others wait for this client only while it holds its liveness lock (`#yield`).
+    void this.#acquireLiveness().then(() => {
+      if (this.#status === "closed" || this.#status === "superseded") return;
+      const channel = openChannel(skewChannelName(this.#options.database));
+      if (channel === null) return;
+      channel.postMessage({
+        t: "supersede",
+        protocol: this.#client.protocol,
+        minProtocol: this.#client.minProtocol,
+        engine: this.#client.engine,
+        clientId: this.#client.clientId,
+      } satisfies SkewSignal);
+      channel.close();
+    });
   }
 
   /**
@@ -1690,9 +1778,14 @@ export class OwnerConnector {
       return true;
     }
     if (leastApp > 0 && leastApp === this.#client.minAppVersion) this.#asked = true;
-    this.#ownerMakesWay = true;
+    this.#makesWayFor(successor?.clientId);
     this.#renewAttemptClock();
     return false;
+  }
+
+  #makesWayFor(clientId: unknown): void {
+    this.#ownerMakesWay = true;
+    this.#successorId = typeof clientId === "string" ? clientId : null;
   }
 
   /**
@@ -1709,9 +1802,9 @@ export class OwnerConnector {
 
   /**
    * Asks who owns: an owner this client can talk to, or null. Supersedes an older owner, or is
-   * superseded by a newer one.
+   * superseded by a newer one. Nobody owns once `gone` aborts.
    */
-  async #settleSkew(): Promise<OwnerSignal | null> {
+  async #settleSkew(gone: AbortSignal): Promise<OwnerSignal | null> {
     const signal = this.#attempt?.signal;
     if (signal === undefined) return null;
     this.#throwIfClosed();
@@ -1724,6 +1817,7 @@ export class OwnerConnector {
         finished = true;
         clearTimeout(timer);
         ownedSignal(signal).removeEventListener("abort", cancel);
+        ownedSignal(gone).removeEventListener("abort", cancel);
         this.#registered = this.#registered.filter((wake) => wake !== cancel);
         channel.close();
         resolve(owner);
@@ -1734,7 +1828,8 @@ export class OwnerConnector {
       // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
       // this timer and channel alive until the discovery timeout.
       ownedSignal(signal).addEventListener("abort", cancel, { once: true });
-      if (signal.aborted) {
+      ownedSignal(gone).addEventListener("abort", cancel, { once: true });
+      if (signal.aborted || gone.aborted) {
         cancel();
         return;
       }
@@ -1863,11 +1958,11 @@ export class OwnerConnector {
     if (signal === null) return;
     // The owner's locks may be free before its `stepDown` arrives here, so this counts too.
     if (signal.t === "supersede" && signal.engine > this.#client.ownerEngine)
-      this.#ownerMakesWay = true;
+      this.#makesWayFor(signal.clientId);
     if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
     if (signal.t === "cannotHost") {
       this.#ownerMakesWay = false;
-      this.#yieldUntil = 0;
+      this.#endYield();
       this.#wakeRegistered();
     }
     // A context that waits for an owner may have no broker, or another one than the owner's: then
@@ -2122,7 +2217,10 @@ export class OwnerConnector {
   #updateLiveness(): void {
     const state = this.#liveness;
     const busy =
-      this.#client.pendingCount > 0 || this.#client.liveCount > 0 || this.#client.hasPins;
+      this.#asked ||
+      this.#client.pendingCount > 0 ||
+      this.#client.liveCount > 0 ||
+      this.#client.hasPins;
     if (busy) {
       void this.#acquireLiveness();
       return;
@@ -2131,6 +2229,7 @@ export class OwnerConnector {
       state.idleTimer = setTimeout(() => {
         state.idleTimer = null;
         if (
+          !this.#asked &&
           this.#client.pendingCount === 0 &&
           this.#client.liveCount === 0 &&
           !this.#client.hasPins
@@ -2340,25 +2439,25 @@ export function workerOwner(
   };
 }
 
-/** Wires a page's lifecycle events to the connector (returns a function that unwires them). */
+/** Tells `relay` the page's lifecycle events, until the returned function is called. */
 export function relayPageLifecycle(
-  connector: OwnerConnector,
+  relay: (event: LifecycleEvent) => void,
   target: Window & typeof globalThis,
 ): () => void {
   const freeze = () => {
-    connector.lifecycle("freeze");
+    relay("freeze");
   };
   const resume = () => {
-    connector.lifecycle("resume");
+    relay("resume");
   };
   const pagehide = () => {
-    connector.lifecycle("pagehide");
+    relay("pagehide");
   };
   const pageshow = () => {
-    connector.lifecycle("pageshow");
+    relay("pageshow");
   };
   const visibility = () => {
-    connector.lifecycle(target.document.visibilityState === "hidden" ? "hidden" : "visible");
+    relay(target.document.visibilityState === "hidden" ? "hidden" : "visible");
   };
   // Page Lifecycle: `freeze`/`resume` fire on the document, `pagehide`/`pageshow` on the window.
   target.document.addEventListener("freeze", freeze);

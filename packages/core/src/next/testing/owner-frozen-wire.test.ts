@@ -17,7 +17,7 @@ import {
 } from "../owner/election.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { SupersededError } from "../owner/errors.js";
-import { reloadNoteName, supersedePage } from "../owner/superseded-page.js";
+import { PageReloads, reloadNoteName } from "../owner/superseded-page.js";
 import {
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
@@ -170,40 +170,50 @@ it("each lock is asked for as 1.0.0 does", async () => {
 });
 
 it("the reload note keeps the form in which 1.0.0 writes and reads it", async () => {
-  const first = Number(FROZEN_RELOAD_NOTES.first);
+  const first = (JSON.parse(FROZEN_RELOAD_NOTES.first) as { at: number }).at;
   vi.useFakeTimers({ now: first });
   try {
     const notes = new Map<string, string>();
-    const supersede = () =>
-      supersedePage({
-        page: {
-          location: { reload: () => undefined },
+    const supersede = async () => {
+      const reloads = new PageReloads({
+        page: Object.assign(new EventTarget(), {
+          document: new EventTarget(),
+          location: { href: "https://app.test/", reload: () => undefined },
           sessionStorage: {
-            getItem: (name) => notes.get(name) ?? null,
-            setItem: (name, value) => void notes.set(name, value),
+            getItem: (name: string) => notes.get(name) ?? null,
+            setItem: (name: string, value: string) => void notes.set(name, value),
           },
-          addEventListener: () => undefined,
-        },
+          fetch: () => Promise.resolve(new Response("")),
+        }),
         database: "db",
         locks: world.registry.context(),
-        error: new SupersededError("protocol"),
+        client: { protocol: 12, minProtocol: 12, appVersion: 0 },
+        released: () => Promise.resolve(),
         tell: () => undefined,
       });
+      const reloading = reloads.supersede(new SupersededError("protocol"));
+      await vi.advanceTimersByTimeAsync(0);
+      return { reloads, reloading };
+    };
     const note = () => notes.get(FROZEN_NAMES.reloadNote);
     // The newer build has the database all the time.
     const held = world.registry.context();
     void held.request(FROZEN_NAMES.hostLock, {}, () => new Promise(() => undefined));
-    expect(supersede().reloading).toBe(true);
+    expect((await supersede()).reloading).toBe(true);
     expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.first);
     vi.setSystemTime(first + 10_000);
-    expect(supersede().reloading).toBe(false);
+    expect((await supersede()).reloading).toBe(false);
     await vi.advanceTimersByTimeAsync(50_000);
     expect(note(), REASON).toBe(FROZEN_RELOAD_NOTES.second);
-    // Then it waits for the newer build, and does not reload at the minute.
+    // One that a later build wrote: its new fields are not for this one.
     vi.setSystemTime(first + 70_000);
-    expect(supersede().reloading).toBe(false);
+    const later = { ...(JSON.parse(FROZEN_RELOAD_NOTES.second) as object), v: 2, why: ["x"] };
+    notes.set(FROZEN_NAMES.reloadNote, JSON.stringify(later));
+    const third = await supersede();
+    expect(third.reloading).toBe(false);
     await vi.advanceTimersByTimeAsync(100_000);
     expect(note()).toBe(FROZEN_RELOAD_NOTES.second);
+    third.reloads.close();
   } finally {
     vi.useRealTimers();
   }
