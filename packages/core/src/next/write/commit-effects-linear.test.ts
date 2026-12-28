@@ -127,8 +127,9 @@ it("encodes a commit with undo reads linear in its undo entries", async () => {
 }, 300_000);
 
 /**
- * Law: this file's, for a statement: an UPDATE of one row costs the same however many rows the
- * statement updated before it (an upsert updates them one at a time), a change feed open or not.
+ * Law: this file's: a commit costs what it changed. The marks of a row group's deleted rows are one
+ * hash table, and `restampAllPending` walks all of it: a commit of one deleted row among 1,000
+ * deleted before it must leave that walk nothing to do.
  */
 it("a commit of one deleted row walks no table of the rows deleted before it", async () => {
   const h = new Harness("strict", "memory");

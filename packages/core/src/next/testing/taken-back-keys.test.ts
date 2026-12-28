@@ -3,7 +3,15 @@
  * before. Only a retired key that a statement sets itself is refused (docs: sql/changing-keys).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { readSnapshotSummary } from "../format/snapshot.js";
+import { KEY_FORWARDS_TABLE_ID } from "../format/built-in-tables.js";
+import {
+  decodeSnapshotFrameHeader,
+  SNAPSHOT_FRAME_HEADER_BYTES,
+  SNAPSHOT_HEADER_BYTES,
+  snapshotFrameBytes,
+  SnapshotKind,
+  snapshotU53,
+} from "../format/snapshot.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
@@ -39,6 +47,22 @@ const code = async (work: Promise<unknown>): Promise<unknown> =>
     (error: unknown) => (error as { sqlState?: unknown }).sqlState,
   );
 const swap = "UPDATE p SET r = 3 - r WHERE r IN (1, 2)";
+
+/** The rows of the forwards table in a snapshot, whose summary leaves them out. */
+function storedForwards(bytes: Uint8Array): number {
+  let table = 0;
+  for (let at = SNAPSHOT_HEADER_BYTES; at < bytes.length;) {
+    const { kind, payloadBytes } = decodeSnapshotFrameHeader(
+      bytes.subarray(at, at + SNAPSHOT_FRAME_HEADER_BYTES),
+    );
+    const payload = bytes.subarray(at + SNAPSHOT_FRAME_HEADER_BYTES);
+    if (kind === SnapshotKind.tableBegin) table = snapshotU53(payload, 0);
+    if (kind === SnapshotKind.tableEnd && table === KEY_FORWARDS_TABLE_ID)
+      return snapshotU53(payload, 0);
+    at += snapshotFrameBytes(payloadBytes);
+  }
+  return 0;
+}
 
 for (const [triggers, statements] of Object.entries(TRIGGERS))
   for (const [reference, clause] of Object.entries(REFERENCES))
@@ -132,6 +156,22 @@ it("a key taken back and left in one statement leads to its row", async () => {
   expect(await db.resolveKeys("c", [[1, 1], [2, 1], [5, 1]])).toEqual([[7, 1], [7, 1], [7, 1]]); // prettier-ignore
 });
 
+it("a key taken back and left in one statement is found by itself alone", async () => {
+  // The parent's column is no primary key, so no forward of the parent leads to the child's row.
+  await run(
+    "CREATE TABLE p (id INT PRIMARY KEY, r INT UNIQUE)",
+    "CREATE TABLE c (r INT REFERENCES p (r) ON UPDATE CASCADE, line INT, PRIMARY KEY (r, line))",
+    "INSERT INTO p VALUES (1, 1), (2, 2)",
+    "INSERT INTO c VALUES (1, 1)",
+    swap,
+    `CREATE TRIGGER onward AFTER UPDATE ON c FOR EACH ROW BEGIN
+       UPDATE p SET r = 5 WHERE NEW.r = 1 AND r = 1; END`,
+    swap,
+  );
+  expect(await rows("SELECT * FROM c")).toEqual([[5, 1]]);
+  expect(await db.resolveKeys("c", [[1, 1], [2, 1]])).toEqual([[5, 1], [5, 1]]); // prettier-ignore
+});
+
 it("a trigger body may name a key that its statement has just retired, or given back", async () => {
   await run(
     "CREATE TABLE p (r INT PRIMARY KEY)",
@@ -179,7 +219,7 @@ it(
       ])
         await store.execute(sql);
       await store.mergeKey("p", 8, 9);
-      const stored = readSnapshotSummary(await store.exportSnapshot()).rowCount;
+      const stored = storedForwards(await store.exportSnapshot());
       now += 11 * 86_400_000;
       const from = disk.steps;
       if (at !== null) options.killAtStep = from + at;
@@ -190,7 +230,7 @@ it(
       store = await MinnowDatabase.open({ backend });
       expect(await store.checkIntegrity()).toMatchObject({ ok: true });
       await store.compact();
-      const left = readSnapshotSummary(await store.exportSnapshot()).rowCount;
+      const left = storedForwards(await store.exportSnapshot());
       // The five changes are gone, and only the record of how many there were stays.
       expect(stored - left).toBe(FORWARDS);
       expect((await store.query("SELECT * FROM p ORDER BY r")).tuples()).toEqual([

@@ -3,6 +3,7 @@
  * sync and rekeying). What random histories find beyond them is in mutable-keys-generated.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readSnapshotSummary } from "../format/snapshot.js";
 import type { Param, SqlExecutor } from "../owner/api.js";
 import { classifyError } from "../owner/classify-error.js";
 import { MinnowDatabase } from "../owner/database.js";
@@ -1409,6 +1410,16 @@ describe("what holds the forwards", () => {
     expect(described.tables.map(({ name }) => name).sort()).toEqual(["order_items", "orders"]);
     expect(catalog.tables.map(({ name }) => name).sort()).toEqual(["order_items", "orders"]);
     expect(JSON.stringify(described).toLowerCase()).not.toContain("forward");
+  });
+
+  it("a snapshot and compact() count the tables of the catalog and their rows", async () => {
+    await run("CREATE TABLE t (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1), (2), (3)");
+    const { tableCount } = readSnapshotSummary(await db.exportSnapshot());
+    await db.compact();
+    await run("UPDATE t SET id = id + 10");
+    const { tableCount: after, rowCount } = readSnapshotSummary(await db.exportSnapshot());
+    expect([after, rowCount]).toEqual([tableCount, 3]);
+    expect((await db.compact()).tablesCompacted).toBe(1);
   });
 
   it("DROP TABLE takes them; TRUNCATE, DELETE and a renamed column keep them", async () => {

@@ -592,10 +592,11 @@ export class KeyMoves {
   /** The table is dropped, and its forwards with it. */
   async forget(tableId: number): Promise<void> {
     if (!this.stored.any) return;
-    const { cleaned, last } = await this.#start();
-    for (let from = cleaned + 1; from <= last; from += STEP_FORWARDS) {
-      const forwards = await this.#now().byOrdinal(range(from, last));
-      const own = forwards.filter(({ fromRef }) => refTable(fromRef) === tableId);
+    let last: StoredForward | null = null;
+    for (;;) {
+      const own: StoredForward[] = await this.stored.after(tableId, last);
+      if (own.length === 0) return;
+      last = need(own.at(-1));
       await this.#steps(own, sizeOf, (part) => this.#writer().delete(part));
       await pause();
     }

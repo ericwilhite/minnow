@@ -24,6 +24,7 @@ import {
   KEY_FORWARDS_TABLE_ID,
   type KeyForwards,
 } from "../access/key-forwards.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
 import { keyChanges } from "./key-changes.js";
 import { brokenKeyForwards } from "./key-forward-check.js";
 import { forwardsAt } from "./key-forwards.js";
@@ -13301,7 +13302,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         !this.#halted &&
         signal?.aborted !== true;
       const report = {
-        tablesCompacted: touchedTables.size,
+        tablesCompacted: [...touchedTables].filter((id) => id < RESERVED_TABLE_IDS).length,
         groupsDropped,
         groupsRewritten,
         groupsCreated,

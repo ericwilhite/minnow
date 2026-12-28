@@ -27,7 +27,7 @@ import {
   KEY_FORWARDS_TABLE_ID,
   type KeyForwards,
 } from "../access/key-forwards.js";
-import type { MaybePromise } from "../access/key-index.js";
+import type { KeyRange, MaybePromise } from "../access/key-index.js";
 import { DURABLE_CODECS } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage-errors.js";
 import { sha256 } from "../hash/sha256.js";
@@ -364,8 +364,7 @@ export function hasForwards(view: SnapshotImpl): boolean {
 export class ForwardView implements KeyForwards {
   /** False when nothing is stored: every other call may be skipped. */
   readonly any: boolean;
-  /** Per table, hashes of its retired keys. */
-  readonly #filters = new Map<number, ReadonlySet<number>>();
+  readonly #filters = new Map<number, RetiredKeys>();
   #stored: number | null = null;
 
   constructor(
@@ -489,8 +488,17 @@ export class ForwardView implements KeyForwards {
     return rowKey(decodeKeyValues(values, keyTypes(need(this.catalog.table(tableId)))), 0);
   }
 
-  /** The hashes of a table's retired keys, or null when looking up `count` rows reads less. */
-  async #filter(tableId: number, count: number): Promise<ReadonlySet<number> | null> {
+  /** A table's stored forwards, spent ones too, in the order of their refs; at most a step. */
+  async after(tableId: number, last: StoredForward | null): Promise<StoredForward[]> {
+    const { lower, upper } = refsOf(tableId);
+    const from = last === null ? lower : { key: refKey(last.fromRef), kind: "after" as const };
+    return this.rows(
+      await this.#index(ForwardIndex.from).first({ lower: from, upper }, STEP_FORWARDS),
+    );
+  }
+
+  /** A table's retired keys, or null when looking up `count` rows reads less. */
+  async #filter(tableId: number, count: number): Promise<RetiredKeys | null> {
     const known = this.#filters.get(tableId);
     if (known !== undefined) return known;
     if (this.#stored === null) {
@@ -499,23 +507,20 @@ export class ForwardView implements KeyForwards {
       for (const memtable of memtables) this.#stored += memtable.visibleRows(this.view.bound);
     }
     if (count <= PROBED_ROWS || this.#stored > Math.min(FILTER_FORWARDS, 4 * count)) return null;
-    const low = new Uint8Array(4);
-    const high = new Uint8Array(4);
-    new DataView(low.buffer).setUint32(0, tableId);
-    new DataView(high.buffer).setUint32(0, tableId + 1);
-    const rows = await this.#index(ForwardIndex.from).collect({
-      lower: { key: refKey(low), kind: "atLeast" },
-      upper: { key: refKey(high), kind: "before" },
-    });
-    const filter = new Set<number>();
+    const rows = await this.#index(ForwardIndex.from).collect(refsOf(tableId));
+    const type = need(keyTypes(need(this.catalog.table(tableId)))[0]);
+    const filter = { hashes: new Set<number>(), low: Infinity, high: -Infinity };
     for (let from = 0; from < rows.length; from += STEP_REFS) {
       const part = rows.slice(from, from + STEP_REFS).map(({ rowId }) => rowId);
       const columns = await this.read(this.table, part, REF_COLUMN);
       for (const row of part.keys()) {
         const ref = need(bytesAt(columns[ForwardColumn.fromRef], row));
         const kind = refKind(ref);
-        if (kind !== SPENT)
-          filter.add(kind === INLINE ? xxHash32(ref, 0, 5, ref.length) : DIGESTED);
+        if (kind === SPENT) continue;
+        filter.hashes.add(kind === INLINE ? xxHash32(ref, 0, 5, ref.length) : DIGESTED);
+        const lead = kind === INLINE ? leadOfRef(type, ref) : null;
+        filter.low = Math.min(filter.low, lead ?? -Infinity);
+        filter.high = Math.max(filter.high, lead ?? Infinity);
       }
     }
     this.#filters.set(tableId, filter);
@@ -531,11 +536,15 @@ export class ForwardView implements KeyForwards {
   ): Promise<{ readonly rows: number[]; readonly keys: Uint8Array[] }> {
     const found = { rows: [] as number[], keys: [] as Uint8Array[] };
     const filter = await this.#filter(tableId, count);
-    if (filter?.size === 0) return found;
-    eachKey(columns, rows, count, (row, key) => {
+    if (filter?.hashes.size === 0) return found;
+    // Most batches lie apart from the retired keys (temporary keys are negative, or have a prefix).
+    const near = filter === null ? rows : rowsWithin(filter, need(columns[0]), rows, count);
+    const left = near === rows ? count : need(near).length;
+    if (left === 0) return found;
+    eachKey(columns, near, left, (row, key) => {
       if (filter !== null) {
         const hash = key.length <= INLINE_KEY_BYTES ? xxHash32(key, 0, 0, key.length) : DIGESTED;
-        if (!filter.has(hash)) return;
+        if (!filter.hashes.has(hash)) return;
       }
       found.rows.push(row);
       found.keys.push(key.slice());
@@ -656,8 +665,82 @@ export class ForwardView implements KeyForwards {
 const NOWHERE: ReadonlySet<number> = new Set();
 /** Refs (at most 205 bytes each) read at once. */
 const STEP_REFS = 1024;
+/** Forwards `after` gives at once. */
+const STEP_FORWARDS = 512;
 /** Every digested key of a filter: `xxHash32` gives no negative number. */
 const DIGESTED = -1;
+
+/** The refs of a table's keys, of every kind. */
+function refsOf(tableId: number) {
+  const bound = (id: number): Uint8Array => {
+    const ref = new Uint8Array(4);
+    new DataView(ref.buffer).setUint32(0, id);
+    return refKey(ref);
+  };
+  return {
+    lower: { key: bound(tableId), kind: "atLeast" },
+    upper: { key: bound(tableId + 1), kind: "before" },
+  } satisfies KeyRange;
+}
+
+/** Retired keys of a table: their hashes, and the lowest and highest lead (`leadOfRef`). */
+interface RetiredKeys {
+  readonly hashes: ReadonlySet<number>;
+  readonly low: number;
+  readonly high: number;
+}
+
+/**
+ * What a key begins with, as a number that equal keys share: the first column's value, or its
+ * first byte. Null where the type has none that is quick to read. The ref holds the equality key
+ * (keys/key-encoding.ts): a header byte, then the value.
+ */
+function leadOfRef(type: PhysicalType, ref: Uint8Array): number | null {
+  const value = new DataView(ref.buffer, ref.byteOffset + 6, ref.byteLength - 6);
+  switch (layoutOf(type)) {
+    case "i32":
+      return value.getInt32(0) ^ -0x8000_0000;
+    case "int64":
+      // (Rounded past 2^53, in order: such a value equals none that `rowsWithin` reads.)
+      return (value.getInt32(0) ^ -0x8000_0000) * 2 ** 32 + value.getUint32(4);
+    case "varlen":
+      return type.kind === "text" || type.kind === "bytes" ? value.getUint8(0) : null;
+    default:
+      return null;
+  }
+}
+
+/** The rows whose key may be one of `retired` by its lead; `rows` itself when that says nothing. */
+function rowsWithin(
+  { low, high }: RetiredKeys,
+  lead: Vector,
+  rows: Uint16Array | null,
+  count: number,
+): Uint16Array | null {
+  if (low === -Infinity || lead.form !== "flat") return rows;
+  const { data } = lead;
+  const numbers =
+    data.layout === "i32"
+      ? data.values
+      : data.layout === "int64" && data.values.repr === "safe"
+        ? data.values.values
+        : null;
+  if (numbers === null && data.layout !== "varlen") return rows;
+  const within = new Uint16Array(count);
+  let found = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let value = 0;
+    if (numbers !== null) value = numbers[row] ?? 0;
+    else if (data.layout === "varlen") {
+      const start = data.offsets[row] ?? 0;
+      // (An empty value has the same first byte in a key as one that begins with NUL.)
+      if (start < (data.offsets[row + 1] ?? 0)) value = data.bytes[start] ?? 0;
+    }
+    if (value >= low && value <= high) within[found++] = row;
+  }
+  return found === count ? rows : within.subarray(0, found);
+}
 
 /** Forwards at a committed or statement view, read under the write path's own budget. */
 export const forwardsAt = (view: SnapshotImpl): ForwardView =>

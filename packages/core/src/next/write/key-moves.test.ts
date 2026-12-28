@@ -595,6 +595,52 @@ describe("key forwards", () => {
     reach.assertReached();
   });
 
+  it("a large batch finds a retired key that is stored by its digest", async () => {
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => 0, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", TEXT, false)]));
+      const long = "k".repeat(300);
+      const insert = (keys: readonly string[]) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(texts(keys)), null));
+      await insert([long]);
+      await autocommit(path, async (statement) => {
+        const [row] = await locatedRowsOf(statement.view, table);
+        const id = statement.catalog.table(table)?.columns[0]?.id ?? 0;
+        await statement
+          .table(table, { assigned: [id] })
+          .update(batch(locators([row?.locator ?? NaN], table), texts(["short"])), null);
+      });
+      const others = Array.from({ length: 99 }, (_, k) => String(k));
+      await expect(insert([...others, long])).rejects.toThrow(UniqueViolationError);
+      await insert(others);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("a key taken after it expired leaves a gap in the history", async () => {
+    let now = 0;
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => now, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", INT, false)]));
+      const insert = (key: number) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(ints([key])), null));
+      await insert(1);
+      await autocommit(path, (statement) => rekey(statement, INTEGERS, table, [[1, 2]]));
+      now = 2 * DAY;
+      await insert(1);
+      const view = path.pin();
+      expect((await path.keyChanges.after(view, 0)).gap).toBe(true);
+      view.release();
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("names a key by its table, its form and its bytes", () => {
     const short = keyRef(7, new Uint8Array(200));
     const long = keyRef(7, new Uint8Array(201));

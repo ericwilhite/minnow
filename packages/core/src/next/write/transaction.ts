@@ -2401,8 +2401,11 @@ export class StatementImpl implements Statement {
               }
               if (entry.op === "createIndex") built.push(entry.index);
             }
+            // (Only a table with a primary key has forwards.)
             const dropped = logged.flatMap((entry) =>
-              entry.op === "dropTable" ? [entry.tableId] : [],
+              entry.op === "dropTable" && before.table(entry.tableId)?.primaryKey != null
+                ? [entry.tableId]
+                : [],
             );
             const done = (): MaybePromise<{ readonly id: number | null }> =>
               built.length === 0 ? { id } : this.#backfills(built).then(() => ({ id }));

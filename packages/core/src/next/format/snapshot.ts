@@ -12,6 +12,7 @@ export { SnapshotFormatError, SnapshotBudgetError, LegacySnapshotError, Snapshot
 import { DURABLE_CODECS, DURABLE_FORMATS, requireHeader, requireTag } from "../durable-format.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
+import { RESERVED_TABLE_IDS } from "./built-in-tables.js";
 
 export const SNAPSHOT_HEADER_BYTES = 64;
 /** The one codec set this build writes and reads. */
@@ -527,9 +528,12 @@ class Order {
       );
       const rows = snapshotU53(payload, 0);
       check(this.#columns === 0 || rows === this.#tableRows, "Table row count mismatch");
-      this.rows += rows;
-      whole(this.rows, "total rows");
-      this.tables++;
+      // A summary tells of the tables of the catalog.
+      if (this.#tableId < RESERVED_TABLE_IDS) {
+        this.rows += rows;
+        whole(this.rows, "total rows");
+        this.tables++;
+      }
       this.#table = 0;
     }
     this.ordinal++;
