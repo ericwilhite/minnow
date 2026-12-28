@@ -364,6 +364,18 @@ describe("projection expression memory classification and warm-cache eviction", 
         });
         expect(error).toMatchObject(DETERMINISTIC);
         expect(allocBytes, "over-cap refusal must allocate 0 B of large value buffers").toBe(0);
+        // Overwriting all four wide columns skips reading their old values and now succeeds with 0 B
+        // of large value buffer allocations.
+        const overwriteAllocs = await trackLargeAllocs(async () => {
+          await db.execute("UPDATE u4 SET a = NULL, b = NULL, c = NULL, d = NULL");
+        });
+        expect(
+          overwriteAllocs,
+          "overwriting wide columns to NULL must allocate 0 B of large value buffers",
+        ).toBe(0);
+        expect((await db.query("SELECT a, b, c, d FROM u4 WHERE id = 1")).rows()).toEqual([
+          { a: null, b: null, c: null, d: null },
+        ]);
       } finally {
         proto.close();
         ch.port1.close();
@@ -522,6 +534,45 @@ describe("projection expression memory classification and warm-cache eviction", 
     expect(await run128(21, true)).toBeNull();
     expect(await run128(22, false)).toMatchObject(DETERMINISTIC);
     expect(await run128(22, true)).toMatchObject(DETERMINISTIC);
+
+    // Overwriting `body` directly on 22 x 5 MiB @ 128 MiB skips reading old `body` and now
+    // succeeds both cold and after a warming SELECT.
+    for (const warm of [false, true]) {
+      const backend = new MemoryBackend();
+      const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
+      {
+        const ch = new MessageChannel();
+        writer.accept(ch.port2);
+        const proto = new ProtocolClient();
+        await proto.connect(ch.port1);
+        const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+        await db.migrate(schema([t]));
+        for (let id = 1; id <= 22; id++)
+          await db.insert("t", [{ id, n: 0, body: "x".repeat(5 * MiB) }]);
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await writer.close();
+      }
+      const owner = await openOwner({ backend, memoryLimitBytes: 128 * MiB });
+      const ch = new MessageChannel();
+      owner.accept(ch.port2);
+      const proto = new ProtocolClient();
+      await proto.connect(ch.port1);
+      const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
+      try {
+        if (warm) await db.query("SELECT count(length(body)) FROM t");
+        await db.execute("UPDATE t SET body = NULL");
+        expect((await db.query("SELECT count(body) AS c, count(*) AS n FROM t")).rows()).toEqual([
+          { c: 0, n: 22 },
+        ]);
+      } finally {
+        proto.close();
+        ch.port1.close();
+        ch.port2.close();
+        await owner.close();
+      }
+    }
   });
 
   it("reports overCap: true when a projection exceeds the cap beside a small unflushed memtable and small cursor", async () => {

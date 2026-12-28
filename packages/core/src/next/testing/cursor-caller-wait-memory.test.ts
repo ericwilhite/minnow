@@ -536,7 +536,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
     {
       // With readRowColumns() pre-charging its output FlatVector plus <= 1 MiB streaming part
       // (beside the trailing unflushed memtable chunk) and doubling unchanged `body`,
-      // 42 x 2.5 + 1 x 1.5 MiB (213 MiB working set) fits idle and is transient beside a 5 MiB
+      // 43 x 2.5 + 1 x 1.5 MiB (218 MiB working set) fits idle and is transient beside a 5 MiB
       // live query, while 44 x 2.5 + 1 x 1.5 MiB (223 MiB working set) exceeds admits.
       label: "43 x 2.5 MiB + 1 x 1.5 MiB (218 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
@@ -677,12 +677,13 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
   it("1 x 45..54 MiB working set reopened at 64 MiB matches idle feasibility beside a 5 MiB live query", async () => {
     // Pre-charged readRowColumns(): UPDATE SET n = n + 1 leaves `body` unassigned (2x working set
     // for `mib / 2` MiB body, charging exact output FlatVector + staged copy + <= 1 MiB streaming
-    // part), so 45/49 MiB stay transient and succeed after close while 51..54 MiB report
+    // part), so 45/49/50 MiB stay transient and succeed after close while 51..54 MiB report
     // overCap: true both beside the live query and idle.
     Governor.stallAfterMs = null;
     for (const { mib, fits } of [
       { mib: 45, fits: true },
       { mib: 49, fits: true },
+      { mib: 50, fits: true },
       { mib: 51, fits: false },
       { mib: 52, fits: false },
       { mib: 53, fits: false },
@@ -802,6 +803,41 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       expect(
         (await timed("after cursor", opened.db.execute("UPDATE t SET n = n + 1"))).error,
       ).toBeNull();
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("overwriting wide `body` directly (UPDATE SET body = NULL) now succeeds without reading old `body`", async () => {
+    // Selective old-row reads skip reading columns overwritten by the UPDATE, so statements
+    // that previously refused on 45 x 5 MiB @ 256 MiB or inside a 10 x 21 MiB cursor loop now
+    // succeed cleanly.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      await fillWide(opened.db, 45);
+      const client = (await opened.connect()).db;
+      const store = client.liveQuery("SELECT length($1) AS l", ["x".repeat(5 * MiB)] as never);
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      try {
+        const res = await timed(
+          "45 x 5 MiB UPDATE SET body = NULL",
+          opened.db.execute("UPDATE t SET body = NULL"),
+        );
+        expect(res.error).toBeNull();
+        expect(res.ms).toBeLessThan(QUICK_MS);
+        const rows = (
+          await opened.db.query("SELECT count(body) AS c, count(*) AS n FROM t")
+        ).rows();
+        expect(rows).toEqual([{ c: 0, n: 45 }]);
+      } finally {
+        await store.close();
+      }
     } finally {
       await opened.close();
     }
