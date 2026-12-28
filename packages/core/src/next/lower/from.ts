@@ -3660,13 +3660,18 @@ function joinUnits(
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
   chargeExactBytes(JOIN_COLUMN_BYTES * (left.layout.length + right.layout.length) + 1024);
   const { keys, rest } = splitConditions(conditions, left.sources, right.sources);
-  const leftPosition = positionIn(left.layout);
-  const rightPosition = positionIn(right.layout);
-  const bothLayout = [...left.layout, ...right.layout];
-  const both = positionIn(bothLayout);
-  const residual = andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
+  const leftPosition = keys.length > 0 ? positionIn(left.layout) : null;
+  const rightPosition = keys.length > 0 ? positionIn(right.layout) : null;
+  const bothLayout = keep && rest.length === 0 ? left.layout : [...left.layout, ...right.layout];
+  const residual =
+    rest.length === 0
+      ? null
+      : (() => {
+          const both = positionIn(bothLayout);
+          return andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
+        })();
   const nullable = (columns: readonly RelColumn[], extended: boolean) =>
-    extended ? columns.map((col) => ({ ...col, nullable: true })) : columns;
+    extended ? columns.map((col) => (col.nullable ? col : { ...col, nullable: true })) : columns;
   const columns = keep
     ? left.columns
     : [
@@ -3675,8 +3680,10 @@ function joinUnits(
       ];
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
-  const leftKeys = keys.map((key) => mapColumns(key.left, leftPosition));
-  const rightKeys = keys.map((key) => mapColumns(key.right, rightPosition));
+  const leftKeys =
+    leftPosition === null ? [] : keys.map((key) => mapColumns(key.left, leftPosition));
+  const rightKeys =
+    rightPosition === null ? [] : keys.map((key) => mapColumns(key.right, rightPosition));
   const skipEmptyProbe =
     (kind === "inner" || kind === "semi") &&
     ((keys.length > 0 && isSimpleSafeProbeRel(left.rel, initSlots)) ||

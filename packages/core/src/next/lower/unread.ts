@@ -113,11 +113,20 @@ export function dropUnread(rel: Rel, all: ReadonlySet<number>, above: Read = nul
     case "join": {
       const width = rel.left.output.length;
       const pairs = also(read, [...conjunctsOf(rel.residual), ...conjunctsOf(rel.filter ?? null)]);
-      const side = (from: number, keys: readonly ScalarExpr[]): Read =>
-        pairs === null
-          ? null
-          : also(new Set([...pairs].map((index) => index - from).filter((at) => at >= 0)), keys);
-      const [left, right] = [side(0, rel.leftKeys), side(width, rel.rightKeys)];
+      let left: Read = null;
+      let right: Read = null;
+      if (pairs !== null) {
+        const leftSet = new Set<number>();
+        const rightSet = new Set<number>();
+        for (const index of pairs) {
+          if (index < width) leftSet.add(index);
+          else rightSet.add(index - width);
+        }
+        for (const expr of rel.leftKeys) columnsIn(expr, leftSet);
+        for (const expr of rel.rightKeys) columnsIn(expr, rightSet);
+        left = leftSet;
+        right = rightSet;
+      }
       return mapInputs(rel, (input, at) => dropUnread(input, all, at === 0 ? left : right));
     }
     default:
