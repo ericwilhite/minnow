@@ -35,6 +35,7 @@ import {
   probeOpfsRoot,
   readIndexedDbFactory,
   readNavigatorLocks,
+  refuseOptionsAsPlatform,
   type StoragePlatform,
 } from "./select.js";
 
@@ -92,6 +93,7 @@ export async function deleteLegacyDatabase(
   options: DeleteLegacyDatabaseOptions = {},
 ): Promise<boolean> {
   validateLegacyStoreName(name);
+  refuseOptionsAsPlatform(platform);
   const { signal } = options;
   const openTabs: string = options.openTabs ?? "refuse";
   if (openTabs !== "refuse" && openTabs !== "ask")
