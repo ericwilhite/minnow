@@ -35,7 +35,7 @@ it.each(spills)("$id writes its texts to disk", { timeout: 60_000 }, async ({ sq
       await db.query(sql);
       const written = append.mock.calls.reduce((sum, [page]) => sum + page.byteLength, 0);
       append.mockRestore();
-      // The texts are 5 MB; a better plan may keep some of them in memory.
+      // The texts are 10 MB; a better plan may keep some of them in memory.
       expect(written, `after ${String(settle)} ms`).toBeGreaterThan(1_000_000);
     }
   } finally {

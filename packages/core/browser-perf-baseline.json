@@ -840,22 +840,13 @@
           "warmMs": 22.8
         },
         "T5K/spill_text_distinct@22MiB": {
-          "workload": "108c5b347732dc897f012620f8acf3b60e71316c965a59b971174e67d9a027ed",
-          "coldMs": 745,
-          "warmMs": 318,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "T5K/spill_text_group@22MiB": {
-          "workload": "11cfc17373a6ab0c1c4ad505c48f43f845e1bcb27780a697bfb70ba3bf59f0f5",
-          "coldMs": 869,
-          "warmMs": 250,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "T5K/spill_text_sort@22MiB": {
-          "workload": "e54f8b7c70dfbb4e2f93fc07265bdbeeb0942e2074b758bcab88c5a76c090d13",
-          "coldMs": 928,
-          "warmMs": 440,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "W50K/agg_3dims_20aggs": {
           "workload": "dd7aadc9e5f033c8fced45a2b8f5cbd865e1a88778eadb450f617c5a5add24e5",
@@ -1153,22 +1144,13 @@
           "warmMs": 25.6
         },
         "T5K/spill_text_distinct@22MiB": {
-          "workload": "108c5b347732dc897f012620f8acf3b60e71316c965a59b971174e67d9a027ed",
-          "coldMs": 1610,
-          "warmMs": 1160,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "T5K/spill_text_group@22MiB": {
-          "workload": "11cfc17373a6ab0c1c4ad505c48f43f845e1bcb27780a697bfb70ba3bf59f0f5",
-          "coldMs": 1340,
-          "warmMs": 662,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "T5K/spill_text_sort@22MiB": {
-          "workload": "e54f8b7c70dfbb4e2f93fc07265bdbeeb0942e2074b758bcab88c5a76c090d13",
-          "coldMs": 2050,
-          "warmMs": 1420,
-          "note": "recorded 2026-12-27 from 5 hosted runs"
+          "pending": "the query reads each text twice over, so that it still writes to disk at 22 MiB; measured on the final 1.0.0 code"
         },
         "W50K/agg_3dims_20aggs": {
           "workload": "dd7aadc9e5f033c8fced45a2b8f5cbd865e1a88778eadb450f617c5a5add24e5",

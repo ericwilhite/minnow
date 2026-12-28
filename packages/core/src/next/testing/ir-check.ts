@@ -51,9 +51,9 @@ interface Context {
   readonly bound: Set<number>;
   /** Init-plan slots read, collected while one init plan's body is checked (for cycles). */
   reads: Set<number> | null;
-  /** Shared plans by slot, and how many operators name each. */
-  readonly shared: ReadonlyMap<number, NonNullable<PhysicalPlan["sharedPlans"]>[number]>;
-  readonly sharers: Map<number, number>;
+  /** The attempts at a page by slot, and how many projections name each. */
+  readonly attempts: ReadonlyMap<number, NonNullable<PhysicalPlan["pageAttempts"]>[number]>;
+  readonly attempted: Map<number, number>;
   /** The columns of the CTEs (`PhysicalPlan.ctePlans`), and those the plan being checked reads. */
   readonly ctes: ReadonlyMap<number, readonly OutputColumn[]>;
   cteReads: Set<number>;
@@ -66,8 +66,8 @@ let context: Context = {
   global: new Set(),
   bound: new Set(),
   reads: null,
-  shared: new Map(),
-  sharers: new Map(),
+  attempts: new Map(),
+  attempted: new Map(),
   ctes: new Map(),
   cteReads: new Set(),
 };
@@ -369,23 +369,15 @@ function checkOutput(
 
 function checkRel(rel: Rel, catalog: CatalogView): void {
   const where = `${rel.op}#${String(rel.id)}`;
-  if ("shared" in rel) {
-    const { slot, columns } = rel.shared,
-      shared = context.shared.get(slot);
-    if (shared === undefined) fail(where, "no shared plan for its slot");
-    if (shared.attempt === undefined) {
-      if (!sharesPlan(rel, shared.plan, columns)) fail(where, "its shared plan is another plan");
-    } else
-      checkOutput(
-        columns.map((index) => ({
-          op: "column",
-          index,
-          type: at(shared.plan.output, index).type,
-        })),
-        rel.output,
-        where,
-      );
-    context.sharers.set(slot, (context.sharers.get(slot) ?? 0) + 1);
+  if (rel.op === "project" && rel.attempt !== undefined) {
+    const attempt = context.attempts.get(rel.attempt);
+    if (attempt === undefined) fail(where, "no page attempt for its slot");
+    checkOutput(
+      attempt.plan.output.map(({ type }, index) => ({ op: "column", index, type })),
+      rel.output,
+      where,
+    );
+    context.attempted.set(rel.attempt, (context.attempted.get(rel.attempt) ?? 0) + 1);
   }
   switch (rel.op) {
     case "scan":
@@ -808,51 +800,6 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
   }
 }
 
-/** Whether two plans are equal but for operator ids, column names and `shared` marks. */
-function samePlan(a: unknown, b: unknown): boolean {
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null)
-    return Object.is(a, b);
-  if (Array.isArray(a) || ArrayBuffer.isView(a)) {
-    const left = a as ArrayLike<unknown>,
-      right = b as ArrayLike<unknown>;
-    if (a.constructor !== b.constructor || left.length !== right.length) return false;
-    for (let k = 0; k < left.length; k++) if (!samePlan(left[k], right[k])) return false;
-    return true;
-  }
-  const rel = "output" in a && "op" in a;
-  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-    if (rel && (key === "id" || key === "shared")) continue;
-    let left = (a as Record<string, unknown>)[key],
-      right = (b as Record<string, unknown>)[key];
-    if (rel && key === "output")
-      [left, right] = [left, right].map((columns) =>
-        (columns as readonly OutputColumn[]).map(({ type, nullable }) => [type, nullable]),
-      );
-    if (!samePlan(left, right)) return false;
-  }
-  return true;
-}
-
-/** What an aggregation computes, over the input of the projection below it. */
-function aggregation(rel: Extract<Rel, { op: "aggregate" }>) {
-  const { input } = rel;
-  const resolve = (value: unknown): unknown => {
-    if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return value;
-    if (Array.isArray(value)) return value.map(resolve);
-    if (input.op === "project" && "op" in value && value.op === "column")
-      return at(input.exprs, Number((value as { index?: number }).index));
-    return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, resolve(part)]));
-  };
-  return {
-    input: input.op === "project" ? input.input : input,
-    sets: rel.groupingSets,
-    groups: rel.groupBy.map((index) =>
-      resolve({ op: "column", index, type: at(input.output, index).type }),
-    ),
-    calls: rel.aggregates.map(resolve),
-  };
-}
-
 function holdsOperator(rel: Rel, id: number): boolean {
   let holds = rel.id === id;
   mapInputs(rel, (input) => {
@@ -860,24 +807,6 @@ function holdsOperator(rel: Rel, id: number): boolean {
     return input;
   });
   return holds;
-}
-
-/** Whether `columns` of `shared` are the output of `rel`. */
-function sharesPlan(rel: Rel, shared: Rel, columns: readonly number[]): boolean {
-  if (rel.op !== "aggregate" || shared.op !== "aggregate")
-    return samePlan(rel, shared) && columns.every((column, k) => column === k);
-  const own = aggregation(rel),
-    whole = aggregation(shared),
-    groups = own.groups.length;
-  return (
-    samePlan({ ...own, calls: 0 }, { ...whole, calls: 0 }) &&
-    columns.length === rel.output.length &&
-    columns.every((column, k) =>
-      k < groups
-        ? column === k
-        : column >= groups && samePlan(own.calls[k - groups], at(whole.calls, column - groups)),
-    )
-  );
 }
 
 /** Checks `plan` against `catalog` (see the module comment). */
@@ -890,8 +819,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     global,
     bound: new Set(),
     reads: null,
-    shared: new Map((plan.sharedPlans ?? []).map((shared) => [shared.slot, shared])),
-    sharers: new Map(),
+    attempts: new Map((plan.pageAttempts ?? []).map((attempt) => [attempt.slot, attempt])),
+    attempted: new Map(),
     ctes: new Map((plan.ctePlans ?? []).map((cte) => [cte.slot, cte.plan.output])),
     cteReads: new Set(),
   };
@@ -920,8 +849,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       initSlots.add(init.slot);
       global.add(init.slot);
     }
-    for (const { slot } of plan.sharedPlans ?? []) {
-      if (global.has(slot)) fail(`shared plan ${String(slot)}`, "slot filled twice");
+    for (const { slot } of plan.pageAttempts ?? []) {
+      if (global.has(slot)) fail(`page attempt ${String(slot)}`, "slot filled twice");
       global.add(slot);
     }
     for (const { slot } of plan.ctePlans ?? []) {
@@ -929,8 +858,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       global.add(slot);
     }
     // Every declared slot has exactly one producer: a placeholder, the clock, an init plan, a
-    // shared plan, a CTE, a join's build keys or an apply binding (the last two for one relation only, checked where the
-    // slot is read).
+    // page attempt, a CTE, a join's build keys or an apply binding (the last two for one relation
+    // only, checked where the slot is read).
     const producers = new Map<number, number>();
     for (const slot of global) producers.set(slot, 1);
     const visitApplies = (value: unknown): void => {
@@ -954,8 +883,7 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     };
     visitApplies(plan.root);
     for (const init of plan.initPlans) visitApplies(init.plan);
-    for (const { attempt, plan: own } of plan.sharedPlans ?? [])
-      if (attempt !== undefined) visitApplies(own);
+    for (const { plan: own } of plan.pageAttempts ?? []) visitApplies(own);
     for (const cte of plan.ctePlans ?? []) visitApplies(cte.plan);
     for (let slot = 0; slot < plan.parameters.length; slot += 1) {
       const count = producers.get(slot) ?? 0;
@@ -989,12 +917,11 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       state.set(slot, "done");
     };
     for (const slot of initSlots) visit(slot);
-    // A shared plan reads only plan-wide slots, and is that of two operators or more; an attempt
-    // is of one, and names an operator of its own.
-    for (const { slot, plan: shared, attempt } of plan.sharedPlans ?? []) {
-      checkRel(shared, catalog);
-      if (attempt !== undefined && !holdsOperator(shared, attempt.outer))
-        fail(`shared plan ${String(slot)}`, "its attempt names no operator of it");
+    // An attempt at a page reads only plan-wide slots, and names an operator of its own.
+    for (const { slot, plan: own, attempt } of plan.pageAttempts ?? []) {
+      checkRel(own, catalog);
+      if (!holdsOperator(own, attempt.outer))
+        fail(`page attempt ${String(slot)}`, "names no operator of it");
     }
     // A CTE reads only plan-wide slots, never itself, and has a reader.
     const cteReads = new Map<number, ReadonlySet<number>>();
@@ -1015,15 +942,9 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     for (const slot of context.cteReads) reach(slot, []);
     for (const slot of context.ctes.keys())
       if (!reached.has(slot)) fail(`CTE ${String(slot)}`, "nothing reads it");
-    for (const [slot, { attempt }] of context.shared) {
-      const sharers = context.sharers.get(slot) ?? 0;
-      if (attempt === undefined ? sharers < 2 : sharers !== 1)
-        fail(
-          `shared plan ${String(slot)}`,
-          attempt === undefined
-            ? "fewer than two operators need it"
-            : `${String(sharers)} operators name an attempt`,
-        );
+    for (const slot of context.attempts.keys()) {
+      const pages = context.attempted.get(slot) ?? 0;
+      if (pages !== 1) fail(`page attempt ${String(slot)}`, `${String(pages)} pages name it`);
     }
     checkOutput(
       plan.columns.map((column) => ({ op: "literal", type: column.type }) as ScalarExpr),

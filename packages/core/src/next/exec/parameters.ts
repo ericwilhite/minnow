@@ -164,22 +164,8 @@ function* sizeOf(
   scratch?: ByteCharge,
 ): SlicedJob<ParameterSize> {
   if (isText(type, value)) {
-    const base = yield* textSize(value, slice);
-    if (type.kind === "json") {
-      return {
-        bytes: base.bytes,
-        utf8Bytes: base.utf8Bytes,
-        scratch: base.scratch + Math.max(8192, (base.utf8Bytes ?? value.length) * 16),
-      };
-    }
-    if (type.kind === "text" && type.maxLength !== undefined) {
-      return {
-        bytes: base.bytes,
-        utf8Bytes: base.utf8Bytes,
-        scratch: base.scratch + Math.max(4096, (base.utf8Bytes ?? value.length) * 4),
-      };
-    }
-    return base;
+    const { bytes, utf8Bytes } = yield* textSize(value, slice);
+    return { bytes, utf8Bytes, scratch: textScratch(type, value.length, utf8Bytes) };
   }
   if (type.kind === "array" && Array.isArray(value))
     return yield* arraySize(type.element, value, slice, scratch);
@@ -266,7 +252,19 @@ function* arraySize(
   return sized(SLOT_BYTES + 64 + total);
 }
 
-function* textSize(value: string, slice: Slice): SlicedJob<ParameterSize> {
+/** The room beside the slot that reading a text as `type` takes. */
+function textScratch(type: PhysicalType, length: number, utf8Bytes: number): number {
+  const encoding = 2 * Math.min(length, 8192) + 24;
+  if (type.kind === "json") return encoding + Math.max(8192, utf8Bytes * 16);
+  if (type.kind === "text" && type.maxLength !== undefined)
+    return encoding + Math.max(4096, utf8Bytes * 4);
+  return encoding;
+}
+
+function* textSize(
+  value: string,
+  slice: Slice,
+): SlicedJob<{ readonly bytes: number; readonly utf8Bytes: number }> {
   let bytes = 0,
     nextCheck = 8192;
   for (let i = 0; i < value.length; i++) {
@@ -287,11 +285,7 @@ function* textSize(value: string, slice: Slice): SlicedJob<ParameterSize> {
       if (slice.due()) yield;
     }
   }
-  return {
-    bytes: SLOT_BYTES + bytes,
-    utf8Bytes: bytes,
-    scratch: 2 * Math.min(value.length, 8192) + 24,
-  };
+  return { bytes: SLOT_BYTES + bytes, utf8Bytes: bytes };
 }
 
 /** All slot and scratch bytes are charged before any owned buffer is materialized. */
@@ -354,6 +348,33 @@ export function validateParameterCount(
       `Expected ${String(plan.placeholderCount)} parameters, received ${String(values.length)}`,
       null,
     );
+}
+
+/**
+ * What `prepareParameters` will ask for, before it reads the values: a text counts one byte for
+ * each code unit and an array 24 bytes for each element, so a long one can take more.
+ */
+export function parameterFootprint(
+  plan: PhysicalPlan,
+  values: readonly ParameterValue[],
+): Omit<ParameterBinding, "bind"> {
+  let logicalBytes = 0,
+    largestSlot = 0,
+    scratch = 0;
+  const slotBytes = plan.parameters.map((type, slot) => {
+    const value = inputValue(plan, values, slot) ?? null;
+    let bytes: number;
+    if (Array.isArray(value)) bytes = SLOT_BYTES + 128 + 24 * value.length;
+    else if (isText(type, value)) {
+      bytes = SLOT_BYTES + value.length;
+      scratch = Math.max(scratch, textScratch(type, value.length, value.length));
+    } else if (type.kind === "decimal" && typeof value === "bigint") bytes = SLOT_BYTES + 256;
+    else bytes = scalarSize(type, value).bytes;
+    logicalBytes += bytes;
+    largestSlot = Math.max(largestSlot, bytes);
+    return bytes;
+  });
+  return { bytes: logicalBytes + scratch, logicalBytes, largestSlot, slotBytes };
 }
 
 /** Only scans caller-owned inputs; does not create encoded copies or numeric scratch. */

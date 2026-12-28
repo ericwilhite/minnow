@@ -15,6 +15,7 @@ import {
   QUICK_MS,
   TRANSIENT,
   DETERMINISTIC,
+  parkRest,
   timed,
   useMemoryWaitHarness,
 } from "./cursor-caller-wait.test-support.js";
@@ -389,12 +390,40 @@ describe("projection expression memory classification and warm-cache eviction", 
         await c3.next();
         await new Promise((r) => setTimeout(r, 100));
 
-        const refused = await timed(
-          "bigint[] literal",
-          db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
-        );
-        expect(refused.error).toMatchObject(TRANSIENT);
-        expect(classifyError(refused.error).retryable).toBe(true);
+        const cases: Array<{ readonly name: string; readonly run: () => Promise<unknown> }> = [
+          {
+            name: "bigint[] literal",
+            run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
+          },
+          {
+            name: "UPDATE..RETURNING 1+18",
+            run: () =>
+              db.execute(
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
+              ),
+          },
+          {
+            name: "MERGE 1+18",
+            run: () =>
+              db.execute(
+                "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
+              ),
+          },
+        ];
+        // Parked cursors keep what they need, which leaves room for some of these at times. So the
+        // rest is parked too, down to less than any of them needs.
+        const { governor } = owner;
+        if (!(governor instanceof Governor)) throw new Error("expected the owner's Governor");
+        const unpark = await parkRest(governor, 4 * MiB);
+        try {
+          for (const c of cases) {
+            const res = await timed(c.name, c.run());
+            expect(res.error, c.name).toMatchObject(TRANSIENT);
+            expect(classifyError(res.error).retryable, c.name).toBe(true);
+          }
+        } finally {
+          unpark();
+        }
 
         // Either succeed under contention or refuse transient (never overCap: true).
         for (const [name, run] of [
@@ -403,20 +432,6 @@ describe("projection expression memory classification and warm-cache eviction", 
             () =>
               db.execute(
                 "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 6)) + length(repeat(body, 8)) + length(repeat(body, 10)) AS big",
-              ),
-          ],
-          [
-            "UPDATE..RETURNING 1+18",
-            () =>
-              db.execute(
-                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
-              ),
-          ],
-          [
-            "MERGE 1+18",
-            () =>
-              db.execute(
-                "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
               ),
           ],
           [
@@ -554,9 +569,9 @@ describe("projection expression memory classification and warm-cache eviction", 
               db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id"),
           },
           {
-            name: "VALUES temp 24M expression",
+            name: "VALUES temp 30M expression",
             run: () =>
-              db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)"),
+              db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 31457280))::text)"),
           },
           {
             name: "INSERT 3M RETURNING 4 cols",
@@ -594,11 +609,11 @@ describe("projection expression memory classification and warm-cache eviction", 
       );
       await db.execute("INSERT INTO u(id, txt) VALUES (1, repeat('a', 10485760))");
       await db.execute("INSERT INTO u(id, txt) VALUES (2, repeat('a', 10485760)) RETURNING id");
-      await db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 25165824))::text)");
+      await db.execute("INSERT INTO u(id, txt) VALUES (3, length(repeat('a', 31457280))::text)");
       const row3 = [...(await db.query("SELECT txt FROM u WHERE id = 3"))] as Array<{
         txt: string;
       }>;
-      expect(row3).toEqual([{ txt: "25165824" }]);
+      expect(row3).toEqual([{ txt: "31457280" }]);
 
       // Succeed or refuse transient (NEVER overCap: true) while parked.
       const cur4 = db.cursor("SELECT id, body FROM pad", [], { frameRows: 18 });

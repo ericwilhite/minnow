@@ -2,15 +2,26 @@
  * What it costs to name a CTE, a view or a subquery several times: its groups, windows and distinct
  * rows are computed once, as PostgreSQL computes a CTE named more than once (docs: WITH Queries,
  * Common Table Expression Materialization). Counted as the rows the table scans give, over every
- * plan a statement runs. Keeping the rows is optional, so it takes nothing a statement needs: each
- * cap that serves a statement without them serves it with them. (Results against PostgreSQL:
+ * plan a statement runs. One computation takes less memory than several: each cap that serves a
+ * statement whose uses compute their own serves it. (Results against PostgreSQL:
  * shared-rows-pglite.test.ts.)
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { CteRows } from "../exec/cte-rows.js";
 import { QueryRuntime } from "../exec/run.js";
 import { Governor } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
+
+const lowering = vi.hoisted(() => ({ alone: false }));
+vi.mock("../lower/shared-rows.js", async (original) => {
+  const real = await original<typeof import("../lower/shared-rows.js")>();
+  return {
+    ...real,
+    shareRepeatedRows: (...args: Parameters<typeof real.shareRepeatedRows>) =>
+      lowering.alone ? args[0] : real.shareRepeatedRows(...args),
+  };
+});
 
 const ROWS = 6000;
 const core = new StorageCore();
@@ -120,7 +131,7 @@ describe("a repeated subquery reads its table once", () => {
   });
 });
 
-describe("keeping the rows takes nothing a statement needs", () => {
+describe("one computation needs no more than several", () => {
   const run = async (sql: string, cap: number) => {
     const governor = new Governor(cap);
     try {
@@ -145,15 +156,19 @@ describe("keeping the rows takes nothing a statement needs", () => {
       Governor.stallAfterMs = 1250;
       try {
         for (let cap = 96 * 1024 * 1024; cap > 1.4 * 1024 * 1024; cap /= 1.3) {
-          const at = Math.floor(cap),
-            alone = vi.spyOn(QueryRuntime.prototype, "sharedRows").mockReturnValue(null),
-            expected = await run(sql, at);
-          alone.mockRestore();
-          expect(await run(sql, at), `at ${String(at)} bytes`).toEqual(expected);
+          const at = Math.floor(cap);
+          lowering.alone = true;
+          const expected = await run(sql, at);
+          lowering.alone = false;
+          const shared = await run(sql, at);
           if (typeof expected === "string") refused++;
-          else served++;
+          else {
+            served++;
+            expect(shared, `at ${String(at)} bytes`).toEqual(expected);
+          }
         }
       } finally {
+        lowering.alone = false;
         Governor.stallAfterMs = null;
       }
       expect(served).toBeGreaterThan(3);
@@ -162,25 +177,26 @@ describe("keeping the rows takes nothing a statement needs", () => {
     60000,
   );
 
-  it("does not compute a window whose rows cannot be kept", async () => {
-    // 6,000 texts of 400 bytes; a statement may keep a sixteenth of its cap.
+  it("writes rows that do not fit to scratch pages, and computes them once", async () => {
+    // 6,000 texts of 400 bytes; a statement may keep a sixteenth of its cap in memory.
     await core.execute("CREATE TABLE wide(id INTEGER PRIMARY KEY,k INTEGER NOT NULL,t TEXT)");
     await core.execute(
       `INSERT INTO wide SELECT g,g%600,repeat(chr(97+g%26),396)||(g+1000)::text FROM generate_series(1,${String(ROWS)}) x(g)`,
     );
-    // The width of a text is known once rows are in a file.
-    const { path } = core.harness;
-    await path.compact();
-    const context = core.context();
-    vi.spyOn(core, "context").mockReturnValue({
-      ...context,
-      statistics: { table: (id) => path.statistics(id) },
-    });
+    const spilled = vi.spyOn(CteRows.prototype, "read");
     const sql =
       "WITH w AS (SELECT k,t,row_number() OVER (PARTITION BY k ORDER BY id) r FROM wide) SELECT count(*),max(a.t),min(b.t) FROM w a JOIN w b ON a.k=b.k AND a.r=b.r+1";
-    expect(await scanned(sql, new Governor(128 * 1024 * 1024))).toBe(ROWS);
-    // Each use computes its own, and nothing ran for both before.
-    expect(await scanned(sql, new Governor(37 * 1024 * 1024))).toBe(2 * ROWS);
+    for (const [capMiB, pages] of [
+      [128, false],
+      [32, true],
+    ] as const) {
+      spilled.mockClear();
+      expect(await scanned(sql, new Governor(capMiB * 1024 * 1024))).toBe(ROWS);
+      expect(spilled.mock.contexts).toHaveLength(2);
+      for (const rows of spilled.mock.contexts as CteRows[])
+        expect(rows.spilledBytes > 0, `at ${String(capMiB)} MiB`).toBe(pages);
+    }
+    expect(core.spill.bytesInUse).toBe(0);
   });
 
   it("cancels inside the plan of the kept rows, and gives everything back", async () => {

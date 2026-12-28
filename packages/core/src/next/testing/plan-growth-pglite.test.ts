@@ -264,9 +264,14 @@ it.each(seedsFor("next-plan-growth", [0x9a01, 0x9a02]))(
       ({ client }) => new MinnowDatabaseClient(client, { ready: Promise.resolve() }),
     ) as [MinnowDatabaseClient, MinnowDatabaseClient];
     const lowered = new LoweredDatabase();
+    // Groups and windows that a plan repeats are computed once too (lower/shared-rows.ts), whatever
+    // is copied. They do not count here.
     const ctesOf = (sql: string): number => {
       const { plan } = lowered.lower(sql) as { plan?: PhysicalPlan };
-      return plan?.ctePlans?.length ?? 0;
+      return (plan?.ctePlans ?? []).filter(({ plan: rows }) => {
+        const { op } = rows.op === "project" ? rows.input : rows;
+        return op !== "aggregate" && op !== "window";
+      }).length;
     };
     let unsupported = 0;
     let large = 0;

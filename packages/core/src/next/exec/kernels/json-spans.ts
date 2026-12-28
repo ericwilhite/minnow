@@ -46,7 +46,7 @@ export class SpanOut {
       this.#bytes = this.#data.bytes = this.#scratch = EMPTY;
       this.#bounds = new Int32Array(0);
       this.#sources = [];
-      if (held > 0) arena.give(held);
+      if (held > 0) arena.giveVarlen(held);
     });
   }
 
@@ -63,10 +63,10 @@ export class SpanOut {
     const needed = this.#scratchUsed + size;
     if (this.#scratch.length < needed) {
       const grown = Math.max(needed, 2 * this.#scratch.length);
-      this.#arena.take(grown);
+      this.#arena.takeVarlen(grown);
       const next = new Uint8Array(grown);
       next.set(this.#scratch.subarray(0, this.#scratchUsed));
-      if (this.#scratch.length > 0) this.#arena.give(this.#scratch.length);
+      if (this.#scratch.length > 0) this.#arena.giveVarlen(this.#scratch.length);
       this.#scratch = next;
     }
     return this.#scratch.subarray(this.#scratchUsed, needed);
@@ -83,7 +83,7 @@ export class SpanOut {
     const at = this.#spans;
     if (at === this.#sources.length) {
       const grown = Math.max(64, 2 * at);
-      this.#arena.take(SPAN_BYTES * (grown - at));
+      this.#arena.takeVarlen(SPAN_BYTES * (grown - at));
       const bounds = new Int32Array(2 * grown);
       bounds.set(this.#bounds);
       this.#bounds = bounds;
@@ -117,8 +117,8 @@ export class SpanOut {
         const size = this.#arena.exactVarlenGrowth
           ? this.#total
           : Math.max(this.#total, 2 * this.#bytes.length);
-        this.#arena.take(size);
-        if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+        this.#arena.takeVarlen(size);
+        if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
         this.#bytes = this.#data.bytes = new Uint8Array(size);
       }
       const bytes = this.#bytes;

@@ -38,7 +38,7 @@ function planOf(sql: string): Cost & { readonly plan: PhysicalPlan } {
   };
   for (const root of [
     plan.root,
-    ...[...plan.initPlans, ...(plan.ctePlans ?? []), ...(plan.sharedPlans ?? [])].map(
+    ...[...plan.initPlans, ...(plan.ctePlans ?? []), ...(plan.pageAttempts ?? [])].map(
       (inner) => inner.plan,
     ),
   ])
@@ -214,8 +214,7 @@ describe("a large CTE", () => {
       [100, 5],
       [300, 5],
     ] as const) {
-      const { ctes, plan } = planOf(large(joins, uses));
-      expect(ctes).toBe(0);
+      const { plan } = planOf(large(joins, uses));
       const unlimited = withLimits({ cte: 1e9, cteReadOnce: 1e9 }, () =>
         planOf(large(joins, uses)),
       );
