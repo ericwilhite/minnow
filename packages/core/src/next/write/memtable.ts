@@ -421,14 +421,12 @@ export class Memtable {
       this.#measured = new Float64Array(3 * this.#summarySlots);
     }
     this.#measured.set([rows, max, sum], at);
-    this.sizingEpoch++;
   }
 
   #dropMeasured(): void {
     if (this.#measured === null) return;
     this.#counter.free(this.#measured.byteLength);
     this.#measured = null;
-    this.sizingEpoch++;
   }
 
   #summarize(c: number, chunkIndex: number, chunk: ColumnChunk, from: number, to: number): void {
@@ -771,7 +769,6 @@ export class Memtable {
    * until `dropDeltas`, and so do the sizing summaries.
    */
   release(): void {
-    this.sizingEpoch++;
     const chunkCount = this.chunks[0]?.length ?? 0;
     for (let chunk = 0; chunk < chunkCount; chunk++) {
       const stored = this.chunks.map((list) => need(list[chunk]));
@@ -783,7 +780,6 @@ export class Memtable {
 
   /** No reader sizes the rows any more: gives back the summaries and their charge. */
   #dropSummaries(): void {
-    this.sizingEpoch++;
     this.#dropMeasured();
     this.#summarized = false;
     this.#summary = null;

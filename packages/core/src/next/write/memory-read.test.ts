@@ -1817,16 +1817,19 @@ it("keeps MemorySegment.sizingIdentity stable across unrelated writes and invali
     expect(id2?.id).toBe(id1?.id);
     expect(id2?.epoch).toBeGreaterThan(id1?.epoch ?? -1);
 
-    // Rolled-back insert into t1 also advances epoch.
+    // Rolled-back insert into t1 advances epoch on append AND again on truncate.
     const tx = await h.path.begin();
     const st = tx.statement({ rules });
     await st.table(t1).insert(batch(ints([5]), texts(["rolled-back-wide".repeat(100)])), null);
+    const idDuringTx = identityOf(t1);
+    expect(idDuringTx?.epoch).toBeGreaterThan(id2?.epoch ?? -1);
     st.rollback();
     tx.rollback();
     const id3 = identityOf(t1);
-    expect(id3?.epoch).toBeGreaterThan(id2?.epoch ?? -1);
+    expect(id3?.epoch).toBeGreaterThan(idDuringTx?.epoch ?? -1);
 
-    // ALTER TABLE advances schemaVersion.
+    // Rolled-back ALTER TABLE followed by another ALTER TABLE with the same schemaVersion and
+    // column id produces a distinct schema identity (immutable TableDef identity).
     const snapBeforeAlter = h.path.pin();
     const colsBefore = (() => {
       try {
@@ -1837,6 +1840,29 @@ it("keeps MemorySegment.sizingIdentity stable across unrelated writes and invali
         snapBeforeAlter.release();
       }
     })();
+    const txDdl = await h.path.begin();
+    const stDdl = txDdl.statement({ rules });
+    await stDdl.changeCatalog({
+      kind: "alterTable",
+      tableId: t1,
+      table: tableInput("t1", [...colsBefore, column("extra", { kind: "text" })]),
+    });
+    await stDdl.end();
+    const stRead = txDdl.statement({ rules });
+    const idRolledBackAlter = (() => {
+      try {
+        const tbl = stRead.view.table(t1, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        const seg = tbl.segments.find((s) => s.kind === "memory");
+        return seg?.kind === "memory" ? (seg.sizingIdentity?.() ?? null) : null;
+      } finally {
+        stRead.rollback();
+      }
+    })();
+    txDdl.rollback();
+    expect(idRolledBackAlter).not.toBeNull();
+    expect(idRolledBackAlter?.schema).not.toBe(id3?.schema);
+
     await autocommit(h.path, (s) =>
       s.changeCatalog({
         kind: "alterTable",
@@ -1845,7 +1871,8 @@ it("keeps MemorySegment.sizingIdentity stable across unrelated writes and invali
       }),
     );
     const id4 = identityOf(t1);
-    expect(id4?.schemaVersion).toBeGreaterThan(id3?.schemaVersion ?? -1);
+    expect(id4?.schema).not.toBe(id3?.schema);
+    expect(id4?.schema).not.toBe(idRolledBackAlter?.schema);
 
     // TRUNCATE creates a new memtable with a distinct id.
     await autocommit(h.path, (s) => s.changeCatalog({ kind: "truncateTable", tableId: t1 }));

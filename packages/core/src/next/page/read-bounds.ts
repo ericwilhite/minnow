@@ -110,7 +110,7 @@ interface Snapshot {
           sizingIdentity?: () => {
             readonly id: number;
             readonly epoch: number;
-            readonly schemaVersion: number;
+            readonly schema: number;
             readonly retained: boolean;
           } | null;
         }
@@ -423,7 +423,7 @@ export function boundSource(
     ident: {
       readonly id: number;
       readonly epoch: number;
-      readonly schemaVersion: number;
+      readonly schema: number;
       readonly retained: boolean;
     },
     rowCount: number,
@@ -433,9 +433,9 @@ export function boundSource(
       source.tableId,
       ident.id,
       ident.epoch,
-      ident.schemaVersion,
+      ident.schema,
       ident.retained ? 1 : 0,
-      rowCount,
+      rows === rowCount ? 1 : 0,
       rows,
       source.stagingBytes,
       target,

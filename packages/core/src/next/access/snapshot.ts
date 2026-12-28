@@ -434,7 +434,7 @@ export interface MemorySegment extends SegmentBase {
   sizingIdentity?(): {
     readonly id: number;
     readonly epoch: number;
-    readonly schemaVersion: number;
+    readonly schema: number;
     readonly retained: boolean;
   } | null;
   /**
