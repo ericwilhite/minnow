@@ -2135,6 +2135,7 @@ export const JOIN_REPLAY_PASS_REACH = [
   "a partition split again",
   "text on the probe side only",
   "rows of one key in chunks",
+  "compact buffers in chunks",
   "an output left pairs for the next one",
 ] as const;
 
@@ -2146,6 +2147,7 @@ export const JOIN_SOURCE_ORDER_REACH = [
   "pages of the build side with wide rows went on whole",
   "pages of the probe side with wide rows went on whole",
   "joined in chunks",
+  "compact buffers spilled",
 ] as const;
 
 /** next/exec/join.test.ts: joins of 2-16 columns a side (with 128-bit NUMERIC) under refused growth. */

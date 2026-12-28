@@ -28,6 +28,7 @@ const reach = createReach("next-join-staging-loan", [
   "row past a page",
   "NULL payload",
   "several payloads",
+  "compact buffers",
 ]);
 afterAll(() => {
   reach.assertReached();
@@ -64,32 +65,39 @@ describe("hash join: staging beside a progress loan", () => {
           publishes: [],
         };
         const slack = below(7) * 64 * 1024;
-        const label = `round ${String(round)}: ${kind}, ${String(payloads)} x ${String(widest)} KiB, slack ${String(slack)}`;
-        const result = await runJoin(spec, build, probe, {
-          cap: "tight",
-          slack,
-          batchRows: 16,
-        }).catch((error: unknown) => {
-          throw new Error(label, { cause: error });
-        });
-        const expected = oracleJoin(
-          {
-            kind,
-            probeKeys: spec.probeKeys,
-            buildKeys: spec.buildKeys,
-            nullSafe: spec.nullSafe,
-            probeWidth: types.length,
-            buildWidth: types.length,
-          },
-          build,
-          probe,
+        const expected = JSON.stringify(
+          canonical(
+            oracleJoin(
+              {
+                kind,
+                probeKeys: spec.probeKeys,
+                buildKeys: spec.buildKeys,
+                nullSafe: spec.nullSafe,
+                probeWidth: types.length,
+                buildWidth: types.length,
+              },
+              build,
+              probe,
+            ),
+          ),
         );
-        const same = JSON.stringify(canonical(result.rows)) === JSON.stringify(canonical(expected));
-        expect(same, label).toBe(true);
-        expect(result.governor.usedBytes, label).toBe(0);
-        expect(result.spill.bytesInUse, label).toBe(0);
-        reach.reach(kind);
-        if (result.join.profile.loans > 0) reach.reach("loans repaid");
+        for (const compact of [false, true]) {
+          const label = `round ${String(round)}: ${kind}, ${String(payloads)} x ${String(widest)} KiB, slack ${String(slack)}${compact ? ", compact" : ""}`;
+          const result = await runJoin({ ...spec, compact }, build, probe, {
+            cap: "tight",
+            slack,
+            batchRows: 16,
+          }).catch((error: unknown) => {
+            throw new Error(label, { cause: error });
+          });
+          const same = JSON.stringify(canonical(result.rows)) === expected;
+          expect(same, label).toBe(true);
+          expect(result.governor.usedBytes, label).toBe(0);
+          expect(result.spill.bytesInUse, label).toBe(0);
+          reach.reach(kind);
+          if (result.join.profile.loans > 0) reach.reach("loans repaid");
+          if (compact && result.join.profile.spilledBytes > 0) reach.reach("compact buffers");
+        }
         if (payloads > 1) reach.reach("several payloads");
         const rows = [...build, ...probe];
         if (rows.some((r) => r.reduce<number>((n, v) => n + String(v).length, 0) > 65_536))

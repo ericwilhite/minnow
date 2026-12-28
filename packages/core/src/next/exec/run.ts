@@ -125,6 +125,8 @@ export interface OperatorInputs {
   readonly expressions: ExpressionEnvelope | null;
   /** The step of a row that a projection under it widened (exec/expansion.ts), else 0. */
   readonly expanded: number;
+  /** Every value in them is one a source stores, so `progress` bounds it. */
+  readonly stored: boolean;
 }
 
 /** The rows that the producer a phase restores hands to the operators over it. */
@@ -138,6 +140,14 @@ export interface RestoredRows {
   /** The step of the widest row that any projection of the plan makes. */
   readonly expanded: number;
 }
+
+/** The least step of a join with compact buffers: a page it reads back and the pairs it makes. */
+const COMPACT_JOIN_STEP_BYTES = 256 * 1024;
+/**
+ * What such a join holds beside the copies of one wide row: the page the row is read from, and the
+ * row's table and pairs. The full buffers have the room for it.
+ */
+const COMPACT_JOIN_FIXED_BYTES = 128 * 1024;
 
 interface Reservation {
   readonly rel: OperatorIdentity;
@@ -542,6 +552,10 @@ export class QueryRuntime {
     }
     if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
   }
+  /** The grants of the inner plans' values. */
+  get keptRows(): readonly Grant[] {
+    return this.#initPlanGrants?.flatMap(accountsOf) ?? [];
+  }
   #getFtsSlotSet(): ReadonlySet<number> | null {
     if (this.#ftsSlotSet === undefined) {
       const mappings = this.plan.ftsParameters;
@@ -587,6 +601,17 @@ export class QueryRuntime {
   #savedSteps: ReadonlyMap<number, number> | null = null;
   #restored: RestoredRows | null = null;
   #operatorInputs: ReadonlyMap<number, OperatorInputs> | null = null;
+  /**
+   * The joins this execution runs with compact buffers (`HashJoinSpec.compact`). One that reads
+   * stored values alone reserves the step that its widest row needs, instead of 1 MiB at least.
+   */
+  readonly compactJoins = new Set<number>();
+  /** The others do so too: else the plan is over what admission can ever grant. */
+  leastJoinSteps = false;
+  /** Whether every value that reaches operator `id` is one a source stores. */
+  readsStoredValues(id: number): boolean {
+    return this.#operatorInputs?.get(id)?.stored === true;
+  }
   #resultProgressOverride: number | null = null;
   #resultOwnedMinimum = false;
   #resultCopies = 1;
@@ -1382,9 +1407,11 @@ export class QueryRuntime {
       readonly copies?: number;
       readonly savedCopies?: number;
       readonly fixedBytes?: number;
+      readonly least?: number;
     },
   ): number {
     const { read, saved, expressions, copies = 1, savedCopies = copies, fixedBytes = 0 } = of;
+    const { least = MAX_BLOB_BYTES } = of;
     // ReadBound.progress already covers a complete source prefix, not one cell.
     // Add newly materialized inline/literal/owned-parameter columns; multiply only
     // for repeated group-key positions, never again for the number of source columns.
@@ -1396,7 +1423,7 @@ export class QueryRuntime {
           4 * inputs * expressions.multiplicity;
     // Fixed frame construction costs are funded once per step, whichever payload
     // envelope (a retired producer's saved step or the current one) dominates.
-    return Math.max(MAX_BLOB_BYTES, Math.max(savedCopies * saved, copies * current) + fixedBytes);
+    return Math.max(least, Math.max(savedCopies * saved, copies * current) + fixedBytes);
   }
   /** The plan's whole read envelope: what an operator of unknown inputs, and the result, can get. */
   #planRead(): number {
@@ -1410,7 +1437,9 @@ export class QueryRuntime {
   ): number {
     const own =
       this.#operatorInputs?.get(rel.id) ?? this.#operatorInputs?.get(rel.profileAs?.id ?? -1);
-    const kept = this.#savedSteps?.get(rel.id) ?? own?.expanded ?? this.#savedProgressBytes;
+    // A step that an earlier phase had is whole: nothing is added to it.
+    const kept = this.#savedSteps?.get(rel.id) ?? 0,
+      expanded = kept > 0 ? 0 : (own?.expanded ?? this.#savedProgressBytes);
     const restored = this.#restored?.over.has(rel.id) === true ? this.#restored : null;
     const step = (read: number, expressions: ExpressionEnvelope | null, saved: number): number =>
       this.#rowStepBytes(rel, inputs, largestInput, slots, {
@@ -1419,8 +1448,11 @@ export class QueryRuntime {
         saved,
       });
     if (own === undefined)
-      return step(this.#progressBytes, this.#expressions, Math.max(kept, restored?.saved ?? 0));
-    if (restored === null) return step(own.progress, own.expressions, kept);
+      return Math.max(
+        kept,
+        step(this.#progressBytes, this.#expressions, Math.max(expanded, restored?.saved ?? 0)),
+      );
+    if (restored === null) return Math.max(kept, step(own.progress, own.expressions, expanded));
     // The widest row of the whole plan is the most any operator is sized for.
     const widest = step(
       this.#progressBytes,
@@ -1428,9 +1460,10 @@ export class QueryRuntime {
       Math.max(restored.saved, restored.expanded),
     );
     return restored.progress === null
-      ? Math.max(kept, widest)
+      ? Math.max(kept, expanded, widest)
       : Math.max(
           kept,
+          expanded,
           Math.min(
             widest,
             step(
@@ -1456,11 +1489,23 @@ export class QueryRuntime {
     const { read, expressions, saved } = of;
     const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
     const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
+    const compact = this.compactJoins.has(rel.id);
+    const fixedBytes = compact ? COMPACT_JOIN_FIXED_BYTES : 0;
+    // The width of a value that the plan makes is not known: 1 MiB is room for most.
+    const least =
+      compact && (this.leastJoinSteps || this.readsStoredValues(rel.id))
+        ? COMPACT_JOIN_STEP_BYTES
+        : MAX_BLOB_BYTES;
     if (columns !== undefined && columns !== null)
       return Math.ceil(
-        Math.max(MAX_BLOB_BYTES, saved, copies * (read / 4 + columns.row + columns.repeated)),
+        Math.max(
+          least,
+          saved + fixedBytes,
+          copies * (read / 4 + columns.row + columns.repeated) + fixedBytes,
+        ),
       );
-    if (copies === 1) return this.#stepBytes(inputs, largestInput, { read, saved, expressions });
+    if (copies === 1)
+      return this.#stepBytes(inputs, largestInput, { read, saved, expressions, least, fixedBytes });
     // ReadBound.progress and the aggregate expression/parameter envelope already
     // cover FOUR copies. A raw parameter largestSlot does not. Normalize those
     // units before applying this operator's compound bound, and never multiply
@@ -1478,6 +1523,8 @@ export class QueryRuntime {
             expressions,
             copies: expressions === null ? copies : copies / 4,
             savedCopies: 1,
+            least,
+            fixedBytes,
           },
         ),
       ),
