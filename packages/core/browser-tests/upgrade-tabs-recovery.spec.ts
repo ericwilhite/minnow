@@ -397,7 +397,9 @@ for (const store of ["opfs", "indexeddb"] as const) {
       });
     });
 
-  test(`${store}: close() ends though the worker of the idle page is gone`, async ({ context }) => {
+  test(`${store}: an idle page whose worker ended uses the next owner, and can close`, async ({
+    context,
+  }) => {
     await context.addInitScript(canBreak);
     await withApp(context, store, current, async (app) => {
       const page = await app.open("idle", { work: "write" });
@@ -405,17 +407,21 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await page.evaluate(() => (window as TabWindow).minnowTab?.stop());
       // Longer than the locks of a page without a request are kept.
       await page.waitForTimeout(2_500);
-      const closed = await page.evaluate(() => {
+      await page.evaluate(() => {
         for (const worker of (window as unknown as BreakableWindow).broken.workers)
           worker.terminate();
+      });
+      await app.open("next", { work: "write" });
+      await app.answers("next", current);
+      const closed = await page.evaluate(() => {
+        const tab = (window as TabWindow).minnowTab;
         return Promise.race([
-          (window as unknown as BreakableWindow).minnowTab?.close().then(() => "closed"),
+          tab?.ids().then(() => tab.close().then(() => "closed")),
           new Promise((resolve) => setTimeout(resolve, 10_000, "still closing after 10 s")),
         ]);
       });
       expect(closed).toBe("closed");
-      await app.open("next", { work: "write" });
-      await app.answers("next", current);
+      await app.answersAfter(["next"], Date.now() + 1_000);
       await app.audit("next", [current]);
     });
   });
