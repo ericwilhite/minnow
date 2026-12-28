@@ -339,6 +339,57 @@ describe("IndexedDB epochs, fencing, batching and empty ranges", () => {
     expect(IDB_BATCH_BYTES).toBe(4 << 20);
   });
 
+  it("6b: coalesces relaxed writes arriving across macrotasks while a transaction is in flight", async () => {
+    const inner = simIndexedDb(new SimDisk());
+    let dataWriteTxs = 0;
+    let releaseFirstTx!: () => void;
+    let firstTxEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      firstTxEntered = resolve;
+    });
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstTx = resolve;
+    });
+    const backend = createIndexedDbBackend({
+      database: () => ({
+        transaction: async (stores, mode, durability, body) => {
+          if (mode === "readwrite" && stores.includes("data")) {
+            dataWriteTxs += 1;
+            if (dataWriteTxs === 1) {
+              firstTxEntered();
+              await firstGate;
+            }
+          }
+          await inner.transaction(stores, mode, durability, body);
+        },
+        close: () => undefined,
+      }),
+      name: "coalesce-in-flight",
+      locks: new SimLocks(),
+    });
+    const session = await backend.open(await backend.acquire());
+    // First relaxed write starts TX #1 on the next timer tick.
+    await session.writeData(0, bytes(4096, 1));
+    await firstEntered;
+    // While TX #1 is in flight, 8 more relaxed writes arrive across separate macrotask turns
+    // (including an overwrite of offset 0 to prove call order stays exact).
+    for (let i = 1; i <= 7; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      await session.writeData(i * 4096, bytes(4096, i + 1));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await session.writeData(0, bytes(4096, 99));
+    // Release TX #1 and wait for the single coalesced drain (no barrier needed).
+    releaseFirstTx();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(dataWriteTxs).toBe(2);
+    const [all] = await session.readData([{ offset: 0, length: 8 * 4096 }]);
+    expectBytes(all?.subarray(0, 4096), bytes(4096, 99), "overwritten slot 0");
+    for (let i = 1; i <= 7; i++)
+      expectBytes(all?.subarray(i * 4096, (i + 1) * 4096), bytes(4096, i + 1), `slot ${String(i)}`);
+    await session.close();
+  });
+
   it("4: flushLog makes appends durable even when their batch already committed (the flush marker)", async () => {
     for (let seed = 1; seed <= 24; seed++) {
       const disk = new SimDisk({ seed });
