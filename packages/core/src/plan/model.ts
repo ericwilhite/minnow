@@ -408,6 +408,8 @@ export interface SharedCte {
   readonly body: CompiledQuery;
   /** Computed once for the size of its copies (`copyLimits`): it calls no volatile function. */
   readonly large?: true;
+  /** The rows of a subquery that became a join, not of a WITH: its columns have minted names. */
+  readonly ofJoin?: true;
   /** Its WITH stands in no subquery, so there is no outer row it could read. */
   readonly alone?: true;
 }

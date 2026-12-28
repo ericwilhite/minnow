@@ -13,7 +13,7 @@
  * A CTE that reads a row of the query around it has other rows for each of those. That is refused.
  */
 import type { SharedCte } from "../../plan/model.js";
-import { clonePlanRoot, LARGE_CTE_OF_OUTER_ROW } from "../../engine/query.js";
+import { clonePlanRoot, forgetJoinScopes, LARGE_CTE_OF_OUTER_ROW } from "../../engine/query.js";
 import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
@@ -32,7 +32,13 @@ interface Entry {
 }
 
 /** The front end binds a query in place. */
-const copyOf = (cte: SharedCte) => clonePlanRoot(cte.body);
+const copyOf = (cte: SharedCte) => {
+  const body = clonePlanRoot(cte.body);
+  // The conditions of a subquery as they were written name the rows around it. They were checked
+  // there, before the subquery became a join, and its rows alone do not have those names.
+  if (cte.ofJoin === true) forgetJoinScopes(body);
+  return body;
+};
 
 /** The shared CTEs of one statement. */
 export class SharedCtes {
@@ -58,7 +64,10 @@ export class SharedCtes {
     const entry = this.#entries.get(name);
     if (entry === undefined) return undefined;
     try {
-      return this.#lower(entry).rel.columns.filter((column) => !isMinted(column.name));
+      const { columns } = this.#lower(entry).rel;
+      return entry.cte.ofJoin === true
+        ? columns
+        : columns.filter((column) => !isMinted(column.name));
     } catch (error) {
       // `scan` meets the same error, where it can be told what the query is inside of.
       if (mayReadOuterRow(entry.cte, error)) return undefined;

@@ -148,11 +148,10 @@ describe("CTEs that read the one before them several times", () => {
     expect(long.nodes).toBeLessThan(450_000);
   });
 
-  it("stay copies when they read an outer row, beside subqueries that copy them again", () => {
-    const { nodes, ctes } = planOf(
+  it("have a plan when they read an outer row, beside subqueries that copy them again", () => {
+    const { nodes } = planOf(
       `SELECT o.id FROM t o WHERE EXISTS (WITH c AS (SELECT x.id, x.a, x.b FROM t x JOIN d ON d.id = x.b WHERE x.a > o.a) SELECT 1 FROM c JOIN c y ON y.id = c.a WHERE ${list(6, (at) => `NOT EXISTS (SELECT 1 FROM c z WHERE z.id = c.id + ${String(at)} AND z.id > y.b)`, " AND ")})`,
     );
-    expect(ctes).toBe(0);
     expect(nodes).toBeLessThan(120_000);
   });
 
@@ -177,7 +176,7 @@ describe("a large CTE", () => {
     ] as const) {
       const { ctes, plan } = planOf(large(joins, uses));
       expect(ctes).toBe(0);
-      const unlimited = withLimits({ cte: 1e9, cteReadOnce: 1e9, probeFilters: 1e9 }, () =>
+      const unlimited = withLimits({ cte: 1e9, cteReadOnce: 1e9 }, () =>
         planOf(large(joins, uses)),
       );
       expect(shape(plan)).toBe(shape(unlimited.plan));
@@ -199,9 +198,24 @@ describe("correlated subqueries beside each other", () => {
       planOf(`SELECT t.id FROM t JOIN d ON d.id = t.a WHERE ${list(count, form, " AND ")}`),
     );
     const [ten, twenty, forty] = costs.map(({ nodes }) => nodes) as [number, number, number];
-    expect(ten).toBeLessThan(70_000);
+    expect(ten).toBeLessThan(40_000);
     // What each of the last ones adds is what the ones before them added.
     expect(forty - twenty).toBeLessThan(5 * Math.max(twenty - ten, 10_000));
     expect(forty).toBeLessThan(120_000);
+  });
+
+  it.each([
+    ["a scalar subquery", 1],
+    ["a nested EXISTS", 3],
+    ["an IN", 1],
+  ] as const)("read their tables no more often beside others: %s", (name, reads) => {
+    const table = db.catalog.view.tables.find((of) => of.name === "l")?.id;
+    for (const count of [2, 3, 4, 7]) {
+      const { plan } = planOf(
+        `SELECT t.id, (SELECT min(d2.g) FROM d d2 WHERE d2.id > t.b AND d2.g < d.g) FROM t JOIN d ON d.id = t.a WHERE ${list(count, FORMS[name] ?? String, " AND ")}`,
+      );
+      const found = JSON.stringify(plan, text).split(`"tableId":${String(table)},`).length - 1;
+      expect(found, String(count)).toBe(count * reads);
+    }
   });
 });

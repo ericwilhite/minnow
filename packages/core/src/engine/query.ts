@@ -460,18 +460,11 @@ export const copyLimits = {
    */
   cteReadOnce: 50_000,
   ctePerCharacter: 4,
-  /**
-   * For the filters of probe sources. The probe source of a correlated subquery leaves out the
-   * outer rows that earlier subqueries of the WHERE reject, by a copy of the joins those became.
-   * Each of these holds a probe source of its own, so for n subqueries that is 2^n copies. After
-   * the limit a probe source keeps such rows: it has keys that no row of the statement asks for.
-   */
-  probeFilters: 3_000,
 };
 
 /** The CTE copies of the statement that is compiled. */
 export interface CteCopies {
-  /** None: every CTE is computed once. */
+  /** None: every CTE that the text reads in several places is computed once. */
   readonly none?: true;
   /** What the rewrites of correlated subqueries may copy (`withRewriteCloneBudget`) beside one. */
   readonly rewrites?: number;
@@ -2160,8 +2153,6 @@ const MAX_CLONED_AST_NODES = 1_000_000;
 interface CloneBudget {
   remaining: number;
   readonly limit: number;
-  /** What `copyLimits.probeFilters` bounds. */
-  probeFilters?: number;
 }
 
 let activeCloneBudget: CloneBudget | null = null;
@@ -2215,21 +2206,6 @@ export function chargeRewriteClones<T>(fn: () => T): T {
   } finally {
     activeCloneBudget = previous;
   }
-}
-
-/** Whether a probe source may still copy the joins that earlier subqueries became. */
-export function mayCopyProbeFilters(): boolean {
-  return (activeCloneBudget?.probeFilters ?? 0) < copyLimits.probeFilters;
-}
-
-/** Runs `copy`, which copies such joins, and counts its nodes. */
-export function copyingProbeFilters<T>(copy: () => T): T {
-  const budget = activeCloneBudget;
-  if (budget === null) return copy();
-  const before = budget.remaining;
-  const copied = copy();
-  budget.probeFilters = (budget.probeFilters ?? 0) + before - budget.remaining;
-  return copied;
 }
 
 export function clonePlanTree<T>(value: T): T {
