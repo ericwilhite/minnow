@@ -69,3 +69,31 @@ it("refuses a used store with two torn identities before any mutation", async ()
   await expect(backend.acquire()).rejects.toThrow(StoreCorruptionError);
   expect(mutations).toBe(0);
 });
+
+it("asks an adapter for one thing at a time", async () => {
+  const { root } = new MemoryOpfs();
+  let running = 0;
+  const alone = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (running++ > 0) throw new Error("concurrent adapter request");
+    try {
+      await Promise.resolve();
+      return await work();
+    } finally {
+      running--;
+    }
+  };
+  const directory = {
+    keys: () => root.keys(),
+    getFileHandle: (name: string, options?: { create?: boolean }) =>
+      alone(async () => {
+        const handle = await root.getFileHandle(name, options);
+        return {
+          createSyncAccessHandle: () => alone(() => handle.createSyncAccessHandle()),
+          getFile: () => alone(() => handle.getFile()),
+        };
+      }),
+  };
+  const backend = createOpfsBackend({ name: "db", directory, locks: new SimLocks() });
+  // The second time there are files to inspect.
+  for (let round = 0; round < 2; round++) await (await backend.acquire()).release();
+});

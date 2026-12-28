@@ -108,7 +108,7 @@ import {
   SILENT_PROBES_LIMIT,
   type StepDown,
 } from "./protocol.js";
-import { tryAcquireLock, watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { claimLock, watchLock, webLocks, type WebLockManager } from "./web-locks.js";
 
 /**
  * Non-retryable storage/format refusals reported during owner startup: retrying the same legacy,
@@ -671,10 +671,6 @@ export class OwnerConnector {
     ]);
   }
 
-  #isClosed(): boolean {
-    return this.#status === "closed";
-  }
-
   #throwIfClosed(): void {
     if (this.#status === "closed") throw new ClientClosedError();
     if (this.#attempt?.signal.aborted) throw attemptFailure(this.#attempt.signal);
@@ -689,93 +685,18 @@ export class OwnerConnector {
         this.#status = "connecting";
         this.#notifyState();
       }
-      const registeredEpoch = this.#registeredEpoch;
-      let answer:
-        | {
-            readonly t: "port";
-            readonly port: MessagePort;
-            readonly ownerId: string;
-          }
-        | { readonly t: "noOwner" }
-        | { readonly t: "unreachable" };
-      if (this.#options.openBroker === null) {
-        answer = { t: "noOwner" };
-      } else if (
-        this.#broker === null &&
-        !this.#everConnected &&
-        this.#options.startOwner !== null &&
-        this.#options.locks.query !== undefined
-      ) {
-        // On the first connection, atomically claim a free host lock before waiting on a cold
-        // SharedWorker broker. Only one tab can win; losing tabs create no worker and ask the
-        // broker, which registers them as waiters. User visibility can change during discovery,
-        // so `canHost` is checked again before the claim is used.
-        const attempt = this.#attempt;
-        const attemptSignal = attempt?.signal;
-        const canHostNow = (): boolean => {
-          try {
-            return canHost(this.#options.context());
-          } catch {
-            return false;
-          }
-        };
-        let preacquired: HeldLock | null = null;
-        if (canHostNow()) {
-          const lockName = hostLockName(this.#options.database);
-          let state: { readonly held?: ReadonlyArray<{ readonly name?: string }> } | null;
-          try {
-            state = await this.#untilClosed(
-              Promise.resolve(this.#options.locks.query()).catch(() => null),
-            );
-          } catch (error) {
-            if (this.#isClosed() || attemptSignal?.aborted === true) throw error;
-            state = null;
-          }
-          const active = state != null && (state.held ?? []).some((lock) => lock.name === lockName);
-          if (state != null && !active) {
-            try {
-              preacquired = await this.#untilClosed(
-                tryAcquireLock(this.#options.locks, lockName).then((held) => {
-                  if (
-                    held !== null &&
-                    (this.#isClosed() ||
-                      attemptSignal?.aborted === true ||
-                      this.#attempt !== attempt)
-                  ) {
-                    held.release();
-                    return null;
-                  }
-                  return held;
-                }),
-              );
-            } catch (error) {
-              if (this.#isClosed() || attemptSignal?.aborted === true) throw error;
-              preacquired = null;
-            }
-          }
+      if (this.#options.openBroker !== null && this.#broker === null && !this.#everConnected) {
+        const lock = await this.#claimFreeHost();
+        if (lock !== null) {
+          if (await this.#host(lock)) return;
+          continue;
         }
-        if (preacquired !== null) {
-          if (
-            canHostNow() &&
-            !this.#isClosed() &&
-            attemptSignal?.aborted !== true &&
-            this.#attempt === attempt
-          ) {
-            this.#deadOwnerId = null;
-            this.#deadOwnerSince = null;
-            if (await this.#host(preacquired)) return;
-            continue;
-          }
-          preacquired.release();
-          if (this.#isClosed() || attemptSignal?.aborted === true) {
-            if (this.#isClosed()) this.#throwIfClosed();
-            throw attemptFailure(attemptSignal);
-          }
-        }
-        answer = await this.#untilClosed(this.#ask());
-      } else {
-        answer = await this.#untilClosed(this.#ask());
       }
+      const registeredEpoch = this.#registeredEpoch;
+      const answer =
+        this.#options.openBroker === null
+          ? ({ t: "noOwner" } as const)
+          : await this.#untilClosed(this.#ask());
       if (answer.t === "port") {
         // The same live owner we are still connected to (D1 b): resume, never a new generation,
         // which would end the old one and roll its transactions back.
@@ -915,11 +836,92 @@ export class OwnerConnector {
     }
   }
 
-  /** Queues for the host lock; on the grant starts an owner and connects. False: someone else won. */
-  async #host(preacquired?: HeldLock): Promise<boolean> {
+  /**
+   * Takes the host lock if it is free, so that a page's first connection loads its owner while the
+   * broker's SharedWorker is still starting. The browser grants it to one page only. Null: this
+   * page may not host, or another page holds the lock or waits for it; the broker knows more.
+   */
+  async #claimFreeHost(): Promise<HeldLock | null> {
+    if (this.#options.startOwner === null || !canHost(this.#options.context())) return null;
+    const claim = claimLock(this.#options.locks, hostLockName(this.#options.database));
+    let lock: HeldLock | null;
+    try {
+      lock = await this.#untilClosed(claim);
+    } catch {
+      // Closed, out of time, or refused by the browser. A grant that still comes goes back.
+      void claim.then(
+        (late) => late?.release(),
+        () => undefined,
+      );
+      this.#throwIfClosed();
+      return null;
+    }
+    if (lock === null) return null;
+    let usable = false;
+    try {
+      this.#throwIfClosed();
+      usable = canHost(this.#options.context()); // The page may have been hidden meanwhile.
+    } finally {
+      if (!usable) lock.release();
+    }
+    return usable ? lock : null;
+  }
+
+  /** Waits for the host lock. Null: another context registered an owner meanwhile. */
+  async #queueForHost(starting: Starting): Promise<HeldLock | null> {
+    const { waiting } = starting;
+    const signal = this.#attempt?.signal;
+    const onRegistered = () => {
+      waiting.abort();
+    };
+    this.#registered.push(onRegistered);
+    ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
+    if (signal?.aborted) onRegistered();
+    // Without a broker, a host lock someone else keeps belongs to an owner this context cannot
+    // reach: wait only as long as a stepping-down owner takes to let go. This bounds the lock wait
+    // alone; startup after the grant keeps the whole-attempt budget.
+    const unreachable = new OwnerUnreachableError(
+      "no broker is configured and the host lock is held by an owner this context cannot " +
+        "reach: another tab's, or one this context started that has not let go yet; retry once " +
+        "it closes, or configure a broker",
+    );
+    const hostWait =
+      this.#options.openBroker === null
+        ? setTimeout(() => {
+            waiting.abort(unreachable);
+          }, this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS)
+        : undefined;
+    try {
+      return await webLocks(this.#options.locks).request(hostLockName(this.#options.database), {
+        signal: waiting.signal,
+      });
+    } catch (error) {
+      if (this.#starting === starting) this.#starting = null;
+      if (waiting.signal.reason === unreachable) {
+        this.#throwIfClosed();
+        throw unreachable;
+      }
+      this.#throwIfClosed();
+      if (!waiting.signal.aborted) {
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        throw new OwnerUnreachableError(`host lock request failed (${detail})`);
+      }
+      return null; // another context registered while we queued, or closed
+    } finally {
+      clearTimeout(hostWait);
+      this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
+      ownedOrNone(signal)?.removeEventListener("abort", onRegistered);
+    }
+  }
+
+  /**
+   * Queues for the host lock unless `claimed` is it; with the lock, starts an owner and connects.
+   * False: someone else won.
+   */
+  async #host(claimed?: HeldLock): Promise<boolean> {
     const database = this.#options.database;
     if (this.#status === "closed") {
-      preacquired?.release();
+      claimed?.release();
       return false;
     }
     const waiting = ownedController();
@@ -930,52 +932,8 @@ export class OwnerConnector {
     };
     this.#starting = starting;
     const signal = this.#attempt?.signal;
-    let lock: HeldLock;
-    if (preacquired !== undefined) {
-      lock = preacquired;
-    } else {
-      const onRegistered = () => {
-        waiting.abort();
-      };
-      this.#registered.push(onRegistered);
-      ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
-      if (signal?.aborted) onRegistered();
-      // Without a broker, a host lock someone else keeps belongs to an owner this context cannot
-      // reach: wait only as long as a stepping-down owner takes to let go. This bounds the lock wait
-      // alone; startup after the grant keeps the whole-attempt budget.
-      const unreachable = new OwnerUnreachableError(
-        "no broker is configured and the host lock is held by an owner this context cannot " +
-          "reach: another tab's, or one this context started that has not let go yet; retry once " +
-          "it closes, or configure a broker",
-      );
-      const hostWait =
-        this.#options.openBroker === null
-          ? setTimeout(() => {
-              waiting.abort(unreachable);
-            }, this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS)
-          : undefined;
-      try {
-        lock = await webLocks(this.#options.locks).request(hostLockName(database), {
-          signal: waiting.signal,
-        });
-      } catch (error) {
-        if (this.#starting === starting) this.#starting = null;
-        if (waiting.signal.reason === unreachable) {
-          this.#throwIfClosed();
-          throw unreachable;
-        }
-        this.#throwIfClosed();
-        if (!waiting.signal.aborted) {
-          const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-          throw new OwnerUnreachableError(`host lock request failed (${detail})`);
-        }
-        return false; // another context registered while we queued, or closed
-      } finally {
-        clearTimeout(hostWait);
-        this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
-        ownedOrNone(signal)?.removeEventListener("abort", onRegistered);
-      }
-    }
+    const lock = claimed ?? (await this.#queueForHost(starting));
+    if (lock === null) return false;
     const start = this.#options.startOwner;
     if (start === null || this.#starting !== starting || signal?.aborted) {
       lock.release();

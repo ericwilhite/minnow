@@ -433,113 +433,75 @@ function writeIdentity(
 
 /** Only an unused store may recover a torn first fence as virtual identity zero. */
 async function existingUnused(directory: OpfsDirectoryLike): Promise<boolean> {
-  const unused = await Promise.all(
-    ["log", "data", "root-0", "root-1"].map(async (name): Promise<boolean> => {
-      let handle: OpfsFileHandleLike;
-      try {
-        handle = await directory.getFileHandle(name, { create: false });
-      } catch (error) {
-        if (errorName(error) === "NotFoundError") return true;
-        throw error;
-      }
-      if (handle.getFile !== undefined) return (await handle.getFile()).size === 0;
+  for (const name of ["log", "data", "root-0", "root-1"]) {
+    let handle: OpfsFileHandleLike;
+    try {
+      handle = await directory.getFileHandle(name, { create: false });
+    } catch (error) {
+      if (errorName(error) === "NotFoundError") continue;
+      throw error;
+    }
+    if (handle.getFile !== undefined) {
+      if ((await handle.getFile()).size !== 0) return false;
+    } else {
       const file = await handle.createSyncAccessHandle();
       try {
-        return file.getSize() === 0;
+        if (file.getSize() !== 0) return false;
       } finally {
         closeAll([file]);
       }
-    }),
-  );
-  return unused.every((empty) => empty);
+    }
+  }
+  return true;
 }
 
-interface InspectedFile {
-  readonly handle: OpfsFileHandleLike;
-  /** -1 for a trusted raw adapter checked through its sync handle. */
-  readonly size: number;
-  readonly raw: boolean;
-  /** Bounded header/root bytes, or null for a missing/empty/oversized/raw file. */
-  readonly body: Uint8Array | null;
-}
-
-/**
- * Native Blob snapshots read only bounded root/header bytes before missing files are created.
+/** Native Blob snapshots read only bounded root/header bytes before missing files are created.
  * Payload roots stay opaque to storage; taking the owner fence still precedes semantic replay.
- * The four files are opened and read together (each read is a few browser round trips), then
- * judged in the same order as a sequential check.
+ * One request at a time: an adapter may not serve several. Returns the recorded owner.
  */
 async function inspectFiles(directory: OpfsDirectoryLike): Promise<OwnerIdentity> {
-  const names = ["root-0", "root-1", "log", "epoch"] as const;
-  const inspected = await Promise.all(
-    names.map(async (name): Promise<InspectedFile | null> => {
-      let handle: OpfsFileHandleLike;
-      try {
-        handle = await directory.getFileHandle(name, { create: false });
-      } catch (error) {
-        if (errorName(error) === "NotFoundError") return null;
-        throw error;
-      }
-      if (handle.getFile === undefined) return { handle, size: -1, raw: true, body: null };
-      const file = await handle.getFile();
-      if (name === "epoch") {
-        const body = new Uint8Array(
-          await file.slice(0, EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES).arrayBuffer(),
-        );
-        return { handle, size: file.size, raw: false, body };
-      }
-      if (name === "log") {
-        const body = new Uint8Array(await file.slice(0, 2 * LOG_HEADER_SLOT_BYTES).arrayBuffer());
-        return { handle, size: file.size, raw: false, body };
-      }
-      if (file.size > ROOT_SLOT_MAX_BYTES || file.size === 0)
-        return { handle, size: file.size, raw: false, body: null };
-      return {
-        handle,
-        size: file.size,
-        raw: false,
-        body: new Uint8Array(await file.arrayBuffer()),
-      };
-    }),
-  );
-  const [root0, root1, log, epoch] = inspected as [
-    InspectedFile | null,
-    InspectedFile | null,
-    InspectedFile | null,
-    InspectedFile | null,
-  ];
+  let epoch: OpfsFileHandleLike | undefined;
+  let owners: ReadonlyArray<OwnerIdentity | null> | undefined;
   let oversizedRoot = false;
   let validRoots = 0;
   let nonEmptyInvalidRoots = 0;
   let logHasData = false;
-  for (const root of [root0, root1]) {
-    if (root === null || root.raw) continue;
-    if (root.size > ROOT_SLOT_MAX_BYTES) {
-      oversizedRoot = true;
-      nonEmptyInvalidRoots++;
-    } else if (root.body !== null) {
-      if (decodeRootSlot(root.body, true) !== null) validRoots++;
-      else nonEmptyInvalidRoots++;
+  for (const name of ["root-0", "root-1", "log", "epoch"]) {
+    let handle: OpfsFileHandleLike;
+    try {
+      handle = await directory.getFileHandle(name, { create: false });
+    } catch (error) {
+      if (errorName(error) === "NotFoundError") continue;
+      throw error;
     }
-  }
-  if (log !== null && !log.raw) {
-    const bytes = log.body ?? new Uint8Array(0);
-    const logSlots = [
-      bytes.subarray(0, LOG_HEADER_SLOT_BYTES),
-      bytes.subarray(LOG_HEADER_SLOT_BYTES, 2 * LOG_HEADER_SLOT_BYTES),
-    ] as const;
-    checkLogHeaderSlots(logSlots);
-    if (log.size > 2 * LOG_HEADER_SLOT_BYTES || bytes.some((byte) => byte !== 0)) logHasData = true;
-  }
-  let slots: ReadonlyArray<OwnerIdentity | null> | undefined;
-  if (epoch !== null && !epoch.raw) {
-    const bytes = epoch.body ?? new Uint8Array(0);
-    slots = [
-      decodeOwnerIdentity(bytes.subarray(0, OWNER_IDENTITY_BYTES)),
-      decodeOwnerIdentity(
-        bytes.subarray(EPOCH_SLOT_BYTES, EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES),
-      ),
-    ];
+    if (name === "epoch") epoch = handle;
+    if (handle.getFile === undefined) continue; // Trusted raw storage-kit adapters.
+    const file = await handle.getFile();
+    if (name.startsWith("root-")) {
+      if (file.size > ROOT_SLOT_MAX_BYTES) {
+        oversizedRoot = true;
+        nonEmptyInvalidRoots++;
+        continue;
+      }
+      if (file.size === 0) continue;
+      if (decodeRootSlot(new Uint8Array(await file.arrayBuffer()), true) !== null) validRoots++;
+      else nonEmptyInvalidRoots++;
+    } else if (name === "epoch") {
+      const bytes = new Uint8Array(
+        await file.slice(0, EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES).arrayBuffer(),
+      );
+      owners = [0, EPOCH_SLOT_BYTES].map((start) =>
+        decodeOwnerIdentity(bytes.subarray(start, start + OWNER_IDENTITY_BYTES)),
+      );
+    } else {
+      const bytes = new Uint8Array(await file.slice(0, 2 * LOG_HEADER_SLOT_BYTES).arrayBuffer());
+      checkLogHeaderSlots([
+        bytes.subarray(0, LOG_HEADER_SLOT_BYTES),
+        bytes.subarray(LOG_HEADER_SLOT_BYTES),
+      ]);
+      if (file.size > 2 * LOG_HEADER_SLOT_BYTES || bytes.some((byte) => byte !== 0))
+        logHasData = true;
+    }
   }
   if (validRoots === 0) {
     if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
@@ -547,14 +509,13 @@ async function inspectFiles(directory: OpfsDirectoryLike): Promise<OwnerIdentity
     if (nonEmptyInvalidRoots > 0 && logHasData)
       throw new StoreCorruptionError("Root slot is corrupt while durable WAL exists");
   }
-  if (epoch === null) return EMPTY_IDENTITY;
-  if (slots !== undefined) {
-    // `unused` decides only a store whose two slots are both empty; a valid identity needs no
-    // four-file emptiness lookups on every acquisition.
-    const unused = slots.some((slot) => slot !== null) ? false : await existingUnused(directory);
-    return chooseIdentity(slots, unused).identity;
+  if (epoch === undefined) return EMPTY_IDENTITY;
+  if (owners !== undefined) {
+    // Whether the store is unused matters only when no slot names an owner.
+    const unused = owners.every((owner) => owner === null) && (await existingUnused(directory));
+    return chooseIdentity(owners, unused).identity;
   }
-  const file = await epoch.handle.createSyncAccessHandle();
+  const file = await epoch.createSyncAccessHandle();
   try {
     return readIdentity(file, await existingUnused(directory)).identity;
   } finally {

@@ -2,7 +2,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { connectNativeWorkerClient } from "./client-worker-connect.js";
 import { hostLockName } from "./election.js";
-import type { WebLockManager } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "./web-locks.js";
+import { FakeLockRegistry } from "../testing/fake-locks.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -10,17 +11,10 @@ afterEach(() => {
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
-/** A page whose broker says nothing, or that no owner exists; `held` lists the locks others hold. */
-function page(options: { readonly held?: readonly string[]; readonly noOwner?: boolean }) {
+/** A page whose broker says nothing, or that no owner exists. */
+function page(options: { readonly locks?: WebLockManager; readonly noOwner?: boolean }) {
   const workers: Worker[] = [];
-  const locks: WebLockManager = {
-    query: async () => ({
-      held: (options.held ?? []).map((name) => ({ name, clientId: "other" })),
-      pending: [],
-    }),
-    request: async (_name: string, ...rest: unknown[]) =>
-      (rest.at(-1) as (lock: unknown) => unknown)({}),
-  };
+  const locks = options.locks ?? new FakeLockRegistry().context();
   const client = connectNativeWorkerClient({
     database: "count",
     locks,
@@ -64,10 +58,27 @@ function page(options: { readonly held?: readonly string[]; readonly noOwner?: b
 }
 
 it("creates none while another tab owns the database", async () => {
-  const { client, workers } = page({ held: [hostLockName("count")] });
+  const registry = new FakeLockRegistry();
+  await webLocks(registry.context()).request(hostLockName("count"), {});
+  const { client, workers } = page({ locks: registry.context() });
   void client.ready().catch(() => undefined);
   await settle();
   expect(workers).toHaveLength(0);
+});
+
+it("asks the broker when the browser refuses to say whether the lock is free", async () => {
+  const own = new FakeLockRegistry().context();
+  const locks: WebLockManager = {
+    request: (name, options, callback) =>
+      options.ifAvailable === true
+        ? Promise.reject(new DOMException("No locks here", "SecurityError"))
+        : own.request(name, options, callback),
+  };
+  const { client, workers } = page({ locks, noOwner: true });
+  void client.ready().catch(() => undefined);
+  await vi.waitFor(() => {
+    expect(workers).toHaveLength(1);
+  });
 });
 
 it("creates one, however late and often the app calls ready()", async () => {

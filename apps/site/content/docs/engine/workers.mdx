@@ -7,18 +7,14 @@ In a real browser app, you want the database off the main thread **and** safe wh
 
 ## How multi-tab ownership works
 
-1. **One tab hosts the owner worker.** Tabs coordinate with browser Web Locks (`navigator.locks`) so exactly one dedicated Web Worker opens OPFS or IndexedDB storage for a database at any time. On a first connection, when `navigator.locks.query()` reports the host lock free, the client claims that lock atomically with `{ ifAvailable: true }` and starts its owner worker without waiting for a cold SharedWorker broker; tabs that lose the claim create no worker and ask the broker. If another tab already owns the database, no worker is created, and a claim granted after the attempt has ended is released.
-2. **Other tabs connect over a MessagePort.** The SharedWorker broker connects every tab directly to the owner worker. Non-owner tabs hold only the lightweight client once connected — no engine or storage code keeps running in them.
+1. **One tab hosts the owner worker.** Tabs coordinate with browser Web Locks (`navigator.locks`) so exactly one dedicated Web Worker opens OPFS or IndexedDB storage for a database at any time. On its first connection a tab takes the host lock if it is free, and starts the owner worker without waiting for the broker. The browser gives a free lock to one tab only, so tabs that open together still start one owner worker.
+2. **Other tabs connect over a MessagePort.** The SharedWorker broker connects every tab directly to the owner worker. Non-owner tabs load only the lightweight client — zero engine or storage code runs in them.
 3. **Failover is automatic.** If the hosting tab closes, reloads, steps down on a `freeze` lifecycle event, or its worker crashes, another tab automatically wins the lock, starts a fresh owner worker, replays the WAL, and reconnects every other tab. (If the OS freezes a tab abruptly without firing a `freeze` event, that tab holds its Web Lock until it thaws or is discarded.)
 4. **Writes are exactly-once across failovers.** An on-disk request ledger remembers recently committed sequences so an unanswered write retried during failover commits at most once.
 
 ## Wiring it up
 
 See [Installation](/docs/installation#standard-browser-setup-recommended) for the 3-file setup (`minnow-worker.ts`, `minnow-broker.ts`, and `connectNativeWorkerClient`).
-
-### Startup
-
-Opening an existing database reads its OPFS root, log-header and ownership files together, checks the ownership slots once, and evaluates the worker without constructing error objects at module load. Log replay prices single numeric-key columns with one map and copies contiguous row runs in batches. Opening itself commits nothing; closing or reading a session does not start extra background writes.
 
 ### Page lifecycle & graceful handoff
 

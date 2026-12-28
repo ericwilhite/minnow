@@ -3,6 +3,7 @@
  * - `webLocks` adapts `navigator.locks` to storage/fence.ts `LockManagerLike`, for the fence lock
  *   and the host lock: the lock is held until `release()`, and `lost` aborts when another context
  *   steals it (the platform rejects the held request with `AbortError`).
+ * - `claimLock` takes a lock only if it is free: a page's first connection, before its broker runs.
  * - `watchLock` queues a request for a lock someone else holds and reports when it is granted:
  *   the holder released it (or died). It releases at once, so watching never blocks the holder's
  *   successor. The owner watches a client's liveness lock with it; a client watches the host lock
@@ -31,43 +32,62 @@ export interface WebLockManager {
 const toError = (reason: unknown): Error =>
   reason instanceof Error ? reason : new Error(String(reason));
 
+/** Requests `name` and holds it until `release()`. Null: `ifAvailable`, and it is taken. */
+function holdLock(
+  locks: WebLockManager,
+  name: string,
+  options: Parameters<WebLockManager["request"]>[1],
+): Promise<HeldLock | null> {
+  return new Promise<HeldLock | null>((resolve, reject) => {
+    // Handed to the lock's holder: a plain controller, followed by the engine through its
+    // owned signal (#84 round 5 review, P2).
+    const lost = new AbortController();
+    let granted = false;
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    locks
+      .request(name, options, (lock) => {
+        if (lock === null) {
+          resolve(null);
+          return;
+        }
+        granted = true;
+        resolve({
+          lost: lost.signal,
+          release: () => {
+            release();
+          },
+        });
+        return held;
+      })
+      .catch((error: unknown) => {
+        if (granted) lost.abort(toError(error));
+        else reject(toError(error));
+      });
+  });
+}
+
 export function webLocks(locks: WebLockManager): LockManagerLike {
   return {
     request(name, options): Promise<HeldLock> {
-      return new Promise<HeldLock>((resolve, reject) => {
-        // Handed to the lock's holder: a plain controller, followed by the engine through its
-        // owned signal (#84 round 5 review, P2).
-        const lost = new AbortController();
-        let granted = false;
-        let release: () => void = () => undefined;
-        const held = new Promise<void>((done) => {
-          release = done;
-        });
-        // `steal` cannot be combined with `signal` (NotSupportedError, probe table 3).
-        const requestOptions =
-          options.steal === true
-            ? { steal: true }
-            : options.signal === undefined
-              ? {}
-              : { signal: options.signal };
-        locks
-          .request(name, requestOptions, () => {
-            granted = true;
-            resolve({
-              lost: lost.signal,
-              release: () => {
-                release();
-              },
-            });
-            return held;
-          })
-          .catch((error: unknown) => {
-            if (granted) lost.abort(toError(error));
-            else reject(toError(error));
-          });
-      });
+      // `steal` cannot be combined with `signal` (NotSupportedError, probe table 3).
+      const requestOptions =
+        options.steal === true
+          ? { steal: true }
+          : options.signal === undefined
+            ? {}
+            : { signal: options.signal };
+      // Never null: only an `ifAvailable` request is refused.
+      return holdLock(locks, name, requestOptions) as Promise<HeldLock>;
     },
   };
+}
+
+/** Takes `name` only if nothing holds or waits for it; null otherwise. Never queues. */
+export function claimLock(locks: WebLockManager, name: string): Promise<HeldLock | null> {
+  return holdLock(locks, name, { ifAvailable: true });
 }
 
 /**
@@ -98,43 +118,4 @@ export function watchLock(
       waiting.abort();
     },
   };
-}
-
-/**
- * Non-blocking exclusive lock attempt (`ifAvailable: true`). Resolves to the held lock if
- * immediately granted, or `null` if another context already holds `name`.
- */
-export function tryAcquireLock(locks: WebLockManager, name: string): Promise<HeldLock | null> {
-  return new Promise<HeldLock | null>((resolve, reject) => {
-    const lost = new AbortController();
-    let granted = false;
-    let release: () => void = () => undefined;
-    const held = new Promise<void>((done) => {
-      release = done;
-    });
-    let pending: Promise<unknown>;
-    try {
-      pending = locks.request(name, { ifAvailable: true }, (lock) => {
-        if (lock === null) {
-          resolve(null);
-          return;
-        }
-        granted = true;
-        resolve({
-          lost: lost.signal,
-          release: () => {
-            release();
-          },
-        });
-        return held;
-      });
-    } catch (error) {
-      reject(toError(error));
-      return;
-    }
-    pending.catch((error: unknown) => {
-      if (granted) lost.abort(toError(error));
-      else reject(toError(error));
-    });
-  });
 }
