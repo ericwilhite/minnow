@@ -1112,20 +1112,12 @@ class Connection {
       this.#protocolFailure(hello, new ProtocolError("Invalid database identity"));
       return;
     }
-    if (hello.databaseId !== null && hello.databaseId !== server.engine.databaseId) {
-      this.post({
-        t: "refused",
-        reason: "databaseReplaced",
-        ownerProtocol: protocol,
-        ownerBuild: server.options.build,
-      });
-      this.end("refused");
-      return;
-    }
+    const replaced = hello.databaseId !== null && hello.databaseId !== server.engine.databaseId;
     const app = {
       clientId: hello.clientId,
       appVersion: appVersionOf(hello.appVersion),
-      minAppVersion: appVersionOf(hello.minAppVersion),
+      // A page that must open a new client in any case makes no other tab leave.
+      minAppVersion: replaced ? 0 : appVersionOf(hello.minAppVersion),
       waits: hello.waits === true,
     };
     const successor = server.tooOldFor(app);
@@ -1141,6 +1133,17 @@ class Connection {
     }
     if (successor !== null) {
       this.#refuseSuperseded(successor);
+      return;
+    }
+    // Only now: a page that is too old needs a reload, not a new client.
+    if (replaced) {
+      this.post({
+        t: "refused",
+        reason: "databaseReplaced",
+        ownerProtocol: protocol,
+        ownerBuild: server.options.build,
+      });
+      this.end("refused");
       return;
     }
     this.appVersion = app.appVersion;

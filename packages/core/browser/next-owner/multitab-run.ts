@@ -100,6 +100,8 @@ export async function open(
     settings?: Record<string, unknown>;
     /** The version of Minnow, page and worker (default: this build's). */
     engine?: number;
+    /** The version of the app, which older ones may not share the database with. */
+    appVersion?: number;
   },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = {
@@ -108,8 +110,8 @@ export async function open(
     stopped: [],
     scriptMs: null,
   };
-  const version: ProtocolClientOptions =
-    options.engine === undefined ? {} : { engine: options.engine };
+  const { engine, appVersion } = options;
+  const version: ProtocolClientOptions = engine === undefined ? {} : { engine };
   s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
@@ -144,6 +146,7 @@ export async function open(
     },
     settings: { memoryLimitBytes: 256 * 1024 * 1024, ...version, ...options.settings },
     protocolOptions: version,
+    ...(appVersion === undefined ? {} : { appVersion, minAppVersion: appVersion }),
   });
   state = s;
   const outcome = await timed(async () => {
