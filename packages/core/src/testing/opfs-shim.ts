@@ -125,7 +125,7 @@ export class MemoryOpfs {
     directory.children.set(name, {
       kind: "file",
       name,
-      bytes: bytes.slice(),
+      bytes: new Uint8Array(bytes), // Not slice(): a Node Buffer's shares its memory.
       lockHolder: existing?.lockHolder ?? null,
     });
   }
