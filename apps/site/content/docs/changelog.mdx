@@ -464,6 +464,9 @@ written by 0.x or a beta are refused and left unchanged.
   `UNION`, `INTERSECT`, or `EXCEPT` over `BIGINT` or time values did not fit in memory, one group could
   come back as several, each with a part of its rows.
 - **Wrong rows without an error (`@minnowdb/core`).** Each of these now returns PostgreSQL's rows:
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` with a subquery in `WHERE` or `ON`, such as
+    `WHERE (SELECT COUNT(*) FROM ...) > 1`. Only the first set of groups left out the rows that the
+    condition leaves out, so the totals counted too many rows.
   - `SELECT DISTINCT` of an `EXISTS (SELECT * ...)` with more `EXISTS` inside it.
   - Names that differ only in case, and an alias that is used again inside a subquery or a join.
   - Conditions with a subquery on renamed columns, or on a column with a dot in its name.
