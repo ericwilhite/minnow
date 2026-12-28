@@ -90,6 +90,9 @@ import {
 import { RowSet } from "./row-set.js";
 import { WorkQueue, workLayout } from "./work-queue.js";
 import {
+  canDirectJoinLookup,
+  DirectJoinLookup,
+  findDirectJoinIndex,
   JoinLookup,
   lookupMinimumBytes,
   lookupScan,
@@ -1917,6 +1920,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     );
   /** Operators that read one of their inputs to its end before the next. */
   const inTurn = new Set<number>();
+  /** Non-recursive joins eligible for runtime probe-first batched index lookup. */
+  const probeFirstCandidates = new Set<number>();
+  /** Whether probe-first lookup is active for a given execution (off when memory is tight). */
+  const probeFirstActive = new WeakMap<QueryRuntime, boolean>();
   const fixed = (
     rel: OperatorIdentity,
     minimum: number | ((cap: number, runtime: QueryRuntime) => number),
@@ -4682,6 +4689,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           { input: rel.right, exprs: rk.exprs, repeats: repeated(rk.indexes, rk.types) },
         ]);
         const lookup = kept === undefined ? null : lookupRecipe(rel);
+        if (
+          lookup === null &&
+          canDirectJoinLookup(
+            rel,
+            kept !== undefined,
+            plan.volatile,
+            jsonDescendants,
+            hybridDescendants,
+          )
+        ) {
+          probeFirstCandidates.add(rel.id);
+        }
         const correlated = rel.correlated ?? 0;
         const encodedGroup =
           rel.kind === "mark" &&
@@ -4876,10 +4895,33 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   buildTarget,
                   hasVariableRightKey ? keyProgress : undefined,
                 );
-          const gate =
-            join === null || lookup === null || runtime === undefined
+          const directLookup =
+            join === null ||
+            lookup !== null ||
+            runtime === undefined ||
+            grant === null ||
+            probeFirstActive.get(runtime) !== true ||
+            !probeFirstCandidates.has(rel.id) ||
+            actual !== rel ||
+            phases.get(runtime)?.savedJoins.has(rel.id) === true
               ? null
-              : lookup.gate(runtime, join, build, lk, () => right(runtime, build, []));
+              : findDirectJoinIndex(rel, lk.indexes, runtime.view.catalog);
+          const gate =
+            join === null || runtime === undefined
+              ? null
+              : lookup !== null
+                ? lookup.gate(runtime, join, build, lk, () => right(runtime, build, []))
+                : directLookup !== null && grant !== null
+                  ? new DirectJoinLookup({
+                      runtime,
+                      join,
+                      build,
+                      grant,
+                      spec: directLookup,
+                      scan: rel.right as Extract<Rel, { op: "scan" }>,
+                      whole: () => right(runtime, build, []),
+                    })
+                  : null;
           let outputTarget: Operator;
           if (outputIdentity) {
             outputTarget = downstream;
@@ -5557,6 +5599,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     compiledKeyedInputs.set(id, compiledArms);
   }
   let turns: Turns | null | undefined;
+  let probeTurns: Turns | null | undefined;
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
@@ -6214,7 +6257,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (hasAggregateProgress) runtime.progressEnvelope(widest);
     }
     turns = turns === undefined ? Turns.of(plan.root, inTurn, admissions) : turns;
-    runtime.readsInTurn(turns);
+    if (probeFirstCandidates.size > 0 && probeTurns === undefined) {
+      const reducedInTurn = new Set<number>();
+      for (const id of inTurn) if (!probeFirstCandidates.has(id)) reducedInTurn.add(id);
+      probeTurns = Turns.of(plan.root, reducedInTurn, admissions);
+    }
+    let useProbeFirst = probeFirstCandidates.size > 0;
+    runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : turns);
+    probeFirstActive.set(runtime, useProbeFirst);
     const entries = admissions
       .filter(
         (entry) =>
@@ -7567,6 +7617,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             makes: widensValues,
           }),
         );
+        if (useProbeFirst) {
+          const probeMin = runtime.requiredBytes(entries);
+          const servableNow =
+            runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+          const availRoom = Math.min(unusedRoom(), servableNow);
+          if (2 * (probeMin + progress) > availRoom) {
+            useProbeFirst = false;
+            runtime.readsInTurn(turns ?? null);
+            probeFirstActive.set(runtime, false);
+            continue;
+          }
+        }
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.
         if (needsChoices) yield* readValue(chooseAggregates());
