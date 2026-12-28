@@ -778,9 +778,17 @@ export class TableScan implements BatchSource {
         ? { pushed: [], residual: options.filter }
         : splitFilter(options.filter, this.#types, pushdownSlots);
     this.#pushed = split.pushed;
-    this.#fallbacks = split.pushed.map(
-      (pushed) => new CompiledFallback(pushed, at(this.#types, pushed.column), context),
-    );
+    const decoded = new Map<number, ColumnTarget>();
+    this.#fallbacks = split.pushed.map((pushed) => {
+      const type = at(this.#types, pushed.column);
+      let target = decoded.get(pushed.column);
+      if (target === undefined)
+        decoded.set(
+          pushed.column,
+          (target = new ColumnTarget(type, context.arena.capacity, context.arena)),
+        );
+      return new CompiledFallback(pushed, type, context, target);
+    });
     this.#residual = split.residual === null ? null : new Predicate(split.residual, context);
     this.#residualColumns = new Set(split.residual === null ? [] : columnsOf(split.residual));
     this.#residualColList = [...this.#residualColumns];
@@ -3286,7 +3294,7 @@ function exprMayBeVolatile(expr: ScalarExpr): boolean {
 }
 
 /** Output columns an expression reads. */
-function columnsOf(expr: ScalarExpr): number[] {
+export function columnsOf(expr: ScalarExpr): number[] {
   switch (expr.op) {
     case "column":
       return [expr.index];

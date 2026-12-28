@@ -128,6 +128,7 @@ import {
   readValue,
   boundSource,
   boundSpan,
+  LEAST_INTERVAL_BYTES,
   trackSizing,
   type ReadSource,
   type ReadBound,
@@ -301,6 +302,7 @@ import {
   TableScan,
   EncodedTableScan,
   memoryScanBufferBytes,
+  columnsOf,
   scanScratchBytes,
 } from "./table-scan.js";
 import {
@@ -405,8 +407,10 @@ async function growRequiredStep(
 
 /**
  * A value of variable width in the target of a small table, whose real widths take a read to know.
- * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into a few
- * batches, which costs less than a reservation for wide rows in every plan over small tables.
+ * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into more
+ * batches, down to a row in each, which costs less than a reservation for wide rows in every plan
+ * over small tables. A row wider than the whole target has its room from the read bound
+ * (`ReadSource.fullTarget`), not from here.
  */
 const ROOMY_VALUE_BYTES = 512;
 /** What a small table's scan may hold of `rows` rows: a batch of them all, and beside it each
@@ -420,6 +424,31 @@ function smallTableBytes(rows: number, input: readonly PhysicalType[]): number {
     4096,
   );
 }
+/** The smallest target of a scan whose plan has no room for the usual one. */
+const LEAST_BATCH_BYTES = 32 * 1024;
+/** The target of a table's scan whose batches are `smaller` times smaller than the usual ones. */
+function tableTarget(
+  runtime: QueryRuntime,
+  tableId: number,
+  input: readonly PhysicalType[],
+  smaller: number,
+): number {
+  const usual = batchTargetFor(runtime.sizingBytes, 4),
+    stored = runtime.storedRows(tableId),
+    target =
+      smaller > 1
+        ? Math.min(usual, Math.max(LEAST_BATCH_BYTES, Math.floor(usual / smaller)))
+        : usual;
+  return stored !== null && stored < BATCH_ROWS
+    ? Math.min(target, smallTableBytes(stored, input))
+    : target;
+}
+/** What the filter of a scan decodes a stored group's pages into, for each column that it reads.
+ * It is held until the group ends (`ChunkReader.select`). */
+const filterDecoderBytes = (columns: number, groupRows: number): number =>
+  groupRows === 0
+    ? 0
+    : columns * (scratchBytes(Math.min(4096, groupRows)) + 4 * Math.ceil(groupRows / 32));
 /** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
  * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
  * ordinary batches. Any other table takes no more than the rows it holds need: a scan of a few
@@ -430,11 +459,8 @@ function sourceTarget(
   input: readonly PhysicalType[],
 ): number {
   const rows = runtime.residentSourceRows(tableId),
-    cap = runtime.sizingBytes;
-  let target = batchTargetFor(cap, 4);
-  const stored = runtime.storedRows(tableId);
-  if (stored !== null && stored < BATCH_ROWS)
-    target = Math.min(target, smallTableBytes(stored, input));
+    cap = runtime.sizingBytes,
+    target = tableTarget(runtime, tableId, input, runtime.smallerBatches);
   return rows === null || runtime.fullBatches
     ? target
     : Math.min(target, indexReadTarget(input, cap, rows));
@@ -1888,7 +1914,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   findIds(plan.root);
   const readSources = new Map<number, ReadSource>();
-  const scanIds = new Set<number>();
+  /** The table scans of the plan, and how many columns the filter of each reads. */
+  const scanFilterColumns = new Map<number, number>();
   const starPlanners = new Map<
     number,
     { shape: StarDictionaryShape; identity: OperatorIdentity }
@@ -3318,7 +3345,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               }),
           );
         };
-        scanIds.add(rel.id);
+        scanFilterColumns.set(rel.id, filter === null ? 0 : new Set(columnsOf(filter)).size);
         return scanRecipe;
       }
       case "fts": {
@@ -6816,6 +6843,31 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     }
     const sizeSources = function* (): SlicedJob<void> {
       const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
+      /** The batches that the fixed minimum of each table scan has room for. */
+      const usual = new Map(
+        sources.flatMap((source) =>
+          scanFilterColumns.has(source.id)
+            ? [[source.id, sourceTarget(runtime, source.tableId, source.types)]]
+            : [],
+        ),
+      );
+      /** What the batches of each table scan need. The usual ones have room for what the scan's
+       * filter decodes; smaller ones, and those of retained rows, have it beside them. */
+      const batches = (): Map<number, number> =>
+        new Map(
+          sources.flatMap(({ id, tableId, types }) => {
+            const columns = scanFilterColumns.get(id);
+            if (columns === undefined) return [];
+            const needed = Math.min(
+              tableTarget(runtime, tableId, types, 1),
+              sourceTarget(runtime, tableId, types) +
+                filterDecoderBytes(columns, bounds.get(id)?.groupRows ?? 0),
+            );
+            return [
+              [id, runtime.smallerBatches > 1 ? needed : Math.max(needed, usual.get(id) ?? 0)],
+            ];
+          }),
+        );
       // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
       // part of the cap. Where that is below the 1 MiB that saves reads, one cursor at a time gets
       // 1 MiB (from 64 MiB on), and the others none.
@@ -6886,6 +6938,29 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (whole.length > 0)
           runtime.fullBatches = yield* readValue(runtime.retryResidentSources(whole, false));
       }
+      /** Halves the batches and read intervals of the plan's scans until the batches save `bytes`;
+       * false when that changes nothing. */
+      const smallerBatches = (bytes: number): boolean => {
+        const total = (): number =>
+          [...batches().values()].reduce((sum, target) => sum + target, 0);
+        const before = total(),
+          usual = batchTargetFor(runtime.sizingBytes, 4),
+          tried = runtime.smallerBatches;
+        while (
+          before - total() < bytes &&
+          Math.floor(usual / runtime.smallerBatches) > LEAST_BATCH_BYTES
+        )
+          runtime.smallerBatches *= 2;
+        if (runtime.smallerBatches === tried) return false;
+        const interval = intervalBytes();
+        return (
+          total() < before ||
+          [...scanFilterColumns.keys()].some((id) => (bounds.get(id)?.bytes ?? 0) > interval)
+        );
+      };
+      /** About what the pages of a scan's read interval may hold. */
+      const intervalBytes = (): number =>
+        Math.max(LEAST_INTERVAL_BYTES, runtime.sizingBytes / 16 / runtime.smallerBatches);
       for (;;) {
         let io = 0,
           progress = 0;
@@ -6928,6 +7003,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     ? { retain: false }
                     : {}),
                   rows: demand.get(source.id) ?? null,
+                  fullTarget: batchTargetFor(runtime.sizingBytes, 4),
                   ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
                   ...selection(found),
                 },
@@ -6948,8 +7024,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             // A table scan of wide rows reads fewer of them at once, so its pages leave the
             // statement's other operators their memory. An export's whole windows come first.
             const sizeMain = (found?: WindowSegments, selectedRows = false) =>
-              scanIds.has(source.id) && !(windows && source.windowBytes > 0)
-                ? boundSpan(runtime.sizingBytes / 16, (span) => sizeInterval(span, found))
+              scanFilterColumns.has(source.id) && !(windows && source.windowBytes > 0)
+                ? boundSpan(intervalBytes(), (span) => sizeInterval(span, found))
                 : sizeInterval(BATCH_ROWS, found, selectedRows);
             const matches = { many: false };
             // A lookup's keys name its segments. The list and the sizing that follows are
@@ -7279,12 +7355,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
         runtime.compactJoins.clear();
+        const target = batches();
         for (const [index, entry] of entries.entries()) {
           // Each round chooses again, and a probe that succeeded in the last one may be refused in
           // this one: the slots a choice gave up come back with the plan that needs them.
           entry.loanSlots = fixedAdmissions[index]?.loanSlots ?? 0;
           entry.minimum =
             (fixedAdmissions[index]?.minimum ?? 0) +
+            (target.get(entry.rel.id) ?? 0) -
+            (usual.get(entry.rel.id) ?? 0) +
             (bounds.get(entry.rel.id)?.bytes ?? 0) +
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
@@ -7364,6 +7443,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           windows = false;
           continue;
         }
+        if ((overCap || tightHeadroom) && smallerBatches(minimum + progress - room)) continue;
         if (
           // A retained chunk's read is sized below the envelope that made it over the cap: keep
           // the cheaper emitted-row sizing it took then.

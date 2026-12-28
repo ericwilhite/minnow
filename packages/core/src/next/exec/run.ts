@@ -1080,6 +1080,8 @@ export class QueryRuntime {
   }
   /** The retained sources read ordinary batches: they were kept before memory was short. */
   fullBatches = false;
+  /** Scans take batches this many times smaller than usual: the plan has no room for those. */
+  smallerBatches = 1;
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;

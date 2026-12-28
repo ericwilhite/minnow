@@ -3485,6 +3485,41 @@ export const SCAN_INTERVAL_REACH = [
   "join",
 ] as const;
 
+/** next/testing/filtered-scan-memory-pglite.test.ts: filters over the columns of stored rows. */
+export const FILTERED_SCAN_MEMORY_REACH = [
+  "one table",
+  "joins",
+  "recent rows only",
+  "stored and recent rows",
+  "a query",
+  "a cursor",
+  "a filter over five columns and more",
+  "smaller batches",
+] as const;
+
+/** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
+export const COMPACT_JOIN_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "mark",
+  "left, of numbers alone, larger batches after the first",
+  "inner spilled",
+  "left spilled",
+  "right spilled",
+  "full spilled",
+  "semi spilled",
+  "anti spilled",
+  "mark spilled",
+  "a step was lent",
+  "rows of 300 KB and more spilled",
+  "joined in chunks",
+  "a partition split again",
+] as const;
+
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
 export const OPERATOR_MINIMUM_REACH = [
   "filtered scan",
@@ -6731,4 +6766,23 @@ export const PHASE_WIDE_ROWS_REACH = [
   "window over a document",
   "projection over a document",
   "a value of 1 MB and more",
+] as const;
+
+/** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
+export const PLAN_MINIMUM_REACH = [
+  "many operators under a small cap",
+  "a minimum above the cap",
+  "empty tables",
+  "small tables",
+  "larger tables",
+  "seven joins and more",
+  "conditions four deep and more",
+  "documents in a row",
+  "many text columns",
+  "a CTE read twice",
+  "groups",
+  "lists of distinct text in order",
+  "windows",
+  "a union",
+  "a sort",
 ] as const;
