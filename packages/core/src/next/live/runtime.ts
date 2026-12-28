@@ -20,7 +20,13 @@ import { forwardsOf } from "../access/key-forwards.js";
 import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
 import { forRequest, StoreQuotaError } from "../storage-errors.js";
-import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
+import type {
+  EngineSession,
+  LiveGateEvaluator,
+  LiveQueryGate,
+  OwnerEngine,
+  PlannedStatement,
+} from "../owner/engine.js";
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
@@ -119,6 +125,8 @@ class Entry {
   failed = false;
   session: EngineSession | null = null;
   plan: PlannedStatement | null = null;
+  gate: LiveQueryGate | null = null;
+  unwatchGate: (() => void) | null = null;
   /** The most memory a run of it took. */
   estimatedBytes = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
@@ -132,6 +140,7 @@ class Entry {
   #attached = false;
   #dependencyBytes = 0;
   #failureBytes = 0;
+  #gateBytes = 0;
   #dependenciesKnown = false;
 
   constructor(
@@ -151,7 +160,7 @@ class Entry {
   }
 
   #pinned(): number {
-    return this.metadata + this.#dependencyBytes + this.#failureBytes;
+    return this.metadata + this.#dependencyBytes + this.#failureBytes + this.#gateBytes;
   }
   /** Runs `apply` with this entry's share of the totals taken out and put back after. */
   #moving(apply: () => void): void {
@@ -218,6 +227,14 @@ class Entry {
       this.#failureBytes = value;
     });
   }
+  get gateBytes(): number {
+    return this.#gateBytes;
+  }
+  set gateBytes(value: number) {
+    this.#moving(() => {
+      this.#gateBytes = value;
+    });
+  }
   get dependenciesKnown(): boolean {
     return this.#dependenciesKnown;
   }
@@ -242,6 +259,8 @@ const FIRST_RESULT_BYTES = 256 * 1024;
 /** The wait before refused queries run again: doubled each time, at most the poll's second. */
 const RETRY_MS = 20;
 const RETRY_MAX_MS = 1_000;
+/** Scratch budget cap for per-dispatch gate evaluation (released in finally). */
+const GATE_EVAL_SCRATCH_LIMIT = 256 * 1024;
 
 /** One run's place among those that run at once. */
 interface Place {
@@ -364,6 +383,9 @@ export class LiveRuntime {
   #errorRoomOf: Entry | null = null;
   /** Unregisters this runtime's lifetime holding (GOVERNOR-WAIT-POLICY). */
   #unregisterLifetime: (() => void) | null = null;
+  #skipped = 0;
+  #ran = 0;
+  readonly #byShape = new Map<string, { skipped: number; ran: number }>();
   constructor(
     readonly engine: OwnerEngine,
     readonly governor: MemoryGovernor,
@@ -439,6 +461,7 @@ export class LiveRuntime {
         this.#seen = feed.probe();
         for (const stream of this.#keyStreams) stream.poke();
         for (const entry of this.#entries) {
+          this.#clearGate(entry);
           this.#dirty(entry);
           entry.dependenciesKnown = false;
           entry.planError = false;
@@ -485,6 +508,84 @@ export class LiveRuntime {
       bytes: this.#used,
     };
   }
+  get skipStats(): {
+    readonly skipped: number;
+    readonly ran: number;
+    readonly byShape: Readonly<Record<string, { readonly skipped: number; readonly ran: number }>>;
+  } {
+    const byShape: Record<string, { readonly skipped: number; readonly ran: number }> = {};
+    for (const [shape, counts] of this.#byShape) {
+      byShape[shape] = { skipped: counts.skipped, ran: counts.ran };
+    }
+    return { skipped: this.#skipped, ran: this.#ran, byShape };
+  }
+  resetSkipStats(): void {
+    this.#skipped = 0;
+    this.#ran = 0;
+    this.#byShape.clear();
+  }
+  #recordSkip(shape: string): void {
+    this.#skipped++;
+    let counts = this.#byShape.get(shape);
+    if (counts === undefined) {
+      counts = { skipped: 0, ran: 0 };
+      this.#byShape.set(shape, counts);
+    }
+    counts.skipped++;
+  }
+  #recordRun(shape: string): void {
+    this.#ran++;
+    let counts = this.#byShape.get(shape);
+    if (counts === undefined) {
+      counts = { skipped: 0, ran: 0 };
+      this.#byShape.set(shape, counts);
+    }
+    counts.ran++;
+  }
+  #setGate(entry: Entry, gate: LiveQueryGate | null): void {
+    if (entry.closed) return;
+    if (gate === null || gate.columnsByTable.size === 0) {
+      this.#clearGate(entry);
+      return;
+    }
+    const prevBytes = entry.gateBytes;
+    const delta = gate.bytes - prevBytes;
+    if (delta > 0) {
+      try {
+        this.#charge(delta, "live query gate", entry.metadata + entry.dependencyBytes + prevBytes);
+      } catch {
+        this.#clearGate(entry);
+        return;
+      }
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- charge eviction can close entry reentrantly.
+    if (entry.closed) {
+      if (delta > 0) this.#free(delta);
+      return;
+    }
+    const stops: Array<() => void> = [];
+    for (const [tableId, cols] of gate.columnsByTable) {
+      stops.push(this.feed.watchColumns(tableId, cols));
+    }
+    const prevUnwatch = entry.unwatchGate;
+    entry.unwatchGate = () => {
+      for (const stop of stops) stop();
+    };
+    prevUnwatch?.();
+    entry.gate = gate;
+    entry.gateBytes = gate.bytes;
+    if (delta < 0) this.#free(-delta);
+  }
+  #clearGate(entry: Entry): void {
+    entry.unwatchGate?.();
+    entry.unwatchGate = null;
+    entry.gate = null;
+    const bytes = entry.gateBytes;
+    if (bytes > 0) {
+      entry.gateBytes = 0;
+      this.#free(bytes);
+    }
+  }
   get retainedBytes(): number {
     return this.#used;
   }
@@ -498,7 +599,8 @@ export class LiveRuntime {
   } {
     const scanned = { pinned: KEY_STREAM_BYTES * this.#keyStreams.size, unknown: 0 };
     for (const entry of this.#entries) {
-      scanned.pinned += entry.metadata + entry.dependencyBytes + entry.failureBytes;
+      scanned.pinned +=
+        entry.metadata + entry.dependencyBytes + entry.failureBytes + entry.gateBytes;
       if (!entry.dependenciesKnown) scanned.unknown++;
     }
     const totals = this.#totals;
@@ -713,20 +815,101 @@ export class LiveRuntime {
     if (missed || event.keyChanges) for (const stream of this.#keyStreams) stream.poke();
     if (missed || event.catalog || event.replacement || event.unknown) {
       for (const entry of this.#entries) {
+        this.#clearGate(entry);
         this.#dirty(entry);
         entry.dependenciesKnown = false;
         entry.planError = false;
       }
     } else {
       for (const entry of this.#totals.unknown) if (!entry.planError) this.#dirty(entry);
+      // Key changes first: queries that name a key depend on what that key leads to.
+      let forced: Set<Entry> | null = null;
+      if (event.keyChanges) {
+        for (let i = 0; i < event.tableCount; i++) {
+          const table = event.tables[i] ?? -1;
+          for (const entry of this.#byTable.get(forwardsOf(table)) ?? []) {
+            forced ??= new Set();
+            if (!forced.has(entry)) {
+              forced.add(entry);
+              this.#dirty(entry);
+              this.#recordRun(entry.gate?.shape ?? "alwaysRun");
+            }
+          }
+        }
+      }
+      const affected = new Set<Entry>();
       for (let i = 0; i < event.tableCount; i++) {
         const table = event.tables[i] ?? -1;
-        for (const entry of this.#byTable.get(table) ?? [])
-          if (!entry.planError) this.#dirty(entry);
-        // A query that names a key depends on what that key leads to. What clean-up deletes led
-        // nowhere before: it writes no other table.
-        if (event.keyChanges)
-          for (const entry of this.#byTable.get(forwardsOf(table)) ?? []) this.#dirty(entry);
+        for (const entry of this.#byTable.get(table) ?? []) {
+          if (!entry.planError && forced?.has(entry) !== true) affected.add(entry);
+        }
+      }
+      if (affected.size > 0) {
+        const images = event.rowImages ?? null;
+        const canEval = images !== null && this.engine.createGateEvaluator !== undefined;
+        let evaluator: LiveGateEvaluator | null = null;
+        let scratchHeld = 0;
+        const ensureEvaluator = (): LiveGateEvaluator | null => {
+          if (!canEval || this.engine.createGateEvaluator === undefined) return null;
+          if (evaluator !== null) return evaluator;
+          let maxRows = 1;
+          for (let i = 0; i < event.tableCount; i++) {
+            const img = images.get(event.tables[i] ?? -1);
+            if (img?.kind === "rows") {
+              for (const b of img.batches) if (b.count > maxRows) maxRows = b.count;
+            }
+          }
+          evaluator = this.engine.createGateEvaluator(maxRows, {
+            allocate: (bytes: number): boolean => {
+              if (bytes <= 0) return true;
+              if (scratchHeld + bytes > GATE_EVAL_SCRATCH_LIMIT) return false;
+              if (!this.#cache.charge(bytes, true)) return false;
+              scratchHeld += bytes;
+              return true;
+            },
+            free: (bytes: number): void => {
+              if (bytes <= 0) return;
+              const release = Math.min(bytes, scratchHeld);
+              scratchHeld -= release;
+              if (release > 0) this.#cache.release(release);
+            },
+          });
+          return evaluator;
+        };
+        const closeEvaluator = (): void => {
+          evaluator?.close();
+          evaluator = null;
+          if (scratchHeld > 0) {
+            this.#cache.release(scratchHeld);
+            scratchHeld = 0;
+          }
+        };
+        try {
+          for (const entry of affected) {
+            const gate = entry.gate;
+            const eligible =
+              gate !== null &&
+              !entry.errored &&
+              !entry.failed &&
+              !this.#refused.has(entry) &&
+              entry.delivered &&
+              entry.fingerprint !== null &&
+              !entry.running &&
+              !entry.finished &&
+              entry.waiting === null &&
+              !entry.dirty;
+            if (eligible && ensureEvaluator()?.canSkip(gate, event) === true) {
+              entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, event.lsn);
+              if (entry.sentLsn !== null) entry.sentLsn = Math.max(entry.sentLsn, event.lsn);
+              this.#recordSkip(gate.shape);
+            } else {
+              this.#dirty(entry);
+              this.#recordRun(gate?.shape ?? "alwaysRun");
+            }
+          }
+        } finally {
+          closeEvaluator();
+        }
       }
     }
     this.#schedule(true);
@@ -929,6 +1112,7 @@ export class LiveRuntime {
       this.#free(bytes);
       throw error;
     }
+    this.#clearGate(entry);
     this.#free(entry.dependencyBytes);
     entry.dependencyBytes = bytes;
     entry.dependenciesKnown = true;
@@ -1216,7 +1400,10 @@ export class LiveRuntime {
     } catch (error) {
       const sqlState = (error as { sqlState?: unknown } | null)?.sqlState;
       entry.planError = typeof sqlState === "string" && sqlState.startsWith("42");
-      if (entry.planError) this.#clearDependencies(entry);
+      if (entry.planError) {
+        this.#clearDependencies(entry);
+        this.#clearGate(entry);
+      }
       this.#prepareFailure(entry, error);
       return false;
     }
@@ -1227,7 +1414,7 @@ export class LiveRuntime {
     if (session === null || plan === null) return;
     await entry.ready;
     const usedBefore = this.governor.usedBytes;
-    const own = () => entry.metadata + entry.dependencyBytes;
+    const own = () => entry.metadata + entry.dependencyBytes + entry.gateBytes;
     const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
     const take = (more: number, label: string): void => {
       place.bytes += more;
@@ -1265,11 +1452,15 @@ export class LiveRuntime {
         throw error;
       }
       place.room = wanted;
+      let nextGate: LiveQueryGate | null | undefined;
       run = session.run(plan, entry.params, {
         signal: entry.abort.signal,
         request: null,
         windowBytes: LIVE_FRAME_BYTES,
         frameRows: null,
+        onLiveGate: (gate) => {
+          nextGate = gate;
+        },
       });
       // Observe the rejection while draining the stream; it may fail before next().
       void run.done.catch(() => undefined);
@@ -1326,6 +1517,7 @@ export class LiveRuntime {
       }
       await run.done;
       await run.cleaned;
+      if (nextGate !== undefined) this.#setGate(entry, nextGate);
       const snapshotLsn = session.snapshotLsn ?? this.feed.probe();
       // 0-row results skip per-frame durability checks above; ensure the pinned snapshot is
       // durable before publishing an empty result.
@@ -1432,6 +1624,7 @@ export class LiveRuntime {
     // A result that was not sent has no copy yet: `stageBytes` covers it.
     if (entry.stage === null) this.#free(entry.cloneBytes);
     entry.cloneBytes = 0;
+    this.#clearGate(entry);
     this.#free(entry.dependencyBytes);
     entry.dependencyBytes = 0;
     entry.tables = EMPTY_CAPTURE;
@@ -1445,6 +1638,7 @@ export class LiveRuntime {
     entry.closed = true;
     this.#entries.delete(entry);
     entry.detach();
+    this.#clearGate(entry);
     for (const table of entry.tables) {
       const bucket = this.#byTable.get(table);
       bucket?.delete(entry);

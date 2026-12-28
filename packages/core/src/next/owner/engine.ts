@@ -65,6 +65,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * ignored and the run completes.
  */
 import type { CatalogView } from "../access/catalog.js";
+import type { CommittedChange } from "../access/changes.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
 import type { StatementHoldings } from "../memory/governor.js";
 import type { SequenceSession } from "../exec/executor.js";
@@ -135,6 +136,24 @@ export interface RunContext {
    * transaction the query runs in. A cancel without `close` (an `AbortSignal`) still does.
    */
   readonly closedEarly?: () => boolean;
+  /**
+   * Optional live-query gate sink: receives the skip gate bound to the executed plan and
+   * parameters of this run (including key-forwarding rewrites), or null when the query always runs.
+   */
+  readonly onLiveGate?: (gate: LiveQueryGate | null) => void;
+}
+
+/** Opaque skip gate derived from a live query's last executed plan and bound parameters. */
+export interface LiveQueryGate {
+  readonly columnsByTable: ReadonlyMap<number, readonly number[]>;
+  readonly bytes: number;
+  readonly shape: string;
+}
+
+/** Per-dispatch skip-gate evaluator backed by short-lived scratch buffers; call `close()` in finally. */
+export interface LiveGateEvaluator {
+  canSkip(gate: LiveQueryGate, event: CommittedChange): boolean;
+  close(): void;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */
@@ -306,6 +325,11 @@ export interface OwnerEngine {
   openSession(clientId: string, generation: number, sessionId?: string): EngineSession;
   /** Tables a statement's result depends on: subscriptions re-run after commits touching them. */
   readSet(statement: PlannedStatement): readonly number[];
+  /** Per-dispatch evaluator for live-query skip gates; optional for test/mock engines. */
+  createGateEvaluator?(
+    maxRows: number,
+    charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+  ): LiveGateEvaluator;
   /** Calls `listener` after native publication. An empty list means globally dirty (catalog/unknown/reset). */
   onCommit(listener: (tables: readonly number[]) => void): () => void;
   /** Admin calls (protocol.ts `AdminOp`), each with its structured-clone value. */
