@@ -2,7 +2,9 @@
 import { KEEP_ERROR, KEEP_VALUE } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { operandsOf } from "../ir/operands.js";
+import { resolveTemporalExtractField } from "../ir/temporal-fields.js";
 import type { PhysicalType } from "../types.js";
+import { decodeUtf8 } from "../vector/varlen.js";
 import { isPureNonVolatileExpr } from "./aggregate-pushdown.js";
 
 /** Functions that raise for no value of their arguments. */
@@ -26,13 +28,51 @@ const SAFE_FUNCTIONS: ReadonlySet<string> = new Set([
   KEEP_ERROR,
 ]);
 
-/** They raise for a field that the type does not have, so for no value once the field is written. */
+/** They raise on unknown/unsupported units, or on infinite INTERVALs; safe only for valid date/time/timestamp fields. */
 const FIELD_FUNCTIONS: ReadonlySet<string> = new Set(["extract", "date_part"]);
-const writtenField = ({ args }: Extract<ScalarExpr, { op: "call" }>) => args[0]?.op === "literal";
+
+const ARRAY_CMP_OPS: ReadonlySet<string> = new Set(["=", "<>", "<", "<=", ">", ">="]);
+
+function literalIsNull(lit: Extract<ScalarExpr, { op: "literal" }>): boolean {
+  return lit.value.validity !== null && ((lit.value.validity[0] ?? 0) & 1) === 0;
+}
+
+function safeFieldCall({ args }: Extract<ScalarExpr, { op: "call" }>): boolean {
+  const unit = args[0];
+  const target = args[1];
+  if (unit?.op !== "literal" || target === undefined) return false;
+  if (
+    target.type.kind !== "date" &&
+    target.type.kind !== "time" &&
+    target.type.kind !== "timestamp"
+  )
+    return false;
+  if (literalIsNull(unit)) return true;
+  if (unit.value.data.layout !== "varlen") return false;
+  const start = unit.value.data.offsets[0] ?? 0;
+  const end = unit.value.data.offsets[1] ?? 0;
+  return resolveTemporalExtractField(unit.value.data.bytes, start, end, target.type).ok;
+}
+
+function safeArrayQuantified({ args }: Extract<ScalarExpr, { op: "call" }>): boolean {
+  const cmp = args[2];
+  if (args.length < 3 || args.length > 4 || cmp?.op !== "literal") return false;
+  if (literalIsNull(cmp)) return true;
+  if (cmp.value.data.layout !== "varlen") return false;
+  const cmpText = decodeUtf8(cmp.value.data, 0);
+  if (!ARRAY_CMP_OPS.has(cmpText)) return false;
+  const collation = args[3];
+  if (collation === undefined) return true;
+  if (collation.op !== "literal" || literalIsNull(collation)) return false;
+  if (collation.value.data.layout !== "varlen") return false;
+  const colText = decodeUtf8(collation.value.data, 0);
+  return colText === "C" || colText === "default";
+}
 
 /** Whether a cast raises for no value. */
-function safeCast(from: PhysicalType, to: PhysicalType): boolean {
-  if (to.kind === "text" || (from.kind === to.kind && from.kind === "bool")) return true;
+function safeCast(from: PhysicalType, to: PhysicalType, assignment: boolean): boolean {
+  if (to.kind === "text") return !assignment || to.maxLength === undefined;
+  if (from.kind === to.kind && from.kind === "bool") return true;
   const integer = from.kind === "int32" || from.kind === "int64";
   if (to.kind === "float64") return integer || from.kind === "float32" || from.kind === "float64";
   if (to.kind === "decimal") return integer && to.precision === null;
@@ -40,21 +80,78 @@ function safeCast(from: PhysicalType, to: PhysicalType): boolean {
   return to.kind === "int32" && from.kind === "int32" && from.bits <= to.bits;
 }
 
-/** The end of a LIKE pattern cannot be an escape without its character. */
+/** The end of a LIKE/ILIKE pattern cannot be an escape without its character. */
 const safePattern = (pattern: ScalarExpr): boolean =>
   pattern.op === "literal" &&
-  pattern.value.data.layout === "varlen" &&
-  pattern.value.data.bytes[(pattern.value.data.offsets[1] ?? 0) - 1] !== 0x5c;
+  (literalIsNull(pattern) ||
+    (pattern.value.data.layout === "varlen" &&
+      pattern.value.data.bytes[(pattern.value.data.offsets[1] ?? 0) - 1] !== 0x5c));
+
+/** Whether `expr`'s own root operation can raise on valid physical operand values. Fails closed. */
+export function canRaiseShallow(expr: ScalarExpr): boolean {
+  switch (expr.op) {
+    case "column":
+    case "literal":
+    case "param":
+    case "compare":
+    case "distinctFrom":
+    case "and":
+    case "or":
+    case "not":
+    case "isNull":
+    case "case":
+    case "inList":
+      return false;
+    case "call":
+      return (
+        !SAFE_FUNCTIONS.has(expr.fn) &&
+        !(FIELD_FUNCTIONS.has(expr.fn) && safeFieldCall(expr)) &&
+        !((expr.fn === "array_any" || expr.fn === "array_all") && safeArrayQuantified(expr))
+      );
+    case "cast":
+      return !safeCast(expr.input.type, expr.type, expr.assignment === true);
+    case "like":
+      return expr.mode === "similar" || expr.escape !== null || !safePattern(expr.pattern);
+    default: {
+      const _exhaustive: never = expr;
+      void _exhaustive;
+      return true;
+    }
+  }
+}
 
 /** Whether some value of the columns makes `expr` raise, as far as its shape tells. */
 export function canRaise(expr: ScalarExpr): boolean {
-  const raises =
-    expr.op === "call"
-      ? !SAFE_FUNCTIONS.has(expr.fn) && !(FIELD_FUNCTIONS.has(expr.fn) && writtenField(expr))
-      : expr.op === "cast"
-        ? !safeCast(expr.input.type, expr.type)
-        : expr.op === "like" && !(expr.escape === null && safePattern(expr.pattern));
-  return raises || operandsOf(expr).some(canRaise);
+  return canRaiseShallow(expr) || operandsOf(expr).some(canRaise);
+}
+
+function hasColumn(expr: ScalarExpr): boolean {
+  return expr.op === "column" || operandsOf(expr).some(hasColumn);
+}
+
+/**
+ * Checks whether `expr` can be safely evaluated under Top-N scan pruning once any column-free,
+ * non-volatile subexpressions that might raise (e.g. `CAST('2020-01-02' AS timestamp)`,
+ * `CURRENT_DATE`, `now() - INTERVAL '30 years'`, `$1::date`) have been probed before the scan.
+ * Appends those column-free subexpressions to `probes` and returns `true`, or returns `false` if
+ * any volatile expression or row-dependent raising operation is present.
+ */
+export function collectTopNConstProbes(
+  expr: ScalarExpr,
+  initSlots: ReadonlySet<number>,
+  probes: ScalarExpr[],
+): boolean {
+  if (!isPureNonVolatileExpr(expr, initSlots)) return false;
+  const walk = (node: ScalarExpr): boolean => {
+    if (!canRaise(node)) return true;
+    if (!hasColumn(node)) {
+      probes.push(node);
+      return true;
+    }
+    if (canRaiseShallow(node)) return false;
+    return operandsOf(node).every(walk);
+  };
+  return walk(expr);
 }
 
 const NO_SLOTS: ReadonlySet<number> = new Set();

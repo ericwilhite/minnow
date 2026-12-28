@@ -32,16 +32,28 @@ async function runEdgeSuite(
   setupPg: readonly string[],
   setupMinnow: readonly string[],
   queries: readonly string[],
-): Promise<{ groupsPruned: number; pagesPruned: number }> {
+): Promise<{
+  groupsPruned: number;
+  pagesPruned: number;
+  topNMultiPageBatches: number;
+  topNFallbacks: number;
+  topNFilteredFallbacks: number;
+}> {
   await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   const origClose = Object.getOwnPropertyDescriptor(TableScan.prototype, "close")
     ?.value as typeof TableScan.prototype.close;
   let groupsPruned = 0;
   let pagesPruned = 0;
+  let topNMultiPageBatches = 0;
+  let topNFallbacks = 0;
+  let topNFilteredFallbacks = 0;
   TableScan.prototype.close = function (this: TableScan) {
     groupsPruned += this.stats.groupsPruned;
     pagesPruned += this.stats.pagesPruned;
+    topNMultiPageBatches += this.stats.topNMultiPageBatches;
+    topNFallbacks += this.stats.topNFallbacks;
+    topNFilteredFallbacks += this.stats.topNFilteredFallbacks;
     return origClose.call(this);
   };
   try {
@@ -60,7 +72,13 @@ async function runEdgeSuite(
       }
     }
     expect(bad.slice(0, 3)).toEqual([]);
-    return { groupsPruned, pagesPruned };
+    return {
+      groupsPruned,
+      pagesPruned,
+      topNMultiPageBatches,
+      topNFallbacks,
+      topNFilteredFallbacks,
+    };
   } finally {
     TableScan.prototype.close = origClose;
     await db.close();
@@ -86,9 +104,10 @@ describe("Top-N scan multi-page and fat-batch edge cases vs PGlite", () => {
       ["CREATE TABLE t (id INT PRIMARY KEY, k TEXT, n INT)", insert],
       queries,
     );
-    reach.reach("multi-page-key-batch");
+    expect(stats.topNMultiPageBatches).toBeGreaterThan(0);
+    if (stats.topNMultiPageBatches > 0) reach.reach("multi-page-key-batch");
     expect(stats.pagesPruned).toBeGreaterThan(0);
-    reach.reach("multi-page-pruned");
+    if (stats.pagesPruned > 0) reach.reach("multi-page-pruned");
   }, 160_000);
 
   it("fat rows: a dense batch split in parts", async () => {
@@ -100,6 +119,7 @@ describe("Top-N scan multi-page and fat-batch edge cases vs PGlite", () => {
           queries.push(
             `SELECT id, length(p) AS n FROM f ORDER BY ${k} ${dir}, id ${tail}`,
             `SELECT id FROM f WHERE p <> 'x' ORDER BY ${k} ${dir}, id ${tail}`,
+            `SELECT id, length(p) AS n FROM f WHERE c = 2 ORDER BY ${k} ${dir}, id ${tail}`,
             `SELECT id, substr(p, 1, 40) AS s FROM f ORDER BY ${k} ${dir}, id DESC ${tail}`,
             `SELECT id, md5(p) AS p FROM (SELECT id, p FROM f ORDER BY ${k} ${dir}, id ${tail}) z ORDER BY id`,
           );
@@ -110,12 +130,14 @@ describe("Top-N scan multi-page and fat-batch edge cases vs PGlite", () => {
       (b) =>
         `INSERT INTO f SELECT x, 7, 'same', CASE WHEN x % 10 = 0 THEN 1 ELSE 2 END, repeat(md5(CAST(x AS text)), ${String(b % 2 === 1 ? 90 : 60)}) FROM generate_series(${String(b * 2500 + 1)}, ${String(b * 2500 + 2500)}) s(x)`,
     );
-    await runEdgeSuite(
+    const stats = await runEdgeSuite(
       ['CREATE TABLE f (id INT PRIMARY KEY, a INT, b TEXT COLLATE "C", c INT, p TEXT)', ...inserts],
       ["CREATE TABLE f (id INT PRIMARY KEY, a INT, b TEXT, c INT, p TEXT)", ...inserts],
       queries,
     );
-    reach.reach("fat-dense-batch-fallback");
-    reach.reach("fat-dense-filtered");
+    expect(stats.topNFallbacks).toBeGreaterThan(0);
+    if (stats.topNFallbacks > 0) reach.reach("fat-dense-batch-fallback");
+    expect(stats.topNFilteredFallbacks).toBeGreaterThan(0);
+    if (stats.topNFilteredFallbacks > 0) reach.reach("fat-dense-filtered");
   }, 160_000);
 });

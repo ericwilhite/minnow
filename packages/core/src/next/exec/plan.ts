@@ -279,8 +279,7 @@ import {
   type OperatorIdentity,
 } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
-import { isPureNonVolatileExpr } from "../lower/aggregate-pushdown.js";
-import { canRaise, isVolatile } from "../lower/can-raise.js";
+import { collectTopNConstProbes } from "../lower/can-raise.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -1903,30 +1902,34 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   };
   const topNScanTarget = (
     rel: Extract<Rel, { op: "sort" }>,
-  ): { readonly scanId: number; readonly column: number } | null => {
+  ): {
+    readonly scanId: number;
+    readonly column: number;
+    readonly probes: readonly ScalarExpr[];
+  } | null => {
     const first = rel.keys[0];
     if (first?.expr.op !== "column") return null;
-    const mayRaiseOrSideEffect = (expr: ScalarExpr): boolean =>
-      canRaise(expr) || isVolatile(expr) || !isPureNonVolatileExpr(expr, initSlots);
-    if (rel.keys.some((key) => mayRaiseOrSideEffect(key.expr))) return null;
+    const probes: ScalarExpr[] = [];
+    const safe = (expr: ScalarExpr): boolean => collectTopNConstProbes(expr, initSlots, probes);
+    if (!rel.keys.every((key) => safe(key.expr))) return null;
     let col = first.expr.index;
     let cur: Rel = rel.input;
     for (;;) {
       if (cur.op === "project") {
-        if (cur.exprs.some(mayRaiseOrSideEffect)) return null;
+        if (!cur.exprs.every(safe)) return null;
         const expr = cur.exprs[col];
         if (expr?.op !== "column") return null;
         col = expr.index;
         cur = cur.input;
       } else if (cur.op === "filter") {
-        if (mayRaiseOrSideEffect(cur.predicate)) return null;
+        if (!safe(cur.predicate)) return null;
         cur = cur.input;
       } else if (cur.op === "scan") {
-        if (cur.filter !== null && mayRaiseOrSideEffect(cur.filter)) return null;
+        if (cur.filter !== null && !safe(cur.filter)) return null;
         if (col < 0 || col >= cur.columns.length) return null;
         const field = cur.output[col];
         if (field === undefined || !samePhysicalType(field.type, first.expr.type)) return null;
-        return { scanId: cur.id, column: col };
+        return { scanId: cur.id, column: col, probes };
       } else {
         return null;
       }
@@ -4573,13 +4576,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       }
                       const topNGate =
                         breaker instanceof SortOperator ? breaker.topNScanGate : null;
-                      await withScanTopN(
-                        runtime,
-                        topNTarget?.scanId ?? -1,
-                        topNTarget !== null && topNGate !== null
+                      const activeTopN =
+                        topNTarget !== null &&
+                        topNGate !== null &&
+                        (topNTarget.probes.length === 0 ||
+                          probeTopNConstExprs(topNTarget.probes, runtime, resolveCall))
                           ? { column: topNTarget.column, gate: topNGate }
-                          : null,
-                        () => child(runtime, operator, []),
+                          : null;
+                      await withScanTopN(runtime, topNTarget?.scanId ?? -1, activeTopN, () =>
+                        child(runtime, operator, []),
                       );
                       const p = breaker.profile,
                         out = runtime.profile(rel);
@@ -8170,6 +8175,52 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
       return { ...node, slot: slotMap.get(node.slot) ?? node.slot };
     default:
       return node;
+  }
+}
+
+/**
+ * Evaluates column-free, non-volatile subexpressions collected by `topNScanTarget` once before a
+ * Top-N scan starts. If every probe succeeds, none of them can raise for any row, so block/page
+ * pruning is sound. If any probe throws (invalid cast, overflow, or scratch overflow), pruning is
+ * disabled for this execution so the unpruned scan preserves exact PostgreSQL error / short-circuit
+ * semantics identically across memory and compacted layouts.
+ */
+function probeTopNConstExprs(
+  probes: readonly ScalarExpr[],
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): boolean {
+  const scratchLimit = Math.min(256 * 1024, Math.max(64 * 1024, runtime.request.governor.capBytes));
+  let scratchBytes = 0;
+  const charge: ByteCharge = {
+    allocate: (n) => {
+      if (scratchBytes + n > scratchLimit) return false;
+      scratchBytes += n;
+      return true;
+    },
+    free: (n) => {
+      scratchBytes = Math.max(0, scratchBytes - n);
+    },
+  };
+  const arena = new OutputArena(charge, 1);
+  const rowHost = ensureRowExpressionHost(arena, { signal: runtime.signal });
+  const ctx: CompileContext = {
+    arena,
+    params: runtime.params,
+    input: [],
+    resolveCall,
+  };
+  try {
+    for (const expr of probes) {
+      compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
+    }
+    return true;
+  } catch (error) {
+    if (runtime.signal.aborted) throw error;
+    return false;
+  } finally {
+    rowHost.retire();
+    arena.close();
   }
 }
 

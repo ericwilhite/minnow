@@ -25,10 +25,15 @@ const reach = createReach("next-topn-scan-pushdown", [
   "lazy-second-col-random",
   "late-sort-wide",
   "safe-cast-pruned",
+  "date-filter-pruned",
+  "any-filter-pruned",
   "error-in-select",
   "error-in-where",
   "error-in-derived",
   "error-in-second-key",
+  "error-in-pushed-scan-filter-desc-mixed",
+  "error-invalid-extract-and-similar",
+  "error-const-probe-fallback",
   "volatile-nextval",
   "float-specials",
   "wide-bigint",
@@ -61,6 +66,7 @@ describe("Top-N scan pushdown work counters", () => {
         d_asc DATE NOT NULL,
         d_rand DATE NOT NULL,
         t_asc TEXT NOT NULL,
+        ts_asc TIMESTAMPTZ NOT NULL,
         ${wideCols}
       )`;
       await core.execute(ddl);
@@ -85,6 +91,7 @@ describe("Top-N scan pushdown work counters", () => {
             d_asc: ascDay,
             d_rand: randDay,
             t_asc: ascDay,
+            ts_asc: `${ascDay}T00:00:00.000Z`,
           };
           for (let i = 0; i < 18; i++) row[`p${String(i)}`] = `v_${String(i)}_${String(idx % 50)}`;
           batch.push(row);
@@ -99,9 +106,10 @@ describe("Top-N scan pushdown work counters", () => {
       for (let from = 0; from < allRows.length; from += 500) {
         const part = allRows.slice(from, from + 500);
         await pg.exec(
-          `INSERT INTO items (id, d_asc, d_rand, t_asc) VALUES ${part
+          `INSERT INTO items (id, d_asc, d_rand, t_asc, ts_asc) VALUES ${part
             .map(
-              (r) => `('${r.id ?? ""}','${r.d_asc ?? ""}','${r.d_rand ?? ""}','${r.t_asc ?? ""}')`,
+              (r) =>
+                `('${r.id ?? ""}','${r.d_asc ?? ""}','${r.d_rand ?? ""}','${r.t_asc ?? ""}','${r.ts_asc ?? ""}')`,
             )
             .join(",")}`,
         );
@@ -211,6 +219,44 @@ describe("Top-N scan pushdown work counters", () => {
         expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
         reach.beginHistory();
         reach.reach("safe-cast-pruned");
+
+        // 7. Common date/timestamp constant filters & valid extract keep Top-N group pruning active.
+        core.statementTime = BigInt(Date.now() - Date.UTC(2000, 0, 1)) * 1000n;
+        const dateFilterQueries = [
+          "SELECT id FROM items WHERE d_asc >= '2020-01-02' ORDER BY d_asc DESC, id LIMIT 20",
+          "SELECT id FROM items WHERE ts_asc >= TIMESTAMPTZ '2020-01-02 00:00:00+00' ORDER BY ts_asc DESC, id LIMIT 20",
+          "SELECT id FROM items WHERE d_asc < CURRENT_DATE ORDER BY d_asc DESC, id LIMIT 20",
+          "SELECT id FROM items WHERE ts_asc > now() - INTERVAL '30 years' ORDER BY ts_asc DESC, id LIMIT 20",
+          "SELECT id, extract(year FROM d_asc) AS yr FROM items ORDER BY d_asc DESC, id LIMIT 20",
+        ];
+        for (const sql of dateFilterQueries) {
+          groupsPruned = 0;
+          groupsRead = 0;
+          const res = await core.execute(sql);
+          if (!("batches" in res)) throw new Error("expected SELECT");
+          const expIds = (await pg.query<{ id: string }>(sql)).rows.map((r) => r.id);
+          expect(
+            oracleRows(res).map((r) => r.id),
+            sql,
+          ).toEqual(expIds);
+          expect(groupsPruned, sql).toBeGreaterThanOrEqual(groups - 2);
+        }
+        reach.beginHistory();
+        reach.reach("date-filter-pruned");
+
+        // 8. `= ANY($1)` filter keeps Top-N group pruning active.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const anyVals = allRows.slice(-60).map((r) => r.t_asc ?? "");
+        const sqlAny =
+          "SELECT id FROM items WHERE t_asc = ANY($1) ORDER BY d_asc DESC, id LIMIT 20";
+        const resAny = await core.execute(sqlAny, [anyVals]);
+        if (!("batches" in resAny)) throw new Error("expected SELECT");
+        const expAnyIds = (await pg.query<{ id: string }>(sqlAny, [anyVals])).rows.map((r) => r.id);
+        expect(oracleRows(resAny).map((r) => r.id)).toEqual(expAnyIds);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        reach.beginHistory();
+        reach.reach("any-filter-pruned");
       } finally {
         TableScan.prototype.close = origClose;
       }
@@ -219,11 +265,14 @@ describe("Top-N scan pushdown work counters", () => {
     }
   }, 120_000);
 
-  it("preserves errors and volatile side effects regardless of storage layout (in memory vs compacted)", async () => {
-    const load = [
-      "CREATE TABLE sales (id INT PRIMARY KEY, day DATE, units INT, price INT)",
-      "INSERT INTO sales SELECT x, DATE '2024-01-01' + x / 10, CASE WHEN x = 8000 THEN 0 ELSE x END, 100 FROM generate_series(1, 9000) s(x)",
+  it("preserves errors and volatile side effects regardless of storage layout (in memory vs compacted vs mixed)", async () => {
+    const schema = [
+      "CREATE TABLE sales (id INT PRIMARY KEY, day DATE, d DATE, c TEXT, units INT, price INT)",
     ];
+    const insertPart1 =
+      "INSERT INTO sales SELECT x, DATE '2024-01-01' + x / 10, CASE WHEN x > 4500 THEN DATE '2024-01-01' END, CASE WHEN x > 4500 THEN 'abc' END, CASE WHEN x = 5000 THEN 0 ELSE x END, 100 FROM generate_series(1, 7000) s(x)";
+    const insertPart2 =
+      "INSERT INTO sales SELECT x, DATE '2024-01-01' + x / 10, DATE '2024-01-01', 'abc', x, 100 FROM generate_series(7001, 9000) s(x)";
     const wideExtra = Array.from({ length: 16 }, (_, i) => `c${String(i)} TEXT`).join(", ");
     const wideVals = Array.from({ length: 16 }, (_, i) => `'v${String(i)}'`).join(", ");
     const wideLoad = [
@@ -232,52 +281,107 @@ describe("Top-N scan pushdown work counters", () => {
     ];
     const errorCases: ReadonlyArray<{
       readonly sql: string;
+      readonly params?: readonly unknown[];
+      readonly expectedCode: string;
       readonly mark:
-        "error-in-select" | "error-in-where" | "error-in-derived" | "error-in-second-key";
+        | "error-in-select"
+        | "error-in-where"
+        | "error-in-derived"
+        | "error-in-second-key"
+        | "error-in-pushed-scan-filter-desc-mixed"
+        | "error-invalid-extract-and-similar"
+        | "error-const-probe-fallback";
     }> = [
       {
         sql: "SELECT id, price / units AS unit_price FROM sales ORDER BY day LIMIT 5",
+        expectedCode: "22012",
         mark: "error-in-select",
       },
       {
         sql: "SELECT id FROM sales WHERE price / units >= 0 ORDER BY day LIMIT 5",
+        expectedCode: "22012",
         mark: "error-in-where",
       },
       {
+        sql: "SELECT id FROM sales WHERE 10000 / units > 0 ORDER BY day DESC, id LIMIT 5",
+        expectedCode: "22012",
+        mark: "error-in-pushed-scan-filter-desc-mixed",
+      },
+      {
         sql: "SELECT id, unit_price FROM (SELECT id, day, price / units AS unit_price FROM sales) s ORDER BY day LIMIT 5",
+        expectedCode: "22012",
         mark: "error-in-derived",
       },
       {
         sql: "SELECT id FROM sales ORDER BY day, price / units LIMIT 5",
+        expectedCode: "22012",
         mark: "error-in-second-key",
       },
       {
         sql: "SELECT id, price / units AS unit_price, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 FROM wide_sales ORDER BY day LIMIT 5",
+        expectedCode: "22012",
         mark: "error-in-select",
+      },
+      {
+        sql: "SELECT id, extract(hour FROM d) AS h FROM sales ORDER BY day, id LIMIT 5",
+        expectedCode: "0A000",
+        mark: "error-invalid-extract-and-similar",
+      },
+      {
+        sql: "SELECT id, date_part('zork', d) AS z FROM sales ORDER BY day, id LIMIT 5",
+        expectedCode: "22023",
+        mark: "error-invalid-extract-and-similar",
+      },
+      {
+        sql: "SELECT id, c SIMILAR TO '(' AS m FROM sales ORDER BY day, id LIMIT 5",
+        expectedCode: "2201B",
+        mark: "error-invalid-extract-and-similar",
+      },
+      {
+        sql: "SELECT id FROM sales WHERE day >= $1::date ORDER BY day, id LIMIT 5",
+        params: ["not-a-date"],
+        expectedCode: "22007",
+        mark: "error-const-probe-fallback",
+      },
+      {
+        sql: "SELECT id FROM sales WHERE day > (now() - INTERVAL '9999999 years')::date ORDER BY day, id LIMIT 5",
+        expectedCode: "22008",
+        mark: "error-const-probe-fallback",
       },
     ];
 
     await pg.exec("DROP TABLE IF EXISTS sales, wide_sales; DROP SEQUENCE IF EXISTS sq");
-    for (const s of [...load, ...wideLoad]) await pg.exec(s);
+    for (const s of [...schema, insertPart1, insertPart2, ...wideLoad]) await pg.exec(s);
 
     const expected = new Map<string, string>();
-    for (const { sql } of errorCases) {
-      const code = await pg.query(sql).then(
+    for (const { sql, params, expectedCode } of errorCases) {
+      const code = await pg.query(sql, params as unknown[] | undefined).then(
         () => "rows",
         (error: unknown) => (error as { code?: string }).code ?? "ERR",
       );
-      expect(code).toBe("22012");
+      expect(code, sql).toBe(expectedCode);
       expected.set(sql, code);
     }
 
-    for (const stored of ["in memory", "compacted"] as const) {
+    // Untaken conditional branch with failing column-free subexpression must return rows, not error.
+    const untakenSql =
+      "SELECT id FROM sales WHERE CASE WHEN id = -1 THEN day > (now() - INTERVAL '9999999 years')::date ELSE true END ORDER BY day, id LIMIT 5";
+    const untakenExp = (await pg.query<{ id: number }>(untakenSql)).rows.map((r) => r.id);
+
+    for (const stored of ["in memory", "compacted", "mixed"] as const) {
       const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
       try {
-        for (const s of [...load, ...wideLoad]) await db.execute(s);
-        if (stored === "compacted") await db.compact();
+        for (const s of [...schema, insertPart1, ...wideLoad]) await db.execute(s);
+        if (stored === "mixed") {
+          await db.compact();
+          await db.execute(insertPart2);
+        } else {
+          await db.execute(insertPart2);
+          if (stored === "compacted") await db.compact();
+        }
 
-        for (const { sql, mark } of errorCases) {
-          const got = await db.query(sql).then(
+        for (const { sql, params, mark } of errorCases) {
+          const got = await db.query(sql, params as never).then(
             () => "rows",
             (error: unknown) => (error as { sqlState?: string }).sqlState ?? "ERR",
           );
@@ -285,6 +389,9 @@ describe("Top-N scan pushdown work counters", () => {
           reach.beginHistory();
           reach.reach(mark);
         }
+
+        const untakenGot = (await db.query(untakenSql)).rows().map((r) => r.id);
+        expect(untakenGot, `${stored}: untaken CASE branch`).toEqual(untakenExp);
 
         // Volatile side effect: nextval('sq') in WHERE must run for all 9,000 rows, not 2,048.
         await db.execute("CREATE SEQUENCE sq");

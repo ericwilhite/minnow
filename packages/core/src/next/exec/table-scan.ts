@@ -260,6 +260,12 @@ export interface ScanStats {
   decodedPredicates: number;
   /** Yields requested directly by this scan; reader-window task yields are not counted here. */
   yields: number;
+  /** Top-N key batches spanning more than one encoded page of the leading sort key. */
+  topNMultiPageBatches: number;
+  /** Dense Top-N late-materialization batches that fell back to the split path after filtering. */
+  topNFallbacks: number;
+  /** Dense Top-N fallbacks whose input range was already filtered (count < span). */
+  topNFilteredFallbacks: number;
 }
 
 export interface TableScanOptions {
@@ -651,6 +657,9 @@ export class TableScan implements BatchSource {
     encodedPredicates: 0,
     decodedPredicates: 0,
     yields: 0,
+    topNMultiPageBatches: 0,
+    topNFallbacks: 0,
+    topNFilteredFallbacks: 0,
   };
   readonly #options: TableScanOptions;
   readonly #transferOutputs: boolean | "dictionary";
@@ -2008,6 +2017,7 @@ export class TableScan implements BatchSource {
         const keyCol = at(group.columns, this.#topN.column);
         if (keyCol.opened && keyCol.pages?.pageEntry !== undefined) {
           const [firstPage, stopPage] = keyCol.pages.pagesInRange(from, to);
+          if (stopPage - firstPage > 1) this.stats.topNMultiPageBatches += 1;
           let mayMatch = false;
           for (let p = firstPage; p < stopPage; p++) {
             const entry = keyCol.pages.pageEntry(p);
@@ -3054,6 +3064,8 @@ export class TableScan implements BatchSource {
       group.pendingCount = kept;
       group.pendingAll = false;
       group.pendingFiltered = true;
+      this.stats.topNFallbacks += 1;
+      if (count < span) this.stats.topNFilteredFallbacks += 1;
       return { done: false };
     }
     yield* this.#loadPagesFor(group, { from, to }, otherCols);
@@ -3085,6 +3097,8 @@ export class TableScan implements BatchSource {
     group.pendingCount = kept;
     group.pendingAll = false;
     group.pendingFiltered = true;
+    this.stats.topNFallbacks += 1;
+    if (count < span) this.stats.topNFilteredFallbacks += 1;
     return { done: false };
   }
 
