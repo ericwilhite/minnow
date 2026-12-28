@@ -1000,36 +1000,58 @@ class Space implements ExtentSpace {
 
   /**
    * Writes the staged bytes. With `keepTail`, the slab keeps the partial last sector (the
-   * builder is still appending); otherwise the slab is emptied and that sector goes to its builder.
+   * builder is still appending). When parking for another builder (`!keepTail && !writeTail`),
+   * only complete aligned sectors are written and the partial tail stays on `builder.tail` until
+   * the builder resumes or seals, avoiding self-overlapping sector writes on record-based stores.
+   * With `writeTail` (at seal), the final partial sector is written too.
    * A write error belongs to the staged builder (its next call rethrows it), not to the caller.
    */
-  async flushStaged(keepTail: boolean): Promise<void> {
+  async flushStaged(keepTail: boolean, writeTail = false): Promise<void> {
     const staged = this.staged;
     if (staged === null || staged.length === 0) {
       if (!keepTail) this.staged = null;
       return;
     }
     const { builder, start, length } = staged;
-    const writable = keepTail ? alignDown(length) : length;
-    try {
-      let done = 0;
-      for (const piece of builder.reservation.pieces(start, writable)) {
-        await this.sessionWrite(piece.offset, this.writeSlab.subarray(done, done + piece.length));
-        done += piece.length;
+    const writable = writeTail ? length : alignDown(length);
+    if (writable > 0) {
+      try {
+        let done = 0;
+        for (const piece of builder.reservation.pieces(start, writable)) {
+          await this.sessionWrite(piece.offset, this.writeSlab.subarray(done, done + piece.length));
+          done += piece.length;
+        }
+      } catch (error) {
+        builder.failure ??= error instanceof Error ? error : new Error(String(error));
+        this.staged = null;
+        return;
       }
-    } catch (error) {
-      builder.failure ??= error instanceof Error ? error : new Error(String(error));
-      this.staged = null;
-      return;
     }
-    const tailStart = alignDown(length);
     if (keepTail) {
       this.writeSlab.copyWithin(0, writable, length);
       staged.start = start + writable;
       staged.length = length - writable;
     } else {
-      builder.tail = this.writeSlab.slice(tailStart, length);
+      builder.tail =
+        !writeTail && length > writable ? this.writeSlab.slice(writable, length) : null;
       this.staged = null;
+    }
+  }
+
+  /** Writes a parked builder's remaining partial tail sector at seal time. */
+  async flushTail(builder: Builder): Promise<void> {
+    const tail = builder.tail;
+    builder.tail = null;
+    if (tail === null || tail.length === 0 || builder.failure !== null) return;
+    const start = builder.written - tail.length;
+    try {
+      let done = 0;
+      for (const piece of builder.reservation.pieces(start, tail.length)) {
+        await this.sessionWrite(piece.offset, tail.subarray(done, done + piece.length));
+        done += piece.length;
+      }
+    } catch (error) {
+      builder.failure ??= error instanceof Error ? error : new Error(String(error));
     }
   }
 
@@ -2549,7 +2571,8 @@ class Builder implements ExtentBuilder {
           }
           let plan: SealPlan;
           try {
-            if (space.staged?.builder === this) await space.flushStaged(false);
+            if (space.staged?.builder === this) await space.flushStaged(false, true);
+            else await space.flushTail(this);
             await space.flushOwn(this);
             if (this.failure !== null) throw this.failure;
             this.releaseBuffer();

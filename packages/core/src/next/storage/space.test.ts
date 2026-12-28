@@ -898,4 +898,81 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     unblock();
     await pending;
   });
+
+  it("6: parking a shared-slab builder writes only aligned sectors with zero self-overlap", async () => {
+    const writes: Array<{ readonly offset: number; readonly end: number }> = [];
+    const { space, budget: reader } = await openOver(new MemoryBackend(), {
+      wrap: (session) =>
+        new Proxy(session, {
+          get(target, key) {
+            if (key === "writeData")
+              return (offset: number, bytes: Uint8Array, options?: { transfer?: boolean }) => {
+                writes.push({ offset, end: offset + bytes.length });
+                return target.writeData(offset, bytes, options);
+              };
+            const value: unknown = Reflect.get(target, key);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }),
+    });
+    // No per-builder own budget: all builders share writeSlab.
+    const writer = space.beginWrite("columns");
+    const builders = [
+      writer.open(128 * 1024), // < 4096 total, sealed while parked
+      writer.open(128 * 1024), // interleaved non-aligned, sealed while parked
+      writer.open(128 * 1024), // interleaved exact 4096 multiple, sealed while parked
+      writer.open(128 * 1024), // interleaved non-aligned, sealed while active on slab
+    ];
+    const expected: Uint8Array[][] = builders.map(() => []);
+    let seed = 1;
+    // Builder 0 gets only < 4096 bytes and is immediately parked by builder 1.
+    const small = bytesOf(1_234, seed++);
+    await at(builders, 0).append([small]);
+    at(expected, 0).push(small);
+    // Interleave non-aligned and exact-aligned appends across builders 1..3.
+    const sizes = [
+      [8_472, 5_100, 2_726],
+      [4_096, 8_192, 4_096],
+      [6_000, 9_312, 1_500],
+    ];
+    for (let round = 0; round < 3; round++) {
+      for (let b = 1; b <= 3; b++) {
+        const part = bytesOf(at(at(sizes, b - 1), round), seed++);
+        await at(builders, b).append([part]);
+        at(expected, b).push(part);
+      }
+    }
+    // Builder 3 is currently staged on writeSlab; 0, 1, 2 are parked.
+    // Seal 0, 1, 2 (parked, flushing their tails at seal) then 3 (active on slab).
+    const sealedExtents: ExtentRef[] = [];
+    for (let b = 0; b < builders.length; b++) {
+      const sealed = await at(builders, b).seal();
+      if (sealed === null) throw new Error(`builder ${String(b)} sealed empty`);
+      sealedExtents.push(sealed.extent);
+    }
+    // No two writes may overlap (zero straddling rewrites of partial tail sectors).
+    const sorted = [...writes].sort((a, b) => a.offset - b.offset);
+    for (let i = 1; i < sorted.length; i++) {
+      expect(
+        at(sorted, i).offset,
+        `write ${String(i)} overlapped previous write`,
+      ).toBeGreaterThanOrEqual(at(sorted, i - 1).end);
+    }
+    await space.publish(rootOf([], sealedExtents), { writers: [writer], retired: [] });
+    // Every extent reads back byte-for-byte identical.
+    for (let b = 0; b < sealedExtents.length; b++) {
+      const extent = at(sealedExtents, b);
+      const flat = new Uint8Array(Buffer.concat(at(expected, b)));
+      expect(extent.length).toBe(flat.length);
+      const lease = await space.read(
+        [{ extent, offset: 0, length: flat.length, checksum: xxHash32(flat) }],
+        { budget: reader },
+      );
+      expectBytes(lease.bytes[0], flat, `builder ${String(b)}`);
+      lease.release();
+    }
+    await space.audit();
+  });
 });
