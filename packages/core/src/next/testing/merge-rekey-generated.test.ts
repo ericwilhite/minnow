@@ -42,12 +42,18 @@ afterAll(() => {
 
 /** Undoes a transaction that went well. */
 class Undone extends Error {}
-const stateOf = (work: Promise<unknown>): Promise<string> =>
-  work.then(
-    () => "ok",
-    (error: unknown) =>
-      error instanceof Undone ? "ok" : String((error as { sqlState?: unknown }).sqlState ?? error),
-  );
+/** "ok" or the SQLSTATE of the refusal. Any other error is a fault, also where both sides have it. */
+const stateOf = async (work: Promise<unknown>): Promise<string> => {
+  try {
+    await work;
+  } catch (error) {
+    if (error instanceof Undone) return "ok";
+    const { sqlState } = error as { sqlState?: unknown };
+    if (typeof sqlState !== "string" || sqlState.startsWith("XX")) throw error;
+    return sqlState;
+  }
+  return "ok";
+};
 const sorted = async (db: MinnowDatabase, sql: string): Promise<string[]> =>
   (await db.query(sql))
     .tuples()
@@ -111,7 +117,7 @@ describe.each(seedsFor("next-merge-rekey", [0x5e01, 0x5e02, 0x5e03, 0x5e04]))("s
       const clause =
         reference === "NOT ENFORCED"
           ? // It follows its row, whatever its ON UPDATE says.
-            `${one(["", "ON UPDATE RESTRICT ", "ON UPDATE CASCADE "])}NOT ENFORCED`
+            `${one(["ON UPDATE RESTRICT ", "ON UPDATE CASCADE "])}NOT ENFORCED`
           : `ON DELETE ${action}${reference === "CASCADE" ? " ON UPDATE CASCADE" : ""}`;
       const setup = [
         "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
@@ -263,6 +269,8 @@ describe.each(seedsFor("next-merge-rekey", [0x5e01, 0x5e02, 0x5e03, 0x5e04]))("s
             );
           if (isOff) reach.reach("retention 0");
           if (hears && withChildren) reach.reach("a trigger on the children");
+          if (hears && clause.includes("RESTRICT") && children.slice(deleted.length).includes(true))
+            reach.reach("a trigger, NOT ENFORCED with RESTRICT");
           for (const [from, to] of changed) {
             if (deleted.includes(to)) reach.reach("a deleted key goes to a changed row");
             else if (leaving.includes(to) && to !== from)

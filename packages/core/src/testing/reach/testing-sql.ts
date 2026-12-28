@@ -557,6 +557,7 @@ export const MERGE_REKEY_REACH = [
   "reference in the key, CASCADE",
   "reference in the key, NOT ENFORCED",
   "a trigger on the children",
+  "a trigger, NOT ENFORCED with RESTRICT",
   "retention 0",
   "a deleted key goes to a changed row",
   "a changed key goes to a changed row",
