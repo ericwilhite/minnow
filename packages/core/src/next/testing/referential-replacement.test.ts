@@ -1,4 +1,8 @@
-/** Only NO ACTION may use an equivalent parent as an exemption from a named RI action. */
+/**
+ * Only NO ACTION may use an equivalent parent as an exemption from a named RI action. A changed key:
+ * PostgreSQL's rows. A deleted row whose key another one gets while children reference it: refused
+ * with 0A000 (docs, sql/dml.mdx).
+ */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -70,6 +74,13 @@ for (const seed of seedsFor("next-native-ri-replacement", [0xb64d, 0xb64e]))
                   f.stop.signal,
                 );
               }
+              if (!update) {
+                await expect(f.end()).rejects.toMatchObject({ sqlState: "0A000" });
+                reach.reach(mode);
+                reach.reach("delete");
+                reach.reach(published ? "published" : "resident");
+                return;
+              }
               await f.end();
               await f.retire();
               const result = await f.core.execute("SELECT id,pid FROM c ORDER BY id");
@@ -86,7 +97,7 @@ for (const seed of seedsFor("next-native-ri-replacement", [0xb64d, 0xb64e]))
                 ).rows.map(Object.values),
               );
               reach.reach(mode);
-              reach.reach(update ? "rekey" : "delete");
+              reach.reach("rekey");
               reach.reach(published ? "published" : "resident");
               reach.reach("replacement parent");
             } finally {

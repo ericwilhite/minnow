@@ -60,11 +60,11 @@ it.each(seedsFor("wide-rows-small-table", [0xd601, 0xd602, 0xd603]))(
           each: fc.integer({ min: 1, max: 12 }),
           least: fc.constantFrom(300_000, 500_000, 1_000_000),
           span: fc.constantFrom(1, 200_000, 500_000),
-          /** The INSERT after which the rows so far are stored; 0 for none. */
-          stored: fc.integer({ min: 0, max: 5 }),
-          updated: fc.integer({ min: 0, max: 5 }),
+          /** How many INSERTs follow once the rows so far are stored; null when none ever are. */
+          after: fc.constantFrom(null, 0, 0, 1, 2),
+          updated: fc.constantFrom(0, 0, 1, 5),
         }),
-        async ({ rows, each, least, span, stored, updated }) => {
+        async ({ rows, each, least, span, after, updated }) => {
           const core = await new StorageCore().open();
           try {
             const both = async (sql: string) => {
@@ -73,11 +73,12 @@ it.each(seedsFor("wide-rows-small-table", [0xd601, 0xd602, 0xd603]))(
             };
             await pg.exec("DROP TABLE IF EXISTS t");
             await both("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, s TEXT, w TEXT)");
-            for (let from = 1, insert = 1; from <= rows; from += each, insert++) {
+            for (let from = 1; from <= rows; from += each) {
               await both(
                 `INSERT INTO t SELECT g, (g*7)%17, 'v'||g, repeat(chr(97+g%26), ${String(least)}+(g*37)%${String(span)}) FROM generate_series(${String(from)}, ${String(Math.min(rows, from + each - 1))}) s(g)`,
               );
-              if (insert === stored) await core.harness.path.quiesce();
+              if (after !== null && Math.ceil((rows + 1 - from) / each) - 1 === after)
+                await core.harness.path.quiesce();
             }
             if (updated > 0)
               await both(`UPDATE t SET k = k + 1, w = w || 'u' WHERE id <= ${String(updated)}`);

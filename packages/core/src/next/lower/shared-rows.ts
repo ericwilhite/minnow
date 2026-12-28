@@ -108,7 +108,8 @@ const isOrdered = ({ partitionBy, orderBy }: Window): boolean =>
 function isShareable(rel: Rel, stops: boolean, placeholders: number): rel is Shareable {
   switch (rel.op) {
     case "aggregate":
-      return true;
+      // The one row of an aggregation without columns has nothing to keep.
+      return rel.output.length > 0;
     case "window":
       return isOrdered(rel) && !(stops && rel.functions.some(({ args }) => args.some(canRaise)));
     case "filter": {

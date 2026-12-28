@@ -3,8 +3,10 @@
  * subqueries, wide rows, sorts, groups that collect their rows in order, unions, CTEs.
  *
  * Law (next/memory/README.md, "The minimum of a plan"): a plan of N operators runs, or is refused
- * for a minimum above the cap, and that minimum is at most a fixed part and a part for each
- * operator (`FIXED`, `OPERATOR`). So 40 operators over small tables run under the 64 MiB cap of a phone.
+ * for a minimum above the cap, and that minimum is at most a fixed part, a part for each operator
+ * (`FIXED`, `OPERATOR`) and a part for each document inside a row (`DOCUMENT`): how wide a document
+ * gets is not known before it is built, and the operators that carry it hold 1 MiB for each copy.
+ * So 40 operators over small tables run under the 64 MiB cap of a phone.
  *
  * Limits: rows of a few KiB at most. Wider values add their own step to each operator they reach.
  */
@@ -26,13 +28,14 @@ const MiB = 1 << 20;
 const each = <T>(count: number, make: (at: number) => T): T[] =>
   Array.from({ length: count }, (_, at) => make(at));
 
-/** The fixed part of a plan's minimum, and the part of each operator. */
+/** The fixed part of a plan's minimum, the part of each operator and that of each document it builds. */
 const FIXED = 8 * MiB,
-  OPERATOR = (5 * MiB) / 8;
+  OPERATOR = MiB / 2,
+  DOCUMENT = 5 * MiB;
 /** Rows of a table. */
 const SIZES = { empty: 0, small: 40, larger: 3_000 } as const;
 type Size = keyof typeof SIZES;
-const CAPS = [32, 64, 128, 256] as const;
+const CAPS = [8, 32, 64, 128, 256] as const;
 
 const KEYS = 6,
   TEXTS = 16;
@@ -190,6 +193,7 @@ const select = fc
     return {
       sql,
       cte,
+      documents: documents.reduce((sum, [, depth]) => sum + depth, 0),
       columns: shape === "rows" || shape === "window" ? shown.length : 0,
       reached,
     };
@@ -216,7 +220,11 @@ const statement = fc
     const m = parts.some(({ cte }) => cte)
       ? "WITH m AS (SELECT g.d, count(*)::int many FROM g GROUP BY g.d) "
       : "";
-    return { sql: `${m}${sql}${order ? " ORDER BY o0" : ""}`, reached };
+    return {
+      sql: `${m}${sql}${order ? " ORDER BY o0" : ""}`,
+      documents: parts.reduce((sum, part) => sum + part.documents, 0),
+      reached,
+    };
   });
 
 const bag = (rows: readonly unknown[]): string[] => rows.map((row) => JSON.stringify(row)).sort();
@@ -228,7 +236,7 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
       fc.asyncProperty(
         statement,
         fc.constantFrom(...(Object.keys(SIZES) as Size[])),
-        async ({ sql, reached }, size) => {
+        async ({ sql, documents, reached }, size) => {
           reach.beginHistory();
           const pg = oracles.get(size),
             core = cores.get(size);
@@ -239,7 +247,7 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
             governor = new Governor(cap * MiB);
             operators = 0;
             const outcome = await core.execute(sql).catch((error: unknown) => error);
-            const bound = FIXED + operators * OPERATOR;
+            const bound = FIXED + operators * OPERATOR + documents * DOCUMENT;
             const where = `${sql} [${size} tables, ${String(cap)} MiB, ${String(operators)} operators]`;
             expect(governor.usedBytes, where).toBe(0);
             if (outcome instanceof MemoryAdmissionError) {

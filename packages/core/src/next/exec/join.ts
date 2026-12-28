@@ -1051,7 +1051,6 @@ class Shared {
   closeProbeOut(): void {
     this.#probeOut?.close();
   }
-
   growOutputs(): boolean {
     if (++this.#outgrown < this.#growAfter) return false;
     this.#outgrown = 0;
@@ -2831,6 +2830,8 @@ class Prober {
   #routeHashed = false;
   #identity = false;
   #directMatched = -1;
+  /** Whether the matched rows of this batch are marked (`#markChained`). */
+  #chainedMarked = false;
   /**
    * Dictionary entries of the probe key, hashed and looked up once each (charged for the
    * dictionary's size). A dictionary key's memo outlives its batch while the next batch carries
@@ -2943,6 +2944,7 @@ class Prober {
     this.#candidate = 0;
     this.#candidateCursor = 0;
     this.#directMatched = -1;
+    this.#chainedMarked = false;
     this.shared.resident.count = 0;
     if (this.shared.trackRowState) this.shared.rowState.fill(0, 0, batch.length);
   }
@@ -4902,6 +4904,17 @@ class Prober {
   }
 
   /**
+   * Marks each row that has a chain as matched, for a left join. `#emitChainedFast` can take over
+   * in the middle of a batch, once the output stores are full-sized, and does not see single rows.
+   */
+  #markChained(heads: Int32Array, count: number): void {
+    if (this.shared.kind !== "left" || this.#chainedMarked) return;
+    this.#chainedMarked = true;
+    const state = this.shared.rowState;
+    for (let k = 0; k < count; k++) if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
+  }
+
+  /**
    * Fused chain-walk + gather for inner non-unique joins with 1 probe gather column and 1–2 fast
    * fixed-width build columns (no residual, level 0, identity selection). Writes directly into
    * already-charged output chunks / ProbeTextDict codes without populating pairProbe or pairBuild.
@@ -5001,13 +5014,7 @@ class Prober {
       const pk = CHAIN_CURSOR.pk;
       const chain = CHAIN_CURSOR.chain;
       const n = CHAIN_CURSOR.n;
-      const wasStart = this.#pk === 0 && this.#chain === 0;
-      if (shared.kind === "left" && wasStart) {
-        const state = shared.rowState;
-        for (let k = 0; k < count; k++) {
-          if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
-        }
-      }
+      this.#markChained(heads, count);
       this.#pk = pk;
       this.#chain = chain;
       if (n === 0) {
@@ -5376,13 +5383,7 @@ class Prober {
     const pk = CHAIN_CURSOR.pk;
     const chain = CHAIN_CURSOR.chain;
     const n = CHAIN_CURSOR.n;
-    const wasStart = this.#pk === 0 && this.#chain === 0;
-    if (shared.kind === "left" && wasStart) {
-      const state = shared.rowState;
-      for (let k = 0; k < count; k++) {
-        if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
-      }
-    }
+    this.#markChained(heads, count);
     this.#pk = pk;
     this.#chain = chain;
     if (n === 0) {

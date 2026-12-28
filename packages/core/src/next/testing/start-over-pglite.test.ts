@@ -7,6 +7,9 @@
  * starts over, with the refused plan computed first. So a statement that runs under one cap runs
  * under every larger one, with PostgreSQL's rows, and gives everything back either way.
  *
+ * The caps lie close together: a plan that is sized without a part of what it will hold is refused
+ * between the cap where its small form runs and the one where the form it chose does.
+ *
  * Limits: small tables, so that what a plan reserves decides and not what its rows need.
  */
 import { PGlite } from "@electric-sql/pglite";
@@ -93,35 +96,52 @@ const term = fc.oneof(
   })),
   fc.constant({ kind: "shared" as const, shown: "3", where: "x.k IN (SELECT k FROM m)" }),
 );
+/** Bytes of the statement's parameter. */
+const PARAMETERS = [1, 100_000, 900_000, 3_000_000] as const;
 const statement = fc
   .record({
-    joins: fc.array(table, { maxLength: 4 }),
+    joins: fc.array(fc.record({ of: table, computed: fc.boolean() }), { maxLength: 6 }),
     terms: fc.array(term, { minLength: 2, maxLength: 5 }),
     body: fc.constantFrom(
       "SELECT k,count(*)::int v FROM a GROUP BY k",
       "SELECT k,row_number() OVER (ORDER BY id)::int v FROM b",
       "SELECT DISTINCT a.k,b.k v FROM a JOIN b ON a.s=b.s",
+      "SELECT k,string_agg(w,'' ORDER BY id) v FROM a GROUP BY k",
     ),
+    joined: fc.boolean(),
+    parameter: fc.constantFrom(...PARAMETERS),
     order: fc.boolean(),
   })
-  .map(({ joins, terms, body, order }) => ({
+  .map(({ joins, terms, body, joined, parameter, order }) => ({
     kinds: new Set(terms.map(({ kind }) => kind)),
+    joined,
+    parameter,
+    computed: joins.some(({ computed }) => computed),
     sql:
       `WITH m AS (${body}) SELECT x.id,${terms.map(({ shown }, k) => `${shown} o${String(k)}`).join(",")} FROM a x` +
-      joins.map((of, k) => ` JOIN ${of} j${String(k)} ON j${String(k)}.id=x.id`).join("") +
-      ` WHERE ${["x.id%3=0", ...terms.map(({ where }) => where).filter((where) => where !== "")].join(" AND ")}` +
+      joins
+        .map(({ of, computed }, k) => {
+          const j = `j${String(k)}`;
+          return computed
+            ? ` JOIN (SELECT id,s||k c FROM ${of}) ${j} ON ${j}.id=x.id AND ${j}.c<>x.w`
+            : ` JOIN ${of} ${j} ON ${j}.id=x.id`;
+        })
+        .join("") +
+      (joined ? " JOIN m ON m.k=x.k" : "") +
+      ` WHERE ${["x.id%3=0", "x.w<>$1::text", ...terms.map(({ where }) => where).filter((where) => where !== "")].join(" AND ")}` +
       (order ? ' ORDER BY x.w COLLATE "C",x.id' : ""),
   }));
 const bag = (rows: readonly unknown[]): string[] => rows.map((row) => JSON.stringify(row)).sort();
-const CAPS = [4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64];
+const CAPS = [...Array.from({ length: 21 }, (_, at) => 4 + at), 32, 48, 64, 128, 256, 512];
 
 it.each(seedsFor("start-over", [0x5701, 0x5702, 0x5703]))(
   "a statement is refused for its minimum alone (seed %i)",
   async (seed) => {
     await fc.assert(
-      fc.asyncProperty(statement, async ({ sql, kinds }) => {
+      fc.asyncProperty(statement, async ({ sql, kinds, joined, computed, parameter }) => {
         reach.beginHistory();
-        const expected = bag((await pg.query(sql)).rows);
+        const parameters = ["p".repeat(parameter)];
+        const expected = bag((await pg.query(sql, parameters)).rows);
         let first = 0;
         // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
         const { computeFirst } = QueryRuntime.prototype;
@@ -137,10 +157,10 @@ it.each(seedsFor("start-over", [0x5701, 0x5702, 0x5703]))(
         try {
           let ran: number | null = null;
           for (const cap of CAPS) {
-            const where = `${sql} [${String(cap)} MiB]`;
+            const where = `${sql} [${String(cap)} MiB, a parameter of ${String(parameter)} bytes]`;
             governor = new Governor(cap << 20);
             first = 0;
-            const outcome = await core.execute(sql).catch((error: unknown) => error);
+            const outcome = await core.execute(sql, parameters).catch((error: unknown) => error);
             expect(governor.usedBytes, where).toBe(0);
             expect(core.spill.bytesInUse, where).toBe(0);
             if (outcome instanceof MemoryAdmissionError) {
@@ -157,6 +177,9 @@ it.each(seedsFor("start-over", [0x5701, 0x5702, 0x5703]))(
               expected,
             );
             ran ??= cap;
+            if (joined) reach.reach("joined to groups");
+            if (computed) reach.reach("joined on computed values");
+            if (parameter > 1) reach.reach("a wide parameter");
             if (first === 0) continue;
             reach.reach("one plan computed first");
             if (first > 1) reach.reach("several plans computed first");

@@ -118,7 +118,21 @@ const GROUPED: Shape = {
   answers: 3,
 };
 
-it.each([WIDE, NESTED, GROUPED])("$name: runs at $capMiB MiB", async (shape) => {
+const ARMS = 14;
+const UNITED: Shape = {
+  name: "fourteen queries of sorted distinct text under UNION ALL",
+  schema: ["CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)"],
+  rows: ["INSERT INTO u SELECT n, n % 4, 's' || n % 7 FROM generate_series(1, 40) AS s(n)"],
+  sql: `${each(
+    ARMS,
+    (i) =>
+      `SELECT ${String(i)} AS arm, k, string_agg(DISTINCT s, ',' ORDER BY s) AS l FROM u WHERE id <> ${String(i)} GROUP BY k`,
+  ).join(" UNION ALL ")} ORDER BY arm, k`,
+  capMiB: 32,
+  answers: 4 * ARMS,
+};
+
+it.each([WIDE, NESTED, GROUPED, UNITED])("$name: runs at $capMiB MiB", async (shape) => {
   const pg = new PGlite();
   const core = new StorageCore();
   const run = async (statements: readonly string[]) => {

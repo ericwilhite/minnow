@@ -13,7 +13,8 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
-it("reads three tables behind the merge of a large update", async () => {
+/** One update and one read in a new database: how often the read was refused beside the merge. */
+async function readBehindMerge(): Promise<number> {
   const rows = 70_000;
   const store = await publicOwner({ capBytes: 24 << 20 });
   const db = new MinnowDatabaseClient(store.client, { ready: Promise.resolve() });
@@ -43,14 +44,21 @@ it("reads three tables behind the merge of a large update", async () => {
     await path.quiesce();
     await db.execute("UPDATE t SET v = v + 1");
     const read = await db.query(
-      "SELECT (SELECT sum(v) FROM t)::int t, (SELECT count(*) FROM kid)::int kid, (SELECT count(*) FROM aud)::int aud",
+      "SELECT (SELECT sum(v) FROM t)::int t, (SELECT count(*) FROM kid)::int kid, (SELECT count(*) FROM aud)::int aud, (SELECT count(DISTINCT v) FROM t)::int d",
     );
-    expect(read.rows()).toEqual([{ t: rows, kid: rows, aud: 0 }]);
-    // Else the merge was over before the read, and the test shows nothing.
-    expect(refusedBehind).toBeGreaterThan(0);
+    expect(read.rows()).toEqual([{ t: rows, kid: rows, aud: 0, d: 1 }]);
   } finally {
     await db.close();
     await store.close();
   }
   expect(governor.usedBytes).toBe(0);
+  return refusedBehind;
+}
+
+it("reads three tables behind the merge of a large update", async () => {
+  // The merge can be over before the read asks. Then the read shows nothing, and another follows.
+  let refusedBehind = 0;
+  for (let turn = 0; turn < 5 && refusedBehind === 0; turn++)
+    refusedBehind = await readBehindMerge();
+  expect(refusedBehind).toBeGreaterThan(0);
 });

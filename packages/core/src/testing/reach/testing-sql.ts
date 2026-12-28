@@ -371,6 +371,10 @@ export const KEY_SHIFT_REACH = [
   "parent by parent on the ordinary writer",
   "RETURNING",
   "a table that references itself",
+  "a table that references itself, with a child",
+  "a reference in the child's own key",
+  "both, no trigger",
+  "both, a trigger",
   "a composite key",
   "two foreign keys over one column",
   "two foreign keys over two columns",
@@ -383,6 +387,7 @@ export const KEY_SHIFT_REACH = [
   "accepted by PostgreSQL",
   "accepted by PostgreSQL in two steps",
   "accepted by PostgreSQL, with a trigger",
+  "a row that two keys change, in two steps beside a trigger",
   "refused by PostgreSQL, with a trigger",
   "refused by a unique key",
 ] as const;
@@ -438,6 +443,7 @@ export const KEY_FOLLOW_REACH = [
   "UPDATE FROM",
   "MERGE",
   "UPDATE of no key",
+  "MERGE that inserts too",
   "MERGE of no key",
   "INSERT of no key",
   "RETURNING",
@@ -522,6 +528,57 @@ export const MERGE_CHILDREN_REACH = [
   "more keys changed than one write takes",
   "deletes and changes parents",
   "deletes and changes, refused",
+  "MERGE, a key with ON UPDATE CASCADE",
+  "MERGE, a key with ON UPDATE SET NULL",
+  "MERGE, a key with ON UPDATE NO ACTION",
+  "MERGE, a key with ON UPDATE RESTRICT",
+  "MERGE, a named action on rows that reference themselves",
+  "MERGE, a trigger of a child",
+  "MERGE, triggers of two children",
+  "MERGE, a trigger that fires another",
+  "MERGE, a trigger on rows that reference themselves",
+] as const;
+
+/** next/testing/reused-key-pglite.test.ts: a MERGE that gives a deleted key to another row. */
+export const REUSED_KEY_REACH = [
+  "refused, the key goes to an UPDATE",
+  "refused, the key goes to an INSERT",
+  "refused, ON DELETE CASCADE",
+  "refused, ON DELETE SET NULL",
+  "refused, ON DELETE SET DEFAULT",
+  "refused, ON UPDATE left out",
+  "refused, ON UPDATE CASCADE",
+  "refused, ON UPDATE SET NULL",
+  "refused, ON UPDATE SET DEFAULT",
+  "refused, ON UPDATE RESTRICT",
+  "refused, ON UPDATE NO ACTION",
+  "refused, two keys",
+  "refused, a grandchild",
+  "refused, a trigger, as it chooses",
+  "refused, a trigger, row by row",
+  "refused, a trigger, native commands",
+  "accepted, the key goes to an UPDATE",
+  "accepted, the key goes to an INSERT",
+  "accepted, ON DELETE CASCADE",
+  "accepted, ON DELETE SET NULL",
+  "accepted, ON DELETE SET DEFAULT",
+  "accepted, ON DELETE RESTRICT",
+  "accepted, ON DELETE NO ACTION",
+  "accepted, ON UPDATE left out",
+  "accepted, ON UPDATE CASCADE",
+  "accepted, ON UPDATE SET NULL",
+  "accepted, ON UPDATE SET DEFAULT",
+  "accepted, ON UPDATE RESTRICT",
+  "accepted, ON UPDATE NO ACTION",
+  "accepted, with children",
+  "accepted, two keys",
+  "accepted, a grandchild",
+  "accepted, a trigger, as it chooses",
+  "accepted, a trigger, row by row",
+  "accepted, a trigger, native commands",
+  "accepted, no deleted key is taken",
+  "accepted, a changed key is taken",
+  "PostgreSQL refuses it",
 ] as const;
 
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
@@ -3428,6 +3485,17 @@ export const SCAN_INTERVAL_REACH = [
   "join",
 ] as const;
 
+/** next/testing/filtered-scan-memory-pglite.test.ts: filters over the columns of stored rows. */
+export const FILTERED_SCAN_MEMORY_REACH = [
+  "one table",
+  "joins",
+  "recent rows only",
+  "stored and recent rows",
+  "a query",
+  "a cursor",
+  "a filter over five columns and more",
+  "smaller batches",
+] as const;
 /** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
 export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "stored rows, then rows in memory",
@@ -3454,6 +3522,7 @@ export const COMPACT_JOIN_REACH = [
   "semi",
   "anti",
   "mark",
+  "left, of numbers alone, larger batches after the first",
   "inner spilled",
   "left spilled",
   "right spilled",
@@ -6723,6 +6792,9 @@ export const START_OVER_REACH = [
   "beside a scalar subquery",
   "beside a set subquery",
   "beside a shared subquery",
+  "joined to groups",
+  "joined on computed values",
+  "a wide parameter",
 ] as const;
 
 /** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */

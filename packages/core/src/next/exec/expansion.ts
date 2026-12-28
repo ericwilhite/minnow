@@ -146,7 +146,9 @@ export function widensValues(rel: Rel): boolean {
     case "project":
       return makesValues(rel);
     case "join":
-      return [rel.residual, rel.filter ?? null].some((expr) => expr !== null && makesValue(expr));
+      return [rel.residual, rel.filter ?? null, ...rel.leftKeys, ...rel.rightKeys].some(
+        (expr) => expr !== null && makesValue(expr),
+      );
     case "aggregate":
       return rel.aggregates.some(
         (call) =>

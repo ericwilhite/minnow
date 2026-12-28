@@ -70,19 +70,21 @@ statement for something its own statement does not need.
   (`exec/turns.ts`).
 - **Smaller before refused.** Where the usual buffers would take a large part of the room, the joins
   of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`).
-  Where a plan is still over its room, its scans take smaller batches. The room is what is free
-  beside other statements, not only the cap. Only the smallest form of a plan is refused:
-  `testing/plan-minimum-pglite.test.ts` holds it to a fixed part and a part for each operator.
+  Where a plan is still over its room, its scans take smaller batches, with room beside each for the
+  pages that its filter decodes. The room is what is free beside other statements, not only the cap.
+  Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
+  fixed part and a part for each operator.
 - **Inner plans.** A subquery that is refused beside the plan that waits for its value is refused by
   its own statement. The outer plan gives its memory back and starts over with the subquery computed
   first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. A table scan gives back the buffers of its stored rows before it reads
-  the rows in memory, so its step is the longer of the two and never both. An admitted execution never asks for memory that another execution
-  keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a
-  later phase, the operators of the first close and the later one is an admission of its own. Each
-  operator in it keeps the step it had. One over the aggregate takes a longer step where the groups
-  hold wider rows than the sizing expected, but none longer than the plan's widest row needs.
+  the rows in memory, so its step is the longer of the two and never both. An admitted execution
+  never asks for memory that another execution keeps: it spills, or goes on within its minimum.
+  Where an aggregate hands its spilled groups to a later phase, the operators of the first close and
+  the later one is an admission of its own. Each operator in it keeps the step it had. One over the
+  aggregate takes a longer step where the groups hold wider rows than the sizing expected, but none
+  longer than the plan's widest row needs.
 - **What a statement keeps while it waits.** Its own grants, the memory its snapshots keep from
   release, and, while it has the writer's turn, what the writer keeps until the statement ends.
 - **One count for each byte.** A grant counts once by identity, whatever role names it. Snapshots

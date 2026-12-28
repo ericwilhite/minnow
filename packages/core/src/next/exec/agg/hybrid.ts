@@ -66,8 +66,11 @@ interface HybridContext {
 
 /** The buffers for rows that leave memory, which hold whole blocks of what is written. */
 export const HYBRID_IO_BYTES = 2 << 20;
-/** The least of them, for a plan of many aggregates: each row written still has its step's room. */
-export const LEAST_HYBRID_IO_BYTES = 512 << 10;
+/**
+ * The least of them, for a plan of many aggregates: a state's row with its scratch (384 KiB, state-row.ts),
+ * the batch it is staged in and that batch's page (64 KiB each, checkpoint.ts), and the directory.
+ */
+export const LEAST_HYBRID_IO_BYTES = 640 << 10;
 /** An output batch's size: a pass keeps twice this free for it, so the rest can hold groups. */
 const OUTPUT_TARGET_BYTES = 256 << 10;
 /** Pool room the write buffers leave: one step's keys, staging page, encoder and directory. */

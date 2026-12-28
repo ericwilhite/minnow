@@ -21,6 +21,11 @@ import { StatementImpl } from "../write/transaction.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 const MiB = 1024 * 1024;
+/**
+ * 1, as a subquery that only the writer can run beside triggers. Without it a statement that the
+ * writer has no memory for goes on through storage, for a minute at these sizes.
+ */
+const ONE = "(SELECT 1)";
 
 // Set anew before each test, never after one: a test that timed out still runs beside the next.
 beforeEach(() => {
@@ -100,10 +105,20 @@ for (const cap of [22, 23])
  * it either: each such statement kept 10 KB until the page closed, and as "other work" that would
  * give memory back it left every later wait without an end.
  *
- * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit.
+ * 11,000 rows waited; 64,000 are refused where the rows of the triggers no longer fit. Batches of
+ * triggers keep no row back.
  */
-for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
-  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back`, async () => {
+for (const [rows, way] of [
+  [8_000, "row by row"],
+  [11_000, "row by row"],
+  [14_000, "row by row"],
+  [32_000, "row by row"],
+  [64_000, "row by row"],
+  [11_000, "in batches"],
+  [64_000, "in batches"],
+] as const)
+  it(`a MERGE of ${String(rows)} rows with a row trigger ends and gives everything back, ${way}`, async () => {
+    triggerBatchTuning.enabled = way === "in batches";
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
@@ -121,13 +136,14 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
         );
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + 1`,
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, ${String(rows)}) s(i)) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET a = a + ${ONE}`,
           [],
           { signal: stop.signal },
         ),
       );
-      expect(outcome).toBe(rows === 64_000 ? "53200" : "done");
-      const written = rows === 64_000 ? 0 : rows;
+      const isRefused = rows === 64_000 && way === "row by row";
+      expect(outcome).toBe(isRefused ? "53200" : "done");
+      const written = isRefused ? 0 : rows;
       expect((await db.query("SELECT count(*)::int, sum(n - o)::int FROM lg")).tuples()[0]).toEqual(
         [written, written === 0 ? null : written],
       );
@@ -140,25 +156,28 @@ for (const rows of [8_000, 11_000, 14_000, 32_000, 64_000])
   }, 60_000);
 
 /**
- * The same wait one level down. The query of a trigger's body writes to the same transaction, and
- * the rows it is writing are its own: they were in no list, so when the write had to grow while a
- * body ran, the governor waited for the body and the body for the write.
+ * The same wait one level down. The query of a trigger's body reads for the same transaction, and
+ * the rows it gives are the statement's own while the body writes them. When they were in no list
+ * and the write had to grow, the governor waited for the body and the body for the write. A body now
+ * copies its rows into memory that the statement names, and its query ends before it writes.
  *
  * The cursor decides the outcome. Its last frames are sent and not read, and while the owner keeps
- * their memory the MERGE is refused where it needs that room: 53200, and no row changes. From
- * 23 MiB it may fit beside them, and then it has all its effect. The owner takes back what nobody
- * has read for `ABANDONED_STREAM_MS` (owner/protocol.ts), 30 s, and the MERGE then has
- * the room to finish. A slow machine reaches that limit, so each case here sets its own.
+ * their memory the MERGE is refused where it needs that room: 53200, and no row changes. That is
+ * certain for rows of 300 bytes. Short ones may fit beside the frames, and then the MERGE has all
+ * its effect. The owner takes back what nobody has read for `ABANDONED_STREAM_MS`
+ * (owner/protocol.ts), 30 s, and the MERGE then has the room to finish. A slow machine reaches that
+ * limit, so each case here sets its own.
  *
  * This body's rows need no query (owner/body-rows.ts); the test asks for one all the same.
  */
-for (const [cap, takenBack, ends] of [
-  [22.5, false, ["53200"]],
-  [23, false, ["53200", "done"]],
-  [23.5, false, ["53200", "done"]],
-  [23, true, ["done"]],
+for (const [cap, width, takenBack, ends] of [
+  [22.5, 300, false, ["53200"]],
+  [24, 300, false, ["53200"]],
+  [22.5, 1, false, ["53200", "done"]],
+  [23.5, 1, false, ["53200", "done"]],
+  [23, 1, true, ["done"]],
 ] as const)
-  it(`a MERGE that must grow while a trigger's body runs ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
+  it(`a MERGE that must grow while a trigger's body runs over rows of ${String(width)} bytes ends at ${String(cap)} MiB beside a cursor${takenBack ? " whose memory the owner takes back" : ""}`, async () => {
     const owner = await publicOwner({
       capBytes: cap * MiB,
       // The MERGE needs seconds, on any machine, before it is refused.
@@ -168,6 +187,7 @@ for (const [cap, takenBack, ends] of [
     const { governor } = owner.core.harness;
     const stop = new AbortController();
     bodyRowsTuning.enabled = false;
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, c TEXT)",
@@ -175,7 +195,7 @@ for (const [cap, takenBack, ends] of [
         "CREATE TABLE lg (id INT, o INT, n INT)",
         ...[0, 1, 2, 3].map(
           (part) =>
-            `INSERT INTO t SELECT i, i, 'x' || (i % 1000) FROM generate_series(${String(part * 5000 + 1)}, ${String(part * 5000 + 5000)}) s(i)`,
+            `INSERT INTO t SELECT i, i, repeat('x', ${String(width)}) || (i % 1000) FROM generate_series(${String(part * 5000 + 1)}, ${String(part * 5000 + 5000)}) s(i)`,
         ),
         "CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO lg VALUES (NEW.id, OLD.a, NEW.a); END",
       ])
@@ -184,7 +204,7 @@ for (const [cap, takenBack, ends] of [
       const first = (await cursor.next()) as IteratorYieldResult<{ readonly rowCount: number }>;
       const outcome = await endOf(governor, stop, () =>
         db.execute(
-          "MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 'x')",
+          `MERGE INTO t USING (SELECT i AS k FROM generate_series(1, 40001) s(i)) s ON t.id = s.k WHEN MATCHED AND t.id % 5 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET a = a + ${ONE} WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, repeat('x', ${String(width)}))`,
           [],
           { signal: stop.signal },
         ),
@@ -212,7 +232,7 @@ for (const [cap, takenBack, ends] of [
       await owner.close();
     }
     expect(governor.usedBytes).toBe(0);
-  }, 60_000);
+  }, 240_000);
 
 /**
  * The other way round: the query of a trigger's body waits, and did not say what the statement that
@@ -225,6 +245,7 @@ for (const beyond of [0.5, 1])
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
     const stop = new AbortController();
+    triggerBatchTuning.enabled = false;
     try {
       for (const sql of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
@@ -287,6 +308,7 @@ for (const [kind, sql] of [
     const owner = await publicOwner({ capBytes: 22 * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const { governor } = owner.core.harness;
+    triggerBatchTuning.enabled = !kind.includes("row by row");
     try {
       for (const setup of [
         "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
