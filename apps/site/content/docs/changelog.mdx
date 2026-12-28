@@ -540,6 +540,10 @@ written by 0.x or a beta are refused and left unchanged.
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
   `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
   the list. They return the whole row now, with the names of the table.
+- **Repeated column names of a CTE (`@minnowdb/core`).** When a CTE with `RANDOM()` or `NEXTVAL()` had
+  two columns of one name, `SELECT *` and `row_to_json()` gave the second one a name with extra
+  characters, and `to_jsonb()` failed with `22P05`. Too long a column list for such a CTE fails with
+  `42P10`, where the error was `42P01`.
 - **Savepoints (`@minnowdb/core`).** `SET TRANSACTION READ ONLY` after a `SAVEPOINT` ends with
   `RELEASE SAVEPOINT`, as in PostgreSQL. The rest of the transaction stayed read-only (`25006`).
 - **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared

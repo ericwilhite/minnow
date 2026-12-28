@@ -405,6 +405,8 @@ export interface SharedCte {
   /** Unique in the process (engine/minted-names.ts). */
   readonly name: string;
   readonly body: CompiledQuery;
+  /** Its WITH stands in no subquery, so there is no outer row it could read. */
+  readonly alone?: true;
 }
 
 export interface JoinPlan extends TableSource {

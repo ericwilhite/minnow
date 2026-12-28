@@ -16,7 +16,7 @@ import { clonePlanRoot } from "../../engine/query.js";
 import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { unsupported } from "./errors.js";
+import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import { outerNames, type BlockLowerer, type OuterResolver } from "./from.js";
 import { prepareNestedQuery, prepareQuery } from "./frontend.js";
 import { outputColumns, type LoweredRel, type PlanBuilder } from "./plan.js";
@@ -58,9 +58,10 @@ export class SharedCtes {
     if (entry === undefined) return undefined;
     try {
       return this.#lower(entry).rel.columns.filter((column) => !isMinted(column.name));
-    } catch {
+    } catch (error) {
       // `scan` meets the same error, where it can be told what the query is inside of.
-      return undefined;
+      if (mayReadOuterRow(entry.cte, error)) return undefined;
+      throw error;
     }
   }
 
@@ -161,6 +162,16 @@ export class SharedCtes {
       if (lowered !== null) plans.set(lowered.slot, lowered.rel.rel);
     return plans;
   }
+}
+
+/** A name that is not in the query of a CTE, or not clear there. */
+const NAME_ERRORS: ReadonlySet<string> = new Set(["42P01", "42703", "42702"]);
+
+/** Whether the query of a CTE failed, on its own, for a name that queries around it may have. */
+function mayReadOuterRow(cte: SharedCte, failure: unknown): boolean {
+  if (cte.alone === true) return false;
+  const error = frontEndError(failure);
+  return error instanceof PlanningError && NAME_ERRORS.has(error.sqlState);
 }
 
 export const outerRowsRefusal = () =>

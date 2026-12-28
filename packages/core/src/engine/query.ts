@@ -5787,6 +5787,7 @@ class Parser {
                     alias: name,
                     recursive: recursiveBody,
                   }),
+            ...(scope.depth > 0 ? {} : { alone: true }),
           });
       }
       // The rows of a volatile CTE are the same for every reader, so its readers are not volatile.
@@ -13312,7 +13313,8 @@ function catalogSource(source: TableSource): boolean {
     !source.derived &&
     !source.union &&
     !source.windowed &&
-    !source.recursive
+    !source.recursive &&
+    !source.cte
   );
 }
 
@@ -13584,6 +13586,8 @@ function sourceRowOutputNames(
   source: TableSource,
   columnsOf: (table: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
+  if (source.cte !== undefined)
+    return (source.columnAliases ?? sourceWildcardColumns(source, columnsOf))?.map(ownName);
   const listed = source.columnAliases ?? source.derived?.pendingOutputAliases?.columns;
   if (listed !== undefined) return listed;
   const unionProjection =
@@ -13987,9 +13991,10 @@ export function completeColumnLists(
     if (source.columnAliases === undefined) continue;
     const body = source.recursive?.base;
     const columns = body === undefined ? undefined : outputsOf(body, columnsOf);
+    const all = columns ?? sourceWildcardColumns(source, columnsOf);
     source.columnAliases = complete(
       source.columnAliases,
-      columns ?? sourceWildcardColumns(source, columnsOf),
+      source.cte === undefined ? all : all?.map(ownName),
     );
   }
   const visit = (inner: CompiledQuery): void => {
