@@ -5385,6 +5385,73 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (bytes > 0) planVarlenLiterals.push({ id, bytes });
     }
   }
+  // Precompute compile-time provenance and static row bytes for keyed inputs (joins/aggregates)
+  // so repeated executions never re-walk the join chain per column on every reserve().
+  interface CompiledKeyedArm {
+    readonly arm: {
+      readonly input: Rel;
+      readonly exprs: readonly ScalarExpr[];
+      readonly repeats: ReadonlyMap<number, number>;
+    };
+    readonly repeatedSources: ReadonlyArray<{
+      readonly source: number;
+      readonly index: number;
+      readonly extra: number;
+    }>;
+    readonly repeatKeySources: ReadonlyArray<{ readonly source: number; readonly index: number }>;
+    readonly staticRow: number | null | undefined;
+  }
+  const compiledKeyedInputs = new Map<number, readonly CompiledKeyedArm[]>();
+  for (const [id, arms] of keyedInputs) {
+    const compiledArms: CompiledKeyedArm[] = [];
+    for (const arm of arms) {
+      const counts = new Map<number, Map<number, number>>();
+      let hasParam = false;
+      const row = projectedInputBytes(arm.exprs, arm.input, {
+        parameter: () => {
+          hasParam = true;
+          return 0;
+        },
+        source(logical, index, coefficient) {
+          const source = sourceOf(logical);
+          let columns = counts.get(source);
+          if (columns === undefined) {
+            columns = new Map<number, number>();
+            counts.set(source, columns);
+          }
+          columns.set(index, (columns.get(index) ?? 0) + coefficient);
+          return 0;
+        },
+      });
+      const repeatedSources: Array<{
+        readonly source: number;
+        readonly index: number;
+        readonly extra: number;
+      }> = [];
+      for (const [source, columns] of counts)
+        for (const [index, count] of columns)
+          if (count > 1) repeatedSources.push({ source, index, extra: count - 1 });
+      const repeatKeySources: Array<{ readonly source: number; readonly index: number }> = [];
+      for (const column of arm.repeats.keys()) {
+        const expr = arm.exprs[column];
+        if (expr)
+          expressionInputBytes(expr, arm.input, {
+            parameter: () => 0,
+            source(logical, index) {
+              repeatKeySources.push({ source: sourceOf(logical), index });
+              return 0;
+            },
+          });
+      }
+      compiledArms.push({
+        arm,
+        repeatedSources,
+        repeatKeySources,
+        staticRow: hasParam ? undefined : row,
+      });
+    }
+    compiledKeyedInputs.set(id, compiledArms);
+  }
   let turns: Turns | null | undefined;
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
@@ -5412,70 +5479,56 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     // before any execution grant exists; no native vectors/grants are retained here.
     const joinKeySources = new Map<number, Set<number>>();
     const joinKeyColumnBytes = new Map<number, Map<number, number>>();
-    const rowSources = new Map<object, Map<number, Map<number, number>>>();
-    for (const [id, arms] of keyedInputs) {
+    for (const [id, compiledArms] of compiledKeyedInputs) {
       if (!active.has(id)) continue;
-      for (const arm of arms) {
-        const counts = new Map<number, Map<number, number>>();
-        projectedInputBytes(arm.exprs, arm.input, {
-          parameter: () => 0,
-          source(logical, index, coefficient) {
-            const source = sourceOf(logical);
-            const columns = counts.get(source) ?? new Map<number, number>();
-            columns.set(index, (columns.get(index) ?? 0) + coefficient);
-            counts.set(source, columns);
-            return 0;
-          },
-        });
-        rowSources.set(arm, counts);
-        for (const [source, columns] of counts)
-          for (const [index, count] of columns)
-            if (count > 1) {
-              const keys = joinKeySources.get(source) ?? new Set<number>();
-              keys.add(index);
-              joinKeySources.set(source, keys);
-            }
-        for (const column of arm.repeats.keys()) {
-          const expr = arm.exprs[column];
-          if (expr)
-            expressionInputBytes(expr, arm.input, {
-              parameter: () => 0,
-              source(logical, index) {
-                const source = sourceOf(logical);
-                const columns = joinKeySources.get(source) ?? new Set<number>();
-                columns.add(index);
-                joinKeySources.set(source, columns);
-                return 0;
-              },
-            });
+      for (const compiled of compiledArms) {
+        for (const entry of compiled.repeatedSources) {
+          let keys = joinKeySources.get(entry.source);
+          if (keys === undefined) {
+            keys = new Set<number>();
+            joinKeySources.set(entry.source, keys);
+          }
+          keys.add(entry.index);
+        }
+        for (const entry of compiled.repeatKeySources) {
+          let keys = joinKeySources.get(entry.source);
+          if (keys === undefined) {
+            keys = new Set<number>();
+            joinKeySources.set(entry.source, keys);
+          }
+          keys.add(entry.index);
         }
       }
       runtime.operatorColumnProgress(id, (slots, largest) => {
         let maximum = { row: 0, repeated: 0 };
-        for (const arm of arms) {
+        for (const compiled of compiledArms) {
+          const { arm } = compiled;
           const base = { parameter: (slot: number) => slots[slot] ?? largest, source: () => 0 };
-          const row = projectedInputBytes(arm.exprs, arm.input, base);
+          const row =
+            compiled.staticRow !== undefined
+              ? compiled.staticRow
+              : projectedInputBytes(arm.exprs, arm.input, base);
           if (row === null) return null;
           let rowExtra = row;
-          for (const [source, columns] of rowSources.get(arm) ?? [])
-            for (const [index, count] of columns)
-              if (count > 1) {
-                const bytes = joinKeyColumnBytes.get(source)?.get(index);
-                if (bytes === undefined) return null;
-                rowExtra += (count - 1) * bytes;
-              }
+          for (const entry of compiled.repeatedSources) {
+            const bytes = joinKeyColumnBytes.get(entry.source)?.get(entry.index);
+            if (bytes === undefined) return null;
+            rowExtra += entry.extra * bytes;
+          }
           let bytes = 0;
-          for (const [column, count] of arm.repeats) {
-            const expr = arm.exprs[column];
-            const key = expr
-              ? expressionInputBytes(expr, arm.input, {
-                  ...base,
-                  source: (source, index) =>
-                    joinKeyColumnBytes.get(sourceOf(source))?.get(index) ?? null,
-                })
-              : null;
-            if (key === null) return null;
-            bytes += (count - 1) * key;
+          if (arm.repeats.size > 0) {
+            for (const [column, count] of arm.repeats) {
+              const expr = arm.exprs[column];
+              const key = expr
+                ? expressionInputBytes(expr, arm.input, {
+                    ...base,
+                    source: (source, index) =>
+                      joinKeyColumnBytes.get(sourceOf(source))?.get(index) ?? null,
+                  })
+                : null;
+              if (key === null) return null;
+              bytes += (count - 1) * key;
+            }
           }
           maximum = {
             row: Math.max(maximum.row, rowExtra),

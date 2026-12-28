@@ -35,6 +35,92 @@ function maximum(values: ReadonlyArray<number | null>): number | null {
 }
 const variable = (kind: string) =>
   ["text", "bytes", "json", "array", "decimal", "enum"].includes(kind);
+
+interface ColumnTarget {
+  readonly rel: Rel;
+  readonly column: number;
+}
+/** Memoized leaf-forward targets for immutable Rel chains (joins, filters, sorts, pure projections). */
+const forwardCache = new WeakMap<Rel, Array<ColumnTarget | undefined>>();
+
+function resolveForward(rel: Rel, column: number): ColumnTarget {
+  let table = forwardCache.get(rel);
+  const hit = table?.[column];
+  if (hit !== undefined) return hit;
+
+  let cur: Rel = rel;
+  let col = column;
+  let path: Array<{ readonly rel: Rel; readonly col: number }> | null = null;
+  for (;;) {
+    let nextRel: Rel | null = null;
+    let nextCol = col;
+    switch (cur.op) {
+      case "join": {
+        const leftWidth = cur.left.output.length;
+        if (col < leftWidth) {
+          nextRel = cur.left;
+        } else if (col < leftWidth + cur.right.output.length) {
+          nextRel = cur.right;
+          nextCol = col - leftWidth;
+        }
+        break;
+      }
+      case "filter":
+      case "limit":
+      case "sort":
+      case "distinct":
+        nextRel = cur.input;
+        break;
+      case "fts":
+      case "window":
+      case "fetch":
+        if (col < cur.input.output.length) nextRel = cur.input;
+        break;
+      case "project": {
+        const expr = cur.exprs[col];
+        if (expr?.op === "column") {
+          nextRel = cur.input;
+          nextCol = expr.index;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    if (nextRel === null) break;
+    path ??= [];
+    path.push({ rel: cur, col });
+    const nextHit = forwardCache.get(nextRel)?.[nextCol];
+    if (nextHit !== undefined) {
+      cur = nextHit.rel;
+      col = nextHit.column;
+      break;
+    }
+    cur = nextRel;
+    col = nextCol;
+  }
+
+  const target: ColumnTarget = { rel: cur, column: col };
+  if (path !== null) {
+    for (let i = 0; i < path.length; i++) {
+      const step = path[i];
+      if (step === undefined) continue;
+      let entries = forwardCache.get(step.rel);
+      if (entries === undefined) {
+        entries = [];
+        forwardCache.set(step.rel, entries);
+      }
+      entries[step.col] = target;
+    }
+  } else {
+    if (table === undefined) {
+      table = [];
+      forwardCache.set(rel, table);
+    }
+    table[column] = target;
+  }
+  return target;
+}
 export function expressionInputBytes(
   expr: ScalarExpr,
   input: Rel,
@@ -107,8 +193,14 @@ export function columnInputBytes(
 ): number | null {
   const type = rel.output[column]?.type;
   if (type && !variable(type.kind)) return 16 * coefficient;
-  const saved = sizes.saved?.(rel.id, column);
-  if (saved !== undefined) return coefficient * saved;
+  if (sizes.saved === undefined) {
+    const resolved = resolveForward(rel, column);
+    rel = resolved.rel;
+    column = resolved.column;
+  } else {
+    const saved = sizes.saved(rel.id, column);
+    if (saved !== undefined) return coefficient * saved;
+  }
   switch (rel.op) {
     case "scan":
     case "keyLookup":
