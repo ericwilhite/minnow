@@ -53,8 +53,8 @@ import { validateStoreName } from "../store-name.js";
  *   connection is dead whatever the lock or the broker says (a live owner is not a live
  *   connection): if this page hosts that worker, it terminates the worker and releases its host
  *   lock immediately without step-down, and tells the other tabs (`terminated`): every tab's
- *   give-up then counts from the termination, because the browser may free the worker's locks
- *   seconds later. Otherwise it starts a new generation, resolved through the
+ *   give-up then counts from the termination and is twice as long, because the browser may free
+ *   the worker's locks seconds later (`#unresponsiveMs`). Otherwise it starts a new generation, resolved through the
  *   ledger. Any message from the owner resets the count.
  *
  * ## Liveness
@@ -181,6 +181,7 @@ export interface ConnectorOptions {
   /**
    * A fresh port to the broker SharedWorker, or null for none. In a browser that has no
    * SharedWorker, `() => new SharedWorker(…).port` counts as null (`sharedWorkerMissing`).
+   * `connectClient` never calls it in WebKit (`sharedWorkerHarmful`).
    * Without a broker, tabs reach the owner over a BroadcastChannel, which is slower.
    */
   readonly openBroker: (() => MessagePort) | null;
@@ -641,7 +642,7 @@ export class OwnerConnector {
    */
   #armUnresponsive(): void {
     if (this.#unresponsiveTimer !== null || this.#client.gaveUp) return;
-    const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
+    const ms = this.#unresponsiveMs();
     const elapsed =
       this.#deadOwnerSince === null ? 0 : Math.max(0, performance.now() - this.#deadOwnerSince);
     const wait = Math.max(0, ms - elapsed);
@@ -971,9 +972,21 @@ export class OwnerConnector {
     }
   }
 
+  /**
+   * How long to go without an owner before giving up. After a hung owner was terminated it is
+   * twice as long: its locks come free without anyone doing more, but WebKit took more than 10 s to
+   * free them in some runs.
+   */
+  #unresponsiveMs(): number {
+    const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
+    const terminated =
+      this.#deadOwnerId !== null && this.#terminatedOwner?.id === this.#deadOwnerId;
+    return terminated ? 2 * ms : ms;
+  }
+
   #deadOwnerUnresponsive(): boolean {
     if (this.#deadOwnerSince === null) return false;
-    const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
+    const ms = this.#unresponsiveMs();
     return performance.now() - this.#deadOwnerSince >= ms;
   }
 
@@ -1278,6 +1291,8 @@ export class OwnerConnector {
    * gets it a file that is there.
    */
   #ownStartFailed(error: unknown): Error | null {
+    if (this.#asked && !this.#asksNobody)
+      this.#announcements?.postMessage({ t: "cannotHost" } satisfies SkewSignal);
     this.#asksNobody = true;
     if (isTerminalStartupError(error)) return error;
     const unloaded = error instanceof WorkerLoadError;
@@ -1291,8 +1306,6 @@ export class OwnerConnector {
   }
 
   // ---- without a shared broker ----
-    if (this.#asked && !this.#asksNobody)
-      this.#announcements?.postMessage({ t: "cannotHost" } satisfies SkewSignal);
 
   #noBrokerWaitMs(): number {
     return this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS;
@@ -1852,6 +1865,11 @@ export class OwnerConnector {
     if (signal.t === "supersede" && signal.engine > this.#client.ownerEngine)
       this.#ownerMakesWay = true;
     if (signal.t === "terminated") this.#ownerTerminated(signal.ownerId);
+    if (signal.t === "cannotHost") {
+      this.#ownerMakesWay = false;
+      this.#yieldUntil = 0;
+      this.#wakeRegistered();
+    }
     // A context that waits for an owner may have no broker, or another one than the owner's: then
     // nothing but this tells it. An answer to `whoOwns` is no news: waking for it would ask again.
     if (signal.t === "owner" && signal.answer !== true) this.#wakeRegistered();
@@ -1865,11 +1883,6 @@ export class OwnerConnector {
     const holder = await this.#hostHolder();
     if (!this.#isConnected() || this.#client.generation !== generation) return;
     // Our owner still holds the host lock: the announcement is stale or forged.
-    if (signal.t === "cannotHost") {
-      this.#ownerMakesWay = false;
-      this.#yieldUntil = 0;
-      this.#wakeRegistered();
-    }
     if (owner !== null && owner !== "" && holder === owner) return;
     this.#ownerLeft("closing");
   }
@@ -1965,7 +1978,7 @@ export class OwnerConnector {
       if (hosting !== null) {
         // This page hosts the hung worker: terminate it at once so hostLock + storage handles are
         // released and this page (or another tab) can elect a fresh owner. The browser may take
-        // seconds to end a busy worker and free its locks (WebKit: 0.2-3 s and more), so every
+        // seconds to end a busy worker and free its locks (`#unresponsiveMs`), so every
         // tab's give-up counts from here, not from when the silence began.
         if (this.#deadOwnerId !== null) {
           this.#announcements?.postMessage({

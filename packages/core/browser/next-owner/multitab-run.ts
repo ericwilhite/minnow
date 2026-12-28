@@ -62,7 +62,7 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
       ok: false,
       ms: Math.round(performance.now() - start),
       error: error instanceof Error ? error.name : "Error",
-      message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      message: (error instanceof Error ? error.message : String(error)).slice(0, 600),
       ...(typeof error === "object" && error !== null && "sqlState" in error
         ? { sqlState: String(error.sqlState) }
         : {}),
@@ -277,31 +277,38 @@ export async function wipe(name: string): Promise<void> {
 }
 
 /**
- * Records when this page's MessagePorts receive anything (owner replies, `alive`, the broker's
- * messages), so a test can read the longest silence a waiting client sees. Install before `open()`.
+ * Records when this page's ports receive anything (owner replies, `alive`, the broker's messages),
+ * so a test can read the longest silence a waiting client sees. A port is a MessagePort, or without
+ * a broker a BroadcastChannel whose frames carry the message. Install before `open()`.
  */
 const heard: Array<{ at: number; t: unknown }> = [];
 export function recordPortMessages(): void {
-  const descriptor = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
+  recordMessages(MessagePort.prototype, (data) => data);
+  recordMessages(BroadcastChannel.prototype, (data) => (data as { message?: unknown }).message);
+}
+
+type Receiver = MessagePort | BroadcastChannel;
+function recordMessages(prototype: Receiver, messageOf: (data: unknown) => unknown): void {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "onmessage");
   // Accessors taken off the prototype and called with an explicit receiver below.
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const get = descriptor?.get as ((this: MessagePort) => unknown) | undefined;
+  const get = descriptor?.get as ((this: Receiver) => unknown) | undefined;
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const set = descriptor?.set as ((this: MessagePort, value: unknown) => void) | undefined;
+  const set = descriptor?.set as ((this: Receiver, value: unknown) => void) | undefined;
   if (get === undefined || set === undefined) return;
-  Object.defineProperty(MessagePort.prototype, "onmessage", {
+  Object.defineProperty(prototype, "onmessage", {
     configurable: true,
-    get(this: MessagePort) {
+    get(this: Receiver) {
       return get.call(this);
     },
-    set(this: MessagePort, handler: ((event: MessageEvent) => void) | null) {
+    set(this: Receiver, handler: ((event: MessageEvent) => void) | null) {
       set.call(
         this,
         handler === null
           ? null
           : (event: MessageEvent) => {
-              const data = event.data as { t?: unknown } | null;
-              heard.push({ at: performance.now(), t: data?.t });
+              const message = messageOf(event.data) as { t?: unknown } | null | undefined;
+              if (message !== undefined) heard.push({ at: performance.now(), t: message?.t });
               handler.call(this, event);
             },
       );

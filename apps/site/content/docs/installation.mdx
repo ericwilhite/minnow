@@ -101,7 +101,7 @@ export const db = connectWorkerClient({
 await db.ready();
 ```
 
-This setup also works in browsers that have no SharedWorker, such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+This setup also works in Safari, where Minnow does not use the SharedWorker, and in browsers that have none, such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
 
 In a test, you can open an in-memory database directly:
 

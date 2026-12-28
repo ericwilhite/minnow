@@ -113,11 +113,12 @@ Pass `build` in your connection options to label which build of your app each ta
 Tabs still share one database when they cannot reach the same SharedWorker. This happens when:
 
 - **The browser has no SharedWorker** (Samsung Internet, Opera Mobile, Safari on iOS 15). Keep the documented `openBroker`. Minnow sees that `SharedWorker` is missing and goes on without it. A wrong script URL or an error of your own in `openBroker` is still reported.
+- **The browser is Safari, or any browser on iOS.** When you close the tab that opened a SharedWorker first, WebKit can freeze or reload the other tabs that use it. So Minnow never calls `openBroker` there.
 - **Two builds of your app are open.** A bundler gives each build's broker file its own name, so each build has its own SharedWorker.
 - **The browser still runs the SharedWorker of another build** whose messages this one cannot read.
 - **You pass `openBroker: null`**, for example in an extension background script.
 
-The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. Prefer a broker where the browser has one.
+The tab then asks the owner for a connection over a `BroadcastChannel`. Everything works as before: transactions, cursors, live queries, failover, and exactly-once writes. The difference is speed: a `BroadcastChannel` copies all data and cannot transfer it, so large results take longer. In Safari we measured no difference. Always pass `openBroker` as documented: Minnow uses it where it helps.
 
 If the owner does not answer within 6 seconds (it hangs, or the browser has no `BroadcastChannel`), calls fail with `OwnerUnreachableError`.
 

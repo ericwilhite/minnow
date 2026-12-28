@@ -10,6 +10,7 @@ import {
 import { MinnowDatabaseClient, type ClientLifecycle } from "./database-client.js";
 import { ClientClosedError, OwnerUnreachableError } from "./errors.js";
 import type { ClientStatus } from "./api.js";
+import { sharedWorkerHarmful } from "./election.js";
 import { supersedePage, type SupersededPage } from "./superseded-page.js";
 
 export interface ClientConnectionOptions extends Omit<
@@ -161,6 +162,7 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
     connector = new OwnerConnector({
       ...input,
       ...(settings === undefined ? {} : { settings }),
+      openBroker: sharedWorkerHarmful() ? null : input.openBroker,
       client: protocol,
       startOwner,
       reloads: (error) => {

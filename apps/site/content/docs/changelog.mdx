@@ -327,6 +327,9 @@ written by 0.x or a beta are refused and left unchanged.
   with `OwnerUnreachableError`, and in a browser without `SharedWorker` the documented setup failed in
   the first tab too. No change to your code is needed. See
   [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+- **Closing a tab in Safari no longer harms the others (`@minnowdb/core`).** When the tab that opened the
+  SharedWorker first closed, WebKit could freeze every other tab of the app, or reload them. Minnow no
+  longer uses a SharedWorker in Safari and in browsers on iOS. No change to your code is needed.
 - **`db.compact()` (`@minnowdb/core`).** `db.compact({ tableName, signal })` rewrites tables with many
   deleted rows, merges index data, empties the log, and shrinks the OPFS files after a large delete or
   `DROP TABLE`. Tables with a full-text index only get back row groups in which every row was deleted.

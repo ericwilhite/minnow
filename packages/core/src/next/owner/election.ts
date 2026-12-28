@@ -55,7 +55,8 @@
  *   both. The owner tab's own client skips the broker: it talks to its owner worker over a
  *   MessageChannel it creates.
  * - Without a shared broker: no broker at all (`openBroker: null`, a browser with no SharedWorker,
- *   `sharedWorkerMissing`, or a broker of a later format), or another one than the owner's. A SharedWorker is found
+ *   `sharedWorkerMissing`, WebKit, `sharedWorkerHarmful`, or a broker of a later format), or
+ *   another one than the owner's. A SharedWorker is found
  *   by its script's URL, and a bundler puts a content hash in it, so tabs of two builds may use
  *   two brokers, and the owner registers only with its own. The client then asks the owner
  *   itself: `SkewSignal` `connect` on the BroadcastChannel, naming a channel made for this
@@ -267,6 +268,16 @@ export function sharedWorkerMissing(error: unknown): boolean {
     (error.name === "ReferenceError" || error.name === "TypeError") &&
     error.message.includes("SharedWorker")
   );
+}
+
+/**
+ * Whether this is WebKit (Safari, and every browser on iOS), where a page must not use a
+ * SharedWorker: when the tab that opened it first closes, WebKit can freeze every other tab that
+ * uses it, or start their pages again (webkit-sharedworker.md). No code in those tabs can help.
+ */
+export function sharedWorkerHarmful(): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Tells WebKit by any browser's name.
+  return typeof navigator !== "undefined" && navigator.vendor === "Apple Computer, Inc.";
 }
 
 // --- Broker ------------------------------------------------------------------------------------
