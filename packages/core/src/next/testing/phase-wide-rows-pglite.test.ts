@@ -84,37 +84,42 @@ it.each(seedsFor("phase-wide-rows", [0x9a51, 0x9a52, 0x9a53]))(
             .replace("$q", GROUPS[groups])
             .replaceAll("$n", String(times))
             .replaceAll("$r", String(rows));
-          const where = `${sql} [${String(cap)} MiB]`;
-          governor = new Governor(cap << 20);
-          let phases = 0;
-          // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
-          const { phaseMinimum } = QueryRuntime.prototype;
-          vi.spyOn(QueryRuntime.prototype, "phaseMinimum").mockImplementation(function (
-            this: QueryRuntime,
-            ...sizes
-          ) {
-            phases++;
-            phaseMinimum.apply(this, sizes);
-          });
-          const outcome = await core.execute(sql).catch((error: unknown) => error);
-          vi.restoreAllMocks();
-          expect(governor.usedBytes, where).toBe(0);
-          expect(core.spill.bytesInUse, where).toBe(0);
-          if (outcome instanceof MemoryAdmissionError) {
-            if (outcome.bytes <= governor.capBytes - governor.reserveBytes)
-              expect(outcome.label, `${where}: ${outcome.message}`).toMatch(
-                /\/(aggregate|window)#/,
-              );
-            return;
+          const expected = bag((await pg.query(sql)).rows);
+          for (const ends of [false, true]) {
+            core.endsByItself = ends;
+            const where = `${sql} [${String(cap)} MiB, ${ends ? "ends by itself" : "a cursor"}]`;
+            governor = new Governor(cap << 20);
+            let phases = 0;
+            // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+            const { phaseMinimum } = QueryRuntime.prototype;
+            vi.spyOn(QueryRuntime.prototype, "phaseMinimum").mockImplementation(function (
+              this: QueryRuntime,
+              ...sizes
+            ) {
+              phases++;
+              phaseMinimum.apply(this, sizes);
+            });
+            const outcome = await core.execute(sql).catch((error: unknown) => error);
+            vi.restoreAllMocks();
+            expect(governor.usedBytes, where).toBe(0);
+            expect(core.spill.bytesInUse, where).toBe(0);
+            if (outcome instanceof MemoryAdmissionError) {
+              if (outcome.bytes <= governor.capBytes - governor.reserveBytes)
+                expect(outcome.label, `${where}: ${outcome.message}`).toMatch(
+                  /\/(aggregate|window)#/,
+                );
+              continue;
+            }
+            if (typeof outcome !== "object" || outcome === null || !("batches" in outcome))
+              throw outcome;
+            expect(bag(oracleRows(outcome as Parameters<typeof oracleRows>[0])), where).toEqual(
+              expected,
+            );
+            if (phases === 0) continue;
+            reach.reach(ends ? "a query that ends by itself" : "a cursor");
+            reach.reach(`${over} over ${groups}`);
+            if (times >= 600_000) reach.reach("a value of 1 MB and more");
           }
-          if (typeof outcome !== "object" || outcome === null || !("batches" in outcome))
-            throw outcome;
-          expect(bag(oracleRows(outcome as Parameters<typeof oracleRows>[0])), where).toEqual(
-            bag((await pg.query(sql)).rows),
-          );
-          if (phases === 0) return;
-          reach.reach(`${over} over ${groups}`);
-          if (times >= 600_000) reach.reach("a value of 1 MB and more");
         },
       ),
       { seed, numRuns: 30, endOnFailure: true },

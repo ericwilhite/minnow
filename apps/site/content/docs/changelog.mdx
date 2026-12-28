@@ -622,6 +622,9 @@ written by 0.x or a beta are refused and left unchanged.
   buffers, which grow with the rows, and its scans read smaller batches before the query is refused. A
   subquery that finds no memory because its own query holds it no longer fails: the query starts again
   and computes the subquery first.
+- **Wide rows under small memory caps (`@minnowdb/core`).** A query over rows of hundreds of kilobytes
+  could run at one memory cap and fail with `53200` at some larger caps below 64 MiB. A query that runs
+  alone at one cap now runs at every larger one.
 - **Queries that repeat a subquery (`@minnowdb/core`).** A filter with many conditions that contain the
   same `EXISTS` or `IN` subquery made the query reserve memory for each copy, and failed with `53200`
   even over empty tables. The groups, distinct rows, and windows that a query repeats are now one part

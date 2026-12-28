@@ -22,7 +22,7 @@ import { oracleRows } from "./differential-adapter.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const MiB = 1 << 20;
 const each = <T>(count: number, make: (at: number) => T): T[] =>
@@ -36,6 +36,8 @@ const FIXED = 8 * MiB,
 const SIZES = { empty: 0, small: 40, larger: 3_000 } as const;
 type Size = keyof typeof SIZES;
 const CAPS = [8, 32, 64, 128, 256] as const;
+/** Queries that end by themselves too, at the caps where a plan is short of room. */
+const ENDING = [32, 64] as const;
 
 const KEYS = 6,
   TEXTS = 16;
@@ -243,12 +245,16 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
           if (pg === undefined || core === undefined) throw new Error("no database");
           const parsers = { [types.JSON]: (text: string) => text };
           const expected = bag((await pg.query(sql, [], { parsers })).rows);
-          for (const cap of CAPS) {
+          for (const [cap, ends] of [
+            ...CAPS.map((cap) => [cap, false] as const),
+            ...ENDING.map((cap) => [cap, true] as const),
+          ]) {
+            core.endsByItself = ends;
             governor = new Governor(cap * MiB);
             operators = 0;
             const outcome = await core.execute(sql).catch((error: unknown) => error);
             const bound = FIXED + operators * OPERATOR + documents * DOCUMENT;
-            const where = `${sql} [${size} tables, ${String(cap)} MiB, ${String(operators)} operators]`;
+            const where = `${sql} [${size} tables, ${String(cap)} MiB, ${String(operators)} operators, ${ends ? "ends by itself" : "a cursor"}]`;
             expect(governor.usedBytes, where).toBe(0);
             if (outcome instanceof MemoryAdmissionError) {
               expect(outcome.overCap, where).toBe(true);
@@ -263,6 +269,7 @@ it.each(seedsFor("plan-minimum", [0x5e01, 0x5e02, 0x5e03]))(
             );
             for (const state of reached) reach.reach(state);
             reach.reach(`${size} tables`);
+            reach.reach(ends ? "a query that ends by itself" : "a cursor");
             if (operators >= 40 && cap <= 64) reach.reach("many operators under a small cap");
           }
         },

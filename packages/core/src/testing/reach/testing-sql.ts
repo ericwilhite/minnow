@@ -174,6 +174,8 @@ export const WIDE_TEXT_SCAN_REACH = [
   "refused under a LIMIT",
   "one step refused with 53200",
   "read values of a megabyte",
+  "refused in a query that ends by itself",
+  "refused in a cursor",
 ] as const;
 
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
@@ -3495,6 +3497,7 @@ export const FILTERED_SCAN_MEMORY_REACH = [
   "a cursor",
   "a filter over five columns and more",
   "smaller batches",
+  "a long result under a small cap",
 ] as const;
 /** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
 export const WIDE_ROWS_SMALL_TABLE_REACH = [
@@ -3503,6 +3506,8 @@ export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "stored rows only",
   "stored rows were deleted",
   "values of 1 MB and more",
+  "ends by itself",
+  "a cursor",
   "a cap of 24 MiB",
   "a cap of 32 MiB",
   "a cap of 64 MiB",
@@ -3511,6 +3516,32 @@ export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "a limit",
   "grouped",
   "joined",
+] as const;
+
+/** next/testing/cap-walk.test.ts: one query at every memory cap, a MiB at a time. */
+export const CAP_WALK_REACH = [
+  "all rows",
+  "filtered rows",
+  "a limit",
+  "an expression",
+  "distinct rows",
+  "distinct values",
+  "groups",
+  "sorted",
+  "sorted with a limit",
+  "a window",
+  "a join",
+  "a union",
+  "one key",
+  "an index",
+  "ends by itself",
+  "a cursor",
+  "refused at the smaller caps",
+  "several wide values in a row",
+  "a row alone, in new buffers",
+  "rows in memory only",
+  "stored rows only",
+  "stored rows, then rows in memory",
 ] as const;
 
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
@@ -3534,6 +3565,8 @@ export const COMPACT_JOIN_REACH = [
   "rows of 300 KB and more spilled",
   "joined in chunks",
   "a partition split again",
+  "spilled in a query that ends by itself",
+  "spilled in a cursor",
 ] as const;
 
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
@@ -3558,6 +3591,8 @@ export const OPERATOR_MINIMUM_REACH = [
   "once per row",
   "beside another nested plan",
   "a hash aggregate that cannot hand over",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 export const TEXT_OUTPUT_REACH = [
@@ -6783,6 +6818,8 @@ export const PHASE_WIDE_ROWS_REACH = [
   "window over a document",
   "projection over a document",
   "a value of 1 MB and more",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 /** What start-over-pglite.test.ts must reach: inner plans that found no memory beside their reader. */
@@ -6814,6 +6851,8 @@ export const PLAN_MINIMUM_REACH = [
   "windows",
   "a union",
   "a sort",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 /** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */

@@ -208,46 +208,53 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
                 continue;
               reach.beginHistory();
               const expected = bag((await pg.query(sql)).rows);
-              governor = new Governor(capFor(Math.max(...widest)));
-              joins.clear();
               // What a join asks for past its reservation is refused, or all but the first few
               // times, or never.
               const most =
                 [0, 0, Math.floor(random() * 20), Infinity][Math.floor(random() * 4)] ?? 0;
-              let given = 0;
-              // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
-              const { grow } = governor;
-              vi.spyOn(governor, "grow").mockImplementation(
-                (...of) =>
-                  (joins.size === 0 || (given < most && ++given > 0)) && grow.apply(governor, of),
-              );
-              const where = `${sql} [a: ${JSON.stringify(a)}, b: ${JSON.stringify(b)}${stored ? ", stored" : ""}]`;
-              let actual: string[];
-              try {
-                const result = await core.execute(sql);
-                if (!("batches" in result)) throw new Error("Expected rows");
-                actual = bag(oracleRows(result));
-              } catch (error) {
-                throw new Error(`${String(error)}: ${where}`, { cause: error });
-              }
-              expect(governor.usedBytes, where).toBe(0);
-              expect(core.spill.bytesInUse, where).toBe(0);
-              expect(actual.length, where).toBe(expected.length);
-              expect(
-                actual.every((row, k) => row === expected[k]),
-                where,
-              ).toBe(true);
-              for (const { spec, profile } of joins) {
-                if (spec.compact !== true) continue;
-                reach.reach(spec.kind);
-                if (spec.kind === "left" && drawn.narrow && pairs > BATCH_ROWS && given > 0)
-                  reach.reach("left, of numbers alone, larger batches after the first");
-                if (profile.spilledBytes === 0) continue;
-                reach.reach(`${spec.kind} spilled`);
-                if (profile.loans > 0) reach.reach("a step was lent");
-                if (Math.max(...widest) >= 300_000) reach.reach("rows of 300 KB and more spilled");
-                if (profile.chunkPasses > 0) reach.reach("joined in chunks");
-                if ((profile.maxLevel ?? 0) > 1) reach.reach("a partition split again");
+              for (const ends of [false, true]) {
+                core.endsByItself = ends;
+                governor = new Governor(capFor(Math.max(...widest)));
+                joins.clear();
+                let given = 0;
+                // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+                const { grow } = governor;
+                vi.spyOn(governor, "grow").mockImplementation(
+                  (...of) =>
+                    (joins.size === 0 || (given < most && ++given > 0)) && grow.apply(governor, of),
+                );
+                const where = `${sql} [a: ${JSON.stringify(a)}, b: ${JSON.stringify(b)}${stored ? ", stored" : ""}, ${ends ? "ends by itself" : "a cursor"}]`;
+                let actual: string[];
+                try {
+                  const result = await core.execute(sql);
+                  if (!("batches" in result)) throw new Error("Expected rows");
+                  actual = bag(oracleRows(result));
+                } catch (error) {
+                  throw new Error(`${String(error)}: ${where}`, { cause: error });
+                }
+                expect(governor.usedBytes, where).toBe(0);
+                expect(core.spill.bytesInUse, where).toBe(0);
+                expect(actual.length, where).toBe(expected.length);
+                expect(
+                  actual.every((row, k) => row === expected[k]),
+                  where,
+                ).toBe(true);
+                for (const { spec, profile } of joins) {
+                  if (spec.compact !== true) continue;
+                  reach.reach(spec.kind);
+                  if (spec.kind === "left" && drawn.narrow && pairs > BATCH_ROWS && given > 0)
+                    reach.reach("left, of numbers alone, larger batches after the first");
+                  if (profile.spilledBytes === 0) continue;
+                  reach.reach(`${spec.kind} spilled`);
+                  reach.reach(
+                    ends ? "spilled in a query that ends by itself" : "spilled in a cursor",
+                  );
+                  if (profile.loans > 0) reach.reach("a step was lent");
+                  if (Math.max(...widest) >= 300_000)
+                    reach.reach("rows of 300 KB and more spilled");
+                  if (profile.chunkPasses > 0) reach.reach("joined in chunks");
+                  if ((profile.maxLevel ?? 0) > 1) reach.reach("a partition split again");
+                }
               }
             }
           } finally {

@@ -13,17 +13,31 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
-/** One update and one read in a new database: how often the read was refused beside the merge. */
-async function readBehindMerge(): Promise<number> {
+it("reads three tables behind the merge of a large update", async () => {
   const rows = 70_000;
-  const store = await publicOwner({ capBytes: 24 << 20 });
+  const store = await publicOwner({ capBytes: 26 << 20 });
   const db = new MinnowDatabaseClient(store.client, { ready: Promise.resolve() });
   const { path, governor } = store.core.harness;
-  let refusedBehind = 0;
+  // The merge asks for its memory once the read holds some. The read asks again after that.
+  let large = false,
+    updated = false,
+    granted = 0,
+    refusedBehind = 0;
+  let readHolds!: () => void, mergeAsked!: () => void;
+  const reading = new Promise<void>((resolve) => (readHolds = resolve)),
+    merging = new Promise<void>((resolve) => (mergeAsked = resolve));
   const admitGroup = governor.admitGroup.bind(governor);
   vi.spyOn(governor, "admitGroup").mockImplementation(async (options) => {
+    const merge = large && options.label.endsWith("write merge credit"),
+      read = updated && options.label.startsWith("query#");
+    if (merge) await reading;
+    if (read && granted === 2) await merging;
     try {
-      return await admitGroup(options);
+      const asked = admitGroup(options);
+      if (merge) mergeAsked();
+      const grants = await asked;
+      if (read && ++granted === 2) readHolds();
+      return grants;
     } catch (error) {
       if (error instanceof BehindOwnWorkError) refusedBehind++;
       throw error;
@@ -42,23 +56,17 @@ async function readBehindMerge(): Promise<number> {
       "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO kid VALUES (NEW.id, NEW.v); END",
     );
     await path.quiesce();
+    large = true;
     await db.execute("UPDATE t SET v = v + 1");
+    updated = true;
     const read = await db.query(
       "SELECT (SELECT sum(v) FROM t)::int t, (SELECT count(*) FROM kid)::int kid, (SELECT count(*) FROM aud)::int aud, (SELECT count(DISTINCT v) FROM t)::int d",
     );
     expect(read.rows()).toEqual([{ t: rows, kid: rows, aud: 0, d: 1 }]);
+    expect(refusedBehind).toBeGreaterThan(0);
   } finally {
     await db.close();
     await store.close();
   }
   expect(governor.usedBytes).toBe(0);
-  return refusedBehind;
-}
-
-it("reads three tables behind the merge of a large update", async () => {
-  // The merge can be over before the read asks. Then the read shows nothing, and another follows.
-  let refusedBehind = 0;
-  for (let turn = 0; turn < 5 && refusedBehind === 0; turn++)
-    refusedBehind = await readBehindMerge();
-  expect(refusedBehind).toBeGreaterThan(0);
 });

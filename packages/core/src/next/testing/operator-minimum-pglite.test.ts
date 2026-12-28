@@ -319,43 +319,47 @@ it.each(
             reach.beginHistory();
             const sql = AROUND[around](inner);
             const expected = bag((await pg.query(sql)).rows);
-            let where = "",
-              actual: string[] | null = null;
-            for (let cap = least ? 1 << 20 : 256 << 20; actual === null;) {
-              governor = new Governor(cap);
-              seen.refused = 0;
-              seen.held = false;
-              seen.phases = 0;
-              seen.wider = null;
-              vi.spyOn(governor, "grow").mockImplementation(() => {
-                seen.refused++;
-                return false;
-              });
-              where = `${sql} [${String(rows)} rows, ${String(deleted)} of ten deleted, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}, ${String(cap)} bytes]`;
-              try {
-                const result = await core.execute(sql);
-                if (!("batches" in result)) throw new Error("Expected rows");
-                actual = bag(oracleRows(result));
-              } catch (error) {
-                // Refused before it began. A larger cap may allow another plan, which needs more.
-                if (!least || !(error instanceof MemoryAdmissionError) || !error.overCap)
-                  throw new Error(`${String(error)}: ${where}`, { cause: error });
-                cap += error.bytes - error.capacity;
+            for (const ends of [false, true]) {
+              core.endsByItself = ends;
+              let where = "",
+                actual: string[] | null = null;
+              for (let cap = least ? 1 << 20 : 256 << 20; actual === null;) {
+                governor = new Governor(cap);
+                seen.refused = 0;
+                seen.held = false;
+                seen.phases = 0;
+                seen.wider = null;
+                vi.spyOn(governor, "grow").mockImplementation(() => {
+                  seen.refused++;
+                  return false;
+                });
+                where = `${sql} [${String(rows)} rows, ${String(deleted)} of ten deleted, ${String(distinct)} keys${stored ? ", stored" : ""}${statistics ? ", statistics" : ""}, ${String(cap)} bytes, ${ends ? "ends by itself" : "a cursor"}]`;
+                try {
+                  const result = await core.execute(sql);
+                  if (!("batches" in result)) throw new Error("Expected rows");
+                  actual = bag(oracleRows(result));
+                } catch (error) {
+                  // Refused before it began. A larger cap may allow another plan, which needs more.
+                  if (!least || !(error instanceof MemoryAdmissionError) || !error.overCap)
+                    throw new Error(`${String(error)}: ${where}`, { cause: error });
+                  cap += error.bytes - error.capacity;
+                }
               }
+              expect(governor.usedBytes, where).toBe(0);
+              expect(core.spill.bytesInUse, where).toBe(0);
+              expect(actual, where).toEqual(expected);
+              reach.reach(around);
+              reach.reach(ends ? "a query that ends by itself" : "a cursor");
+              const { refused, held, phases, wider } = settled();
+              // None of these rows is wider than its operators were admitted for.
+              expect(wider, `a later phase takes a longer step: ${where}`).toBeNull();
+              if (phases > 0) reach.reach("a later phase");
+              if (least) reach.reach("the least cap");
+              if (refused > 0 || shape === "filtered scan") reach.reach(shape);
+              if (held) reach.reach("a hash aggregate that cannot hand over");
+              if (stored && deleted > 0 && rows < BATCH_ROWS)
+                reach.reach("a small stored table with deleted rows");
             }
-            expect(governor.usedBytes, where).toBe(0);
-            expect(core.spill.bytesInUse, where).toBe(0);
-            expect(actual, where).toEqual(expected);
-            reach.reach(around);
-            const { refused, held, phases, wider } = settled();
-            // None of these rows is wider than its operators were admitted for.
-            expect(wider, `a later phase takes a longer step: ${where}`).toBeNull();
-            if (phases > 0) reach.reach("a later phase");
-            if (least) reach.reach("the least cap");
-            if (refused > 0 || shape === "filtered scan") reach.reach(shape);
-            if (held) reach.reach("a hash aggregate that cannot hand over");
-            if (stored && deleted > 0 && rows < BATCH_ROWS)
-              reach.reach("a small stored table with deleted rows");
           }
         } finally {
           vi.restoreAllMocks();

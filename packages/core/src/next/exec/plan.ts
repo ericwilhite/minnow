@@ -3377,6 +3377,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   singleRows: runtime.sourceBatchRows(rel.id) !== undefined,
                   intervalRows: runtime.sourceSpanRows(rel.id) ?? BATCH_ROWS,
                   rowsAhead: () => rowsNeeded?.() ?? Infinity,
+                  admitAhead: runtime.admitAhead,
                 });
                 return fts.scan(runtime, rel, scan, countedSink, stops, retire);
               }),
@@ -5104,8 +5105,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // until no remaining arm can cut, preventing replay or loss in non-checkpointing parents.
           const arms = rel.inputs.map((input): Recipe => {
             const recipe = prepare(input);
-            return (runtime, ...rest) =>
-              runtime.inTurn(rel.id, input.id, () => recipe(runtime, ...rest));
+            return (runtime, downstream, stops, rowsNeeded) =>
+              runtime.inTurn(rel.id, input.id, () =>
+                recipe(runtime, downstream, stops, rowsNeeded),
+              );
           });
           inTurn.add(rel.id);
           const streamAll: Recipe = async (runtime, downstream, stops, rowsNeeded) => {
@@ -5356,6 +5359,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       readTable: () => runtime.table(scan.tableId, grant),
                       boundedMemory: true,
                       pages: runtime.readPages(runtime.view.pages),
+                      admitAhead: runtime.admitAhead,
                       tableId: scan.tableId,
                       columns: scan.columns,
                       types: payload,
@@ -7125,6 +7129,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           [...scanFilterColumns.keys()].some((id) => (bounds.get(id)?.bytes ?? 0) > interval)
         );
       };
+      /** Kept rows need no publication envelope: the sizes chosen beside one are chosen again. */
+      const usualSizes = (): void => {
+        singleRows = false;
+        compactValues = false;
+        runtime.smallerBatches = 1;
+      };
       /** About what the pages of a scan's read interval may hold. */
       const intervalBytes = (): number =>
         Math.max(LEAST_INTERVAL_BYTES, runtime.sizingBytes / 16 / runtime.smallerBatches);
@@ -7566,10 +7576,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
         const room = Math.min(unusedRoom(), servable);
         const overCap = minimum > room;
-        // Leave at least one row-width (`progress`) of headroom when a multi-row scan batch would
-        // consume nearly the entire servable budget, so downstream single-row expressions such as
-        // `upper(body)` do not run out of scratch beside an unflushed memtable.
-        const tightHeadroom = !overCap && progress > 0 && minimum + progress > room;
+        // Leave at least one row-width (`progress`) of headroom, so single-row expressions such as
+        // `upper(body)` do not run out of room beside large batches or an unflushed memtable. They
+        // grow into what is free, and the reserve is not.
+        const tightHeadroom =
+          !overCap &&
+          progress > 0 &&
+          minimum + progress > room - runtime.request.governor.reserveBytes;
         // Beyond half of what is servable now, the looser value bounds could choose a tighter
         // recipe or wait for memory the statement does not need: measure the values first.
         if (coarseValues && !exactValues && 2 * (minimum + progress) > room) {
@@ -7640,14 +7653,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         // Preserve an existing cheaper strategy before changing source retention.
         if (
-          overCap &&
+          (overCap || tightHeadroom) &&
           !(fallback !== null && aggregatePlanners.size === 0) &&
-          (yield* readValue(runtime.retryResidentSources(sources)))
+          (yield* readValue(runtime.retryResidentSources(sources, overCap)))
         ) {
-          // Retaining resident memory sources drops the publication envelope; retry full batches
-          // before staying on single-row fallback (if full batches still exceed cap, singleRows
-          // is re-enabled on the next iteration and retryResidentSources returns false).
-          singleRows = false;
+          usualSizes();
           continue;
         }
         if (
@@ -7666,12 +7676,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only). A cursor's sources were kept before
+        // waiting on credit (`wait = false`, `tryAdmit` only). A plan that fits only with smaller
+        // batches takes its usual ones without that envelope. A cursor's sources were kept before
         // the first round, but for a lookup that became a scan.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
           (runtime.request.endsByItself !== true ||
+            runtime.smallerBatches > 1 ||
             entries.some(
               (entry) =>
                 entry.rel.op === "aggregate" ||
@@ -7689,7 +7701,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unretained.length > 0 &&
             (yield* readValue(runtime.retryResidentSources(unretained, false)))
           ) {
-            singleRows = false;
+            usualSizes();
             continue;
           }
         }

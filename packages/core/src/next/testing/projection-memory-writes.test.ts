@@ -15,6 +15,7 @@ import {
   QUICK_MS,
   TRANSIENT,
   DETERMINISTIC,
+  parkRest,
   timed,
   useMemoryWaitHarness,
 } from "./cursor-caller-wait.test-support.js";
@@ -409,10 +410,19 @@ describe("projection expression memory classification and warm-cache eviction", 
               ),
           },
         ];
-        for (const c of cases) {
-          const res = await timed(c.name, c.run());
-          expect(res.error, c.name).toMatchObject(TRANSIENT);
-          expect(classifyError(res.error).retryable, c.name).toBe(true);
+        // Parked cursors keep what they need, which leaves room for some of these at times. So the
+        // rest is parked too, down to less than any of them needs.
+        const { governor } = owner;
+        if (!(governor instanceof Governor)) throw new Error("expected the owner's Governor");
+        const unpark = await parkRest(governor, 4 * MiB);
+        try {
+          for (const c of cases) {
+            const res = await timed(c.name, c.run());
+            expect(res.error, c.name).toMatchObject(TRANSIENT);
+            expect(classifyError(res.error).retryable, c.name).toBe(true);
+          }
+        } finally {
+          unpark();
         }
 
         // Either succeed under contention or refuse transient (never overCap: true).
