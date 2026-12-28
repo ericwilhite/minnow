@@ -7790,7 +7790,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       };
     };
     this.#changes?.prepare(tx, tx.undo);
-    if (hasFtsWrites(tx))
+    if (hasFtsWrites(tx, this.#ftsMutations))
       return this.#trackCommit(this.#commitFts(tx, request, commitHoldings), tx);
     const run = (): Promise<CommitReceipt> => {
       const staging = this.#txStaging.get(tx);
@@ -7874,10 +7874,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         tx.ftsSeal = seal;
       }
       // Reference-free keyed effects require no manifest publication, even if a flush is
-      // currently publishing. Stream them without a transaction-sized descriptor array.
-      return await (keyed
-        ? this.#streamCommit(tx, request, (tableId) => names?.get(tableId) ?? null, holdings)
-        : this.#commitNow(tx, request, (tableId) => names?.get(tableId) ?? null, false, holdings));
+      // currently publishing. Small commits encode directly via #commitNow; large ones stream.
+      return await this.#commitNow(
+        tx,
+        request,
+        (tableId) => names?.get(tableId) ?? null,
+        false,
+        holdings,
+      );
     } finally {
       tx.ftsSeal = null;
       if (this.#ftsMutationCommit?.tx === tx) this.#ftsMutationCommit = null;

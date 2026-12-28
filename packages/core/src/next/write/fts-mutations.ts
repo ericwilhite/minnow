@@ -70,6 +70,12 @@ export class FtsMutations {
   get appliedLsn(): number {
     return this.#applied;
   }
+  /** True when `tableId` already holds an active, uncovered committed invalidation. */
+  hasActive(tableId: number): boolean {
+    if (this.#closed || this.#active !== null || this.#readers > 0) return false;
+    const commit = this.#entries.get(tableId)?.commit;
+    return commit?.state === "committed" && commit.lsn > this.#covered;
+  }
   #charge(n: number): void {
     if (!this.budget.allocate(n)) throw new ParseBudgetError(n);
     this.#bytes += n;

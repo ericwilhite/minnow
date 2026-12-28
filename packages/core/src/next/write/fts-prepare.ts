@@ -33,19 +33,26 @@ export function ftsPrepareMinimum(renderer: FtsWriteRenderer): number {
 }
 export { isFtsKeyedUndo } from "./fts-undo.js";
 import { isFtsKeyedUndo } from "./fts-undo.js";
+import type { FtsMutations } from "./fts-mutations.js";
 /** A fixed-size synchronous hint only. Unknown/expired work takes the sliced commit route. */
-export function hasFtsWrites(tx: TransactionImpl): boolean {
-  if (taskClock.due() || tx.catalog.fts.length > 64) return true;
+export function hasFtsWrites(tx: TransactionImpl, mutations?: FtsMutations | null): boolean {
+  if (tx.catalog.fts.length > 64) return true;
   const limit = Math.min(1024, tx.undo.length);
+  const hasFts = tx.catalog.fts.length > 0;
   for (let i = 0; i < limit; i++) {
-    if ((i & 63) === 0 && taskClock.due()) return true;
+    if (i > 0 && (i & 63) === 0 && taskClock.due()) return true;
     const e = tx.undo[i];
-    if (
-      e &&
-      (isFtsKeyedUndo(e) ||
-        (e.kind === "rows" && e.count > 0 && tx.catalog.fts.some((d) => d.tableId === e.tableId)))
-    )
+    if (!e) continue;
+    if (isFtsKeyedUndo(e)) {
+      if (!("tableId" in e) || !mutations?.hasActive(e.tableId)) return true;
+    } else if (
+      hasFts &&
+      e.kind === "rows" &&
+      e.count > 0 &&
+      tx.catalog.fts.some((d) => d.tableId === e.tableId)
+    ) {
       return true;
+    }
   }
   return limit < tx.undo.length;
 }
