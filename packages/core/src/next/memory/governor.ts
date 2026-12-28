@@ -2861,8 +2861,8 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
-   * or room in a full browser storage would (`#passingBytes`), deterministic (`overCap`)
-   * otherwise. */
+   * or what a cache holds and cannot give back yet (a live result its page has not acknowledged),
+   * or room in a full browser storage (`#passingBytes`), deterministic (`overCap`) otherwise. */
   #quietRefusal(
     label: string,
     bytes: number,
@@ -2876,7 +2876,14 @@ export class Governor implements MemoryGovernor {
       );
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
-    if (otherWork > 0 && room(otherWork) >= bytes) return new BesideOthersError(label, bytes, free);
+    let cached = -this.pinnedCacheBytes;
+    for (const held of this.#cacheHeld.values()) cached += held;
+    if (
+      otherWork + cached > 0 &&
+      room(otherWork + cached) >= bytes &&
+      bytes <= this.usableCapacity(includesProgress)
+    )
+      return new BesideOthersError(label, bytes, free);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)

@@ -384,6 +384,17 @@ it("refuses the statement with the writer's turn beside a parked cursor, to be t
   unpark();
 });
 
+it("refuses a statement beside what a cache cannot give back yet, to be tried again", async () => {
+  const { governor, ask, statement } = await setup();
+  // As a live result that its page has not acknowledged.
+  const cache = governor.registerCache({ evictableBytes: 0, evict: () => 0 });
+  expect(cache.charge(4 * MiB)).toBe(true);
+  const wait = ask("query#1/buffers", SHORT - 4 * MiB, statement([]));
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: false });
+  cache.release(4 * MiB);
+  expect(await after(ask("query#1/buffers", SHORT - 4 * MiB, statement([])))).toBe("served");
+});
+
 it("goes on waiting while a query it asked for memory still spills", async () => {
   const { governor, ask, statement } = await setup();
   const own = await governor.admit({ label: "query", minimumBytes: MiB, spillable: true });
