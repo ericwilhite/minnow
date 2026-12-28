@@ -1,5 +1,5 @@
 /** Follow's captured identity is one target, even when later RI entries name its new
- * physical versions. The original-target contract and permutation invariant supply authority. */
+ * physical versions: each row keeps the parent it had (docs, sql/dml.mdx, rekeying). */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -20,8 +20,8 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
           reach.beginHistory();
           const shift = 1 + (step % (count - 1)),
             setup = [
-              "CREATE TABLE p(id INT PRIMARY KEY REFERENCES p(id),v INT)",
-              `INSERT INTO p VALUES${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String((i + 1) * factor)})`).join(",")}`,
+              "CREATE TABLE p(id INT PRIMARY KEY,pid INT REFERENCES p(id),v INT)",
+              `INSERT INTO p VALUES${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String(i + 1)},${String((i + 1) * factor)})`).join(",")}`,
             ],
             f = await referentialFixture(setup, published, null, 64 << 20);
           const seen = new Set<number>(),
@@ -50,7 +50,7 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
               await f.update(
                 input.tableId,
                 row.id,
-                batch(ints([((i + shift) % count) + 1]), ints([(i + 1) * factor])),
+                batch(ints([((i + shift) % count) + 1]), ints([i + 1]), ints([(i + 1) * factor])),
                 row.image,
               );
             applying = true;
@@ -58,14 +58,12 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
             applying = false;
             expect(seen.size).toBe(count);
             await f.retire();
-            const result = await f.core.execute("SELECT id,v FROM p ORDER BY id");
+            const result = await f.core.execute("SELECT id,pid,v FROM p ORDER BY id");
             if (!("batches" in result)) throw new Error("rows");
-            // Authority (original-target contract): the root UPDATE rotates each row's id by
-            // +shift (mod count), and the self-referencing FK follow visits each original target
-            // exactly once (`seen.size === count`), applying the +shift rotation once more so
-            // row i (initially id=i+1, v=(i+1)*factor) lands at id=((i+2*shift)%count)+1.
+            // Each row was its own parent, and still is after the rotation.
             const expectedRows = Array.from({ length: count }, (_, i) => [
-              ((i + 2 * shift) % count) + 1,
+              ((i + shift) % count) + 1,
+              ((i + shift) % count) + 1,
               (i + 1) * factor,
             ]).sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
             expect(
