@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
-import { ImportNotPublishedError } from "../owner/errors.js";
+import { DatabaseReplacedError, ImportNotPublishedError } from "../owner/errors.js";
 import { OwnerServer } from "../owner/server.js";
 import { StoreQuotaError } from "../storage/contract.js";
 import { FullStorageWorld } from "./full-storage.test-support.js";
@@ -52,6 +52,26 @@ async function otherSnapshot(): Promise<{ bytes: Uint8Array; rows: number[] }> {
 const cases = (["OPFS", "IndexedDB"] as const).flatMap((store) =>
   (["strict", "relaxed"] as const).map((durability) => ({ store, durability })),
 );
+
+it("a live query opened after the database was replaced says so in its snapshot; it never throws", async () => {
+  const other = await otherSnapshot();
+  const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const [db, beside] = [world.tab().db, world.tab().db];
+  await db.execute(CREATE);
+  const early = [db, beside].map((client) => client.liveQuery("SELECT id FROM t"));
+  await beside.query("SELECT id FROM t");
+  await db.importSnapshot(other.bytes);
+  await expect.poll(() => outcome(beside.query("SELECT 1"))).toBeInstanceOf(DatabaseReplacedError);
+  const late = [db, beside].map((client) => client.liveQuery("SELECT id FROM t"));
+  for (const live of [...early, ...late]) {
+    const stop = live.subscribe(() => undefined);
+    await expect.poll(() => live.getSnapshot().status).toBe("error");
+    expect(live.getSnapshot()).toHaveProperty("error.code", "MINNOW_DATABASE_REPLACED");
+    stop();
+  }
+  await db.close();
+  await beside.close();
+});
 
 it.each(cases)(
   "replaces everything or nothing when any write of an import is refused ($store, $durability)",

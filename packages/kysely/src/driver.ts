@@ -1,5 +1,4 @@
 import { parseJson } from "@minnowdb/core/json";
-import { parseTimestamp, unixMillisFromTimestamp } from "@minnowdb/core";
 import type { MinnowSqlDriver, Result, ResultColumn, SqlExecutor, Value } from "@minnowdb/core";
 import {
   IdentifierNode,
@@ -56,8 +55,8 @@ function buildDecoders(
     if (column.type.kind === "timestamp" && decoding.timestamp === "Date") {
       return (value: Value | undefined): unknown => {
         if (typeof value !== "string") return value;
-        const micros = parseTimestamp(value);
-        const decoded = new Date(micros === null ? NaN : unixMillisFromTimestamp(micros));
+        // The engine's text always has six fraction digits; a TIMESTAMP has no `Z`.
+        const decoded = new Date(`${value.slice(0, value.indexOf(".") + 4)}Z`);
         if (Number.isNaN(decoded.getTime()))
           throw new RangeError(`TIMESTAMP result cannot be represented as a Date: ${value}`);
         return decoded;

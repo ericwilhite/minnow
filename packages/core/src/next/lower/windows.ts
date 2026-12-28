@@ -39,6 +39,7 @@ import {
   canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  noSuchCall,
   operandName,
   rememberWindowWrapperInfo,
   sameOrderExpression,
@@ -97,6 +98,11 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
   return literal;
 }
 
+/** An argument column as an error names it, by its type. */
+function argumentOf({ type, nullable, big, varchar }: RelColumn): Typed {
+  return { expr: column(0, type), nullable, big, ...(varchar === true ? { varchar } : {}) };
+}
+
 /** A spec's argument column, its type, and the call's result type (see the module comment). */
 function signature(
   spec: WindowSpec,
@@ -125,37 +131,36 @@ function signature(
         big: false,
       };
   }
-  if (arg === null)
+  if (argument === null || arg === null)
     throw new PlanningError(`${spec.name.toLowerCase()} needs an argument`, "42601");
+  const missing = () => noSuchCall({ kind: "function", name }, [argumentOf(argument)]);
   // ir/functions.ts AGGREGATES types every aggregate.
   if (name === "sum") {
     const type = aggregateResult("sum", [arg]);
-    if (type === null) throw new PlanningError(`function sum(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     return { fn: name, type, nullable: true, big: arg.kind === "int64" };
   }
   if (name === "avg") {
     const type = aggregateResult("avg", [arg]);
-    if (type === null) throw new PlanningError(`function avg(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     return { fn: name, type, nullable: true, big: false };
   }
   if (varianceOf(spec.name) !== undefined) {
     if (exactVarianceInput(arg)) return { fn: name, type: NUMERIC, nullable: true, big: false };
     const type = aggregateResult(name as VarianceFn, [arg]);
-    if (type === null)
-      throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     return { fn: name, type, nullable: true, big: false };
   }
   if (name === "min" || name === "max") {
     const type = aggregateResult(name, [arg]);
-    if (type === null)
-      throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     const outType: PhysicalType =
       arg.kind === "decimal" || (arg.kind === "text" && arg.fixed !== true)
         ? type
         : arg.kind === "text" && arg.fixed === true
           ? { kind: "text", fixed: true }
           : arg;
-    return { fn: name, type: outType, nullable: true, big: argument?.big ?? false };
+    return { fn: name, type: outType, nullable: true, big: argument.big };
   }
   const valueType: PhysicalType =
     arg.kind === "decimal"
@@ -168,12 +173,12 @@ function signature(
   const keepVarchar =
     arg.kind === "text" &&
     arg.fixed !== true &&
-    (argument?.varchar === true || arg.maxLength !== undefined);
+    (argument.varchar === true || arg.maxLength !== undefined);
   return {
     fn: name,
     type: valueType,
     nullable: true,
-    big: argument?.big ?? false,
+    big: argument.big,
     ...(keepVarchar ? { varchar: true as const } : {}),
   };
 }
@@ -491,6 +496,7 @@ export function lowerWindowed(
                       expr: column(index, input.type),
                       nullable: input.nullable,
                       big: input.big,
+                      ...(input.varchar === true ? { varchar: true as const } : {}),
                     };
               },
             },
@@ -503,10 +509,13 @@ export function lowerWindowed(
             args.push(coerce(offset, INT4, "implicit", builder.parameters).expr);
           } catch (error) {
             if (!(error instanceof PlanningError)) throw error;
-            throw new PlanningError(
-              `function ${result.fn} with this offset type does not exist`,
-              "42883",
-            );
+            throw noSuchCall({ kind: "function", name: result.fn }, [
+              ...(argument === null ? [] : [argumentOf(argument)]),
+              offset,
+              ...(inputs.fallbackExpression === undefined
+                ? []
+                : [lowerInput(inputs.fallbackExpression)]),
+            ]);
           }
         }
         const fallback =

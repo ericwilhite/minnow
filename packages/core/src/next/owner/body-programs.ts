@@ -12,6 +12,7 @@ import {
   nativeInputProgramBytes,
   NATIVE_INPUT_HANDLE_BYTES,
 } from "./native-input.js";
+import { mergeClauses } from "./native-merge.js";
 import type { RegistryImageTable } from "./registry-images.js";
 export interface NativeBodyPlan {
   readonly body: TriggerBody | null;
@@ -79,7 +80,7 @@ export class NativeBodyPrograms {
         const root = entry.plan.root;
         if (
           root.op !== "modify" ||
-          !["insert", "update", "delete"].includes(root.kind) ||
+          !(["insert", "update", "delete"].includes(root.kind) || mergeClauses(entry.plan)) ||
           root.onConflict ||
           root.returning ||
           entry.plan.columns.length

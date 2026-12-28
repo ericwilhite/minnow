@@ -174,8 +174,9 @@ describe("kysely live query, decoding, and lifecycle edge cases", () => {
         .insertInto("events")
         .values([
           { id: 1, at, plain: at, day: "2026-12-27" },
-          // Before 1970, where milliseconds round down, too.
+          // Before 1970 and before the year 0, where milliseconds round down, too.
           { id: 2, at: new Date(-1), plain: null, day: "1969-12-31" },
+          { id: 3, at: new Date(-62_198_755_200_001), plain: null, day: "1969-12-31" },
         ])
         .execute();
       const rows = await kysely
@@ -191,11 +192,21 @@ describe("kysely live query, decoding, and lifecycle edge cases", () => {
       expect(rows).toEqual([
         { at, plain: at, day: "2026-12-27", cast: at },
         { at: new Date(-1), plain: null, day: "1969-12-31", cast: null },
+        { at: new Date(-62_198_755_200_001), plain: null, day: "1969-12-31", cast: null },
       ]);
       const text = createKysely({ driver: db, schema: eventsSchema }).selectFrom("events");
       const plain = await text.select("at").where("id", "=", 1).execute();
       expectTypeOf(plain).toEqualTypeOf<Array<{ at: string }>>();
       expect(plain).toEqual([{ at: "2026-12-27T10:20:30.456000Z" }]);
+      // Years outside 0000 to 9999, and microseconds, which a Date does not have.
+      await db.execute("UPDATE events SET plain = '2026-12-27 10:20:30.456999' WHERE id = 1");
+      await db.execute("UPDATE events SET plain = '12345-01-02 03:04:05' WHERE id = 2");
+      const far = await kysely.selectFrom("events").select("plain").orderBy("id").execute();
+      expect(far).toEqual([
+        { plain: at },
+        { plain: new Date("+012345-01-02T03:04:05Z") },
+        { plain: null },
+      ]);
       await db.execute("UPDATE events SET at = 'infinity' WHERE id = 1");
       await expect(kysely.selectFrom("events").select("at").execute()).rejects.toThrow(RangeError);
     } finally {

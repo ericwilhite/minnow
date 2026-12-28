@@ -5,8 +5,7 @@
 import type { RowsRecursion } from "../../engine/json-row-sources.js";
 import { mint } from "../../engine/minted-names.js";
 import type { PhysicalType } from "../types.js";
-import { coerce, type Typed } from "./coerce.js";
-import { PlanningError } from "./errors.js";
+import { coerce, noSuchCall, type Typed } from "./coerce.js";
 import {
   column,
   outputColumns,
@@ -14,7 +13,6 @@ import {
   type PlanBuilder,
   type RelColumn,
 } from "./plan.js";
-import { sqlTypeName } from "./result.js";
 
 /** Rows assumed per document. There are no statistics on the inside of a document. */
 const ROWS_PER_DOCUMENT = 10;
@@ -51,10 +49,7 @@ export function jsonRowsDocument(
   const given = document.expr.type;
   if (document.pending !== undefined) return coerce(document, type, "implicit", builder.parameters);
   if (given.kind !== "json" || given.binary !== source.rows.binary)
-    throw new PlanningError(
-      `function ${functionName(source.rows)}(${sqlTypeName(given)}) does not exist`,
-      "42883",
-    );
+    throw noSuchCall({ kind: "function", name: functionName(source.rows) }, [document]);
   return document;
 }
 

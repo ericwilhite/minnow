@@ -8,7 +8,7 @@ import {
   canImplicitlyCast,
   coerce,
   commonType,
-  nameOf,
+  noSuchCall,
   type ParameterTypes,
   type Typed,
   typedAs,
@@ -41,8 +41,7 @@ export function lowerArrayCall(
   const spec = FUNCTIONS[name];
   if (spec === undefined) return undefined;
   const [fn, least, most] = spec;
-  const missing = (): PlanningError =>
-    new PlanningError(`function ${fn}(${args.map(nameOf).join(", ")}) does not exist`, "42883");
+  const missing = (): PlanningError => noSuchCall({ kind: "function", name: fn }, args, parameters);
   const [array, ...rest] = args;
   if (array === undefined || rest.length < least || rest.length > most) throw missing();
   const integer = (value: Typed): Typed => {
