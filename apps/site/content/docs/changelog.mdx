@@ -239,24 +239,26 @@ written by 0.x or a beta are refused and left unchanged.
   IndexedDB database belongs to Minnow 1.0 before they list or delete it.
 - **Changed SQLSTATEs.** These follow PostgreSQL:
 
-  | Statement                                                                             | SQLSTATE now            |
-  | ------------------------------------------------------------------------------------- | ----------------------- |
-  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)   |
-  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)   |
-  | A table's original name after it has an alias                                         | `42P01`                 |
-  | A `GROUP BY` constant that is not a position                                          | `42601`                 |
-  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                 |
-  | An unknown collation                                                                  | `42704`                 |
-  | Text whose collations disagree                                                        | `42P21` or `42P22`      |
-  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                 |
-  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`      |
-  | A stray backslash or brace                                                            | `42601`                 |
-  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                 |
-  | More than one character after `ESCAPE`                                                | `22025`                 |
-  | `reindex()` or `compact()` of a missing table                                         | `42P01`                 |
-  | Dropping or renaming a column that a view uses                                        | `2BP01`                 |
-  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows |
-  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows |
+  | Statement                                                                             | SQLSTATE now                     |
+  | ------------------------------------------------------------------------------------- | -------------------------------- |
+  | A write refused by `ON DELETE RESTRICT` (`RestrictViolationError`)                    | `23001` (was `23503`)            |
+  | Two sources with one name in a `FROM` (`FROM t, t`)                                   | `42712` (was `42601`)            |
+  | A table's original name after it has an alias                                         | `42P01`                          |
+  | A `GROUP BY` constant that is not a position                                          | `42601`                          |
+  | `SELECT DISTINCT ... ORDER BY` of a column that is not selected                       | `42P10`                          |
+  | An unknown collation                                                                  | `42704`                          |
+  | Text whose collations disagree                                                        | `42P21` or `42P22`               |
+  | A window function where none is allowed, such as in `WHERE`                           | `42P20`                          |
+  | A recursive query that PostgreSQL refuses                                             | `42P19` or `42804`               |
+  | A stray backslash or brace                                                            | `42601`                          |
+  | `COUNT(DISTINCT ...)` over a `JSON` column                                            | `42883`                          |
+  | More than one character after `ESCAPE`                                                | `22025`                          |
+  | `STRING_AGG`, `CONCAT_WS`, `FORMAT` or `DATE_TRUNC` of types they do not take         | `42883` (was `42804`)            |
+  | `UNNEST` of an array parameter or column, or outside `FROM`                           | `0A000` (was `42601` or `42883`) |
+  | `reindex()` or `compact()` of a missing table                                         | `42P01`                          |
+  | Dropping or renaming a column that a view uses                                        | `2BP01`                          |
+  | A `FULL JOIN` with a side that reads the outer query                                  | `0A000`, not wrong rows          |
+  | A subquery in a `MERGE` action that reads the outer row and uses an alias of it again | `0A000`, not wrong rows          |
 
 ### Added
 
@@ -348,6 +350,10 @@ written by 0.x or a beta are refused and left unchanged.
   `STRING_AGG`, and the JSON aggregates; `HAVING` without `GROUP BY`; window frames over time
   (`RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW`); a subquery as the offset or default of
   `LAG` and `LEAD`; and `WINDOW w2 AS (w ...)`.
+- **PostgreSQL's words in type errors (`@minnowdb/core`).** An operator or function that does not take
+  the types you give it now fails with PostgreSQL's message, such as
+  `operator does not exist: text + integer`. Before, the message named internal functions and types,
+  such as `function add(text, int4)`.
 - **Smaller SQL forms (`@minnowdb/core`).** `IS` after a comparison without parentheses, `ISNULL` and
   `NOTNULL`, any text expression after `ESCAPE`, `LIMIT NULL`, `OFFSET NULL`, `OFFSET` before `LIMIT`, and
   row counts above 100,000.
@@ -588,8 +594,14 @@ written by 0.x or a beta are refused and left unchanged.
 - **Changing a key (`@minnowdb/core`).** An `UPDATE` of a key failed with `0A000` when a child table has a
   `NOT ENFORCED` foreign key, when the table references itself, or when a trigger fires another one, and
   a table on the way has a `CHECK` or generated column that builds or compares text, `NUMERIC`, UUID, or
-  JSON values. It now works, and the child rows follow the new key. A `MERGE` that changes no key no
-  longer fails because of the child tables. See
+  JSON values. It now works, and the child rows follow the new key. `MERGE` now takes the same foreign-key
+  actions and triggers as `UPDATE`; before, one that changed a key failed with `0A000` when a foreign key
+  names an `ON UPDATE` action. Two rows can also swap their keys when their table references itself and
+  a child table has the reference in its own key; before, this failed with `23505`. A `MERGE` that
+  deletes a row and gives its key to another row now fails with `0A000` when an `ON DELETE` action has to
+  change children of the deleted row; before, it could keep or change the wrong child rows. An
+  `UPDATE` that swaps the values of a key that references itself (`id INT PRIMARY KEY REFERENCES p (id)`)
+  now fails with `23505`, as in PostgreSQL; before, it never ended. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are

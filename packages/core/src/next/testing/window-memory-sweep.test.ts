@@ -16,7 +16,8 @@ import { WindowOperator } from "../exec/window.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
+// The longest sum of a moving start takes six minutes on CI while coverage is measured.
+vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 
 const MIB = 1 << 20;
 const reach = createReach("window memory sweep", WINDOW_MEMORY_REACH);

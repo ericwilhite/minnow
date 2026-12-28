@@ -165,6 +165,12 @@ export class NativeReferentialMutations {
         return;
       }
       check();
+      /** Another foreign key may have moved a child along already: PostgreSQL finds it no more. */
+      const sharesColumn =
+        entry.kind === "follow" &&
+        child.foreignKeys.some(
+          (other) => other.id !== fk.id && other.columnIds.some((id) => fk.columnIds.includes(id)),
+        );
       const targets =
         entry.kind === "follow"
           ? await scope.following.require(entry.id, signal)
@@ -231,6 +237,15 @@ export class NativeReferentialMutations {
                 changes.length = 0;
               }
             }
+          }
+          if (sharesColumn) {
+            const moves = await scope.checks.referenceChanges(
+              { tableId: child.id, images },
+              fk,
+              signal,
+            );
+            check();
+            if (!moves) continue;
           }
           await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal, "row");
           check();

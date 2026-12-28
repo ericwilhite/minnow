@@ -2435,11 +2435,9 @@ class ComposedSession implements EngineSession {
         this.#state = "failed";
         return failedRun(error);
       }
-      if (!(openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)) {
-        const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
-        if (reach.triggers || reach.unsupportedReferentialActions)
-          return this.#nativeModify(active, activeParams, context, batchInput);
-      }
+      const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
+      if (reach.triggers || reach.unsupportedReferentialActions)
+        return this.#nativeModify(active, activeParams, context, batchInput);
       const writePath = this.#writePath();
       const canRetryClean =
         Object.values(this.#txCounts).every((n) => n === 0) &&
@@ -2462,8 +2460,6 @@ class ComposedSession implements EngineSession {
           signal: context.signal,
         });
         try {
-          if (openRoot.kind === "merge" && rowHookTables(tx.catalog, openRoot) !== null)
-            this.#fireRowTriggers(statement, rowRules, active.plan, context);
           const execution = this.#execute(
             active.plan,
             activeParams,
@@ -2629,10 +2625,7 @@ class ComposedSession implements EngineSession {
   ): StartedWrite {
     const activeRoot = active.plan.root;
     if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-    if (
-      firesTriggers &&
-      !(activeRoot.kind === "merge" && rowHookTables(tx.catalog, activeRoot) !== null)
-    ) {
+    if (firesTriggers) {
       const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
       if (reach.triggers || reach.unsupportedReferentialActions)
         return this.#startNative(active, activeParams, context, tx, input);
@@ -2651,10 +2644,7 @@ class ComposedSession implements EngineSession {
       ...(firesTriggers ? {} : { skipsTriggers: true }),
     });
     let execution: Execution;
-    let tables: readonly number[] | null = null;
     try {
-      if (activeRoot.kind === "merge") tables = rowHookTables(tx.catalog, activeRoot);
-      if (tables !== null) this.#fireRowTriggers(statement, rowRules, active.plan, context);
       execution = this.#execute(
         active.plan,
         activeParams,
@@ -2673,7 +2663,7 @@ class ComposedSession implements EngineSession {
         command: active.command,
         rowCount: summary.rowCount,
         counts: countsOf(summary, active, statement.catalog),
-        tables: tables ?? active.writes,
+        tables: active.writes,
       })),
       results: execution.results,
       columns: active.columns,
@@ -2859,7 +2849,11 @@ class ComposedSession implements EngineSession {
     if (root.op === "modify" && hookTables !== null) {
       if (root.returning !== null || root.onConflict !== null) return byRow(hookTables, root);
       const table = tx.catalog.table(root.tableId);
-      const plan = table === undefined ? null : withOldRow(lowered.plan, table);
+      // (MERGE reads the whole row anyway.)
+      const plan =
+        table === undefined || root.kind === "merge"
+          ? lowered.plan
+          : withOldRow(lowered.plan, table);
       if (plan?.root.op === "modify" && rowHooksTuning.enabled) {
         try {
           return await byRow(hookTables, plan.root, plan);

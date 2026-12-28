@@ -7,6 +7,7 @@
  * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
 import { updateAction, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
+import { UnsupportedPlanError } from "../errors.js";
 import type { Catalog } from "./catalog.js";
 
 export interface ActionPlan {
@@ -23,6 +24,8 @@ export interface ActionPlan {
   readonly refusing: ReadonlySet<number>;
   /** There are such keys, and each only asks about the rows the statement itself deleted. */
   readonly asksFirst: boolean;
+  /** A changed key comes back to itself through foreign keys: what follows it changes it again. */
+  readonly circles: boolean;
 }
 
 /** What one foreign key does to its table when a parent row left or a parent key changed. */
@@ -71,6 +74,15 @@ export function actionPlan(
   if (plan === undefined) known.set(name, (plan = planOf(catalog, tables, new Set(indexes))));
   return plan;
 }
+
+/**
+ * One statement deletes a row of `parent`, gives its key to another row, and rows of `child` still
+ * reference it (transaction.ts `#refuseReusedKeys`, registry-following.ts `prepare`).
+ */
+export const reusedKeyRefusal = (parent: TableDef, child: TableDef): UnsupportedPlanError =>
+  new UnsupportedPlanError(
+    `a statement that deletes a row of table "${parent.name}" and gives its key to another row while table "${child.name}" references the deleted row: delete it in a statement of its own first`,
+  );
 
 interface KeyOfParent {
   readonly child: TableDef;
@@ -205,10 +217,19 @@ function planOf(
     refusals: all.reduce((sum, step) => sum + refusalsOf(step), 0),
     refusing: new Set([...refusing].map(({ key }) => key.id)),
     asksFirst: refusing.size > 0 && [...refusing].every(({ does }) => does === "asks"),
+    circles: all.some(isInCircle),
   };
 }
 
 const NOTHING: ReadonlySet<number> = new Set();
+
+/** Whether the values `step` writes lead to the same step again. */
+function isInCircle(step: Step): boolean {
+  const met = new Set(step.next);
+  // (The walk meets what it adds.)
+  for (const { does, next } of met) if (does === "assigns") for (const one of next) met.add(one);
+  return step.does === "assigns" && met.has(step);
+}
 
 const isGenerated = ({ columns }: TableDef, columnId: number): boolean =>
   columns.some(({ id, generatedSql }) => id === columnId && generatedSql !== null);

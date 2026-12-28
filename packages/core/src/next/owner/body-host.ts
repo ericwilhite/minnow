@@ -23,6 +23,7 @@ import type { RegistryTargets } from "./registry-targets.js";
 import { PrepaidQueryGovernor, type PrepaidQueryScope } from "./prepaid-query.js";
 import { nativePlanCatalogCompatible } from "./native-input.js";
 import { rowsMeetSequences, SHARED_SEQUENCE } from "./sequence-order.js";
+import { clauseAt, mergeClauses, type MergeClause } from "./native-merge.js";
 import type { NativeBodyPrograms, NativeBodyProgram } from "./body-programs.js";
 const INPUT = 12,
   ROW = 13;
@@ -98,6 +99,16 @@ function sourceReference(vector: Vector, row: number): { flat: FlatVector | null
   const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
   sourceSlot(vector, row, slot);
   return slot;
+}
+/** What the rows of a program write. Only MERGE has several clauses. */
+function clausesOf(program: NativeBodyProgram | null): readonly MergeClause[] {
+  const { plan } = program ?? invalid(),
+    { root } = plan;
+  if (root.op !== "modify") invalid();
+  const { kind } = root;
+  if (kind === "insert") return [{ kind, columnIds: [], start: 0 }];
+  if (kind === "update" || kind === "delete") return [{ kind, columnIds: root.assigned, start: 1 }];
+  return mergeClauses(plan) ?? invalid();
 }
 export class NativeBodyHost implements TriggerBodyHost {
   #scope: NativeBodyHostScope | null;
@@ -232,7 +243,12 @@ export class NativeBodyHost implements TriggerBodyHost {
     }
     return true;
   }
-  async #putRow(frame: Frame, raw: RowImageRef, rowId: number | null): Promise<void> {
+  async #putRow(
+    frame: Frame,
+    raw: RowImageRef,
+    rowId: number | null,
+    clause: number,
+  ): Promise<void> {
     const p = frame.program ?? invalid(),
       root = p.plan.root,
       command = frame.command ?? invalid(),
@@ -247,6 +263,7 @@ export class NativeBodyHost implements TriggerBodyHost {
     view.setFloat64(24, root.tableId, true);
     view.setFloat64(32, rowId ?? -1, true);
     view.setFloat64(40, raw.row, true);
+    view.setFloat64(56, clause, true);
     await this.scope.directory.put(ROW, id, record);
     this.#check();
     this.#nextRow = id;
@@ -255,7 +272,12 @@ export class NativeBodyHost implements TriggerBodyHost {
   async #readRow(
     frame: Frame,
     offset: number,
-  ): Promise<{ id: number | null; raw: RowImageRef; images: RowImageRef | null }> {
+  ): Promise<{
+    id: number | null;
+    raw: RowImageRef;
+    images: RowImageRef | null;
+    write: MergeClause;
+  }> {
     const record = this.#record ?? invalid();
     integer(offset);
     if (offset >= frame.count) invalid();
@@ -280,6 +302,7 @@ export class NativeBodyHost implements TriggerBodyHost {
       id: id === -1 ? null : id,
       raw: { spoolId: this.scope.rootId, row: raw },
       images: images === 0 ? null : { spoolId: this.scope.rootId, row: images },
+      write: clausesOf(frame.program)[v.getFloat64(56, true)] ?? invalid(),
     };
   }
   async #completeRow(frame: Frame, offset: number, signal: AbortSignal): Promise<void> {
@@ -287,7 +310,8 @@ export class NativeBodyHost implements TriggerBodyHost {
       root = p.plan.root;
     if (root.op !== "modify") invalid();
     const table = this.scope.statement.catalog.table(root.tableId) ?? invalid(),
-      row = await this.#readRow(frame, offset);
+      row = await this.#readRow(frame, offset),
+      { kind, columnIds, start } = row.write;
     const link = (columnId: number): RegistryImageLink => ({
       image: row.raw,
       side: "new",
@@ -296,21 +320,21 @@ export class NativeBodyHost implements TriggerBodyHost {
     let images: RowImageRef;
     frame.old.length = frame.next.length = frame.patches.length = 0;
     try {
-      if (root.kind === "insert") {
-        for (let i = 0; i < table.columns.length; i++) frame.next.push(link(i + 1));
+      if (kind === "insert") {
+        for (let i = 0; i < table.columns.length; i++) frame.next.push(link(start + i + 1));
         images = await this.scope.images.compose(table.id, null, frame.next, signal);
       } else {
         if (row.id === null) invalid();
         let old: RowImageRef;
         if (root.oldRow) {
-          const start = 1 + (root.kind === "update" ? root.assigned.length : 0);
-          for (let i = 0; i < table.columns.length; i++) frame.old.push(link(start + i + 1));
+          const first = start + columnIds.length;
+          for (let i = 0; i < table.columns.length; i++) frame.old.push(link(first + i + 1));
           old = await this.scope.images.compose(table.id, frame.old, null, signal);
         } else old = await this.scope.prefix.capture(table.id, row.id, signal);
-        if (root.kind === "delete") images = old;
+        if (kind === "delete") images = old;
         else {
-          for (const [i, columnId] of root.assigned.entries())
-            frame.patches.push({ columnId, value: link(i + 2) });
+          for (const [i, columnId] of columnIds.entries())
+            frame.patches.push({ columnId, value: link(start + i + 1) });
           images = await this.scope.images.derive(old, "old", frame.patches, signal);
         }
       }
@@ -371,6 +395,7 @@ export class NativeBodyHost implements TriggerBodyHost {
   ): Promise<Frame["terminal"]> {
     const root = request.plan.root;
     if (root.op !== "modify") invalid();
+    const clauses = clausesOf(program);
     const preTargets = root.kind === "update" && root.onRepeat === "error" && !root.uniqueTargets;
     return program.input.run(
       {
@@ -405,9 +430,13 @@ export class NativeBodyHost implements TriggerBodyHost {
                   this.#identity(request, frame);
                   pin.checkRead();
                   const row = batch.selection?.rows[k] ?? k,
-                    locator = batch.columns[0];
+                    locator = batch.columns[0],
+                    clause = root.kind === "merge" ? clauseAt(batch.columns, row) : 0;
+                  if (clause === null) continue;
+                  const { kind } = clauses[clause] ?? invalid();
+                  if (kind === "nothing") continue;
                   let rowId: number | null = null;
-                  if (root.kind !== "insert") {
+                  if (kind !== "insert") {
                     if (!locator) invalid();
                     if (
                       !preTargets &&
@@ -425,7 +454,7 @@ export class NativeBodyHost implements TriggerBodyHost {
                   );
                   this.#identity(request, frame);
                   pin.checkRead();
-                  await this.#putRow(frame, image, rowId);
+                  await this.#putRow(frame, image, rowId, clause);
                   pin.checkRead();
                 }
               } finally {
@@ -468,6 +497,7 @@ export class NativeBodyHost implements TriggerBodyHost {
         this.#identity(request, frame);
         const root = request.plan.root;
         if (root.op !== "modify") invalid();
+        const clauses = clausesOf(program);
         for (let floor = 0; ;) {
           query = new PrepaidQueryGovernor(this.scope.query, floor);
           try {
@@ -501,9 +531,11 @@ export class NativeBodyHost implements TriggerBodyHost {
         // order anyway; more are not when both sides take values from one sequence.
         if (
           frame.count > 1 &&
-          (root.kind === "insert" || root.kind === "update" || root.kind === "delete") &&
-          rowsMeetSequences(request.plan, [root.kind], this.scope.statement.catalog, (body) =>
-            this.scope.programs.planOf(body),
+          rowsMeetSequences(
+            request.plan,
+            clauses.flatMap(({ kind }) => (kind === "nothing" ? [] : [kind])),
+            this.scope.statement.catalog,
+            (body) => this.scope.programs.planOf(body),
           )
         )
           throw new UnsupportedPlanError(SHARED_SEQUENCE);
@@ -547,13 +579,13 @@ export class NativeBodyHost implements TriggerBodyHost {
     frame.phase = "apply";
     return this.#work(request.command, async () => {
       const root = request.plan.root;
-      if (root.op !== "modify" || !(["insert", "update", "delete"] as string[]).includes(root.kind))
-        invalid();
+      if (root.op !== "modify") invalid();
       for (let offset = 0; offset < frame.count; offset++) {
         await this.scope.checkpoint();
         this.#identity(request, frame);
         const row = await this.#readRow(frame, offset);
-        if (!row.images) invalid();
+        const { kind } = row.write;
+        if (!row.images || kind === "nothing") invalid();
         if (row.id !== null) {
           const current = await this.scope.targets.resolve(root.tableId, row.id);
           if (current?.rowId !== row.id)
@@ -563,7 +595,7 @@ export class NativeBodyHost implements TriggerBodyHost {
         await this.scope.rows.write(
           request.command,
           root.tableId,
-          root.kind as "insert" | "update" | "delete",
+          kind,
           row.images,
           row.id,
           request.hooks,

@@ -142,6 +142,9 @@ export class NativeCommandReach {
       this.#push(root.tableId, "insert", 1, null);
     if (root.kind === "update") this.#push(root.tableId, "update", 1, root.assigned);
     if (root.kind === "delete") this.#push(root.tableId, "delete", 1, null);
+    for (const { action } of root.merge?.actions ?? [])
+      if (action.kind !== "nothing")
+        this.#push(root.tableId, action.kind, 1, action.kind === "update" ? action.assigned : null);
     if (root.kind === "upsert" && root.onConflict?.action === "update")
       this.#push(
         root.tableId,
