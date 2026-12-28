@@ -1227,11 +1227,13 @@ export class FirstKeyThreshold {
   observeBatch(vector: Vector, ids: Uint16Array | null, count: number): void {
     const heap = this.#heap;
     if (this.#heapDisabled || heap === null || count === 0) return;
-    if (vector.form !== "flat") {
-      this.#heapDisabled = true;
-      return;
-    }
-    const data = vector.data;
+    const flat =
+      vector.form === "flat"
+        ? vector
+        : vector.form === "dictionary"
+          ? vector.dictionary
+          : vector.value;
+    const data = flat.data;
     let values: ArrayLike<number>;
     let isInt64 = false;
     let mayHaveNaN = false;
@@ -1249,7 +1251,6 @@ export class FirstKeyThreshold {
     }
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
-    const validity = vector.validity;
     const keep = this.#heapKeep;
     let size = this.#heapSize;
     let nullBest = this.#nullBestCount;
@@ -1339,59 +1340,141 @@ export class FirstKeyThreshold {
       heap[i] = v;
     };
 
-    if (validity === null && !mayHaveNaN) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else if (validity === null) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (v !== v) {
-          if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
+    if (vector.form === "constant") {
+      const isNull = flat.validity !== null && ((flat.validity[0] ?? 0) & 1) === 0;
+      if (isNull) {
+        if (nullsFirst) {
+          nullBest += count;
+          need = Math.max(0, keep - nullBest - nanBest);
+          while (size > need) popWorst();
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
-          if (nullsFirst) {
-            nullBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
-        }
-        const v = values[row] ?? 0;
+      } else {
+        const v = values[0] ?? 0;
         if (mayHaveNaN && v !== v) {
           if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
+            nanBest += count;
+            need = Math.max(0, keep - nullBest - nanBest);
+            while (size > need) popWorst();
           }
-          continue;
+        } else {
+          const times = Math.min(count, need);
+          for (let i = 0; i < times; i++) {
+            if (size >= need && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0))) break;
+            pushVal(v);
+          }
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
+      }
+    } else if (vector.form === "dictionary") {
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = flat.validity;
+      if (validity === null && dictValidity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[codes[row] ?? 0] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const code = codes[row] ?? 0;
+          if (
+            dictValidity !== null &&
+            (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+          ) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[code] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      }
+    } else {
+      const validity = vector.validity;
+      if (validity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else if (validity === null) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[row] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
       }
     }
 
@@ -1465,6 +1548,122 @@ export class FirstKeyThreshold {
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
     let n = 0;
+    if (vector.form === "constant") {
+      if (!this.accepts(vector, 0)) return 0;
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (this.#null && !nullsFirst) {
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (vector.form === "dictionary" && !this.#null) {
+      const dict = vector.dictionary;
+      const data = dict.data;
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = dict.validity;
+      if (
+        !this.#integer &&
+        (data.layout === "f64" ||
+          data.layout === "f32" ||
+          data.layout === "i32" ||
+          data.layout === "bool")
+      ) {
+        const values = data.values;
+        const bound = this.#value;
+        const nanBound = bound !== bound;
+        if (validity === null && dictValidity === null) {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            const value = values[codes[row] ?? 0] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        }
+        return n;
+      }
+      if (
+        this.#integer &&
+        this.#safeInt &&
+        data.layout === "int64" &&
+        data.values.repr === "safe"
+      ) {
+        const values = data.values.values;
+        const bound = this.#value;
+        if (validity === null && dictValidity === null) {
+          if (desc) {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) >= bound) out[n++] = row;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) <= bound) out[n++] = row;
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (desc ? value >= bound : value <= bound) out[n++] = row;
+          }
+        }
+        return n;
+      }
+    }
     const plain = vector.form === "flat" ? vector : null;
     if (plain !== null && !this.#null) {
       const data = plain.data;

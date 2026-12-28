@@ -1,6 +1,6 @@
 /** First-key prefilters are conservative: a tie must reach PostgreSQL's full ORDER BY. */
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
@@ -35,6 +35,9 @@ const reach = createReach("next-topn-first", [
   "adjacent int64 words",
   "safe threshold wide input",
   "non-null float specials",
+  "dictionary heap bootstrap",
+  "dictionary text gate",
+  "single key encode on threshold pass",
 ]);
 let pg: PGlite;
 beforeAll(async () => {
@@ -258,3 +261,231 @@ for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
     reach.beginHistory();
     reach.reach("non-null float specials");
   });
+
+for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
+  it(`dictionary FirstKeyThreshold bootstraps heap and matches PGlite seed ${String(seed)}`, async () => {
+    const { FirstKeyThreshold } = await import("./sort-keys.js");
+    const random = mulberry32(seed);
+    for (const [type, sqlType, pool] of [
+      [INT, "int", [null, -2147483648, -5, 0, 7, 42, 2147483647]],
+      [DBL, "float8", [null, NaN, -Infinity, -0, 0, 1.5, 99.5, Infinity]],
+      [BOOL, "bool", [null, false, true]],
+    ] as const) {
+      const dictValues = [...pool];
+      const dict = vectorOf(type, dictValues);
+      if (dict.form !== "flat") throw new Error("Expected flat dictionary");
+      const rows = 512;
+      const codes = new Int32Array(rows);
+      const data: Row[] = [];
+      for (let i = 0; i < rows; i++) {
+        const code = Math.floor(random() * dictValues.length);
+        codes[i] = code;
+        data.push([i, dictValues[code] ?? null]);
+      }
+      // Also introduce row-level NULLs on top of dictionary-level NULLs.
+      const validity = new Uint32Array(Math.ceil(rows / 32)).fill(0xffff_ffff);
+      for (let i = 0; i < rows; i += 17) {
+        validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
+        data[i] = [i, null];
+      }
+      const vec: Vector = {
+        form: "dictionary",
+        type,
+        length: rows,
+        codes,
+        dictionary: dict,
+        dictionaryId: 1,
+        validity,
+      };
+      for (const direction of ["asc", "desc"] as const)
+        for (const nulls of ["first", "last"] as const) {
+          const keep = 12;
+          const gate = new FirstKeyThreshold({ column: 0, direction, nulls, collation: null }, keep);
+          gate.observeBatch(vec, null, rows);
+          expect(gate.ready, `${sqlType} ${direction} ${nulls}`).toBe(true);
+          const out = new Uint16Array(rows);
+          const n = gate.filter(vec, null, rows, out);
+          const kept = new Set(out.subarray(0, n));
+          // Every row in PostgreSQL's top-k WITH TIES must survive the conservative gate.
+          await pg.exec(
+            `DROP TABLE IF EXISTS dgate;CREATE TABLE dgate(id int,x ${sqlType});INSERT INTO dgate VALUES ${data.map(([id, x]) => `(${String(id)},${x === null ? "NULL" : `'${String(x)}'::${sqlType}`})`).join(",")}`,
+          );
+          const expected = (
+            await pg.query<{ id: number }>(
+              `SELECT id FROM dgate ORDER BY x ${direction} NULLS ${nulls} FETCH FIRST ${String(keep)} ROWS WITH TIES`,
+            )
+          ).rows.map((r) => r.id);
+          for (const id of expected) expect(kept.has(id)).toBe(true);
+          expect(n).toBe(expected.length);
+        }
+    }
+    reach.beginHistory();
+    reach.reach("dictionary heap bootstrap");
+  }, 60000);
+
+for (const seed of seedsFor("next-topn-first", [0x701, 0x325]))
+  it(`top-N avoids double key encoding and filters dictionary text before encoding seed ${String(seed)}`, async () => {
+    const { SortKeyEncoder } = await import("./sort-keys.js");
+    const random = mulberry32(seed);
+    const TEXT = { kind: "text" as const };
+    const dictSize = 64;
+    const dictStrings = Array.from({ length: dictSize }, (_, i) => `k_${String(i).padStart(4, "0")}`);
+    const dictVec = vectorOf(TEXT, dictStrings);
+    if (dictVec.form !== "flat") throw new Error("Expected flat text dictionary");
+
+    // 1. Ascending numeric + text key with ORDER BY x DESC, t ASC: batch 0 ties 300 rows to set
+    // `#threshold`, then later batches have strictly larger keys (every surviving row beats
+    // `#threshold`, so `m === count`). SortKeyEncoder.encode must encode each passing batch once,
+    // not twice.
+    const ascRows: Row[] = [];
+    for (let i = 0; i < 300; i++) ascRows.push([0, `row_0_${String(i).padStart(4, "0")}`]);
+    for (let b = 1; b <= 6; b++) {
+      for (let i = 0; i < 300; i++) ascRows.push([b, `row_${String(b)}_${String(i).padStart(4, "0")}`]);
+    }
+    const ascBatches = batchesOf([INT, TEXT], ascRows, { batchRows: 300 });
+    const origEncode = Object.getOwnPropertyDescriptor(SortKeyEncoder.prototype, "encode")
+      ?.value as typeof SortKeyEncoder.prototype.encode;
+    let encodedRows = 0;
+    const encodeSpy = vi
+      .spyOn(SortKeyEncoder.prototype, "encode")
+      .mockImplementation(function (
+        this: InstanceType<typeof SortKeyEncoder>,
+        cols,
+        ids,
+        from,
+        count,
+        sub,
+      ) {
+        encodedRows += count;
+        return origEncode.call(this, cols, ids, from, count, sub);
+      });
+    try {
+      const governor = new Governor(64 << 20);
+      const grant = await governor.admit({
+        label: "topn-asc",
+        minimumBytes: sortMinimumBytes([INT, TEXT]),
+        spillable: true,
+      });
+      const spill = new MemorySpillService();
+      const sink = new CollectSink();
+      const op = new SortOperator(
+        {
+          types: [INT, TEXT],
+          keys: [
+            { column: 0, direction: "desc", nulls: "last", collation: null },
+            { column: 1, direction: "asc", nulls: "last", collation: null },
+          ],
+          limit: 10,
+          offset: 0,
+          withTies: false,
+        },
+        { grant, spill, queryId: 10 },
+        sink,
+      );
+      await drive(new ArraySource(ascBatches), op);
+      await op.closed;
+      expect(sink.rows.map((r) => r[1])).toEqual(
+        Array.from({ length: 10 }, (_, k) => `row_6_${String(k).padStart(4, "0")}`),
+      );
+      // 7 batches x 300 tied rows = 2,100 rows total; without double-encoding, encodedRows === 2100
+      // (with double-encoding on batches 1..6 when m === count, encodedRows === 3900).
+      expect(encodedRows).toBe(2100);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+    } finally {
+      encodeSpy.mockRestore();
+    }
+
+    // 2. Dictionary-encoded leading TEXT key (random distribution) with secondary key:
+    // TextFirstGate activates after the first batch and rejects worse text values before encoding.
+    const txtRows: Row[] = [];
+    const txtBatches = [];
+    for (let b = 0; b < 8; b++) {
+      const len = 512;
+      const codes = new Int32Array(len);
+      const ids: Row[] = [];
+      for (let i = 0; i < len; i++) {
+        const id = b * len + i;
+        const code = Math.floor(random() * dictSize);
+        codes[i] = code;
+        const row: Row = [dictStrings[code] ?? null, id];
+        txtRows.push(row);
+        ids.push(row);
+      }
+      const idVec = vectorOf(
+        INT,
+        ids.map((r) => r[1] ?? 0),
+      );
+      const dictCol: Vector = {
+        form: "dictionary",
+        type: TEXT,
+        length: len,
+        codes,
+        dictionary: dictVec,
+        dictionaryId: 1,
+        validity: null,
+      };
+      txtBatches.push({ length: len, columns: [dictCol, idVec], selection: null });
+    }
+    await pg.exec(
+      `DROP TABLE IF EXISTS tgate;CREATE TABLE tgate(k text,id int);INSERT INTO tgate VALUES ${txtRows.map(([k, id]) => `('${String(k)}',${String(id)})`).join(",")}`,
+    );
+    const expectedText = (
+      await pg.query<{ id: number }>(
+        "SELECT id FROM tgate ORDER BY k DESC NULLS LAST, id ASC LIMIT 10",
+      )
+    ).rows.map((r) => r.id);
+
+    encodedRows = 0;
+    const encodeSpy2 = vi
+      .spyOn(SortKeyEncoder.prototype, "encode")
+      .mockImplementation(function (
+        this: InstanceType<typeof SortKeyEncoder>,
+        cols,
+        ids,
+        from,
+        count,
+        sub,
+      ) {
+        encodedRows += count;
+        return origEncode.call(this, cols, ids, from, count, sub);
+      });
+    try {
+      const governor = new Governor(64 << 20);
+      const grant = await governor.admit({
+        label: "topn-text",
+        minimumBytes: sortMinimumBytes([TEXT, INT]),
+        spillable: true,
+      });
+      const spill = new MemorySpillService();
+      const sink = new CollectSink();
+      const op = new SortOperator(
+        {
+          types: [TEXT, INT],
+          keys: [
+            { column: 0, direction: "desc", nulls: "last", collation: null },
+            { column: 1, direction: "asc", nulls: "last", collation: null },
+          ],
+          limit: 10,
+          offset: 0,
+          withTies: false,
+        },
+        { grant, spill, queryId: 11 },
+        sink,
+      );
+      await drive(new ArraySource(txtBatches), op);
+      await op.closed;
+      expect(sink.rows.map((r) => r[1])).toEqual(expectedText);
+      // Batch 0 (512 rows) establishes TextFirstGate; batches 1..7 (~3,584 rows) filter before
+      // encoding, so total encoded rows stay far below total (4096) — without early compaction and
+      // pre-filter, all 4,096 rows get encoded.
+      expect(encodedRows).toBeLessThan(1500);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+    } finally {
+      encodeSpy2.mockRestore();
+    }
+    reach.beginHistory();
+    reach.reach("dictionary text gate");
+    reach.reach("single key encode on threshold pass");
+  }, 60000);
