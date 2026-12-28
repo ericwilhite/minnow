@@ -8,7 +8,8 @@
  *
  * Two documented differences remain. A reference without ON UPDATE follows its parent, so PostgreSQL
  * gets ON UPDATE CASCADE for it. And one statement may hand a key from row to row, where PostgreSQL
- * may meet the key while another row still has it (23505); PostgreSQL then takes the rows over.
+ * may meet the key while another row still has it (23505); PostgreSQL then takes the rows over. Where
+ * an upsert hands on another unique value, PostgreSQL runs it again and checks that at the end.
  *
  * Limits: a NOT ENFORCED reference, which PostgreSQL does not move, the batch methods, mergeKey and
  * resolveKey are left to mutable-keys-generated.test.ts, which has a retention of 0 too.
@@ -88,7 +89,11 @@ class Pair extends EnginePeer {
       (error: unknown): Answer => ({ refused: stateOf(error) }),
     );
     if ("refused" in theirs && this.#open) await pg.exec("ROLLBACK TO SAVEPOINT statement");
-    if ("refused" in theirs && theirs.refused === "23505" && "affected" in answer) {
+    const isLate = "refused" in theirs && theirs.refused === "23505" && "affected" in answer;
+    if (isLate && step.text.startsWith("INSERT")) {
+      expect(answer, step.text).toEqual(await this.#checkedAtTheEnd(step));
+      reach.reach("a unique value handed on by an upsert");
+    } else if (isLate) {
       expect(/^(UPDATE|MERGE)/.test(step.text), step.text).toBe(true);
       reach.reach("a key handed from row to row");
       await this.#takeOver();
@@ -97,6 +102,28 @@ class Pair extends EnginePeer {
       reach.reach("refused by both");
     } else expect(answer, step.text).toEqual(theirs);
     return answer;
+  }
+  /** PostgreSQL's answer to an upsert if only its conflict target is checked row by row. */
+  async #checkedAtTheEnd(step: Step): Promise<Answer> {
+    const [, name, target] = sure(
+      /^INSERT INTO (\w+) .* ON CONFLICT \(([^)]*)\) DO UPDATE /su.exec(step.text) ?? undefined,
+    );
+    const { unique } = sure(this.world.tables.find((table) => table.name === name));
+    const check = async (when: string): Promise<void> => {
+      for (const column of unique.filter((one) => one !== target)) {
+        const key = `${sure(name)}_${column}_key`;
+        await pg.exec(
+          `ALTER TABLE ${sure(name)} DROP CONSTRAINT ${key}, ADD CONSTRAINT ${key} UNIQUE (${column}) ${when}`,
+        );
+      }
+    };
+    if (!this.#open) await pg.exec("BEGIN");
+    await check("DEFERRABLE INITIALLY DEFERRED");
+    const result = await step.engine(this.#postgres as unknown as SqlExecutor);
+    await pg.exec("SET CONSTRAINTS ALL IMMEDIATE");
+    await check("");
+    if (!this.#open) await pg.exec("COMMIT");
+    return { affected: result?.affectedRows ?? 0 };
   }
   async #takeOver(): Promise<void> {
     await pg.exec("SET session_replication_role = replica");

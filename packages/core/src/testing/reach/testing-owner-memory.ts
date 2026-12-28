@@ -3061,6 +3061,7 @@ export const MUTABLE_KEYS_LIVE_REACH = [
 /** next/testing/mutable-keys-off-pglite.test.ts: what PostgreSQL was asked with forwarding off. */
 export const MUTABLE_KEYS_OFF_REACH = [
   "a key handed from row to row",
+  "a unique value handed on by an upsert",
   "refused by both",
   "swap",
   "shift",
