@@ -1,11 +1,9 @@
 /**
  * Tabs that must find their way back after an upgrade went wrong, in real browsers over real
  * storage: a stale cache beside a newer tab that cannot host, a superseded tab whose database went
- * straight to another old tab, a newer tab that
- * closes as it takes over, a broker that says nothing, a server that is away while the host
- * tab closes, and a page that
- * the browser keeps without running it. Builds and tabs as
- * in upgrade-tabs.spec.ts.
+ * straight to another old tab, a newer tab that closes as it takes over, a broker that says nothing,
+ * a server that is away while the host tab closes, a page that stops or that the browser keeps
+ * without running it, and a worker that ends. Builds and tabs as in upgrade-tabs.spec.ts.
  *
  * Authority: /docs/engine/workers, "A tab that is too old", "Keep the worker files of older
  * builds" and "Without a shared broker". A page reloads by itself about once a minute at most, comes
@@ -372,6 +370,51 @@ for (const store of ["opfs", "indexeddb"] as const) {
     });
   });
 
+  test(`${store}: a tab stopped as it gets the host lock holds up neither of two waiting tabs, nor itself later`, async ({
+    context,
+  }) => {
+    test.setTimeout(90_000);
+    await context.addInitScript(canBreak);
+    await withApp(context, store, current, async (app) => {
+      await app.open("first", { work: "write" });
+      await app.answers("first", current);
+      const pages = new Map<string, Page>();
+      const stopAsHost = (page: Page, stop: boolean) =>
+        page.evaluate((value) => {
+          (window as unknown as BreakableWindow).broken.stopAsHost = value;
+        }, stop);
+      for (const tab of ["a", "b", "c"]) {
+        const page = await app.open(tab, { work: "write" });
+        await app.answers(tab, current);
+        pages.set(tab, page);
+      }
+      for (const page of pages.values()) await stopAsHost(page, true);
+      // Whichever gets the lock stops; the lock of a stopped tab stays with it for 5 s.
+      const opened = context.waitForEvent("dialog");
+      await app.close("first");
+      const dialog = await opened;
+      const stopped = Date.now();
+      const others = [...pages].filter(([, page]) => page !== dialog.page());
+      for (const [, page] of others) await stopAsHost(page, false);
+      const back = [...pages.keys()].filter((tab) => !others.some(([name]) => name === tab));
+      const waiting = others.map(([tab]) => tab);
+      await app.answersAfter(waiting, stopped + 500, 40_000);
+      const pauses = waiting.map((tab) => longestPause(app, tab, stopped));
+      await dialog.accept();
+      const wentOn = Date.now();
+      await app.answersAfter(back, wentOn, 40_000);
+      const own =
+        (app.site.of(back[0] ?? "", "answer").find(({ t }) => t > wentOn)?.t ?? 0) - wentOn;
+      test.info().annotations.push({
+        type: "pauses of the waiting tabs, and of the stopped tab once it goes on",
+        description: [...pauses, own].map((ms) => `${String(Math.round(ms))} ms`).join(", "),
+      });
+      expect(Math.max(...pauses), "longest pause of a waiting tab").toBeLessThan(9_000);
+      expect(own, "first answer of the stopped tab").toBeLessThan(3_000);
+      await app.audit(waiting[0] ?? "", [current]);
+    });
+  });
+
   for (const when of ["runs", "starts"] as const)
     test(`${store}: a page whose worker ends as it ${when} has the next one at once`, async ({
       context,
@@ -427,37 +470,51 @@ for (const store of ["opfs", "indexeddb"] as const) {
   });
 
   // No browser under Playwright keeps a page in the back/forward cache, so the events are the
-  // test's own, and so is what WebKit does to the page's locks meanwhile.
+  // test's own, and so is what WebKit does to the page's locks meanwhile. The page writes nothing
+  // from then on, as it runs no code there; what it asked for as it left stays unanswered.
   for (const role of ["host", "connected"] as const)
-    test(`${store}: a ${role} tab back from the back/forward cache without its locks works at once`, async ({
-      context,
-    }) => {
-      await withApp(context, store, current, async (app) => {
-        await context.addInitScript(canLoseLocks);
-        if (role === "connected") {
-          await app.open("other", { work: "write" });
-          await app.answers("other", current);
-        }
-        const page = await app.open("back", { work: "write" });
-        await app.answers("back", current);
-        await page.evaluate(() => {
-          dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    for (const leaves of ["with a live query", "with a call in its pagehide handler"] as const)
+      test(`${store}: a ${role} tab that left ${leaves} works at once when it is back from the back/forward cache without its locks`, async ({
+        context,
+      }) => {
+        await withApp(context, store, current, async (app) => {
+          await context.addInitScript(canLoseLocks);
+          if (role === "connected") {
+            await app.open("other", { work: "write" });
+            await app.answers("other", current);
+          }
+          const page = await app.open("back", { work: "write" });
+          await app.answers("back", current);
+          await page.evaluate(async (live) => {
+            const tab = (window as TabWindow).minnowTab;
+            tab?.stop();
+            if (live) await tab?.openLive();
+          }, leaves === "with a live query");
+          await page.evaluate((calls) => {
+            dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            if (calls) void (window as TabWindow).minnowTab?.ids().catch(() => undefined);
+            dispatchEvent(new Event("test:lose-locks"));
+          }, leaves === "with a call in its pagehide handler");
+          if (role === "host") {
+            await app.open("other", { work: "write" });
+            await app.answers("other", current);
+          } else await page.waitForTimeout(500);
+          const pause = await page.evaluate(async () => {
+            dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+            const returned = performance.now();
+            const tab = (window as TabWindow).minnowTab;
+            // A call of a session that was lost may fail; the next one has a new session.
+            await tab?.ids().catch(() => tab.ids());
+            return performance.now() - returned;
+          });
+          test.info().annotations.push({
+            type: "first answer after the return",
+            description: `${String(Math.round(pause))} ms`,
+          });
+          expect(pause, "first answer after the return").toBeLessThan(3_000);
+          await app.audit("other", [current]);
         });
-        if (role === "host") {
-          await app.open("other", { work: "write" });
-          await app.answers("other", current);
-        }
-        await page.evaluate(() => dispatchEvent(new Event("test:lose-locks")));
-        await page.waitForTimeout(500);
-        await page.evaluate(() => {
-          dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-        });
-        const returned = Date.now();
-        await app.answersAfter(["back", "other"], returned + 3_000, 5_000);
-        expect(longestPause(app, "back", returned), "pause after the return").toBeLessThan(3_000);
-        await app.audit("other", [current]);
       });
-    });
 
   // A page that the browser froze, or that is in the back/forward cache, was told so and then runs
   // no code. The debugger stops this one: Playwright's browsers keep no page in that cache, and

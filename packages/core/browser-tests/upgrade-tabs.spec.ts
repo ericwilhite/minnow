@@ -217,9 +217,10 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await app.close("new");
       await app.answers("owner", laterFormat);
       // The stale tab may start the old build again and find the newer one hosting: both are fine.
+      // If it is refused, it reloads at once, and again after 1 s (engine/workers.mdx).
       await app.answersAfter(["owner"], Date.now() + 2_000);
       expect(app.reloads("owner")).toBe(1);
-      expect(app.reloads("other")).toBeLessThanOrEqual(1);
+      expect(app.reloads("other")).toBeLessThanOrEqual(2);
       expect(app.unsettled("owner")).toEqual([]);
       await app.audit("owner", [current, laterFormat]);
     });

@@ -15,6 +15,8 @@ import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs
 const MOST_STARTS = 10;
 /** An older tab's writes may pause this long while a newer one tries to take over. */
 const LONGEST_STALL_MS = 3_000;
+/** A page tries a worker file that is gone for 15 s (engine/workers.mdx), and then reloads. */
+const FILE_GONE_MS = 22_000;
 
 let current: Build;
 let newer: Build;
@@ -75,21 +77,26 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.answers("new", newer);
         await app.answersAfter(["old"], Date.now());
         const before = startsOf(app, current);
+        const closed = Date.now();
         await app.close("new");
         await page.waitForTimeout(5_000);
         expect
           .soft(startsOf(app, current) - before, "tries to start the missing worker")
           .toBeLessThan(MOST_STARTS);
         if (whenSuperseded === "reload") {
-          await app.answers("old", newer);
+          await app.answers("old", newer, FILE_GONE_MS);
           expect(app.reloads("old")).toBe(1);
         } else {
           await expect
-            .poll(() => app.site.of("old", "error").at(-1), { timeout: 10_000 })
+            .poll(() => app.site.of("old", "error").at(-1), { timeout: FILE_GONE_MS })
             .toMatchObject({ name: "SupersededError", reason: "workerUnavailable" });
           expect(app.reloads("old")).toBe(0);
           expect(app.unsettled("old"), "every write has an outcome").toEqual([]);
         }
+        test.info().annotations.push({
+          type: "time without a worker file",
+          description: `${String(Date.now() - closed)} ms`,
+        });
         if (whenSuperseded === "reload") await app.audit("old", [current, newer]);
       });
     });
