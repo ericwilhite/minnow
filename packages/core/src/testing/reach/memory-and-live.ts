@@ -292,4 +292,5 @@ export const LIVE_SKIP_REACH = [
   "coalescedDispatch",
   "keyChange",
   "smallCap",
+  "restingNotSkipped",
 ] as const;

@@ -667,9 +667,12 @@ written by 0.x or a beta are refused and left unchanged.
   no longer run before the last of many statements sent at once. `close()` waits for open transactions
   and no longer hangs among many requests.
 - **Live queries (`@minnowdb/core`).** They no longer miss some updates to columns outside the primary
-  key. When memory is short for a moment, they keep their last result and run again; the error shows
-  only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
-  until the next request; they now follow again by themselves when an owner answers.
+  key. When memory is short for a moment, they keep their last result and run again. If a result still
+  cannot be brought up to date after a few tries, the live query now says so: its status becomes
+  `"error"` beside the last rows, after five seconds if other work holds the memory, and at once if the
+  result can never fit. It runs again by itself when its data changes or memory comes back. After a tab
+  gave up on a hung owner, its live queries stayed on old data until the next request; they now follow
+  again by themselves when an owner answers.
 - **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
   `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
   browser does for event listeners. The other listeners still run.

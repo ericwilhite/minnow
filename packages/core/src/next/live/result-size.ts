@@ -1,5 +1,6 @@
 /** What the values of a live query take while the owner keeps them: its parameters and its result. */
 import type { FramePayload } from "../owner/frame.js";
+import { LIVE_MOVED_BYTES } from "./constants.js";
 import { stringBytes } from "../memory/governor.js";
 import {
   arrayBufferState,
@@ -42,12 +43,15 @@ export function valueBytes(value: unknown): number {
 /**
  * The size of a result, frame by frame. When memory is short a run makes many small frames, each
  * with its objects and headers, and the same rows then count several times as much. `bytes` is about
- * what they take in full frames, however they came.
+ * what they take in full frames, however they came. A frame has a power of two rows, so a full one
+ * has between half of `LIVE_FRAME_BYTES` and all of it in its columns: as much as the fullest seen.
  */
 export class ResultSize {
   #counted = 0;
   #data = 0;
   #around = 0;
+  #fullest = 0;
+  #moved = 0;
   /** Returns what `frame` itself takes. */
   add(frame: {
     readonly payload: FramePayload;
@@ -55,14 +59,27 @@ export class ResultSize {
   }): number {
     const bytes = valueBytes(frame.payload);
     let data = 0;
-    for (const buffer of frame.transfer) data += buffer.byteLength;
+    for (const { byteLength } of frame.transfer) {
+      data += byteLength;
+      if (byteLength >= LIVE_MOVED_BYTES) this.#moved += byteLength;
+    }
     this.#counted += bytes;
     this.#data += data;
+    this.#fullest = Math.max(this.#fullest, data);
     this.#around = Math.max(this.#around, bytes - data);
     return bytes;
   }
+  /** What the frames took as they came. */
+  get counted(): number {
+    return this.#counted;
+  }
+  /** What of that sending copies and does not move. */
+  get copied(): number {
+    return this.#counted - this.#moved;
+  }
   get bytes(): number {
-    const frames = Math.ceil(this.#data / LIVE_FRAME_BYTES);
+    const full = this.#fullest >= LIVE_FRAME_BYTES / 2 ? this.#fullest : LIVE_FRAME_BYTES;
+    const frames = Math.ceil(this.#data / full);
     return Math.min(this.#counted, this.#data + this.#around * frames);
   }
 }

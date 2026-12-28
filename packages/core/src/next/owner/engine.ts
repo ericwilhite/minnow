@@ -68,7 +68,7 @@ import type { CatalogView } from "../access/catalog.js";
 import type { CommittedChange } from "../access/changes.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
 import type { StatementHoldings } from "../memory/governor.js";
-import type { SequenceSession } from "../exec/executor.js";
+import type { ResultRoom, SequenceSession } from "../exec/executor.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { PhysicalType } from "../types.js";
@@ -127,6 +127,8 @@ export interface RunContext {
    * any transaction (client.ts `changesNothing`).
    */
   readonly queryOnly?: boolean;
+  /** Room for the rows that the caller keeps until the run has ended (exec/executor.ts). */
+  readonly resultRoom?: ResultRoom;
   /** A streaming cursor: its rows wait for its caller, who may take them at any pace. */
   readonly pacedByCaller?: boolean;
   /**

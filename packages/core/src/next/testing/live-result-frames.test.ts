@@ -462,6 +462,66 @@ it("a result too large for the live share says how much it needs and what to do"
   }
 });
 
+it("the size in the error of a wide result is more than the room it names", async () => {
+  const owner = await publicOwner({ capBytes: 32 << 20 });
+  try {
+    await wide(owner.client, 3_000);
+    const errors: MemoryAdmissionError[] = [];
+    const handle = owner.client.subscribeLive("SELECT * FROM w", [], {
+      onResult: () => expect.unreachable("7 MiB hold no 7.7 MB and more"),
+      onError: (error) => void errors.push(error as MemoryAdmissionError),
+    });
+    await until(() => errors.length > 0);
+    expect(errors[0]).toMatchObject({ overCap: true });
+    expect(errors[0]?.capacity).toBeGreaterThan(7_200_000);
+    expect(errors[0]?.bytes).toBeGreaterThan(errors[0]?.capacity ?? 0);
+    expect(errors[0]?.bytes).toBeLessThan(20_000_000);
+    handle.close();
+  } finally {
+    await owner.close();
+  }
+});
+
+it.each([
+  { columns: 3, width: 500, rows: 3_100 },
+  { columns: 75, width: 7, rows: 2_000 },
+])(
+  "a result of $rows rows has the room admitted for it also while its plan uses the last memory",
+  async ({ columns, width, rows }) => {
+    const owner = await publicOwner({ capBytes: 28 << 20 });
+    try {
+      const names = Array.from({ length: columns }, (_, at) => `c${String(at)}`);
+      const texts = names
+        .map((_, at) => `rpad('v' || (i * ${String(at + 1)}), ${String(width)}, 'x')`)
+        .join(", ");
+      await owner.client.query(
+        `CREATE TABLE t (id INTEGER PRIMARY KEY, ${names.map((name) => `${name} TEXT`).join(", ")})`,
+      );
+      for (let from = 1; from <= rows; from += 250)
+        await owner.client.query(
+          `INSERT INTO t SELECT i, ${texts} FROM generate_series(${String(from)}, ${String(Math.min(rows, from + 249))}) g(i)`,
+        );
+      let shown = 0;
+      const errors: unknown[] = [];
+      const handle = owner.client.subscribeLive(
+        `SELECT * FROM t ORDER BY id LIMIT ${String(rows)}`,
+        [],
+        {
+          onResult: (result) => void (shown = result.rows().length),
+          onError: (error) => void errors.push(error),
+        },
+      );
+      await until(() => shown > 0 || errors.length > 0);
+      expect(errors).toEqual([]);
+      expect(shown).toBe(rows);
+      expect(owner.engine.live?.stats.runs).toBeLessThanOrEqual(3);
+      handle.close();
+    } finally {
+      await owner.close();
+    }
+  },
+);
+
 it("a query whose result has no room does not run until an acknowledgement makes some", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
   try {

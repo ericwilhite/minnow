@@ -1728,6 +1728,7 @@ class ComposedSession implements EngineSession {
         ...(context.pacedByCaller !== true && !prepared.usesSequences
           ? { endsByItself: true }
           : {}),
+        ...(context.resultRoom === undefined ? {} : { resultRoom: context.resultRoom }),
         snapshot: target.snapshot,
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),

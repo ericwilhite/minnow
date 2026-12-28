@@ -527,6 +527,13 @@ for (const seed of seedsFor("next-live-skip", [904101, 904102, 904103])) {
       await runStep("filter-error", () =>
         db.execute("UPDATE a SET x = 0 WHERE id = 2").then(() => undefined),
       );
+      // While filterError rests in error (beside its old rows), an unrelated unread-column update
+      // MUST NOT skip filterError (only current queries may skip).
+      live.resetSkipStats();
+      await db.execute("UPDATE a SET pad = 'while-errored' WHERE id = 2");
+      await verifyAll(db, active, watched, "resting-error-not-skipped");
+      expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+      reach.reach("restingNotSkipped");
       // Restore x = 2 so subsequent checks recover cleanly
       await runStep("filter-error-recover", () =>
         db.execute("UPDATE a SET x = 2 WHERE id = 2").then(() => undefined),
@@ -650,23 +657,43 @@ it("enforces late registration, watermark advancement, and small memory cap soun
     }
   }
 
-  // C. Small memory cap: tight cap never refuses writes or returns wrong results.
+  // C. Small memory cap + resting with old rows under memory refusal:
+  //    a query that rests with an error or old rows must never be skipped as unchanged.
   {
-    const active = await setup(24 << 20);
+    const active = await setup(32 << 20);
     try {
       const db = new MinnowDatabaseClient(active.client, { ready: Promise.resolve() });
-      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v TEXT)");
-      await db.execute("INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b')");
-      const q = db.liveQuery<{ id: number; v: string }>(
-        "SELECT id, v FROM t WHERE g = 1 ORDER BY id",
+      const live = active.engine.live;
+      if (live === undefined) throw new Error("Live runtime missing");
+      await db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, mult INTEGER, pad TEXT)",
+      );
+      await db.execute("INSERT INTO t VALUES (1, 1, 1, 'p1'), (2, 2, 1, 'p2')");
+      const q = db.liveQuery<{ id: number; big: string }>(
+        "SELECT id, repeat('x', mult) AS big FROM t WHERE g = 1 ORDER BY id",
       );
       q.subscribe(() => undefined);
       await until(() => q.getSnapshot().status === "ready");
       await waitQuiet(active);
-      await db.execute("UPDATE t SET v = 'bb' WHERE id = 2");
-      await db.execute("UPDATE t SET v = 'aa' WHERE id = 1");
+      expect(q.getSnapshot().rows).toEqual([{ id: 1, big: "x" }]);
+
+      // Grow q's computed result past the live share (~7.5 MiB on a 32 MiB cap) with zero memtable
+      // bloat, so q rests in `#short` / `"error"` beside its old row `[{ id: 1, big: "x" }]`.
+      await db.execute("UPDATE t SET mult = 9000000 WHERE id = 1");
+      await until(() => live.stats.short > 0 && q.getSnapshot().status === "error");
+
+      // While q rests with an error / old rows, an unrelated unread-column update MUST NOT skip q!
+      live.resetSkipStats();
+      await db.execute("UPDATE t SET pad = 'unrelated' WHERE id = 2");
+      await until(() => live.seenLsn === live.feed.probe());
+      expect(live.skipStats.skipped).toBe(0);
+      expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+
+      // Shrink the result back down and confirm q catches up cleanly to the current committed state.
+      await db.execute("UPDATE t SET mult = 2 WHERE id = 1");
+      await until(() => q.getSnapshot().status === "ready");
       await waitQuiet(active);
-      expect(q.getSnapshot().rows).toEqual([{ id: 1, v: "aa" }]);
+      expect(q.getSnapshot().rows).toEqual([{ id: 1, big: "xx" }]);
       reach.reach("smallCap");
       await q.close();
     } finally {
