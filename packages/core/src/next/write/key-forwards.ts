@@ -59,10 +59,17 @@ import type { SnapshotImpl, TableSnapshotImpl, ViewIndex } from "./view.js";
 
 /** The most forwards whose keys a statement holds to pass over the rows of a large batch. */
 export const FILTER_FORWARDS = 4096;
+/** Forwards read or written in one step. */
+export const STEP_FORWARDS = 512;
+/** Bytes of keys in one step, about. */
+export const STEP_BYTES = 256 * 1024;
 /** Batches up to this many rows look their keys up one by one. */
 const PROBED_ROWS = 64;
-/** Forwards read at once: at the largest keys a few MiB. */
+/** Forwards read at once: at first, and once their keys are known to be short. */
+const FIRST_FORWARDS = 32;
 const READ_FORWARDS = 128;
+/** Bytes of a forward up to which its keys are short. */
+const SHORT_FORWARD_BYTES = 2_048;
 
 export interface StoredForward {
   readonly rowId: number;
@@ -201,6 +208,10 @@ export interface NewForward {
   readonly noticedTo: Uint8Array | null;
   readonly expiresAt: number;
 }
+
+/** The bytes of a forward's keys, with what holds them. */
+export const forwardBytes = (forward: NewForward): number =>
+  2 * (forward.from.length + forward.to.length) + (forward.noticedTo?.length ?? 0) + 64;
 
 export const ledgerRow = (ledger: ForwardLedger): NewForward => ({
   ordinal: 0,
@@ -385,10 +396,14 @@ export class ForwardView implements KeyForwards {
     return this.view.index(KEY_FORWARDS_TABLE_ID, id);
   }
 
-  async rows(rowIds: readonly number[]): Promise<StoredForward[]> {
+  /** The forwards in `rowIds`, in order; with `most`, the first ones that hold about so many bytes. */
+  async rows(rowIds: readonly number[], most = Infinity): Promise<StoredForward[]> {
     const found: StoredForward[] = [];
-    for (let from = 0; from < rowIds.length; from += READ_FORWARDS) {
-      const part = rowIds.slice(from, from + READ_FORWARDS);
+    let bytes = 0;
+    while (found.length < rowIds.length && bytes < most) {
+      const from = found.length;
+      const short = from > 0 && bytes <= SHORT_FORWARD_BYTES * from;
+      const part = rowIds.slice(from, from + (short ? READ_FORWARDS : FIRST_FORWARDS));
       const columns = await this.read(this.table, part, ALL_COLUMNS);
       for (const [row, rowId] of part.entries()) {
         const fromRef = need(bytesAt(columns[ForwardColumn.fromRef], row));
@@ -404,6 +419,7 @@ export class ForwardView implements KeyForwards {
           noticedTo: bytesAt(columns[ForwardColumn.noticedTo], row),
           expiresAt: numberAt(columns[ForwardColumn.expiresAt], row),
         });
+        bytes += forwardBytes(need(found.at(-1)));
       }
     }
     return found;
@@ -418,6 +434,22 @@ export class ForwardView implements KeyForwards {
 
   /** The forwards that have one of `ordinals`, in their order. */
   async byOrdinal(ordinals: readonly number[]): Promise<StoredForward[]> {
+    return this.rows(await this.#at(ordinals));
+  }
+
+  /** A step of the forwards from ordinal `from` to `through`, and the ordinal the next one begins at. */
+  async step(
+    from: number,
+    through: number,
+  ): Promise<{ readonly forwards: StoredForward[]; readonly next: number }> {
+    const count = Math.min(STEP_FORWARDS, through - from + 1);
+    const rowIds = await this.#at(Array.from({ length: count }, (_, k) => from + k));
+    const forwards = await this.rows(rowIds, STEP_BYTES);
+    const all = forwards.length === rowIds.length;
+    return { forwards, next: all ? from + count : need(forwards.at(-1)).ordinal + 1 };
+  }
+
+  async #at(ordinals: readonly number[]): Promise<number[]> {
     const index = this.#index(ForwardIndex.ordinal);
     const found: number[] = [];
     const one: number[] = [];
@@ -426,7 +458,7 @@ export class ForwardView implements KeyForwards {
       if (done instanceof Promise) await done;
       found.push(...one);
     }
-    return this.rows(found);
+    return found;
   }
 
   /** The forward from each of `keys` (equality bytes) of a table, whatever its expiry. */
@@ -494,6 +526,7 @@ export class ForwardView implements KeyForwards {
     const from = last === null ? lower : { key: refKey(last.fromRef), kind: "after" as const };
     return this.rows(
       await this.#index(ForwardIndex.from).first({ lower: from, upper }, STEP_FORWARDS),
+      STEP_BYTES,
     );
   }
 
@@ -665,8 +698,6 @@ export class ForwardView implements KeyForwards {
 const NOWHERE: ReadonlySet<number> = new Set();
 /** Refs (at most 205 bytes each) read at once. */
 const STEP_REFS = 1024;
-/** Forwards `after` gives at once. */
-const STEP_FORWARDS = 512;
 /** Every digested key of a filter: `xxHash32` gives no negative number. */
 const DIGESTED = -1;
 

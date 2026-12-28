@@ -53,7 +53,7 @@ for (const kind of ["opfs", "indexeddb"] as const)
         ((await import(url)) as Run).runFrozenFixture(JSON.parse(json) as CompatRequest),
       { url: RUN, json: payload },
     );
-    expect(manifest.snapshot).toMatchObject({ tableCount: 8, rowCount: 61_481 });
+    expect(manifest.snapshot).toMatchObject({ tableCount: 11, rowCount: 61_493 });
     expect(BULK_ROWS).toBe(61_441);
     expect(result.chosen).toBe(kind);
     expect(Object.keys(result.tables)).toHaveLength(manifest.snapshot.tableCount);
@@ -62,7 +62,7 @@ for (const kind of ["opfs", "indexeddb"] as const)
     expect(result.bulk).toEqual(BULK);
     expect(result.lookup).toEqual([{ id: 4, tier: 3 }]);
     expect(result.docsMatch).toEqual([{ id: 1 }, { id: 4 }, { id: 7 }]);
-    expect(result.integrity).toEqual({ ok: true, checkedTables: 8, checkedIndexes: 9 });
+    expect(result.integrity).toEqual({ ok: true, checkedTables: 11, checkedIndexes: 12 });
     // New writes survive a close and reopen over the same real storage.
     expect(result.afterWrite).toEqual({
       totalRows: manifest.snapshot.rowCount + 1,
@@ -70,7 +70,7 @@ for (const kind of ["opfs", "indexeddb"] as const)
         { id: 500, body: "written in the browser" },
         { id: 4, tier: 2 },
       ],
-      integrity: { ok: true, checkedTables: 8, checkedIndexes: 9 },
+      integrity: { ok: true, checkedTables: 11, checkedIndexes: 12 },
     });
     expect(result.secondReopen).toEqual({ totalRows: manifest.snapshot.rowCount + 2, ok: true });
   });

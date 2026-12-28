@@ -128,15 +128,20 @@ it("mergeKey and a bulk rekey whose answers were lost are not run twice", async 
 
 describe("what a statement reads of the stored forwards", () => {
   let db: MinnowDatabase;
-  /** Forwards read, and keys looked up one by one. */
-  const work = { read: 0, probed: 0 };
+  /** Forwards read, the most at once, and keys looked up one by one. */
+  const work = { read: 0, most: 0, probed: 0 };
   beforeEach(async () => {
     db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
     const { rows, from } = ForwardView.prototype;
-    vi.spyOn(ForwardView.prototype, "rows").mockImplementation(function (this: ForwardView, ids) {
-      work.read += ids.length;
-      return rows.call(this, ids);
+    vi.spyOn(ForwardView.prototype, "rows").mockImplementation(async function (
+      this: ForwardView,
+      ...args
+    ) {
+      const found = await rows.apply(this, args);
+      work.read += found.length;
+      work.most = Math.max(work.most, found.length);
+      return found;
     });
     vi.spyOn(ForwardView.prototype, "from").mockImplementation(function (
       this: ForwardView,
@@ -152,7 +157,7 @@ describe("what a statement reads of the stored forwards", () => {
     await db.close();
   });
   const worked = async (statement: Promise<unknown>) => {
-    Object.assign(work, { read: 0, probed: 0 });
+    Object.assign(work, { read: 0, most: 0, probed: 0 });
     await statement;
     return { ...work };
   };
@@ -172,9 +177,26 @@ describe("what a statement reads of the stored forwards", () => {
     const ids = Int32Array.from({ length: 50_000 }, (_, k) => key(k));
     expect(await worked(db.insert("t", { columns: { id: ids, v: ids } }))).toEqual({
       read: 0,
+      most: 0,
       probed: 0,
     });
     await expect(db.insert("t", [{ id: -20_000, v: 0 }])).rejects.toThrow(UniqueViolationError);
+  });
+
+  it("long keys are held a few at a time, short ones by the hundred", async () => {
+    const rekeyed = async (name: string, length: number) => {
+      await db.execute(`CREATE TABLE ${name} (id TEXT PRIMARY KEY)`);
+      const ids = Array.from({ length: 300 }, (_, k) => "k".repeat(length) + String(k));
+      await db.insert(name, { columns: { id: ids } });
+      await db.execute(`UPDATE ${name} SET id = id || 'a'`);
+      return [
+        await worked(db.execute(`UPDATE ${name} SET id = id || 'b'`)),
+        await worked(db.execute(`DROP TABLE ${name}`)),
+      ].map(({ most }) => most);
+    };
+    expect(Math.max(...(await rekeyed("long", 7_000)))).toBeLessThanOrEqual(32);
+    expect(Math.min(...(await rekeyed("short", 7)))).toBeGreaterThan(200);
+    expect(await db.checkIntegrity()).toMatchObject({ ok: true });
   });
 
   it("DROP TABLE reads the forwards of its own table alone", async () => {

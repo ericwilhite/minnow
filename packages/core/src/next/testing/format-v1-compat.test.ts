@@ -1277,10 +1277,8 @@ describe("the frozen 1.0 portable snapshot", () => {
       byteLength: snapshotBytes.length,
     });
     // 7 customers, 10 orders, 5 kinds, 5 audit rows, 7 docs, 2 blobs, 4 tickets, 61,441 bulk,
-    // 7 accounts, 4 account lines, 1 file; 12 changed keys and the row that counts them.
-    expect(manifest.snapshot.rowCount).toBe(
-      7 + 10 + 5 + 5 + 7 + 2 + 4 + 61_441 + 7 + 4 + 1 + 12 + 1,
-    );
+    // 7 accounts, 4 account lines, 1 file. The stored old keys are in no count.
+    expect(manifest.snapshot.rowCount).toBe(7 + 10 + 5 + 5 + 7 + 2 + 4 + 61_441 + 7 + 4 + 1);
   });
 
   for (const target of ["memory", "opfs", "indexeddb"] as const)
