@@ -68,11 +68,11 @@ export class App {
   }
 
   /** Waits until each of `tabs` was answered later than `time`. */
-  async answersAfter(tabs: readonly string[], time: number): Promise<void> {
+  async answersAfter(tabs: readonly string[], time: number, timeout = 10_000): Promise<void> {
     for (const tab of tabs)
       await expect
         .poll(() => this.site.of(tab, "answer").some(({ t }) => t > time), {
-          timeout: 10_000,
+          timeout,
           message: `${tab} is still answered`,
         })
         .toBe(true);
@@ -80,7 +80,8 @@ export class App {
 
   /**
    * For each tab of another build that opened beside older ones: how long after its opening each
-   * of those worked again, which is when the longest pause between its answers ended.
+   * of those worked again, which is when the longest pause between its answers ended. Less than
+   * 250 ms without an answer is no pause.
    */
   takeovers(): string[] {
     const found: string[] = [];
@@ -98,7 +99,7 @@ export class App {
         const last = answers.at(-1)?.t ?? 0;
         const refused = this.site.of(older, "error").some(({ t }) => t > last && t < end);
         found.push(
-          `${older} beside ${tab}: ${refused ? "refused" : `${String(Math.round(back))} ms`}`,
+          `${older} beside ${tab}: ${refused ? "refused" : longest < 250 ? "no pause" : `${String(Math.round(back))} ms`}`,
         );
       }
     return found;

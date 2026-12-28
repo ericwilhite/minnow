@@ -139,6 +139,10 @@ export class Site {
   unanswered = 0;
   /** Tabs whose next load, and only that, comes from a stale cache. */
   readonly staleOnce = new Map<string, Build>();
+  /** Files whose text is replaced, by URL. */
+  readonly replaced = new Map<string, string>();
+  /** The network is gone: pages and files get no answer. The test's own reports still arrive. */
+  away = false;
   /** Files that answer 404. */
   readonly missing = new Set<string>();
   /** Files that a cache still holds as the first build with that URL had them. */
@@ -167,6 +171,10 @@ export class Site {
         });
         return;
       }
+      if (this.away) {
+        request.socket.destroy();
+        return;
+      }
       if (url.pathname === "/unanswered") {
         this.unanswered++;
         return;
@@ -190,10 +198,11 @@ export class Site {
             ? undefined
             : candidate.files.get(url.pathname);
         if (file === undefined) continue;
+        const text = this.replaced.get(url.pathname);
         if (url.pathname === candidate.worker) this.workers.push(candidate);
         response
           .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
-          .end(file);
+          .end(text ?? file);
         return;
       }
       response.writeHead(404, { "cache-control": "no-store" }).end();

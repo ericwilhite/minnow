@@ -12,6 +12,8 @@ export interface TabConfig {
   readonly whenSuperseded?: "reload" | "prompt";
   /** How a 1.0 page treats 0.x data of the same name: leave it, or delete it. */
   readonly legacy?: "keep" | "refuse" | "ask";
+  /** Reports itself as a tab in the background: a headless browser has none. */
+  readonly background?: boolean;
   /** Sends a last request as the page goes away, as analytics do; the server never answers it. */
   readonly lastRequest?: boolean;
 }
@@ -131,6 +133,8 @@ export function runTab(driver: Driver): void {
   (globalThis as { minnowTab?: TabHandle }).minnowTab = handle;
   if (config.lastRequest === true)
     addEventListener("pagehide", () => navigator.sendBeacon("/unanswered", tab));
+  if (config.background === true)
+    Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
   emit("load");
   void (async () => {
     for (;;) {
