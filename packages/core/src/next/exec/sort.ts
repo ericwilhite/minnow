@@ -40,7 +40,7 @@ import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
-import { layoutOf, type PhysicalType } from "../types.js";
+import { layoutOf, type PhysicalType, type StatValue } from "../types.js";
 import {
   BATCH_ROWS,
   BATCH_TARGET_BYTES,
@@ -86,6 +86,7 @@ import {
   sortMode,
   type Operands,
   type SortColumn,
+  type TopNScanGate,
 } from "./sort-keys.js";
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
@@ -508,7 +509,7 @@ type Range =
  * first value proves the whole key worse; equal values (ties) reach the full comparator. The
  * copied value is charged while held; refused room turns the gate off (no row is lost).
  */
-class TextFirstGate {
+class TextFirstGate implements TopNScanGate {
   ready = false;
   #null = false;
   #value: Uint8Array = new Uint8Array(0);
@@ -524,6 +525,32 @@ class TextFirstGate {
     readonly key: SortColumn,
     readonly charge: Charge,
   ) {}
+  get direction(): "asc" | "desc" {
+    return this.key.direction;
+  }
+  get nulls(): "first" | "last" {
+    return this.key.nulls;
+  }
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean {
+    if (!this.ready) return true;
+    if (rowCount <= 0) return false;
+    const nullsFirst = this.key.nulls === "first";
+    if (nullCount > 0) {
+      if (this.#null || nullsFirst) return true;
+      if (nullCount >= rowCount) return false;
+    }
+    if (this.#null) return !nullsFirst;
+    if (!(min instanceof Uint8Array) || !(max instanceof Uint8Array)) return true;
+    if (this.key.direction === "desc") {
+      return compareRanges(max, 0, max.length, this.#value, 0, this.#value.length) >= 0;
+    }
+    return compareRanges(min, 0, min.length, this.#value, 0, this.#value.length) <= 0;
+  }
   /** Charge for `rows`, taken by the sorter before the gate exists. */
   static readonly SCRATCH_BYTES = 2 * BATCH_ROWS;
   /** Takes the k-th row's value (slot `row` of the store's chunk `vector`). */
@@ -552,8 +579,13 @@ class TextFirstGate {
     this.#version++;
     this.ready = true;
   }
-  /** The rows of `ids` (or 0 … count) that may still beat the threshold, into `rows`. */
-  filter(vector: Vector, ids: Uint16Array | null, count: number): number {
+  /** The rows of `ids` (or 0 … count) that may still beat the threshold, into `out`. */
+  filter(
+    vector: Vector,
+    ids: Uint16Array | null,
+    count: number,
+    out: Uint16Array = this.rows,
+  ): number {
     const nullsFirst = this.key.nulls === "first",
       desc = this.key.direction === "desc";
     const thresholdNull = this.#null,
@@ -579,7 +611,15 @@ class TextFirstGate {
         );
         if (desc) order = -order;
       }
-      return order <= 0 ? count : 0;
+      if (order > 0) return 0;
+      if (out !== this.rows) {
+        if (ids === null) {
+          for (let k = 0; k < count; k++) out[k] = k;
+        } else {
+          for (let k = 0; k < count; k++) out[k] = ids[k] ?? 0;
+        }
+      }
+      return count;
     }
     if (vector.form === "dictionary") {
       const flat = vector.dictionary;
@@ -590,7 +630,6 @@ class TextFirstGate {
       if (mask !== null) {
         const codes = vector.codes;
         const validity = vector.validity;
-        const out = this.rows;
         let m = 0;
         if (validity === null) {
           for (let k = 0; k < count; k++) {
@@ -646,7 +685,7 @@ class TextFirstGate {
         );
         if (desc) order = -order;
       }
-      if (order <= 0) this.rows[m++] = row;
+      if (order <= 0) out[m++] = row;
     }
     return m;
   }
@@ -1033,6 +1072,12 @@ class Sorter {
   /** First prefix-word column (after the key bytes, except in direct mode). */
   get prefixColumn(): number {
     return this.width + (this.direct ? 0 : 1);
+  }
+
+  /** Conservative leading-key gate exposed read-only to an upstream TableScan for Top-N pruning. */
+  get topNScanGate(): TopNScanGate | null {
+    if (this.mode !== "keys" || this.spec.partition !== 0 || this.spec.keep === null) return null;
+    return this.#firstThreshold ?? this.#textGate;
   }
 
   checkAborted(): void {
@@ -4278,6 +4323,10 @@ class GeneralSortOperator implements Operator {
     return this.#draining ?? this.#sorter.closed;
   }
 
+  get topNScanGate(): TopNScanGate | null {
+    return this.#sorter.topNScanGate;
+  }
+
   push(batch: Batch, transfer?: Transfer): PushResult {
     let result: MaybePromise<void>;
     try {
@@ -4514,6 +4563,9 @@ export class SortOperator implements Operator {
   }
   get closed(): Promise<void> {
     return this.#operator.closed;
+  }
+  get topNScanGate(): TopNScanGate | null {
+    return this.#operator instanceof GeneralSortOperator ? this.#operator.topNScanGate : null;
   }
   push(batch: Batch, transfer?: Transfer): PushResult {
     return this.#operator.push(batch, transfer);

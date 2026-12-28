@@ -1,0 +1,326 @@
+/**
+ * Top-N scan pushdown (best-first segment order, group/page zone-map pruning, and early
+ * first-key filtering before decoding non-key columns) verified against PGlite and work counters.
+ *
+ * Law: PostgreSQL ORDER BY ... LIMIT / OFFSET / FETCH FIRST ... WITH TIES semantics (including
+ * NaN > +Infinity, -0 = 0, exact 64-bit BIGINT, C byte-order TEXT, NULLS FIRST/LAST, deletions,
+ * and mixed stored + memory segments). Pushdown is strictly conservative: pruning skips a group,
+ * page, or row only when its leading sort key is provably strictly worse than the k-th best row
+ * already observed by the Top-N sorter.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReach } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { TableScan } from "../exec/table-scan.js";
+import { StorageCore } from "./storage-core.js";
+import { oracleRows } from "./differential-adapter.js";
+
+const reach = createReach("next-topn-scan-pushdown", [
+  "group-pruned-desc",
+  "group-pruned-asc",
+  "group-pruned-text",
+  "lazy-second-col-random",
+  "late-sort-wide",
+  "float-specials",
+  "wide-bigint",
+  "nulls-first",
+  "nulls-last",
+  "with-ties",
+  "offset",
+  "deleted-and-memory",
+]);
+
+let pg: PGlite;
+
+beforeAll(async () => {
+  pg = new PGlite();
+  await pg.waitReady;
+}, 60_000);
+
+afterAll(async () => {
+  await pg.close();
+  reach.assertReached();
+});
+
+describe("Top-N scan pushdown work counters", () => {
+  it("prunes chronological groups unread and avoids decoding non-key columns on random data", async () => {
+    const core = await new StorageCore(8192).open();
+    try {
+      const wideCols = Array.from({ length: 18 }, (_, i) => `p${String(i)} TEXT`).join(", ");
+      const ddl = `CREATE TABLE items (
+        id TEXT PRIMARY KEY,
+        d_asc DATE NOT NULL,
+        d_rand DATE NOT NULL,
+        t_asc TEXT NOT NULL,
+        ${wideCols}
+      )`;
+      await core.execute(ddl);
+      await pg.exec(`DROP TABLE IF EXISTS items; ${ddl}`);
+
+      const baseMs = Date.UTC(2020, 0, 1);
+      const groups = 8;
+      const perGroup = 2500;
+      const allRows: Array<Record<string, string | null>> = [];
+      for (let g = 0; g < groups; g++) {
+        const batch: Array<Record<string, string | null>> = [];
+        for (let k = 0; k < perGroup; k++) {
+          const idx = g * perGroup + k;
+          const ascDay = new Date(baseMs + Math.floor(idx / 25) * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          const randDay = new Date(baseMs + ((idx * 7919) % 800) * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          const row: Record<string, string | null> = {
+            id: `id_${String(idx).padStart(6, "0")}`,
+            d_asc: ascDay,
+            d_rand: randDay,
+            t_asc: ascDay,
+          };
+          for (let i = 0; i < 18; i++) row[`p${String(i)}`] = `v_${String(i)}_${String(idx % 50)}`;
+          batch.push(row);
+          allRows.push(row);
+        }
+        await core.writeBatch("insertBatch", "items", batch);
+        await core.harness.path.recycleLog();
+        await core.harness.path.quiesce();
+      }
+
+      // Load only key columns into PGlite for fast oracle comparison.
+      for (let from = 0; from < allRows.length; from += 500) {
+        const part = allRows.slice(from, from + 500);
+        await pg.exec(
+          `INSERT INTO items (id, d_asc, d_rand, t_asc) VALUES ${part
+            .map((r) => `('${r.id ?? ""}','${r.d_asc ?? ""}','${r.d_rand ?? ""}','${r.t_asc ?? ""}')`)
+            .join(",")}`,
+        );
+      }
+
+      // Track TableScan.stats across queries by observing close() on scans created during the query.
+      const origClose = Object.getOwnPropertyDescriptor(TableScan.prototype, "close")
+        ?.value as typeof TableScan.prototype.close;
+      let groupsPruned = 0;
+      let groupsRead = 0;
+      TableScan.prototype.close = function (this: TableScan) {
+        groupsPruned += this.stats.groupsPruned;
+        groupsRead += this.stats.groupsRead;
+        return origClose.call(this);
+      };
+
+      const norm = (rows: Array<Record<string, unknown>>) =>
+        rows.map((r) => ({
+          ...r,
+          ...("d_asc" in r && r.d_asc instanceof Date ? { d_asc: r.d_asc.toISOString().slice(0, 10) } : {}),
+          ...("d_rand" in r && r.d_rand instanceof Date ? { d_rand: r.d_rand.toISOString().slice(0, 10) } : {}),
+        }));
+
+      try {
+        // 1. Chronological DESC: best-first (newest group first) prunes >= 6 of 8 groups unread.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const sqlDesc = "SELECT d_asc, id FROM items ORDER BY d_asc DESC, id LIMIT 20";
+        const resDesc = await core.execute(sqlDesc);
+        if (!("batches" in resDesc)) throw new Error("expected SELECT");
+        const expDesc = norm((await pg.query<Record<string, unknown>>(sqlDesc)).rows);
+        expect(oracleRows(resDesc)).toEqual(expDesc);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        expect(groupsRead).toBeLessThanOrEqual(2);
+        reach.beginHistory();
+        reach.reach("group-pruned-desc");
+
+        // 2. Chronological ASC: oldest group first prunes >= 6 of 8 groups unread.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const sqlAsc = "SELECT d_asc, id FROM items ORDER BY d_asc ASC, id LIMIT 20";
+        const resAsc = await core.execute(sqlAsc);
+        if (!("batches" in resAsc)) throw new Error("expected SELECT");
+        const expAsc = norm((await pg.query<Record<string, unknown>>(sqlAsc)).rows);
+        expect(oracleRows(resAsc)).toEqual(expAsc);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        expect(groupsRead).toBeLessThanOrEqual(2);
+        reach.beginHistory();
+        reach.reach("group-pruned-asc");
+
+        // 3. Chronological TEXT DESC: TextFirstGate prunes >= 6 of 8 groups unread.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const sqlText = "SELECT t_asc, id FROM items ORDER BY t_asc DESC, id LIMIT 20";
+        const resText = await core.execute(sqlText);
+        if (!("batches" in resText)) throw new Error("expected SELECT");
+        const expText = (await pg.query(sqlText)).rows;
+        expect(oracleRows(resText)).toEqual(expText);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        reach.beginHistory();
+        reach.reach("group-pruned-text");
+
+        // 4. Random DATE DESC: TableScan filters on d_rand before decoding id for most batches,
+        // emitting far fewer rows than the 20,000-row table.
+        const sqlRand = "SELECT d_rand, id FROM items ORDER BY d_rand DESC, id LIMIT 20";
+        const resRand = await core.execute(sqlRand);
+        if (!("batches" in resRand)) throw new Error("expected SELECT");
+        const expRand = norm((await pg.query<Record<string, unknown>>(sqlRand)).rows);
+        expect(oracleRows(resRand)).toEqual(expRand);
+        const scanRowsOut =
+          core.lastProfile?.operators.find((op) => op.op === "scan")?.rowsOut ?? Infinity;
+        expect(scanRowsOut).toBeLessThan(6000);
+        reach.beginHistory();
+        reach.reach("lazy-second-col-random");
+
+        // 5. Wide SELECT * (late-sort) chronological DESC: also prunes >= 6 of 8 groups.
+        groupsPruned = 0;
+        groupsRead = 0;
+        const sqlWide = "SELECT * FROM items ORDER BY d_asc DESC, id LIMIT 20";
+        const resWide = await core.execute(sqlWide);
+        if (!("batches" in resWide)) throw new Error("expected SELECT");
+        const expWideIds = (
+          await pg.query<{ id: string }>("SELECT id FROM items ORDER BY d_asc DESC, id LIMIT 20")
+        ).rows.map((r) => r.id);
+        expect(oracleRows(resWide).map((r) => r.id)).toEqual(expWideIds);
+        expect(groupsPruned).toBeGreaterThanOrEqual(groups - 2);
+        reach.beginHistory();
+        reach.reach("late-sort-wide");
+      } finally {
+        TableScan.prototype.close = origClose;
+      }
+    } finally {
+      await core.close();
+    }
+  }, 120_000);
+});
+
+describe("Top-N scan pushdown differential vs PGlite", () => {
+  for (const seed of seedsFor("next-topn-scan-pushdown", [0x9101, 0x9102]))
+    it(`matches PGlite across types, specials, NULLS, ties, offsets, deletes and memory tail (seed ${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const ddl = `CREATE TABLE mix (
+          id INTEGER PRIMARY KEY,
+          f DOUBLE PRECISION,
+          b BIGINT,
+          t TEXT,
+          tag TEXT
+        )`;
+        await db.execute(ddl);
+        await pg.exec(`DROP TABLE IF EXISTS mix; ${ddl.replace("t TEXT", 't TEXT COLLATE "C"')}`);
+
+        const floats: Array<number | null> = [
+          null,
+          Number.NaN,
+          -Infinity,
+          -10.5,
+          -0,
+          0,
+          1.25,
+          Infinity,
+        ];
+        const bigs: Array<bigint | null> = [
+          null,
+          -(1n << 62n) - 1n,
+          -(1n << 53n) - 1n,
+          -1n,
+          0n,
+          1n,
+          (1n << 53n) + 1n,
+          (1n << 62n) + 1n,
+        ];
+        const texts: Array<string | null> = [
+          null,
+          "",
+          "a",
+          "aa",
+          "B",
+          "m",
+          "z",
+          "z".repeat(40),
+        ];
+
+        const total = 4500;
+        const rows: Array<{
+          id: number;
+          f: number | null;
+          b: bigint | null;
+          t: string | null;
+          tag: string;
+        }> = [];
+        for (let id = 0; id < total; id++) {
+          rows.push({
+            id,
+            f: floats[Math.floor(random() * floats.length)] ?? null,
+            b: bigs[Math.floor(random() * bigs.length)] ?? null,
+            t: texts[Math.floor(random() * texts.length)] ?? null,
+            tag: `tag_${String(id % 100)}`,
+          });
+        }
+
+        // Flush first 3 chunks into durable groups, leave last chunk in memory, and delete some rows.
+        for (let from = 0; from < 3600; from += 1200) {
+          await db.insert("mix", rows.slice(from, from + 1200));
+          await db.compact();
+        }
+        await db.insert("mix", rows.slice(3600));
+        await db.execute("DELETE FROM mix WHERE id % 11 = 0");
+
+        for (let from = 0; from < total; from += 300) {
+          const part = rows.slice(from, from + 300);
+          await pg.exec(
+            `INSERT INTO mix VALUES ${part
+              .map(
+                (r) =>
+                  `(${String(r.id)},${
+                    r.f === null ? "NULL" : `'${Object.is(r.f, -0) ? "-0" : String(r.f)}'::float8`
+                  },${r.b === null ? "NULL" : `${String(r.b)}::bigint`},${
+                    r.t === null ? "NULL" : `'${r.t}'`
+                  },'${r.tag}')`,
+              )
+              .join(",")}`,
+          );
+        }
+        await pg.exec("DELETE FROM mix WHERE id % 11 = 0");
+
+        const cases: Array<{
+          col: "f" | "b" | "t";
+          dir: "ASC" | "DESC";
+          nulls: "FIRST" | "LAST";
+          limit: number;
+          offset: number;
+          withTies: boolean;
+        }> = [
+          { col: "f", dir: "DESC", nulls: "LAST", limit: 15, offset: 0, withTies: false },
+          { col: "f", dir: "ASC", nulls: "FIRST", limit: 15, offset: 5, withTies: false },
+          { col: "f", dir: "DESC", nulls: "FIRST", limit: 10, offset: 2, withTies: true },
+          { col: "b", dir: "DESC", nulls: "LAST", limit: 15, offset: 0, withTies: false },
+          { col: "b", dir: "ASC", nulls: "FIRST", limit: 15, offset: 10, withTies: false },
+          { col: "b", dir: "ASC", nulls: "LAST", limit: 12, offset: 0, withTies: true },
+          { col: "t", dir: "DESC", nulls: "LAST", limit: 15, offset: 0, withTies: false },
+          { col: "t", dir: "ASC", nulls: "FIRST", limit: 15, offset: 4, withTies: false },
+          { col: "t", dir: "DESC", nulls: "FIRST", limit: 12, offset: 3, withTies: true },
+        ];
+
+        for (const c of cases) {
+          const tail = c.withTies
+            ? `OFFSET ${String(c.offset)} FETCH FIRST ${String(c.limit)} ROWS WITH TIES`
+            : `LIMIT ${String(c.limit)} OFFSET ${String(c.offset)}`;
+          const sql = `SELECT id, tag FROM mix ORDER BY ${c.col} ${c.dir} NULLS ${c.nulls}, id ASC ${tail}`;
+          const got = (await db.query(sql)).rows().map((r) => [r.id, r.tag]);
+          const exp = (
+            await pg.query<{ id: number; tag: string }>(sql)
+          ).rows.map((r) => [r.id, r.tag]);
+          expect(got, sql).toEqual(exp);
+          reach.beginHistory();
+          if (c.col === "f") reach.reach("float-specials");
+          if (c.col === "b") reach.reach("wide-bigint");
+          if (c.nulls === "FIRST") reach.reach("nulls-first");
+          if (c.nulls === "LAST") reach.reach("nulls-last");
+          if (c.withTies) reach.reach("with-ties");
+          if (c.offset > 0) reach.reach("offset");
+          reach.reach("deleted-and-memory");
+        }
+      } finally {
+        await db.close();
+      }
+    }, 120_000);
+});

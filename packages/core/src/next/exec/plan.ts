@@ -291,7 +291,12 @@ import {
   remapWindowFunction,
   literalWindowAmount,
 } from "./window-input.js";
-import { TableScan, EncodedTableScan, memoryScanBufferBytes } from "./table-scan.js";
+import {
+  TableScan,
+  EncodedTableScan,
+  memoryScanBufferBytes,
+  type ScanTopNHint,
+} from "./table-scan.js";
 import {
   orderedSort,
   distinctColumns,
@@ -1864,6 +1869,60 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     { shape: StarDictionaryShape; identity: OperatorIdentity; bound: StarBound }
   >();
   const starBooks = new WeakMap<QueryRuntime, StarDictionaryBooks>();
+  const scanTopN = new WeakMap<QueryRuntime, Map<number, ScanTopNHint>>();
+  const withScanTopN = <T>(
+    runtime: QueryRuntime,
+    scanId: number,
+    hint: ScanTopNHint | null,
+    run: () => MaybePromise<T>,
+  ): MaybePromise<T> => {
+    if (hint === null) return run();
+    let map = scanTopN.get(runtime);
+    if (map === undefined) {
+      map = new Map<number, ScanTopNHint>();
+      scanTopN.set(runtime, map);
+    }
+    const prev = map.get(scanId);
+    map.set(scanId, hint);
+    const restore = (): void => {
+      if (prev === undefined) map.delete(scanId);
+      else map.set(scanId, prev);
+    };
+    try {
+      const res = run();
+      if (isPromise(res)) return res.finally(restore);
+      restore();
+      return res;
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  };
+  const topNScanTarget = (
+    rel: Extract<Rel, { op: "sort" }>,
+  ): { readonly scanId: number; readonly column: number } | null => {
+    const first = rel.keys[0];
+    if (first?.expr.op !== "column") return null;
+    let col = first.expr.index;
+    let cur: Rel = rel.input;
+    for (;;) {
+      if (cur.op === "project") {
+        const expr = cur.exprs[col];
+        if (expr?.op !== "column") return null;
+        col = expr.index;
+        cur = cur.input;
+      } else if (cur.op === "filter") {
+        cur = cur.input;
+      } else if (cur.op === "scan") {
+        if (col < 0 || col >= cur.columns.length) return null;
+        const field = cur.output[col];
+        if (field === undefined || !samePhysicalType(field.type, first.expr.type)) return null;
+        return { scanId: cur.id, column: col };
+      } else {
+        return null;
+      }
+    }
+  };
   const starRel = (runtime: QueryRuntime, rel: Rel): Rel =>
     starChoices.get(runtime)?.shape.typed.get(rel.id) ?? rel;
   const jsonWorkspaces = new Map<number, number>();
@@ -3184,6 +3243,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       return rowsNeeded?.() ?? BATCH_ROWS;
                     }
                   : rowsNeeded;
+                const topN = scanTopN.get(runtime)?.get(rel.id);
                 const scan = new Scan({
                   table,
                   pages: runtime.readPages(runtime.view.pages),
@@ -3191,6 +3251,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   ...(directories === undefined
                     ? {}
                     : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
+                  ...(topN === undefined ? {} : { topN }),
                   budget: grant,
                   columns: rel.columns,
                   filter: bindKeySlots(rel.filter, keySlots, runtime.params.slots),
@@ -4288,6 +4349,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (late.hasParamLimit) lateParamSorts.push(rel);
           return prepareLate(rel, late);
         }
+        const topNTarget = rel.op === "sort" ? topNScanTarget(rel) : null;
         const child = prepare(rel.input),
           input = types(rel.input);
         const keys =
@@ -4474,7 +4536,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                         if (state?.savedWindows.get(rel.id) === saved)
                           state.savedWindows.delete(rel.id);
                       }
-                      await child(runtime, operator, []);
+                      const topNGate =
+                        breaker instanceof SortOperator ? breaker.topNScanGate : null;
+                      await withScanTopN(
+                        runtime,
+                        topNTarget?.scanId ?? -1,
+                        topNTarget !== null && topNGate !== null
+                          ? { column: topNTarget.column, gate: topNGate }
+                          : null,
+                        () => child(runtime, operator, []),
+                      );
                       const p = breaker.profile,
                         out = runtime.profile(rel);
                       out.spilledBytes = p.spilledBytes + ("sort" in p ? p.sort.spilledBytes : 0);
@@ -5199,7 +5270,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     (sort) => {
                       runtime.onAbort((reason) => sort.abort(reason));
                       runtime.dispose(() => sort.closed);
-                      return then(child(runtime, sort, []), () => {
+                      const firstKey = keys[0];
+                      const topNGate = sort.topNScanGate;
+                      return then(
+                        withScanTopN(
+                          runtime,
+                          narrow.id,
+                          firstKey !== undefined && topNGate !== null
+                            ? { column: firstKey.column, gate: topNGate }
+                            : null,
+                          () => child(runtime, sort, []),
+                        ),
+                        () => {
                         const profile = runtime.profile(rel);
                         profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
                         profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;

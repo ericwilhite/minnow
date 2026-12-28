@@ -151,6 +151,14 @@ import { engineChunkReads, type ChunkPages, type ChunkReads, type ColumnChunkRef
 import { ReadAhead } from "../page/read-ahead.js";
 import { isDictionaryPage } from "../page/sizing-need.js";
 import { PAGE_CONSUMER_METADATA_BYTES, type ScanPageConsumer } from "./page-consumer.js";
+import type { TopNScanGate } from "./sort-keys.js";
+
+/** Read-only Top-N leading-key pushdown hint from a downstream SortOperator. */
+export interface ScanTopNHint {
+  /** Output column index (in TableScan's `columns` array) of the leading sort key. */
+  readonly column: number;
+  readonly gate: TopNScanGate;
+}
 
 /** Fixed staging needed when a scan reaches a resident or re-pointed memory segment.
  * The executor reserves this before keeping other breaker buffers resident. */
@@ -357,6 +365,8 @@ export interface TableScanOptions {
   readonly yieldIntervalMs?: number;
   /** The clock in ms (default `performance.now`); injectable for tests. */
   readonly now?: () => number;
+  /** Optional Top-N leading-key pushdown hint from an immediate SortOperator. */
+  readonly topN?: ScanTopNHint;
 }
 
 // ── Sync-when-possible steps ────────────────────────────────────────────────────────────────
@@ -658,6 +668,10 @@ export class TableScan implements BatchSource {
   readonly #nonResidualColList: readonly number[];
   /** Columns opened eagerly in `#open` (null = open all output columns eagerly). */
   readonly #eagerOpenSet: ReadonlySet<number> | null;
+  readonly #topN: ScanTopNHint | null;
+  readonly #topNColList: readonly number[];
+  readonly #nonTopNColList: readonly number[];
+  readonly #segmentOrder: readonly number[] | null;
   readonly #all: readonly number[];
   readonly #memory: ScanMemory;
   readonly #ownedMemory: ScanMemory;
@@ -730,7 +744,8 @@ export class TableScan implements BatchSource {
     this.#transferOutputs =
       (options.transferOutputs === true || options.transferOutputs === "dictionary") &&
       options.filter === null &&
-      !options.emitLocator
+      !options.emitLocator &&
+      options.topN === undefined
         ? options.transferOutputs
         : false;
     const table = options.table;
@@ -785,6 +800,35 @@ export class TableScan implements BatchSource {
     this.#residualColumns = new Set(split.residual === null ? [] : columnsOf(split.residual));
     this.#residualColList = [...this.#residualColumns];
     this.#nonResidualColList = this.#all.filter((c) => !this.#residualColumns.has(c));
+    this.#topN =
+      options.topN !== undefined &&
+      options.pushdown !== false &&
+      options.locatorRun === undefined &&
+      options.pageConsumer === undefined &&
+      this.#sequenceAttempt === null &&
+      (options.filter === null || !exprMayBeVolatile(options.filter)) &&
+      options.topN.column >= 0 &&
+      options.topN.column < this.#defs.length
+        ? options.topN
+        : null;
+    this.#topNColList = this.#topN === null ? [] : [this.#topN.column];
+    this.#nonTopNColList =
+      this.#topN === null ? [] : this.#all.filter((c) => c !== this.#topN?.column);
+    if (this.#topN !== null && table.segments.length > 1 && this.#topN.gate.direction === "desc") {
+      // Visit newest segments first (memory tail reverse, then durable groups reverse) so
+      // chronological DESC Top-N establishes a tight threshold on the first segment and prunes
+      // older groups unread.
+      const order: number[] = [];
+      for (let i = table.segments.length - 1; i >= 0; i--) {
+        if (table.segments[i]?.kind === "memory") order.push(i);
+      }
+      for (let i = table.segments.length - 1; i >= 0; i--) {
+        if (table.segments[i]?.kind === "group") order.push(i);
+      }
+      this.#segmentOrder = order;
+    } else {
+      this.#segmentOrder = null;
+    }
     if (options.pushdown !== false && options.locatorRun === undefined && this.#defs.length > 1) {
       if (this.#pushed.length > 0) {
         const pushedSet = new Set(this.#pushed.map((p) => p.column));
@@ -795,6 +839,8 @@ export class TableScan implements BatchSource {
         this.#nonResidualColList.length > 0
       ) {
         this.#eagerOpenSet = this.#residualColumns;
+      } else if (this.#topN !== null) {
+        this.#eagerOpenSet = new Set([this.#topN.column]);
       } else {
         this.#eagerOpenSet = null;
       }
@@ -872,6 +918,7 @@ export class TableScan implements BatchSource {
       this.#aborted ||
       this.#loan !== null ||
       this.#options.filter !== null ||
+      this.#topN !== null ||
       this.emitReserved !== TableScan.prototype.emitReserved ||
       this.#locatorRun !== undefined ||
       group.deletions !== null ||
@@ -1085,9 +1132,13 @@ export class TableScan implements BatchSource {
         return null;
       }
       const run = this.#locatorRun;
+      const segIdx =
+        this.#segmentOrder === null ? this.#segment : this.#segmentOrder[this.#segment];
       const segment: Segment | undefined =
         run === undefined
-          ? this.#options.table.segments[this.#segment]
+          ? segIdx === undefined
+            ? undefined
+            : this.#options.table.segments[segIdx]
           : this.#segment === 0
             ? run.group
             : undefined;
@@ -1104,6 +1155,18 @@ export class TableScan implements BatchSource {
         this.#segment += 1;
         yield* this.#pace();
         continue;
+      }
+      if (segment.kind === "memory" && this.#topN?.gate.ready === true) {
+        const stats = segment.statistics(at(this.#defs, this.#topN.column).id);
+        if (
+          stats !== null &&
+          !this.#topN.gate.mayMatchStats(segment.rowCount, stats.nullCount, stats.min, stats.max)
+        ) {
+          this.stats.groupsPruned += 1;
+          this.#segment += 1;
+          yield* this.#pace();
+          continue;
+        }
       }
       const item =
         segment.kind === "group"
@@ -1466,6 +1529,24 @@ export class TableScan implements BatchSource {
     yield* this.#wait(run ? segment.root() : prepareGroup(segment, this.#options.columns), () =>
       segment.releaseRoot?.(),
     );
+    if (this.#topN?.gate.ready === true) {
+      const def = at(this.#defs, this.#topN.column);
+      const stats = segment.statistics(def.id);
+      const stored: { readonly rowCount?: number } = segment.group;
+      if (
+        stats !== null &&
+        !this.#topN.gate.mayMatchStats(
+          stored.rowCount ?? segment.rowCount,
+          stats.nullCount,
+          stats.min,
+          stats.max,
+        )
+      ) {
+        this.stats.groupsPruned += 1;
+        this.#endSegment(segment);
+        return null;
+      }
+    }
     if (yield* this.#tryConsumeGroupSummary(segment)) {
       this.#endSegment(segment);
       return null;
@@ -1935,6 +2016,27 @@ export class TableScan implements BatchSource {
         if (to <= from) to = from + 1;
       }
       group.from = to;
+      if (this.#topN?.gate.ready === true) {
+        const keyCol = at(group.columns, this.#topN.column);
+        if (keyCol.opened && keyCol.pages?.pageEntry !== undefined) {
+          const [firstPage, stopPage] = keyCol.pages.pagesInRange(from, to);
+          let mayMatch = false;
+          for (let p = firstPage; p < stopPage; p++) {
+            const entry = keyCol.pages.pageEntry(p);
+            if (
+              this.#topN.gate.mayMatchStats(entry.rowCount, entry.nullCount, entry.min, entry.max)
+            ) {
+              mayMatch = true;
+              break;
+            }
+          }
+          if (!mayMatch) {
+            this.stats.pagesPruned += stopPage - firstPage;
+            yield* this.#pace();
+            continue;
+          }
+        }
+      }
       this.#releaseBefore(group, from);
       yield* this.#prefetch(group, from);
       // Live rows, then each pushed conjunct, as group positions.
@@ -2895,6 +2997,113 @@ export class TableScan implements BatchSource {
     return { done: false };
   }
 
+  /**
+   * Dense Top-N late materialization: decode only the leading sort-key column for `[from, to)`,
+   * filter against the downstream sorter's conservative first-key threshold, and skip or sparsely
+   * gather all other output columns when few rows can beat or tie the threshold.
+   */
+  *#tryDenseTopNLate(
+    group: OpenGroup,
+    from: number,
+    to: number,
+    owned?: OwnedColumn[],
+  ): Step<{ done: true; item: SourceItem | null } | { done: false }> {
+    const topN = this.#topN;
+    if (!topN?.gate.ready) return { done: false };
+    const span = to - from;
+    const count = group.pendingCount;
+    const positions = this.#pending;
+    const keyCols = this.#topNColList;
+    const otherCols = this.#nonTopNColList;
+    yield* this.#ensureColumnsOpen(group, keyCols);
+    yield* this.#loadPagesFor(group, { from, to }, keyCols);
+    if (
+      this.#bytesForCols(group, { from, to }, keyCols) > this.#target ||
+      !this.#prepayCols(group, { from, to }, keyCols)
+    ) {
+      return { done: false };
+    }
+    const columns: Vector[] = new Array<Vector>(this.#defs.length).fill(this.#placeholder);
+    yield* this.#decode(group, { from, to }, keyCols, columns, undefined, true);
+    let selRows: Uint16Array | null = null;
+    if (count < span) {
+      const s = this.#selection;
+      for (let k = 0; k < count; k++) s.rows[k] = (positions[k] ?? 0) - from;
+      s.count = count;
+      selRows = s.rows;
+    }
+    const keyVec = at(columns, topN.column);
+    const survivors = this.#survivors;
+    const kept = topN.gate.filter(keyVec, selRows, count, survivors);
+    group.pendingCount = 0;
+    group.pendingAll = false;
+    group.pendingFiltered = false;
+    if (kept === 0) return { done: true, item: null };
+    yield* this.#ensureColumnsOpen(group, this.#all);
+    if (kept < span * DENSE_SELECTION) {
+      if (group.anyLarge) {
+        const keyCol = at(group.columns, topN.column);
+        if (keyCol.hasLarge) keyCol.pages?.releaseValues();
+      }
+      for (let k = 0; k < kept; k++) survivors[k] = from + (survivors[k] ?? 0);
+      const spec = specForRows(survivors, kept);
+      yield* this.#loadPagesFor(group, spec, otherCols);
+      if (this.#bytesFor(group, spec) <= this.#target && (yield* this.#prepay(group, spec))) {
+        yield* this.#decode(group, spec, this.#all, columns, owned, true);
+        this.stats.gatherBatches += 1;
+        return {
+          done: true,
+          item: {
+            batch: this.#withLocators(
+              { length: kept, columns, selection: null },
+              group,
+              (k) => survivors[k] ?? 0,
+            ),
+          },
+        };
+      }
+      positions.set(survivors.subarray(0, kept));
+      group.pendingCount = kept;
+      group.pendingAll = false;
+      group.pendingFiltered = true;
+      return { done: false };
+    }
+    yield* this.#loadPagesFor(group, { from, to }, otherCols);
+    if (
+      this.#bytesFor(group, { from, to }) <= this.#target &&
+      this.#prepayCols(group, { from, to }, otherCols)
+    ) {
+      yield* this.#decode(group, { from, to }, otherCols, columns, owned, true);
+      this.stats.denseBatches += 1;
+      let selection: Selection | null = null;
+      if (kept < span) {
+        const s = this.#selection;
+        s.rows.set(survivors.subarray(0, kept));
+        s.count = kept;
+        selection = s;
+      }
+      return {
+        done: true,
+        item: {
+          batch: this.#withLocators(
+            { length: span, columns, selection },
+            group,
+            (k) => from + k,
+          ),
+        },
+      };
+    }
+    if (group.anyLarge) {
+      const keyCol = at(group.columns, topN.column);
+      if (keyCol.hasLarge) keyCol.pages?.releaseValues();
+    }
+    for (let k = 0; k < kept; k++) positions[k] = from + (survivors[k] ?? 0);
+    group.pendingCount = kept;
+    group.pendingAll = false;
+    group.pendingFiltered = true;
+    return { done: false };
+  }
+
   protected *emitReserved(
     group: OpenGroup,
     from: number,
@@ -2924,6 +3133,17 @@ export class TableScan implements BatchSource {
       this.#nonResidualColList.length > 0
     ) {
       const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
+      if (late.done) return late.item;
+      dense = false;
+    } else if (
+      dense &&
+      this.#topN?.gate.ready === true &&
+      this.#residual === null &&
+      group.deferred.length === 0 &&
+      !group.owned &&
+      this.#nonTopNColList.length > 0
+    ) {
+      const late = yield* this.#tryDenseTopNLate(group, from, to, owned);
       if (late.done) return late.item;
       dense = false;
     }

@@ -21,7 +21,7 @@
  */
 import { encodeKeyBatch, enumRank, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { Collation } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import type { PhysicalType, StatValue } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -1188,10 +1188,26 @@ export class DirectKeyEncoder {
   }
 }
 
+/** Read-only view of a Top-N sorter's leading-key threshold shared with its input TableScan.
+ * TableScan never mutates the gate (only SortOperator updates it), so heap observations stay exact.
+ */
+export interface TopNScanGate {
+  readonly ready: boolean;
+  readonly direction: "asc" | "desc";
+  readonly nulls: "first" | "last";
+  filter(vector: Vector, ids: Uint16Array | null, count: number, out: Uint16Array): number;
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean;
+}
+
 /** Conservative first-key Top-N gate. Ties always reach the full key comparator.
  * The owner reserves BYTES for this fixed scalar snapshot; no input buffers are retained.
  */
-export class FirstKeyThreshold {
+export class FirstKeyThreshold implements TopNScanGate {
   static readonly BYTES = 128;
   static readonly MAX_HEAP_KEEP = 1024;
   static readonly HEAP_BYTES = FirstKeyThreshold.MAX_HEAP_KEEP * 8;
@@ -1217,6 +1233,56 @@ export class FirstKeyThreshold {
     this.#heapKeep = keep;
     this.#heap = keep > 0 ? new Float64Array(keep) : null;
     this.#heapDisabled = keep === 0;
+  }
+
+  get direction(): "asc" | "desc" {
+    return this.key.direction;
+  }
+
+  get nulls(): "first" | "last" {
+    return this.key.nulls;
+  }
+
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean {
+    if (!this.ready) return true;
+    if (rowCount <= 0) return false;
+    const nullsFirst = this.key.nulls === "first";
+    if (nullCount > 0) {
+      if (this.#null || nullsFirst) return true;
+      if (nullCount >= rowCount) return false;
+    }
+    if (this.#null) return !nullsFirst;
+    if (min === null || max === null) return true;
+    const desc = this.key.direction === "desc";
+    if (this.#integer) {
+      const lo =
+        typeof min === "bigint"
+          ? min
+          : typeof min === "number" && Number.isInteger(min)
+            ? BigInt(min)
+            : null;
+      const hi =
+        typeof max === "bigint"
+          ? max
+          : typeof max === "number" && Number.isInteger(max)
+            ? BigInt(max)
+            : null;
+      if (lo === null || hi === null) return true;
+      const bound = (BigInt(this.#hi) << 32n) | BigInt(this.#lo >>> 0);
+      return desc ? hi >= bound : lo <= bound;
+    }
+    const lo = typeof min === "number" ? min : typeof min === "boolean" ? (min ? 1 : 0) : null;
+    const hi = typeof max === "number" ? max : typeof max === "boolean" ? (max ? 1 : 0) : null;
+    if (lo === null || hi === null) return true;
+    const bound = this.#value;
+    if (bound !== bound) return !desc || hi !== hi;
+    if (desc) return hi !== hi || hi >= bound;
+    return lo === lo && lo <= bound;
   }
 
   /**
