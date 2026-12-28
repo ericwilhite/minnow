@@ -22,8 +22,6 @@ type Told =
 
 export class AppTab {
   #db: MinnowDatabaseClient | null = null;
-  /** Every owner worker this tab started. */
-  readonly #workers: Worker[] = [];
   readonly told: Told[] = [];
   readonly errors: string[] = [];
 
@@ -39,9 +37,7 @@ export class AppTab {
       createOwnerWorker: () => {
         const url = new URL("./published-worker.ts", import.meta.url);
         url.searchParams.set("store", store);
-        const worker = new Worker(url, { type: "module" });
-        this.#workers.push(worker);
-        return worker;
+        return new Worker(url, { type: "module" });
       },
       openBroker:
         typeof SharedWorker === "function"
@@ -112,10 +108,6 @@ export class AppTab {
   }
   async run(sql: string, params: readonly number[] = []): Promise<number> {
     return (await this.db.execute(sql, params)).affectedRows ?? 0;
-  }
-  /** Ends the owner, if this tab has it. */
-  kill(): void {
-    for (const worker of this.#workers) worker.terminate();
   }
 }
 
