@@ -21,6 +21,12 @@ interface Held {
   readonly steal: (error: Error) => void;
 }
 
+interface HeldInfo {
+  readonly name: string;
+  readonly clientId: string;
+  readonly mode: string;
+}
+
 const abortError = (message: string): Error => {
   const error = new Error(message);
   error.name = "AbortError";
@@ -47,10 +53,14 @@ export class FakeLockRegistry {
     return this.#held.has(name);
   }
 
-  query(): { held: Array<{ name: string; clientId: string }>; pending: Array<{ name: string }> } {
+  query(): { held: HeldInfo[]; pending: Array<{ name: string }> } {
     return {
       held: [...this.#held].flatMap(([name, held]) =>
-        held.map(({ context }) => ({ name, clientId: context.id })),
+        held.map(({ context, shared }) => ({
+          name,
+          clientId: context.id,
+          mode: shared ? "shared" : "exclusive",
+        })),
       ),
       pending: [...this.#queues].flatMap(([name, queue]) => queue.map(() => ({ name }))),
     };
@@ -197,7 +207,7 @@ export class FakeLockContext implements WebLockManager {
     return this.#registry.request(this, name, options, callback);
   }
 
-  query(): Promise<{ held: Array<{ name: string; clientId: string }> }> {
+  query(): Promise<{ held: HeldInfo[] }> {
     return Promise.resolve(this.#registry.query());
   }
 

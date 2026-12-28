@@ -397,6 +397,18 @@ export const SUPERSEDED_PAGE_STATES = [
   "one page reloads again",
 ] as const;
 
+/** Pages that stop without an event (owner-stopped-page.test.ts). */
+export const STOPPED_PAGE_STATES = [
+  "a connected page stops",
+  "a page that hosts stops",
+  "a page stops as it is granted the host lock",
+  "the host closes beside a stopped page",
+  "a stopped page goes on",
+  "a worker that runs ends",
+  "a worker ends as it starts",
+  "a page without a broker",
+] as const;
+
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */
 export const OWNER_DISCOVERY_STATES = [
   "delayed event-loop turn",

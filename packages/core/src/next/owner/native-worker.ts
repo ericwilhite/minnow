@@ -7,6 +7,7 @@ import type {
   OwnerHostStatus,
   OwnerHostCommand,
 } from "./host.js";
+import { WORKER_STARTED } from "./election.js";
 import { startNativeOwnerHost, type OwnerBootOptions } from "./native-boot.js";
 import { ClientClosedError, toWireError } from "./errors.js";
 export interface OwnerWorkerScope {
@@ -89,7 +90,7 @@ export function installOwnerWorker(
         const posted = { phase: "", at: 0 };
         const postEvery = progressPostMs(init.settings);
         // The worker's script is running: the first startup progress the page can see.
-        scope.postMessage({ t: "minnow:progress", phase: "worker started" });
+        scope.postMessage({ t: "minnow:progress", phase: WORKER_STARTED });
         starting = startNativeOwnerHost(
           init,
           async (database, backendOptions) => {

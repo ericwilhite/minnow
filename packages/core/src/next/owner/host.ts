@@ -14,6 +14,7 @@ import { validateStoreName } from "../store-name.js";
  * steps down (election.ts).
  *
  * ## Startup
+ * 0. The owner's own lock (`ownerAliveLockName`): the others wait for the end of this one.
  * 1. `acquireFenced`: the fence lock `minnow:<db>`, then the engine's sync handles with bounded
  *    retry (the lock frees before a dead owner's handles).
  * 2. `factory.open(fence)`: store session → extent space → write path (one log scan and replay)
@@ -66,6 +67,7 @@ import {
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
   hostLockName,
+  ownerAliveLockName,
   lifecycleAction,
   openChannel,
   ownerLockName,
@@ -280,6 +282,10 @@ async function startHost<F>(
   const engineVersion =
     typeof init.settings.engine === "number" ? init.settings.engine : ENGINE_VERSION;
   const { appVersion, minAppVersion } = init.settings;
+  // From the page, which watches the lock below while the owner starts.
+  const ownerId = typeof init.settings.ownerId === "string" ? init.settings.ownerId : randomId();
+  // Before anything that takes long: it also says that the page's lock is in use (election.ts).
+  const aliveLock = await webLocks(deps.locks).request(ownerAliveLockName(database, ownerId), {});
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
   deps.progress?.("acquiring storage");
@@ -299,6 +305,7 @@ async function startHost<F>(
       },
     );
   } catch (error) {
+    aliveLock.release();
     deps.post({ t: "minnow:failed", error: toWireError(error) });
     throw error;
   }
@@ -341,6 +348,7 @@ async function startHost<F>(
       console.error("Owner startup release failed; reload this page", releaseError);
     }
     lock.release();
+    aliveLock.release();
     hostLock?.release();
     deps.post({ t: "minnow:failed", error: toWireError(forRequest(error, "none")) });
     throw error;
@@ -376,7 +384,6 @@ async function startHost<F>(
   const heldHostLock = hostLock;
 
   // No await from here to `minnow:ready`: the lock checks above cover the whole startup.
-  const ownerId = randomId();
   const epoch = factory.epochOf?.(fence) ?? 1;
   const idle = init.settings.transactionIdleTimeoutMs;
   // An owner that full storage fails serves at least this long, so owners that all fail the same
@@ -698,6 +705,8 @@ async function startHost<F>(
       // The providers may keep their loss signals alive: the watches go with the locks.
       for (const unwatch of lossWatches.splice(0)) unwatch();
       lock.release();
+      // First: a later owner in this context must not be taken for this one.
+      aliveLock.release();
       heldHostLock.release();
       skew?.close();
       clearRetiringBroker();

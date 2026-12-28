@@ -24,7 +24,7 @@ import {
   type SkewSignal,
 } from "./election.js";
 import type { SupersededError } from "./errors.js";
-import { watchLock } from "./web-locks.js";
+import { watchHost } from "./web-locks.js";
 
 /** The slice of `window` this needs. */
 export interface SupersededPage extends Pick<
@@ -89,7 +89,7 @@ export class PageReloads {
   readonly #options: PageReloadsOptions;
   #worksTimer: ReturnType<typeof setTimeout> | undefined;
   #timers: Array<ReturnType<typeof setTimeout>> = [];
-  #watch: ReturnType<typeof watchLock> | null = null;
+  #watch: ReturnType<typeof watchHost> | null = null;
   #channel: BroadcastChannel | null = null;
   /** Raised when what runs must not go on: the page was frozen, or its client closed. */
   #epoch = 0;
@@ -245,7 +245,7 @@ export class PageReloads {
       this.#freeSince = null;
       this.#taken = this.#kept;
       this.#watch?.stop();
-      const watch = watchLock(locks, hostLockName(database));
+      const watch = watchHost(locks, database);
       this.#watch = watch;
       watch.gone.addEventListener("abort", () => {
         if (this.#watch === watch) void this.#look();

@@ -2,6 +2,7 @@
 import {
   BROKER_PROTOCOL,
   hostLockName,
+  ownerAliveLockName,
   ownerLockName,
   skewChannelName,
 } from "../owner/election.js";
@@ -112,7 +113,12 @@ export class NewerBuild {
           broker: null,
         });
     };
-    this.#lock = world.registry.context().request(hostLockName("db"), {}, () => this.#left.promise);
+    const locks = world.registry.context();
+    this.#lock = Promise.all(
+      [ownerAliveLockName("db", "newer"), hostLockName("db")].map((name) =>
+        locks.request(name, {}, () => this.#left.promise),
+      ),
+    );
     this.#post({ t: "supersede" });
   }
 

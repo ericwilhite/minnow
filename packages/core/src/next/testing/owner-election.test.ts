@@ -29,6 +29,7 @@ import {
   LIVENESS_IDLE_RELEASE_MS,
   helloTiming,
   hostLockName,
+  ownerAliveLockName,
   ownerLockName,
   skewChannelName,
   type HostContext,
@@ -212,7 +213,7 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
         });
       },
       terminate: () => {
-        void started.then((host) => host.stop("pagehide", false));
+        void started.then((host) => host.stop("pagehide", false)).catch(() => undefined);
         entry.kill();
       },
       reattachBroker: (port) => {
@@ -1076,7 +1077,10 @@ describe("failover and session isolation during owner handoff", () => {
     unblock?.();
     await expect(starting).rejects.toMatchObject({ name: "OwnershipLostError" });
     // Checked right after the open: the host lock was never even requested.
-    expect(calls).toEqual(["minnow:steal"]);
+    expect(calls.map((name) => name.replace(/[0-9a-f]{16}$/u, "*"))).toEqual([
+      ownerAliveLockName("steal", "*"),
+      "minnow:steal",
+    ]);
     expect(closes).toBe(1);
     expect(posted).toEqual(["minnow:failed"]);
     // Never took the host lock, never served the page's client.
@@ -1268,7 +1272,7 @@ describe("failover and session isolation during owner handoff", () => {
     expect({ terminated, hosting: connector.hosting }).toEqual({ terminated: 1, hosting: false });
   });
 
-  it("5: closing while queued for the host lock withdraws the request", async () => {
+  it("5: a tab waits for the host lock without asking for it, and closing ends that", async () => {
     const w = world();
     const holder = w.registry.context();
     let release: (() => void) | undefined;
@@ -1305,13 +1309,9 @@ describe("failover and session isolation during owner handoff", () => {
     const starting = connector.start();
     starting.catch(() => undefined);
     await sleep(10);
-    const queued = () =>
-      w.registry.query().pending.filter((lock) => lock.name === hostLockName("queued"));
-    expect(queued()).toHaveLength(1);
+    // Queued for it, a tab that stops would be granted it later, and keep it.
+    expect(w.registry.query().pending).toEqual([]);
     connector.close();
-    await sleep(1);
-    // Withdrawn at once, not left to be granted (and released) later.
-    expect(queued()).toHaveLength(0);
     release?.();
     await expect(starting).rejects.toMatchObject({ name: "ClientClosedError" });
     await sleep(10);
@@ -2945,6 +2945,21 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
   });
 });
 
+/** `context` has the locks of an owner until `ends()` resolves. */
+async function owns(
+  context: FakeLockContext,
+  database: string,
+  ends: () => Promise<void>,
+): Promise<void> {
+  for (const name of [hostLockName(database), ownerAliveLockName(database, "other")])
+    await new Promise<void>((resolve) => {
+      void context.request(name, {}, () => {
+        resolve();
+        return ends();
+      });
+    });
+}
+
 /** FIFO delivery independent of the host poll phase; transfer/serialization use real-port suites. */
 function discoveryChannel(): { port1: MessagePort; port2: MessagePort } {
   const endpoint = () => ({
@@ -3027,11 +3042,8 @@ describe("responsive discovery still has a deadline", () => {
               // startup that follows begins with almost no wall budget left.
               const grantAt = mode === "lock released late" ? bound - 5 : 0;
               if (mode === "lock released late")
-                await new Promise<void>((resolve) => {
-                  void held.request(hostLockName("bounded-discovery"), {}, () => {
-                    resolve();
-                    return new Promise<void>((release) => setTimeout(release, grantAt));
-                  });
+                await owns(held, "bounded-discovery", () => {
+                  return new Promise((release) => setTimeout(release, grantAt));
                 });
               const client = new ProtocolClient();
               let warm: ReturnType<typeof ownerHarness> | null = null;
@@ -3049,10 +3061,11 @@ describe("responsive discovery still has a deadline", () => {
                 warm.server.accept(channel.port1);
                 await client.connect(channel.port2);
               }
+              const pageLocks = registry.context();
               const connector = new OwnerConnector({
                 database: "bounded-discovery",
                 client,
-                locks: registry.context(),
+                locks: pageLocks,
                 announcements: false,
                 brokerBoundMs: bound,
                 brokerTimeoutMs: 5,
@@ -3155,7 +3168,13 @@ describe("responsive discovery still has a deadline", () => {
                         // that dies on the first hello, the same way each time).
                         // "silent then dies": ready at 5 ms, the hello ignored, gone 2 ms after the
                         // page's 5 ms handshake timeout, each time.
-                        if (mode === "ready then dies" || mode === "silent then dies")
+                        if (mode === "ready then dies" || mode === "silent then dies") {
+                          const life = mode === "silent then dies" ? 12 : 6;
+                          void pageLocks.request(
+                            ownerAliveLockName("bounded-discovery", String(spawned)),
+                            {},
+                            () => new Promise<void>((release) => setTimeout(release, life)),
+                          );
                           return {
                             ready: new Promise<string>((ready) => {
                               setTimeout(() => {
@@ -3163,12 +3182,9 @@ describe("responsive discovery still has a deadline", () => {
                               }, 5);
                             }),
                             stopped: new Promise<StepDown["reason"]>((stop) => {
-                              setTimeout(
-                                () => {
-                                  stop("closing");
-                                },
-                                mode === "silent then dies" ? 12 : 6,
-                              );
+                              setTimeout(() => {
+                                stop("closing");
+                              }, life);
                             }),
                             progress(listener: (phase: string) => void) {
                               listeners.push(listener);
@@ -3180,6 +3196,7 @@ describe("responsive discovery still has a deadline", () => {
                               terminated++;
                             },
                           };
+                        }
                         return {
                           ready:
                             mode === "startup fails"
@@ -3421,12 +3438,7 @@ describe("this page's own owner startup is bounded by its progress, not the disc
     const w = world();
     // Another context holds the host lock for 100 ms of the 150 ms wall bound.
     const other = w.registry.context();
-    await new Promise<void>((resolve) => {
-      void other.request(hostLockName("db"), {}, () => {
-        resolve();
-        return sleep(100);
-      });
-    });
+    await owns(other, "db", () => sleep(100));
     // The owner's replies (its welcome included) take 80 ms: more than the wall budget left.
     const slow = slowOwner(w, 4, 100);
     const startOwner: StartOwner = (init) => {
