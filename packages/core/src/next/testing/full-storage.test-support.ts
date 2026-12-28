@@ -3,6 +3,7 @@
  * processes that use it (storage locks, Web Locks, broker), and databases opened in it, in the
  * page or as tabs whose owner a "worker" hosts (in this process, over the real host).
  */
+import { sleep } from "../async.test-support.js";
 import { Broker } from "../owner/broker.js";
 import { connectClient, type ClientConnectionOptions } from "../owner/client-connect.js";
 import type { ProtocolClientOptions } from "../owner/client.js";
@@ -193,14 +194,16 @@ export class FullStorageWorld {
     }
     const locks = this.locks;
     const life = new AbortController();
-    const loadedAt = performance.now() + tab.loadMs;
-    const later = (deliver: () => void) =>
-      setTimeout(
-        () => {
+    const loaded = tab.loadMs === 0 ? null : sleep(tab.loadMs);
+    // In the order they were posted, as in a browser, also when several wait for the file.
+    const later = (deliver: () => void) => {
+      const post = () =>
+        setTimeout(() => {
           if (!life.signal.aborted) deliver();
-        },
-        Math.max(0, loadedAt - performance.now()),
-      );
+        }, 0);
+      if (loaded === null) post();
+      else void loaded.then(post);
+    };
     const scope: OwnerWorkerScope = {
       onmessage: null,
       postMessage: (status) => later(() => worker.onmessage?.({ data: status })),

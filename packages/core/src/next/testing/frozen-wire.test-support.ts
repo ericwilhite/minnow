@@ -78,7 +78,7 @@ export const FROZEN_SIGNALS = {
 
 /**
  * On the channel that `connect` names, where every message is in a frame, and each side numbers its
- * own from 0. The owner's first is `linked` or `versionMismatch`; the client's first is `hello`.
+ * own from 0. A frame may also have `owner`, the id of the connection's owner. The owner's first is `linked` or `versionMismatch`; the client's first is `hello`.
  */
 export const FROZEN_LINK = {
   linked: { t: "linked", v: 1, ownerId: "8899aabbccddeeff" },

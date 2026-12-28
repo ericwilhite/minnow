@@ -6,7 +6,7 @@
  * browser ended or loads slowly, and one of a newer version that left as its worker started.
  */
 import * as fc from "fast-check";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { createReach, STOPPED_PAGE_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { sleep, until } from "../async.test-support.js";
@@ -459,6 +459,10 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
     stoppedHostTiming.ms = 300;
     Object.assign(loadTiming, { olderTabsMs: 300, longestMs: 1_000 });
     const reach = createReach("next-owner-stopped-pages", STOPPED_PAGE_STATES, { minimum: 2 });
+    const errors = vi.spyOn(console, "error");
+    onTestFinished(() => {
+      errors.mockRestore();
+    });
     await fc.assert(
       fc.asyncProperty(history, async (steps) => {
         const entered = new Set<string>();
@@ -718,6 +722,8 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
           const rows = (await within(RECOVERS_MS, answer)).rows();
           const found = rows.map((row) => row.id);
           expect(stolen).toEqual([]);
+          // An owner that hears what is not for it reports that.
+          expect(errors.mock.calls.filter(([context]) => context === "protocol")).toEqual([]);
           expect(new Set(found).size).toBe(found.length);
           expect([...stored].filter((row) => !found.includes(row))).toEqual([]);
           expect(found.filter((row) => refused.has(row))).toEqual([]);

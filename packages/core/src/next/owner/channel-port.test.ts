@@ -61,3 +61,37 @@ it("ignores a message after close, as a MessagePort does", async () => {
   await sleep(20);
   expect(heard).toEqual(["last"]);
 });
+
+it("a client stays with the owner that answered first, and two owners do not hear each other", async () => {
+  const name = "channel-port-owners";
+  const client = new ChannelPort(open(name));
+  const owners = ["first", "second"].map((id) => new ChannelPort(open(name), id));
+  const heard: unknown[][] = [[], [], []];
+  for (const [at, port] of [client, ...owners].entries())
+    port.onmessage = (event) => {
+      heard[at]?.push(event.data);
+    };
+  for (const [at, port] of owners.entries()) {
+    port.postMessage(`linked ${String(at)}`);
+    await until(() => heard[0]?.length === 1);
+  }
+  client.postMessage("hello");
+  await until(() => heard[1]?.length === 1);
+  for (const [at, port] of [...owners.entries()].reverse())
+    port.postMessage(`answer ${String(at)}`);
+  await until(() => heard[0]?.length === 2);
+  await sleep(20);
+  expect(heard).toEqual([["linked 0", "answer 0"], ["hello"], []]);
+});
+
+it("a client that leaves before any answer is heard by every owner", async () => {
+  const name = "channel-port-leaves";
+  const heard: unknown[] = [];
+  for (const id of ["first", "second"])
+    new ChannelPort(open(name), id).onmessage = (event) => {
+      heard.push(id, event.data);
+    };
+  new ChannelPort(open(name)).postMessage("bye");
+  await until(() => heard.length === 4);
+  expect(heard).toEqual(["first", "bye", "second", "bye"]);
+});

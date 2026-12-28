@@ -750,7 +750,7 @@ async function startHost<F>(
     if (stopped !== null || typeof link !== "string") return;
     const channel = openChannel(link);
     if (channel === null) return;
-    const port = new ChannelPort(channel);
+    const port = new ChannelPort(channel, ownerId);
     if (!brokerVersionSupported(v)) {
       port.postMessage({
         t: "versionMismatch",
