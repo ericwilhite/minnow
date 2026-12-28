@@ -68,6 +68,7 @@ import type { JsonMemory } from "./kernels/json.js";
 import { JsonOutput } from "./kernels/json-output.js";
 import { JsonScan } from "./kernels/json-scan.js";
 import { canonicalJsonb } from "./kernels/jsonb-canonical.js";
+import { canonicalJsonbSync, FAST_JSONB_BYTES, NO_ROOM } from "./kernels/jsonb-canonical-sync.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
 
 const UNCONSTRAINED_NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
@@ -2129,10 +2130,12 @@ export class BatchInputSource implements BatchSource {
     colIndex: number,
     slice: Slice,
   ): Promise<FlatVector> {
+    if (type.binary)
+      return this.#encodeJsonb(type, col, start, count, validity, validAt, colIndex, slice);
     const encodedRows = new Array<Uint8Array | null>(count);
     let totalBytes = 0;
 
-    // Reserve bounded scratch for JsonScan / canonicalJsonb validation & canonicalization.
+    // Reserve bounded scratch for JsonScan validation.
     let scratchHeld = 0;
     const ensureScratch = async (need: number): Promise<void> => {
       await this.#requireCharge(need);
@@ -2166,6 +2169,11 @@ export class BatchInputSource implements BatchSource {
         }
 
         const pendingTakes: number[] = [];
+        const thisGrant = this.#grant;
+        const onSyncAlloc = (bytes: number): void => {
+          this.#heldBytes += bytes;
+          scratchHeld += bytes;
+        };
         const memory: JsonMemory = {
           *take(bytes: number): SlicedJob<void> {
             // Track synchronously; charge via tryCharge or defer via async refill below.
@@ -2188,86 +2196,37 @@ export class BatchInputSource implements BatchSource {
             if (bytes > 0) releaseScratch(bytes);
           },
         };
-        const thisGrant = this.#grant;
-        const onSyncAlloc = (bytes: number): void => {
-          this.#heldBytes += bytes;
-          scratchHeld += bytes;
-        };
 
-        if (!type.binary) {
-          // Validate JSON syntax with JsonScan (preserving exact bytes, whitespace, key order).
-          for (;;) {
-            pendingTakes.length = 0;
-            try {
-              const scan = new JsonScan(rawBytes, slice, false);
-              await runSliced(
-                (function* (): SlicedJob<void> {
-                  const depth = yield* scan.depth();
-                  yield* memory.take(depth);
-                  try {
-                    yield* scan.validate(new Uint8Array(depth));
-                  } finally {
-                    memory.free(depth);
-                  }
-                })(),
-                slice,
-                () => this.#signal.throwIfAborted(),
-              );
-              break;
-            } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
-              const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
-              if (!ok || allocatableFree(this.#grant) < need) {
-                this.#throwAdmissionError(need);
-              }
+        // Validate JSON syntax with JsonScan (preserving exact bytes, whitespace, key order).
+        for (;;) {
+          pendingTakes.length = 0;
+          try {
+            const scan = new JsonScan(rawBytes, slice, false);
+            await runSliced(
+              (function* (): SlicedJob<void> {
+                const depth = yield* scan.depth();
+                yield* memory.take(depth);
+                try {
+                  yield* scan.validate(new Uint8Array(depth));
+                } finally {
+                  memory.free(depth);
+                }
+              })(),
+              slice,
+              () => this.#signal.throwIfAborted(),
+            );
+            break;
+          } catch (error) {
+            if (error !== RETRY_JSON_MEMORY) throw error;
+            const need = pendingTakes[0] ?? 4096;
+            const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
+            if (!ok || allocatableFree(this.#grant) < need) {
+              this.#throwAdmissionError(need);
             }
           }
-          encodedRows[i] = rawBytes;
-          totalBytes += rawBytes.byteLength;
-        } else {
-          // Canonicalize JSONB via canonicalJsonb (two-pass: measure exact length, then write).
-          let outLen = 0;
-          for (;;) {
-            pendingTakes.length = 0;
-            try {
-              const counter = new JsonOutput(null, slice);
-              await runSliced(canonicalJsonb(rawBytes, counter, memory, slice), slice, () =>
-                this.#signal.throwIfAborted(),
-              );
-              outLen = counter.position;
-              break;
-            } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
-              const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
-              if (!ok || allocatableFree(this.#grant) < need) {
-                this.#throwAdmissionError(need);
-              }
-            }
-          }
-          await ensureScratch(outLen);
-          const outBytes = new Uint8Array(outLen);
-          for (;;) {
-            pendingTakes.length = 0;
-            try {
-              const writer = new JsonOutput(outBytes, slice);
-              await runSliced(canonicalJsonb(rawBytes, writer, memory, slice), slice, () =>
-                this.#signal.throwIfAborted(),
-              );
-              break;
-            } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
-              const need = pendingTakes[0] ?? 4096;
-              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
-              if (!ok || allocatableFree(this.#grant) < need) {
-                this.#throwAdmissionError(need);
-              }
-            }
-          }
-          encodedRows[i] = outBytes;
-          totalBytes += outLen;
         }
+        encodedRows[i] = rawBytes;
+        totalBytes += rawBytes.byteLength;
       }
 
       await this.#requireCharge((count + 1) * 4 + totalBytes);
@@ -2289,6 +2248,251 @@ export class BatchInputSource implements BatchSource {
         length: count,
         validity,
         data: { layout: "varlen", bytes, offsets },
+      };
+    } finally {
+      if (scratchHeld > 0) releaseScratch(scratchHeld);
+    }
+  }
+
+  /**
+   * Canonicalizes a JSONB column directly into one charged varlen buffer using `canonicalJsonbSync`
+   * for small valid documents, falling back per row to resumable two-pass `canonicalJsonb` whenever
+   * the fast writer declines (malformed input, deep nesting, huge document/exponent) or lacks room.
+   */
+  async #encodeJsonb(
+    type: Extract<PhysicalType, { kind: "json" }>,
+    col: BatchInputColumn,
+    start: number,
+    count: number,
+    validity: Validity | null,
+    validAt: (i: number) => boolean,
+    colIndex: number,
+    slice: Slice,
+  ): Promise<FlatVector> {
+    await this.#requireCharge((count + 1) * 4);
+    const offsets = new Int32Array(count + 1);
+
+    const rawSpan =
+      col.kind === "utf8"
+        ? (col.offsets[start + count] ?? 0) - (col.offsets[start] ?? 0)
+        : Math.min(count * 64, 65536);
+    const initCap =
+      count === 1 && rawSpan > FAST_JSONB_BYTES
+        ? 0
+        : Math.max(256, Math.min(256 * 1024, rawSpan * 2 + 64));
+    if (initCap > 0) await this.#requireCharge(initCap);
+    let out = initCap > 0 ? new Uint8Array(initCap) : new Uint8Array(0);
+    let written = 0;
+
+    let scratchHeld = 0;
+    const ensureScratch = async (need: number): Promise<void> => {
+      await this.#requireCharge(need);
+      scratchHeld += need;
+    };
+    const releaseScratch = (bytes: number): void => {
+      const n = Math.min(bytes, scratchHeld);
+      scratchHeld -= n;
+      this.#freeScratch(n);
+    };
+
+    const growOut = async (minFree: number, exact = false): Promise<void> => {
+      const needed = written + minFree;
+      let target = exact ? needed : Math.max(out.length === 0 ? 256 : out.length * 2, needed);
+      if (!exact && target > needed && !(await this.#tryCharge(target))) {
+        target = needed;
+        await this.#requireCharge(target);
+      } else if (exact || target === needed) {
+        await this.#requireCharge(target);
+      }
+      const grown = new Uint8Array(target);
+      if (written > 0) grown.set(out.subarray(0, written));
+      const oldLen = out.length;
+      out = grown;
+      if (oldLen > 0) this.#freeScratch(oldLen);
+    };
+
+    const tryGrowOut = async (minFree: number): Promise<boolean> => {
+      const needed = written + minFree;
+      const target = Math.max(out.length === 0 ? 256 : out.length * 2, needed);
+      const charged = (await this.#tryCharge(target))
+        ? target
+        : target > needed && (await this.#tryCharge(needed))
+          ? needed
+          : 0;
+      if (charged === 0) return false;
+      const grown = new Uint8Array(charged);
+      if (written > 0) grown.set(out.subarray(0, written));
+      const oldLen = out.length;
+      out = grown;
+      if (oldLen > 0) this.#freeScratch(oldLen);
+      return true;
+    };
+
+    let smallScratch: Uint8Array | null = null;
+    let fallbackMemory: { memory: JsonMemory; pendingTakes: number[] } | null = null;
+    const getFallbackMemory = () => {
+      if (fallbackMemory !== null) return fallbackMemory;
+      const pendingTakes: number[] = [];
+      const thisGrant = this.#grant;
+      const onSyncAlloc = (bytes: number): void => {
+        this.#heldBytes += bytes;
+        scratchHeld += bytes;
+      };
+      const memory: JsonMemory = {
+        *take(bytes: number): SlicedJob<void> {
+          if (slice.due()) yield;
+          if (bytes <= 0) return;
+          const free = allocatableFree(thisGrant);
+          if (free >= bytes && thisGrant.allocate(bytes)) {
+            onSyncAlloc(bytes);
+            return;
+          }
+          const deficit = bytes - free;
+          if (deficit > 0 && thisGrant.tryGrow(deficit) && thisGrant.allocate(bytes)) {
+            onSyncAlloc(bytes);
+            return;
+          }
+          pendingTakes.push(bytes);
+          throw RETRY_JSON_MEMORY;
+        },
+        free(bytes: number): void {
+          if (bytes > 0) releaseScratch(bytes);
+        },
+      };
+      fallbackMemory = { memory, pendingTakes };
+      return fallbackMemory;
+    };
+
+    try {
+      for (let i = 0; i < count; i++) {
+        offsets[i] = written;
+        if (!validAt(i)) continue;
+        let srcBytes: Uint8Array;
+        let srcStart: number;
+        let srcEnd: number;
+        let rowScratchBytes = 0;
+        if (col.kind === "utf8") {
+          const s = col.offsets[start + i] ?? 0;
+          const e = col.offsets[start + i + 1] ?? s;
+          checkUtf8NoNul(col.bytes, s, e, colIndex);
+          srcBytes = col.bytes;
+          srcStart = s;
+          srcEnd = e;
+        } else {
+          const str = columnStringAt(col, start + i, colIndex);
+          const len = utf8Length(str);
+          if (len <= 4096) {
+            if (smallScratch === null) {
+              await ensureScratch(4096);
+              smallScratch = new Uint8Array(4096);
+            }
+            if (len > 0) encodeUtf8Into(str, smallScratch, len);
+            srcBytes = smallScratch;
+          } else {
+            await ensureScratch(len);
+            rowScratchBytes = len;
+            const raw = new Uint8Array(len);
+            encodeUtf8Into(str, raw, len);
+            srcBytes = raw;
+          }
+          srcStart = 0;
+          srcEnd = len;
+        }
+
+        const rawLen = srcEnd - srcStart;
+        try {
+          if (rawLen <= FAST_JSONB_BYTES) {
+            const needRoom = 2 * rawLen + 32;
+            if (out.length - written >= needRoom || (await tryGrowOut(needRoom))) {
+              let endPos = canonicalJsonbSync(srcBytes, srcStart, srcEnd, out, written);
+              if (endPos === NO_ROOM) {
+                const moreRoom = Math.max(4 * rawLen + 64, (out.length - written) * 2);
+                if (await tryGrowOut(moreRoom)) {
+                  endPos = canonicalJsonbSync(srcBytes, srcStart, srcEnd, out, written);
+                }
+              }
+              if (endPos >= 0) {
+                written = endPos;
+                if ((i & 63) === 63) {
+                  this.#signal.throwIfAborted();
+                  if (slice.due())
+                    await runSliced(yieldOnce(), slice, () => this.#signal.throwIfAborted());
+                }
+                continue;
+              }
+            }
+          }
+
+          // Resumable two-pass fallback: exact PostgreSQL errors, deep nesting, or large values.
+          this.#signal.throwIfAborted();
+          const rawSlice =
+            srcStart === 0 && srcEnd === srcBytes.length
+              ? srcBytes
+              : srcBytes.subarray(srcStart, srcEnd);
+          const { memory, pendingTakes } = getFallbackMemory();
+          let outLen = 0;
+          for (;;) {
+            pendingTakes.length = 0;
+            try {
+              const counter = new JsonOutput(null, slice);
+              await runSliced(canonicalJsonb(rawSlice, counter, memory, slice), slice, () =>
+                this.#signal.throwIfAborted(),
+              );
+              outLen = counter.position;
+              break;
+            } catch (error) {
+              if (error !== RETRY_JSON_MEMORY) throw error;
+              const need = pendingTakes[0] ?? 4096;
+              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
+              if (!ok || allocatableFree(this.#grant) < need) {
+                this.#throwAdmissionError(need);
+              }
+            }
+          }
+          if (out.length - written < outLen) {
+            await growOut(outLen, outLen > 65536 || count === 1);
+          }
+          const targetSlice = out.subarray(written, written + outLen);
+          for (;;) {
+            pendingTakes.length = 0;
+            try {
+              const writer = new JsonOutput(targetSlice, slice);
+              await runSliced(canonicalJsonb(rawSlice, writer, memory, slice), slice, () =>
+                this.#signal.throwIfAborted(),
+              );
+              break;
+            } catch (error) {
+              if (error !== RETRY_JSON_MEMORY) throw error;
+              const need = pendingTakes[0] ?? 4096;
+              const ok = await this.#grant.reclaimRoom?.(need, this.#signal, true);
+              if (!ok || allocatableFree(this.#grant) < need) {
+                this.#throwAdmissionError(need);
+              }
+            }
+          }
+          written += outLen;
+        } finally {
+          if (rowScratchBytes > 0) releaseScratch(rowScratchBytes);
+        }
+      }
+
+      offsets[count] = written;
+      if (written === 0 && out.length > 0) {
+        this.#freeScratch(out.length);
+        out = new Uint8Array(0);
+      } else if (out.length - written > Math.max(4096, written >>> 2)) {
+        if (await this.#tryCharge(written)) {
+          const trimmed = out.slice(0, written);
+          this.#freeScratch(out.length);
+          out = trimmed;
+        }
+      }
+      return {
+        form: "flat",
+        type,
+        length: count,
+        validity,
+        data: { layout: "varlen", bytes: out, offsets },
       };
     } finally {
       if (scratchHeld > 0) releaseScratch(scratchHeld);
