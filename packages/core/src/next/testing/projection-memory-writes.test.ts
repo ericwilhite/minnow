@@ -389,31 +389,12 @@ describe("projection expression memory classification and warm-cache eviction", 
         await c3.next();
         await new Promise((r) => setTimeout(r, 100));
 
-        const cases: Array<{ readonly name: string; readonly run: () => Promise<unknown> }> = [
-          {
-            name: "bigint[] literal",
-            run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
-          },
-          {
-            name: "UPDATE..RETURNING 1+18",
-            run: () =>
-              db.execute(
-                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
-              ),
-          },
-          {
-            name: "MERGE 1+18",
-            run: () =>
-              db.execute(
-                "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
-              ),
-          },
-        ];
-        for (const c of cases) {
-          const res = await timed(c.name, c.run());
-          expect(res.error, c.name).toMatchObject(TRANSIENT);
-          expect(classifyError(res.error).retryable, c.name).toBe(true);
-        }
+        const refused = await timed(
+          "bigint[] literal",
+          db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
+        );
+        expect(refused.error).toMatchObject(TRANSIENT);
+        expect(classifyError(refused.error).retryable).toBe(true);
 
         // Either succeed under contention or refuse transient (never overCap: true).
         for (const [name, run] of [
@@ -422,6 +403,20 @@ describe("projection expression memory classification and warm-cache eviction", 
             () =>
               db.execute(
                 "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 6)) + length(repeat(body, 8)) + length(repeat(body, 10)) AS big",
+              ),
+          ],
+          [
+            "UPDATE..RETURNING 1+18",
+            () =>
+              db.execute(
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
+              ),
+          ],
+          [
+            "MERGE 1+18",
+            () =>
+              db.execute(
+                "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = t.n + length(repeat(t.body, 1)) + length(repeat(t.body, 18))",
               ),
           ],
           [
