@@ -578,3 +578,44 @@ it.each(["OPFS", "IndexedDB"] as const)(
     expect(await count(db)).toBe(rows);
   },
 );
+
+it("a live result names the keys that changed after the owner lost its commits, not the lost ones", async () => {
+  const world = new FullStorageWorld({ store: "OPFS", durability: "relaxed" });
+  const a = tab(world);
+  const b = tab(world);
+  await a.db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+  await a.db.execute("INSERT INTO t VALUES (1, 1), (2, 2)");
+  await b.db.onKeyChanges(() => undefined);
+  const live = b.db.liveQuery<{ id: number }>("SELECT id, n FROM t ORDER BY n", [], {
+    key: "id",
+    table: "t",
+  });
+  live.subscribe(() => undefined);
+  const shows = (ids: number[]) =>
+    expect
+      .poll(
+        () => {
+          const now = live.getSnapshot();
+          return now.status === "ready" ? now.rows.map(({ id }) => id) : now.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toEqual(ids);
+  await shows([1, 2]);
+  world.disk.fill();
+  await a.db.execute("UPDATE t SET id = 10 WHERE id = 1");
+  await shows([10, 2]);
+  a.kill();
+  await shows([1, 2]);
+  world.disk.free();
+  await vi.waitFor(() => b.db.execute("UPDATE t SET id = 20 WHERE id = 2"), {
+    timeout: 15_000,
+    interval: 200,
+  });
+  await shows([1, 20]);
+  const now = live.getSnapshot();
+  expect(now).toMatchObject({
+    keyChanges: [{ table: "t", from: 2, to: 20 }],
+    changes: [{ type: "rekey", from: 2, key: 20 }],
+  });
+});

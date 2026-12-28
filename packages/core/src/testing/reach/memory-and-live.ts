@@ -93,6 +93,7 @@ export const KEY_HISTORY_REACH = [
   "a listener joins others",
   "a new owner",
   "the last commits are lost",
+  "a result shows new changes in the place of lost ones",
   "changes expire before they are sent",
 ] as const;
 

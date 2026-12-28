@@ -45,7 +45,7 @@ export interface KeyChangePage {
   readonly through: number;
   /** True when more changes follow `through` at this snapshot. */
   readonly more: boolean;
-  /** True when changes after the asked ordinal have expired: `runs` is empty. */
+  /** True when changes between the asked ordinal and `through` have expired: `runs` is empty. */
   readonly gap: boolean;
   readonly runs: readonly KeyChangeRun[];
 }

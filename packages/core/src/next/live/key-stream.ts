@@ -193,9 +193,9 @@ export class KeyStream {
       if (this.#isClosed()) return;
       const after = this.#after ?? last;
       // Its changes may be gone: the page that says so also says where the stream goes on.
-      const { gap } = after < last ? await view.after(after, { maxBytes: 1 }) : { gap: false };
+      const page = after < last ? await view.after(after, { maxBytes: 1 }) : null;
       if (this.#isClosed()) return;
-      this.#through = gap ? last : Math.min(after, last);
+      this.#through = page?.gap === true ? page.through : Math.min(after, last);
       this.#after = null;
       this.#peer.opened(this.#through);
     }

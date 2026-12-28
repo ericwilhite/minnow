@@ -130,6 +130,7 @@ export class KeyHistory {
         for (const listener of this.#listeners)
           if (listener.after !== null) listener.after = Math.min(listener.after, through);
         this.host.lower(through);
+        this.#forget();
         if (through < this.#through) this.#start(through);
       }
       if (asked !== undefined) {

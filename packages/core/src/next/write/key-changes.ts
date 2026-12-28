@@ -156,7 +156,7 @@ export const keyChanges: KeyChanges = {
   ): Promise<KeyChangePage> {
     const forwards = forwardsAt(viewOf(snapshot));
     const { last, lost } = await forwards.ledger();
-    if (ordinal < lost) return { through: last, more: false, gap: true, runs: [] };
+    if (ordinal < lost) return { through: lost, more: lost < last, gap: true, runs: [] };
     const runs = new KeyChangeRuns();
     const end = Math.min(last, ordinal + PAGE_ORDINALS);
     let through = Math.min(ordinal, last);

@@ -136,6 +136,9 @@ interface Notice {
   readonly from: number;
   readonly to: number;
 }
+interface KeptNotice extends Notice {
+  readonly expires: number;
+}
 class Model {
   /** Key by row (`n` of the row). */
   rows = new Map<number, number>();
@@ -144,7 +147,7 @@ class Model {
   children = new Map<number, number | null>();
   /** The same for the rows of the key that is not enforced. */
   loose = new Map<number, number | null>();
-  notices: Notice[] = [];
+  notices: KeptNotice[] = [];
   copy(): Model {
     const copy = new Model();
     copy.rows = new Map(this.rows);
@@ -194,7 +197,7 @@ class Model {
         if (!live.has(from)) {
           this.forwards = this.forwards.filter((forward) => forward.from !== from);
           this.forwards.push({ from, to: next, expires: now + retentionMs });
-          this.notices.push({ from, to: next });
+          this.notices.push({ from, to: next, expires: now + retentionMs });
         }
     return true;
   }
@@ -530,7 +533,10 @@ class World {
     expect(report.checkedTables).toBe(3);
   }
 
-  /** The changes after each ordinal: all of them, or a gap that says it lost some. */
+  /**
+   * The changes after each ordinal: all of them, or a gap that says it lost some, and all after it.
+   * Nothing is lost that is newer than each change whose old key expired or was taken again.
+   */
   async #checkNotices(): Promise<void> {
     const { model, path, kind } = this;
     const view = path.pin();
@@ -555,10 +561,18 @@ class World {
         if (!page.more) break;
       }
       expect(ordinal).toBe(last);
-      if (!gap) expect(seen).toEqual(model.notices);
+      const told = model.notices.map(({ from, to }) => ({ from, to }));
+      expect(seen).toEqual(told.slice(told.length - seen.length));
+      if (!gap) expect(seen.length).toBe(told.length);
       else {
-        expect(seen).toEqual([]);
+        const kept = model.notices.map(
+          ({ from, expires }) =>
+            expires > this.now &&
+            model.forwards.some((each) => each.from === from && each.expires === expires),
+        );
+        expect(seen.length).toBeGreaterThanOrEqual(told.length - 1 - kept.lastIndexOf(false));
         reach.reach("changes lost");
+        if (seen.length > 0) reach.reach("changes after lost ones");
       }
     } finally {
       view.release();
@@ -666,7 +680,16 @@ describe("key forwards", () => {
       const isGap = async (): Promise<boolean> => {
         const view = path.pin();
         try {
-          return (await path.keyChanges.after(view, 200)).gap;
+          const page = await path.keyChanges.after(view, 200);
+          if (page.gap) {
+            // The history goes on after the last one that is missing.
+            expect(page.through).toBeGreaterThanOrEqual(250);
+            expect(page.more).toBe(true);
+            const next = await path.keyChanges.after(view, page.through);
+            expect(next.gap).toBe(false);
+            expect(next.runs[0]?.ordinals?.[0]).toBe(page.through + 1);
+          }
+          return page.gap;
         } finally {
           view.release();
         }

@@ -61,6 +61,8 @@ class World {
     },
   };
   #lastId = 0;
+  /** The last list that a result asked for, and whether commits were lost since. */
+  #read: { readonly at: number; readonly through: number; lost: boolean } | null = null;
   /** What the streams of this generation sent, at most: a result can show no more. */
   shown = 0;
   readonly history = new KeyHistory({
@@ -154,6 +156,7 @@ class World {
     this.expired = Math.min(this.expired, length);
     this.shown = 0;
     this.generation++;
+    if (lost > 0 && this.#read !== null) this.#read.lost = true;
     for (const query of this.queries) query.next = null;
     for (const listener of this.listeners)
       if (listener.at !== null) listener.at = Math.min(listener.at, length);
@@ -193,6 +196,9 @@ class World {
     const { generation } = query;
     const current = () => generation === this.generation && this.queries.has(query);
     query.busy = true;
+    if (this.#read?.lost === true && this.#read.at === at && this.#read.through === through)
+      reach.reach("a result shows new changes in the place of lost ones");
+    this.#read = { at, through, lost: false };
     const told = this.history.between(at, through, current);
     if (told instanceof Promise)
       reach.reach(
@@ -251,6 +257,20 @@ for (const seed of seedsFor("next-key-history", [6101, 6102, 6103, 6104]))
           const lost = below(2) === 0 ? 0 : Math.min(world.log.length, below(4));
           reach.reach(lost === 0 ? "a new owner" : "the last commits are lost");
           await world.takeOver(lost);
+        } else if (kind === 98) {
+          // A change that a result just showed is lost, and another one takes its place.
+          const show = async () => {
+            world.commit(1);
+            while (await world.send(4));
+            for (const each of world.queries) {
+              each.next = world.shown;
+              install(each);
+            }
+            await turn();
+          };
+          await show();
+          await world.takeOver(1);
+          await show();
         } else world.expired = Math.max(world.expired, world.log.length - below(6));
         if (below(3) > 0) await turn();
         expect(failures).toEqual([]);

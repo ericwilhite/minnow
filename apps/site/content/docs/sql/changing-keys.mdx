@@ -187,6 +187,9 @@ a form to follow:
 - With the `key` and `table` options, a row whose key changed is one change of the type `"rekey"` in
   `changes`, not a delete and an insert. So a list can keep the row's component and its selection.
   When two rows of the result are merged, the temporary one is deleted and the other one stays.
+  Rows that swap keys are updates: each key then has the values of the other row. If one of these keys
+  also changes before the next result, `previous` and `row` of a `"rekey"` can be two different rows. The
+  rows of the result are always right.
 
 ```ts
 const orders = db.liveQuery("SELECT order_id, status FROM orders", [], {

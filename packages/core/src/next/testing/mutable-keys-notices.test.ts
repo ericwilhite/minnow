@@ -181,6 +181,49 @@ describe("onKeyChanges", () => {
     expect([[], [change(2, 3)]]).toContainEqual(between);
   });
 
+  it("hears all while a live query that is behind asks for changes that expired", async () => {
+    const pad = "x".repeat(1_000);
+    await first.execute("CREATE TABLE big (id TEXT PRIMARY KEY)");
+    for (let part = 0; part < 3; part++)
+      await first.insert(
+        "big",
+        Array.from({ length: 500 }, (_, k) => ({ id: `${String(part)}-${String(k)}-${pad}` })),
+      );
+    const { heard } = await listen(second);
+    const { told } = await watch(second, "SELECT order_id, status FROM orders ORDER BY status");
+    // More than a page keeps, and no result of the live query shows them.
+    for (let part = 0; part < 3; part++)
+      await first.execute(`UPDATE big SET id = 'new-' || id WHERE id LIKE '${String(part)}-%'`);
+    await soon(() => {
+      expect(heard).toHaveLength(1_500);
+    });
+    world.pass(11 * DAY);
+    heard.length = 0;
+    // The page hears late, so commits come while it opens the stream again.
+    const port = world.tabs[1]?.port;
+    const deliver = port?.onmessage?.bind(port);
+    if (port === undefined || deliver === undefined) throw new Error("the tab has no port");
+    port.onmessage = (event) => setTimeout(() => deliver(event), 4);
+    const commits: Array<Promise<unknown>> = [];
+    for (let id = 1; id <= 200; id++) {
+      if (id === 20) commits.push(rekey(-1, 2));
+      commits.push(first.execute("UPDATE other SET id = $1 WHERE id = $2", [id + 1, id]));
+      if (id % 5 === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await Promise.all(commits);
+    await soon(() => {
+      expect(heard.at(-1)).toEqual({ table: "other", from: 200, to: 201 });
+    });
+    expect(heard.filter(({ table }) => table === "other").map(({ from }) => from)).toEqual(
+      Array.from({ length: 200 }, (_, k) => k + 1),
+    );
+    await soon(() => {
+      expect(told).toHaveLength(1);
+    });
+    expect(told[0]?.changes).toEqual([["rekey", -1, 2, 0, 0]]);
+    expect(told[0]?.keyChanges).toContainEqual(change(-1, 2));
+  });
+
   it("ends when it is stopped, and stopping twice is no error", async () => {
     const [stopped, other] = [await listen(second), await listen(second)];
     await stopped.stop();
