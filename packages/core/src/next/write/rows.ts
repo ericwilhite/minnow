@@ -5,6 +5,7 @@
  * format's chunk reader, pages read once per call). Output: one stored-form vector per column, in
  * request order, built in `ColumnChunk`s (so at most `MEMORY_CHUNK_ROWS` rows per call).
  */
+import type { MemorySegment } from "../access/snapshot.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { ChunkReader } from "../page/reader.js";
@@ -35,6 +36,23 @@ function groupWorkspaceBytes(columns: number, wanted: number): number {
  * want has no entry (#70 round 9 review: a placeholder vector for every unused column of every
  * row, 9.9 MB for 512 rows of 32 columns). */
 type SourceVectors = ReadonlyArray<Vector | undefined>;
+
+function memtableOf(segment: MemorySegment): Memtable {
+  return (segment as unknown as { memtable: Memtable }).memtable;
+}
+
+function fixedColumn(vector: Vector | undefined): boolean {
+  if (vector === undefined) return true; // Not projected.
+  if (vector.form !== "flat" || vector.validity !== null) return false;
+  const { layout } = vector.data;
+  return (
+    layout === "bool" ||
+    layout === "i32" ||
+    layout === "f32" ||
+    layout === "f64" ||
+    layout === "fixed16"
+  );
+}
 
 /**
  * Rows `rowIds` (≤ MEMORY_CHUNK_ROWS) of `table`, every column in catalog order. Durable pages are
@@ -136,7 +154,11 @@ function readColumns(
       throw error;
     }
   };
-  rowIds.forEach((rowId, slot) => {
+  // One run in an unpublished chunk needs only its first source slot. Keep charging
+  // the same workspace, so this shortcut cannot change admission or retry boundaries.
+  let oneChunk = false;
+  for (let slot = 0; slot < rowIds.length; slot++) {
+    const rowId = need(rowIds[slot]);
     const locator = located(rowId);
     const segment = Math.floor(locator / 65_536);
     let list = bySegment.get(segment);
@@ -147,14 +169,30 @@ function readColumns(
     const position = locator % 65_536;
     list.push({ slot, position });
     groups.add(segment * 64 + Math.floor(position / MEMORY_CHUNK_ROWS));
-  });
+    if (
+      slot === 0 &&
+      rowIds.length > 1 &&
+      (position % MEMORY_CHUNK_ROWS) + rowIds.length <= MEMORY_CHUNK_ROWS
+    ) {
+      const source = table.segments[segment];
+      if (
+        source?.kind === "memory" &&
+        memtableOf(source).published === null &&
+        rowIds.every((id, index) => id === rowId + index) &&
+        located(need(rowIds.at(-1))) === locator + rowIds.length - 1
+      ) {
+        oneChunk = true;
+        break;
+      }
+    }
+  }
   fund(
     groups.size *
       groupWorkspaceBytes(columns.length, columns.filter((column) => wanted(column.id)).length),
   );
   // Each output column is filled slot by slot in request order: stage per-slot sources first.
-  const sources = new Array<SourceVectors | undefined>(rowIds.length);
-  const sourceIndex = new Int32Array(rowIds.length);
+  const sources = new Array<SourceVectors | undefined>(oneChunk ? 1 : rowIds.length);
+  const sourceIndex = new Int32Array(oneChunk ? 1 : rowIds.length);
   const pending: Array<Promise<void>> = [];
   const borrowed = new Map<Memtable, Set<number>>();
   const release = (): void => {
@@ -175,8 +213,7 @@ function readColumns(
       const segment = table.segments[segmentIndex];
       if (segment === undefined) throw new RangeError("A row id names no segment");
       if (segment.kind === "memory") {
-        const memtable = (segment as unknown as { memtable: import("./memtable.js").Memtable })
-          .memtable;
+        const memtable = memtableOf(segment);
         if (memtable.published === null) {
           // One list of views per chunk, shared by its rows: only the wanted columns' (an index
           // build's keys: #70 round 8 review, 96 unsolicited views over 32 rows of four
@@ -303,10 +340,23 @@ function readColumns(
       return vectors;
     };
     const fill = (out: ReadonlyArray<ColumnChunk | null>): void => {
+      const first = sources[0];
+      const from = sourceIndex[0] ?? 0;
+      // Coalesce only preallocated, fixed-width columns. All others retain their
+      // original allocation and error order, including the first NULL's bitmap.
+      if (
+        first !== undefined &&
+        first.every(fixedColumn) &&
+        (oneChunk ||
+          sources.every((source, slot) => source === first && sourceIndex[slot] === from + slot))
+      ) {
+        out.forEach((chunk, c) => chunk?.append(need(first[c]), null, from, from + rowIds.length));
+        return;
+      }
       for (let slot = 0; slot < rowIds.length; slot++) {
-        const source = sources[slot];
+        const source = oneChunk ? first : sources[slot];
         if (source === undefined) throw new RangeError("A row was not read");
-        ONE[0] = sourceIndex[slot] ?? 0;
+        ONE[0] = oneChunk ? from + slot : (sourceIndex[slot] ?? 0);
         out.forEach((chunk, c) => {
           if (chunk === null) return;
           const vector = source[c];
@@ -369,7 +419,7 @@ export function readRowRoots(
       const segment = table.segments[segmentIndex];
       if (segment === undefined) throw new RangeError("A row id names no segment");
       if (segment.kind === "memory") {
-        const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+        const memtable = memtableOf(segment);
         if (memtable.published === null) continue;
         const root = groupRootOf(memtable.published.groupRoot, budget);
         if (root instanceof Promise) pending.push(root);
@@ -517,7 +567,7 @@ export async function scanProjectedSegments(
     const deletions = await readWithBudget(() => segment.deletions());
     const segFirstRowId = table.rowId(segment.index * 65_536);
     if (segment.kind === "memory") {
-      const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+      const memtable = memtableOf(segment);
       if (memtable.published === null) {
         const chunkCount = Math.ceil(segment.rowCount / MEMORY_CHUNK_ROWS);
         const colMap = wantedIndices.map((c) => {

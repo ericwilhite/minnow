@@ -6,6 +6,7 @@
  * the operator's grant before allocation and releasing each batch before building the next or
  * on abort/error/close.
  */
+import { sharedError } from "../errors.js";
 import { encodeUtf8Into } from "../utf8.js";
 import {
   INT16_MIN,
@@ -1855,7 +1856,7 @@ export class BatchInputSource implements BatchSource {
               return;
             }
             pendingTakes.push(bytes);
-            throw RETRY_JSON_MEMORY;
+            throw retryJsonMemory();
           },
           free(bytes: number): void {
             if (bytes > 0) releaseScratch(bytes);
@@ -1888,7 +1889,7 @@ export class BatchInputSource implements BatchSource {
               );
               break;
             } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
+              if (error !== retryJsonMemory()) throw error;
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
@@ -1912,7 +1913,7 @@ export class BatchInputSource implements BatchSource {
               outLen = counter.position;
               break;
             } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
+              if (error !== retryJsonMemory()) throw error;
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
@@ -1932,7 +1933,7 @@ export class BatchInputSource implements BatchSource {
               );
               break;
             } catch (error) {
-              if (error !== RETRY_JSON_MEMORY) throw error;
+              if (error !== retryJsonMemory()) throw error;
               const need = pendingTakes[0] ?? 4096;
               const ok = await this.#grant.reclaimRoom?.(need, this.#signal);
               if (!ok || allocatableFree(this.#grant) < need) {
@@ -2042,7 +2043,7 @@ export class BatchInputSource implements BatchSource {
   }
 }
 
-const RETRY_JSON_MEMORY = new Error("retry-json-memory");
+const retryJsonMemory = sharedError(() => new Error("retry-json-memory"));
 
 function* yieldOnce(): SlicedJob<void> {
   yield;

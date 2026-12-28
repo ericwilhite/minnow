@@ -2305,7 +2305,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ids: readonly number[],
     seq: number,
   ): Promise<void> {
-    await this.#replayRead("root", (budget) => readRowRoots(table, ids, budget));
+    // The backfill loop never crosses a segment, even when it skips deleted rows.
+    await this.#replayRead("root", (budget) => readRowRoots(table, [need(ids[0])], budget));
     // Only the index's key columns (#70 round 8: every column's pages and values were read).
     const keyColumns = new Set(index.columnIds);
     const read = await this.#replayRead("rows", (budget) =>

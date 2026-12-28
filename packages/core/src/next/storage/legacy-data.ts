@@ -82,8 +82,27 @@ export async function refuseLegacyOpfs(
   location: string,
   nativeFiles: readonly string[],
 ): Promise<void> {
-  if (directory.keys === undefined) return;
-  for await (const name of directory.keys()) {
+  // A real native directory handle lists entries with their kinds in one pass, which spares a
+  // read-only lookup per file. A proxy or wrapper can pass `instanceof` and still fail the
+  // native method's receiver check, so fall back to the adapter's own keys().
+  let entries: AsyncIterable<readonly [string, { readonly kind?: string }] | string> | null = null;
+  if (
+    typeof FileSystemDirectoryHandle === "function" &&
+    directory instanceof FileSystemDirectoryHandle &&
+    typeof FileSystemDirectoryHandle.prototype.entries === "function"
+  ) {
+    try {
+      entries = FileSystemDirectoryHandle.prototype.entries.call(directory);
+    } catch {
+      entries = null;
+    }
+  }
+  if (entries === null) {
+    if (directory.keys === undefined) return;
+    entries = directory.keys();
+  }
+  for await (const entry of entries) {
+    const name = typeof entry === "string" ? entry : entry[0];
     if (
       [
         "format.json",
@@ -105,7 +124,13 @@ export async function refuseLegacyOpfs(
         `Unrecognized OPFS entry "${name}" at "${location}"; use a new database name or explicitly remove the old data`,
       );
     // The name alone is insufficient: a directory called "data" would otherwise fail only
-    // after earlier native files had already been created. This lookup never creates a file.
+    // after earlier native files had already been created. The lookup never creates a file.
+    const kind = typeof entry === "string" ? undefined : entry[1].kind;
+    if (kind === "file") continue;
+    if (kind === "directory")
+      throw new StoreCorruptionError(
+        `OPFS entry "${name}" at "${location}" is a directory, not a native file`,
+      );
     try {
       await directory.getFileHandle(name, { create: false });
     } catch (error) {

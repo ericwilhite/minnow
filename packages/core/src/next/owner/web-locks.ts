@@ -99,3 +99,42 @@ export function watchLock(
     },
   };
 }
+
+/**
+ * Non-blocking exclusive lock attempt (`ifAvailable: true`). Resolves to the held lock if
+ * immediately granted, or `null` if another context already holds `name`.
+ */
+export function tryAcquireLock(locks: WebLockManager, name: string): Promise<HeldLock | null> {
+  return new Promise<HeldLock | null>((resolve, reject) => {
+    const lost = new AbortController();
+    let granted = false;
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((done) => {
+      release = done;
+    });
+    let pending: Promise<unknown>;
+    try {
+      pending = locks.request(name, { ifAvailable: true }, (lock) => {
+        if (lock === null) {
+          resolve(null);
+          return;
+        }
+        granted = true;
+        resolve({
+          lost: lost.signal,
+          release: () => {
+            release();
+          },
+        });
+        return held;
+      });
+    } catch (error) {
+      reject(toError(error));
+      return;
+    }
+    pending.catch((error: unknown) => {
+      if (granted) lost.abort(toError(error));
+      else reject(toError(error));
+    });
+  });
+}

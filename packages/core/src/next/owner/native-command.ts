@@ -1,6 +1,7 @@
 /** Real native command consumer. Owns funding/bindings through end and graph retirement;
  * caller retains the writer transaction and alone chooses commit/savepoint recovery.
  * Internal owner dispatch only; the public package/default engine is unchanged. */
+import { sharedError } from "../errors.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { CatalogView, TableDef } from "../access/catalog.js";
 import type { TableRules } from "../access/modify.js";
@@ -165,7 +166,7 @@ interface Want {
 /** The initial reservation, as a multiple of the base shares over a static reach superset. */
 export const PREPARATION_INITIAL_FACTOR = 2;
 /** Raised by the preparation meter; the attempt that sees it is discarded and retried. */
-const PREPARATION_SHORT = new Error("Native preparation reservation exceeded");
+const preparationShort = sharedError(() => new Error("Native preparation reservation exceeded"));
 
 /** Lowers one stored trigger body with its base share and every copy metered (shared with the
  * calibration tests, so they check the same path). */
@@ -398,11 +399,11 @@ async function executeNativeCommandAttempt(
       // Charges before allocating; a shortfall aborts the attempt wherever it is raised.
       const meter: CopyMeter = {
         charge(bytes) {
-          if (short !== null) throw PREPARATION_SHORT;
+          if (short !== null) throw preparationShort();
           if (!Number.isSafeInteger(bytes) || bytes < 0) throw new RangeError("Invalid charge");
           if (!paid.metadata.allocate(bytes)) {
             short = preparationBytes + bytes;
-            throw PREPARATION_SHORT;
+            throw preparationShort();
           }
           retained += bytes;
           preparationBytes += bytes;

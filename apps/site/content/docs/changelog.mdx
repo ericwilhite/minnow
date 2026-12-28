@@ -7,6 +7,10 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## Unreleased
+
+- **Faster start-up in `@minnowdb/core`:** the worker creates module-scope error sentinels on demand instead of at load, OPFS inspection reads its format files together and uses native directory entry kinds, replay prices dense numeric keys with one map and copies contiguous fixed-width row runs at once, and a first connection atomically claims a free host lock so simultaneous tabs create one owner worker while overlapping work with the broker. `db.close()` and opening perform no new background writes. The stored format is unchanged and no migration is needed.
+
 ## 1.0.0-beta.3 — December 18, 2026
 
 Release packages (npm `beta` dist-tag): `@minnowdb/core@1.0.0-beta.3`.

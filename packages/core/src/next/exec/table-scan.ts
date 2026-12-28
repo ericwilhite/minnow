@@ -1,3 +1,4 @@
+import { sharedError } from "../errors.js";
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
 import {
@@ -345,7 +346,7 @@ type Step<T> = Generator<Promise<unknown>, T, unknown>;
 
 /** Thrown into a step resumed after `abort`: it unwinds (closing what it opened) to `next`. */
 class ScanAborted extends Error {}
-const ABORTED = new ScanAborted("The scan was aborted");
+const scanAborted = sharedError(() => new ScanAborted("The scan was aborted"));
 
 // ── Group segments ──────────────────────────────────────────────────────────────────────────
 
@@ -835,7 +836,7 @@ export class TableScan implements BatchSource {
 
   /**
    * Runs a step generator, synchronously until it yields a Promise. After `abort`, a resumed step
-   * is thrown `ABORTED` (a rejection, often the abort's own doing, too), so it unwinds through its
+   * is thrown `scanAborted()` (a rejection, often the abort's own doing, too), so it unwinds through its
    * cleanup and `next` ends with null.
    */
   #run(
@@ -846,10 +847,10 @@ export class TableScan implements BatchSource {
     let result: IteratorResult<Promise<unknown>, SourceItem | null>;
     this.#inFlight = null;
     try {
-      if (failure !== undefined) result = step.throw(this.#aborted ? ABORTED : failure.error);
+      if (failure !== undefined) result = step.throw(this.#aborted ? scanAborted() : failure.error);
       else result = step.next(input);
     } catch (error) {
-      if (error !== ABORTED) throw error;
+      if (error !== scanAborted()) throw error;
       this.#settleAborted();
       return null;
     }
@@ -876,7 +877,7 @@ export class TableScan implements BatchSource {
     const resolved = (yield value) as T;
     if (this.#aborted) {
       dispose?.(resolved);
-      throw ABORTED;
+      throw scanAborted();
     }
     return resolved;
   }
@@ -3012,7 +3013,7 @@ export class TableScan implements BatchSource {
     // A step still reading: what it holds comes back when it unwinds (`retire`).
     if (this.#inFlight !== null && !this.#aborted) this.#options.retire?.(this.#inFlight);
     this.#aborted = true;
-    this.#readAbort.abort(SCAN_ABORTED);
+    this.#readAbort.abort(scanAbortReason());
     for (const wake of this.#ownedWaiters) wake();
     this.#ownedWaiters.clear();
     this.#release();
@@ -3035,7 +3036,9 @@ export class TableScan implements BatchSource {
  * open and close a scan per row, and a reasonless `abort()` builds a new DOMException, with its
  * stack, every time.
  */
-const SCAN_ABORTED = new DOMException("The table scan was aborted", "AbortError");
+const scanAbortReason = sharedError(
+  () => new DOMException("The table scan was aborted", "AbortError"),
+);
 
 function rowsIn(spec: DecodeSpec): number {
   return "from" in spec ? spec.to - spec.from : spec.count;

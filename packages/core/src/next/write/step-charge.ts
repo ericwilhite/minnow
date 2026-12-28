@@ -1043,6 +1043,17 @@ export function deltaKeys(
     return { keys: plan.count, entries: plan.count, keyBytes: bytes };
   }
   const vectors = columnIds.map((id) => t.key(columns, id));
+  const vector = vectors[0];
+  if (
+    vectors.length === 1 &&
+    vector?.form === "flat" &&
+    vector.validity === null &&
+    plan.rows === null
+  ) {
+    const data = vector.data;
+    if (data.layout === "i32" || data.layout === "f32" || data.layout === "f64")
+      return numericKeys(t, vector, data.values, plan, stored);
+  }
   const pass = distinctKeys(vectors, plan);
   const { keys, entries, buckets, repeats } = pass;
   let bytes = pass.bytes;
@@ -1068,6 +1079,63 @@ export function deltaKeys(
     return { keys, entries, keyBytes: bytes };
   const taken = storedKeys(found, stored, vectors, plan, buckets, repeats, keys, entries, bytes);
   return { keys: keys - taken.keys, entries, keyBytes: bytes - taken.bytes };
+}
+
+/**
+ * A single dense number column has constant-width keys. Map compares numbers exactly
+ * as equality keys do (including signed zero and NaNs). Use one map from value to its
+ * first row, replacing found rows with negative slot numbers for the put. No hash
+ * buckets, per-key arrays or repeat list. Stop at the same charge boundary as storedKeys.
+ */
+function numericKeys(
+  t: StepTable,
+  vector: FlatVector,
+  values: Int32Array | Float32Array | Float64Array,
+  plan: RowPlan,
+  stored: KeyDelta | undefined,
+): { keys: number; entries: number; keyBytes: number } {
+  const width = 1 + keyValueBytes(vector.type);
+  const rows = new Map<number, number>();
+  const { from, count: entries } = plan;
+  for (let row = from; row < from + entries; row++) {
+    const value = values[row] ?? 0;
+    if (!rows.has(value)) rows.set(value, row);
+  }
+  let keys = rows.size;
+  const found = stored === undefined || stored.keyCount === 0 ? undefined : t.lookup?.();
+  if (stored !== undefined && found !== undefined) {
+    let charge = stored.appendBytes(keys, entries, keys * width);
+    if (charge !== stored.appendBytes(0, entries, 0)) {
+      const batch = found.batch;
+      const columns = [{ vector, direction: "asc" as const, nulls: "first" as const }];
+      found.begin(stored, [vector], from, from + entries);
+      let missed = 0;
+      for (const row of rows.values()) {
+        const result = encodeKeyBatch(
+          "equality",
+          columns,
+          { length: row + 1, selection: null },
+          batch,
+          row,
+        );
+        if (result.encoded !== 1) break;
+        const slot = stored.find(batch.writer.bytes, 0, width);
+        if (slot < 0) missed++;
+        else {
+          rows.set(values[row] ?? 0, -1 - slot);
+          keys--;
+          charge = stored.appendBytes(keys, entries, keys * width);
+        }
+        if (stored.appendBytes(missed, entries, missed * width) === charge) break;
+      }
+      if (keys < rows.size)
+        for (let row = from; row < from + entries; row++) {
+          const hit = rows.get(values[row] ?? 0) ?? 0;
+          if (hit < 0) found.hit(row, -1 - hit);
+        }
+    }
+  }
+  return { keys, entries, keyBytes: keys * width };
 }
 
 /**

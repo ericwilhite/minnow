@@ -27,6 +27,7 @@
  * nothing, so the fallback always sees the value untouched; only a getter on a plain object runs
  * twice when the walk passed it before falling back.
  */
+import { sharedError } from "../errors.js";
 
 type Target = Record<string, unknown> | unknown[];
 type View = ArrayBufferView & { readonly length: number };
@@ -69,7 +70,7 @@ function transferBuffer(buffer: ArrayBuffer): ArrayBuffer {
 }
 
 /** Thrown inside the walk to fall back to `structuredClone`; never escapes. One instance. */
-const BAIL = new Error("localClone: left to structuredClone");
+const bail = sharedError(() => new Error("localClone: left to structuredClone"));
 
 /** A buffer, or a view of one, that moves: made over the moved memory once the walk succeeded. */
 class Moving {
@@ -120,7 +121,7 @@ class Walk {
 
   value(value: unknown, target: Target, key: string | number): unknown {
     if (typeof value !== "object" || value === null) {
-      if (typeof value === "function" || typeof value === "symbol") throw BAIL;
+      if (typeof value === "function" || typeof value === "symbol") throw bail();
       return value;
     }
     const seen = this.#seen.get(value);
@@ -139,7 +140,7 @@ class Walk {
       return copy;
     }
     if (proto === ArrayBuffer.prototype) return this.#buffer(value as ArrayBuffer, target, key);
-    throw BAIL;
+    throw bail();
   }
 
   #array(source: unknown[]): unknown[] {
@@ -153,7 +154,7 @@ class Walk {
         copy[i] = item;
         continue;
       }
-      if (item === undefined && !(i in source)) throw BAIL;
+      if (item === undefined && !(i in source)) throw bail();
       copy[i] = this.value(item, copy, i);
     }
     return copy;
@@ -183,7 +184,7 @@ class Walk {
   }
 
   #buffer(source: ArrayBuffer, target: Target, key: string | number): unknown {
-    if (!plainBuffer(source)) throw BAIL;
+    if (!plainBuffer(source)) throw bail();
     if (this.#moving.has(source))
       return this.#move(source, new Moving(source, null, 0, 0), target, key);
     const copy = this.#copied(source);
@@ -195,7 +196,7 @@ class Walk {
     // DataView and Float16Array have no entry: structuredClone takes them.
     const ctor = VIEWS.get(typedArrayName(source));
     const buffer = source.buffer;
-    if (ctor === undefined || !plainBuffer(buffer)) throw BAIL;
+    if (ctor === undefined || !plainBuffer(buffer)) throw bail();
     let copy: View;
     if (this.#moving.has(buffer)) {
       const moving = new Moving(buffer, ctor, source.byteOffset, source.length);
@@ -243,7 +244,7 @@ export function localClone<T>(value: T, transfer?: readonly Transferable[]): T {
   try {
     copy = walk.value(value, root, 0);
   } catch (error) {
-    if (error === BAIL) return fallback(value, transfer);
+    if (error === bail()) return fallback(value, transfer);
     throw error;
   }
   if (moving.size === 0) return copy as T;

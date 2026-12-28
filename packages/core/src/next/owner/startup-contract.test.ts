@@ -166,3 +166,21 @@ describe("shipped engine source", () => {
     },
   );
 });
+
+describe("shipped worker entries", () => {
+  // Vite 5, 6 and 7 bundle workers as one IIFE by default and refuse a build that needs a second
+  // chunk, and an inlined worker has no base URL to load one from. A split engine needs its own entry.
+  it.each(["auto", "opfs", "indexeddb", "memory"])("keep %s in one script", async (store) => {
+    const { metafile } = await build({
+      entryPoints: [fileURLToPath(new URL(`./entries/worker/${store}.ts`, import.meta.url))],
+      bundle: true,
+      splitting: true,
+      outdir: "out",
+      platform: "browser",
+      format: "esm",
+      write: false,
+      metafile: true,
+    });
+    expect(Object.keys(metafile.outputs)).toHaveLength(1);
+  });
+});
