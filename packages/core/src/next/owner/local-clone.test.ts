@@ -506,6 +506,45 @@ describe("localClone", () => {
     const copy = localClone({ plain: Uint8Array.of(4) });
     expect(copy.plain).toEqual(Uint8Array.of(4));
   });
+
+  it("defines own properties even when Object.prototype has a setter or read-only property", () => {
+    Object.defineProperty(Object.prototype, "cloneSetterTest", {
+      set() {
+        throw new Error("prototype setter invoked");
+      },
+      configurable: true,
+    });
+    try {
+      const cloned = localClone({
+        cloneSetterTest: 1,
+        nested: { cloneSetterTest: "x", obj: { cloneSetterTest: true } },
+      });
+      expect(cloned).toEqual({
+        cloneSetterTest: 1,
+        nested: { cloneSetterTest: "x", obj: { cloneSetterTest: true } },
+      });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).cloneSetterTest;
+    }
+
+    Object.defineProperty(Object.prototype, "cloneReadOnlyTest", {
+      value: 1,
+      writable: false,
+      configurable: true,
+    });
+    try {
+      const cloned = localClone({
+        cloneReadOnlyTest: 5,
+        nested: { cloneReadOnlyTest: { cloneReadOnlyTest: 6 } },
+      });
+      expect(cloned).toEqual({
+        cloneReadOnlyTest: 5,
+        nested: { cloneReadOnlyTest: { cloneReadOnlyTest: 6 } },
+      });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).cloneReadOnlyTest;
+    }
+  });
 });
 
 /** A fresh SharedArrayBuffer with recognizable bytes. */

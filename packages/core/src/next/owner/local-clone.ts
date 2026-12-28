@@ -196,9 +196,9 @@ function plainBuffer(buffer: unknown): buffer is ArrayBuffer {
   return state !== undefined && !state.resizable && !state.detached;
 }
 
-/** Sets an own data property: plain assignment to `"__proto__"` would set the prototype. */
+/** Sets an own data property: plain assignment would trigger prototype setters or read-only props. */
 function put(target: Target, key: string | number, value: unknown): void {
-  if (key === "__proto__")
+  if (key in target)
     Object.defineProperty(target, key, {
       value,
       writable: true,
@@ -265,11 +265,12 @@ class Walk {
       const item = source[i];
       const t = typeof item;
       if (t === "number" || t === "string" || t === "boolean" || item === null) {
-        copy[i] = item;
+        if (i in copy) put(copy, i, item);
+        else copy[i] = item;
         continue;
       }
       if (item === undefined && !(i in source)) throw BAIL;
-      copy[i] = this.value(item, copy, i);
+      put(copy, i, this.value(item, copy, i));
     }
     return copy;
   }
@@ -288,7 +289,7 @@ class Walk {
         item === null ||
         item === undefined
       ) {
-        if (key === "__proto__") put(copy, key, item);
+        if (key in copy) put(copy, key, item);
         else copy[key] = item;
         continue;
       }
