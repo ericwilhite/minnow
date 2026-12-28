@@ -1,9 +1,9 @@
 /** How often a page creates its owner worker: each one is a multi-megabyte script to compile. */
 import { afterEach, expect, it, vi } from "vitest";
-import { connectNativeWorkerClient } from "./client-worker-connect.js";
-import { hostLockName } from "./election.js";
-import { webLocks, type WebLockManager } from "./web-locks.js";
-import { FakeLockRegistry } from "../testing/fake-locks.js";
+import { connectNativeWorkerClient } from "../owner/client-worker-connect.js";
+import { hostLockName } from "../owner/election.js";
+import { webLocks, type WebLockManager } from "../owner/web-locks.js";
+import { FakeLockRegistry } from "./fake-locks.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
