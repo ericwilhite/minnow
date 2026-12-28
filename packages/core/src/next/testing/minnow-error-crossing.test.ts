@@ -36,7 +36,7 @@ import {
   sqlErrorRegistry,
   toWireError,
 } from "../owner/errors.js";
-import { defaultErrorRegistry } from "./error-registry.js";
+import { defaultErrorRegistry } from "../owner/error-registry.test-support.js";
 import { openOwner, type Owner } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import type { Param } from "../owner/api.js";

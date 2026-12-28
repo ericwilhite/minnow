@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { prepareLiveError } from "../live/errors.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { defaultErrorRegistry } from "../testing/error-registry.js";
+import { defaultErrorRegistry } from "./error-registry.test-support.js";
 import { CancelledError, errorClasses, fromWireError } from "./errors.js";
 
 const copy = (error: unknown, admit = true): Error => {

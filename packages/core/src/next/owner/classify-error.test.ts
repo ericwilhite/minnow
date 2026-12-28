@@ -67,7 +67,7 @@ import {
   ownerErrorRegistry,
   toWireError,
 } from "./errors.js";
-import { defaultErrorRegistry } from "../testing/error-registry.js";
+import { defaultErrorRegistry } from "./error-registry.test-support.js";
 import { ProtocolError } from "./protocol.js";
 import { publishedUnopened } from "./snapshot-import-outcome.js";
 import { MinnowError } from "../../minnow-error.js";
