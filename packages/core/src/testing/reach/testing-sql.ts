@@ -3504,6 +3504,8 @@ export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "stored rows only",
   "stored rows were deleted",
   "values of 1 MB and more",
+  "ends by itself",
+  "a cursor",
   "a cap of 24 MiB",
   "a cap of 32 MiB",
   "a cap of 64 MiB",
@@ -3512,6 +3514,32 @@ export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "a limit",
   "grouped",
   "joined",
+] as const;
+
+/** next/testing/cap-walk.test.ts: one query at every memory cap, a MiB at a time. */
+export const CAP_WALK_REACH = [
+  "all rows",
+  "filtered rows",
+  "a limit",
+  "an expression",
+  "distinct rows",
+  "distinct values",
+  "groups",
+  "sorted",
+  "sorted with a limit",
+  "a window",
+  "a join",
+  "a union",
+  "one key",
+  "an index",
+  "ends by itself",
+  "a cursor",
+  "refused at the smaller caps",
+  "several wide values in a row",
+  "a row alone, in new buffers",
+  "rows in memory only",
+  "stored rows only",
+  "stored rows, then rows in memory",
 ] as const;
 
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */

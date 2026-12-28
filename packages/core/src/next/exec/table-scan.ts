@@ -2430,11 +2430,16 @@ export class TableScan implements BatchSource {
       // All previous owned batches drained above; existing transfer tokens remain valid.
       group.owned = false;
       this.#ownedMemory.settle();
-      ({ input: need, output } = this.#workingSet(group, spec));
+      need = this.#workingSet(group, spec).input;
     }
     if (this.#memory.prepay(need)) return true;
     if (this.#ownedMemory !== this.#memory) this.#ownedMemory.settle();
     if (rowsIn(spec) > 1) return false;
+    // The buffers that earlier batches grew are free. One row is promised its own bytes alone, and a
+    // buffer that starts empty takes no slack.
+    for (const target of this.#targets) target.shrink();
+    ({ input: need, output } = this.#workingSet(group, spec));
+    if (this.#memory.prepay(need)) return yield* this.#reserveOutput(output, spec);
     const loans = this.#options.loans;
     if (loans === undefined)
       throw rowRefused(need, `A ${String(need)}-byte row was refused by the scan's grant`);

@@ -482,7 +482,7 @@ export class HybridAggregateOperator implements Operator {
         continuation.started = true;
         if (phase.frozen && this.#resident > 0)
           await this.#freeze(this.#resident, phase.partitions ?? undefined);
-        for await (const batch of phase.suffix.read(this.context.input)) {
+        for await (const batch of this.#rowsOf(phase.suffix)) {
           const work = runSliced(this.#push(batch), this.#slice, () => this.#check());
           if (work instanceof Promise) await work;
         }
@@ -929,6 +929,31 @@ export class HybridAggregateOperator implements Operator {
       unpin();
     }
   }
+  /**
+   * The saved input rows of `tape`. A page wider than the pool lies in the pool's one loan while
+   * its rows are routed or saved again, so the page is read in the room of that whole step.
+   */
+  async *#rowsOf(tape: HashTape): AsyncGenerator<Batch, void, undefined> {
+    const pool = this.#ioPool,
+      { grant } = this.#io.context,
+      pages = tape.read(this.context.input)[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        await pool.prepareStep(this.#grants.stepCapacity(grant), grant, this.#controller.signal);
+        const unpin = pool.pinStep();
+        let page;
+        try {
+          page = await pages.next();
+        } finally {
+          unpin();
+        }
+        if (page.done === true) return;
+        yield page.value;
+      }
+    } finally {
+      await pages.return(undefined);
+    }
+  }
   async #queue(runs: readonly HashTape[], level: number): Promise<void> {
     const slots = this.shared.pendingPasses ?? PASS_SLOTS;
     if (!Number.isSafeInteger(slots) || slots < 1 || slots > PASS_SLOTS)
@@ -944,7 +969,7 @@ export class HybridAggregateOperator implements Operator {
     this.profile.collapsed++;
     const merged = new HashTape(this.#dir());
     for (const run of runs) {
-      for await (const batch of run.read(this.context.input)) await this.#write(merged, batch);
+      for await (const batch of this.#rowsOf(run)) await this.#write(merged, batch);
       await run.release();
     }
     this.#stack.push({ run: merged, level });
@@ -1018,7 +1043,7 @@ export class HybridAggregateOperator implements Operator {
       const item = this.#stack.pop();
       if (!item) break;
       this.#newPass(item.level, item.run.rows);
-      for await (const batch of item.run.read(this.context.input)) {
+      for await (const batch of this.#rowsOf(item.run)) {
         if (this.push(batch) === "blocked") await this.ready();
       }
       await item.run.release();

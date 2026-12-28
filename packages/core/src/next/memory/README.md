@@ -64,6 +64,11 @@ statement for something its own statement does not need.
   asks for grows with what each of its operators reads, and one wide table does not make every join
   above the others pay for it. Groups, distinct rows and windows that a statement repeats are one
   part of its plan with several readers (`lower/shared-rows.ts`), so they reserve once.
+- **Every larger cap.** A statement that runs alone at one cap runs at every larger one
+  (`testing/cap-walk.test.ts`). The least step of a scan is one row, with room for that row's bytes
+  alone. When memory is refused to it, the scan first gives back the buffers of its earlier batches.
+  A plan that leaves less than its widest row free, the reserve aside, takes its smaller forms as one
+  over the cap does: its expressions grow into what it leaves.
 - **In turn.** A join reads its build side to the end before its probe side, and a set operation one
   input after the other. The operators under such inputs take their shares of one grant, one input
   after the other, so the plan reserves for the largest input and not for the sum

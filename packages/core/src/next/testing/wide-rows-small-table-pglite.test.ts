@@ -98,10 +98,17 @@ it.each(seedsFor("wide-rows-small-table", [0xd601, 0xd602, 0xd603]))(
             }
             for (const [name, sql] of QUERIES) {
               const expected = bag((await pg.query(sql)).rows);
-              for (const [cap, small] of CAPS) {
+              for (const [cap, small, ends] of CAPS.flatMap(
+                ([cap, small]) =>
+                  [
+                    [cap, small, false],
+                    [cap, small, true],
+                  ] as const,
+              )) {
                 reach.beginHistory();
+                core.endsByItself = ends;
                 const governor = new Governor(cap << 20);
-                const where = `${sql} at ${String(cap)} MiB`;
+                const where = `${sql} at ${String(cap)} MiB, ${ends ? "ends by itself" : "a cursor"}`;
                 let actual: string[] | null = null;
                 try {
                   const result = await core.execute(sql, [], undefined, governor);
@@ -122,6 +129,7 @@ it.each(seedsFor("wide-rows-small-table", [0xd601, 0xd602, 0xd603]))(
                 ).toBe(true);
                 reach.reach(name);
                 reach.reach(small);
+                reach.reach(ends ? "ends by itself" : "a cursor");
                 if (kinds.has("group"))
                   reach.reach(
                     kinds.has("memory") ? "stored rows, then rows in memory" : "stored rows only",
