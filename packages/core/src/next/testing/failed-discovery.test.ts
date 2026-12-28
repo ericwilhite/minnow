@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { connectNativeWorkerClient } from "../owner/client-worker-connect.js";
 import { hostLockName } from "../owner/election.js";
-import type { WebLockManager } from "../owner/web-locks.js";
+import { webLocks, type WebLockManager } from "../owner/web-locks.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -17,8 +17,21 @@ afterEach(() => {
 const settled = { timeout: 4_500, interval: 50 };
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Locks that take `ms` to answer a request. */
+function slowLocks(registry: FakeLockRegistry, ms: number): WebLockManager {
+  const own = registry.context();
+  return {
+    query: () => own.query(),
+    request: async (name, options, callback) => {
+      await pause(ms);
+      return own.request(name, options, callback);
+    },
+  };
+}
+
 function page(options: {
   readonly locks: WebLockManager;
+  readonly lifecycleTarget?: Window & typeof globalThis;
   readonly visible?: () => boolean;
   readonly mobile?: boolean;
   readonly brokerBoundMs?: number;
@@ -38,7 +51,7 @@ function page(options: {
       superseded: false,
     }),
     platform,
-    lifecycleTarget: null,
+    lifecycleTarget: options.lifecycleTarget ?? null,
     announcements: false,
     ...(options.brokerBoundMs === undefined ? {} : { brokerBoundMs: options.brokerBoundMs }),
     openBroker: () => {
@@ -78,7 +91,9 @@ function page(options: {
 }
 
 it("keeps no worker once discovery has failed", async () => {
-  const { client, live } = page({ locks: new FakeLockRegistry().context(), brokerBoundMs: 50 });
+  const registry = new FakeLockRegistry();
+  await webLocks(registry.context()).request(hostLockName("discovery"), {});
+  const { client, live } = page({ locks: registry.context(), brokerBoundMs: 50 });
   await expect(client.ready()).rejects.toThrow();
   await pause(150);
   await vi.waitFor(() => {
@@ -88,15 +103,7 @@ it("keeps no worker once discovery has failed", async () => {
 
 it("lets go of a host lock granted after the attempt ended", async () => {
   const registry = new FakeLockRegistry();
-  const own = registry.context();
-  const late: WebLockManager = {
-    query: () => own.query(),
-    request: async (name: string, ...rest: unknown[]) => {
-      await pause(90);
-      return (own.request as (...args: unknown[]) => Promise<unknown>)(name, ...rest);
-    },
-  };
-  const { client } = page({ locks: late, brokerBoundMs: 50 });
+  const { client } = page({ locks: slowLocks(registry, 90), brokerBoundMs: 50 });
   await expect(client.ready()).rejects.toThrow();
   await pause(150);
   await client.close().catch(() => undefined);
@@ -104,6 +111,27 @@ it("lets go of a host lock granted after the attempt ended", async () => {
     expect(registry.held(hostLockName("discovery"))).toBe(false);
   }, settled);
 });
+
+it.each(["freeze", "pagehide"])(
+  "starts no owner in a page that gets %s meanwhile",
+  async (type) => {
+    const registry = new FakeLockRegistry();
+    const lifecycleTarget = Object.assign(new EventTarget(), {
+      document: Object.assign(new EventTarget(), { visibilityState: "visible" }),
+    }) as unknown as Window & typeof globalThis;
+    const { client, hosted } = page({
+      locks: slowLocks(registry, 40),
+      lifecycleTarget,
+      noOwnerAfterMs: 0,
+    });
+    void client.ready().catch(() => undefined);
+    await pause(10);
+    (type === "freeze" ? lifecycleTarget.document : lifecycleTarget).dispatchEvent(new Event(type));
+    await pause(200);
+    expect(hosted).toEqual([]);
+    expect(registry.held(hostLockName("discovery"))).toBe(false);
+  },
+);
 
 it("starts no owner in a phone page hidden while it looked for one", async () => {
   let visible = true;

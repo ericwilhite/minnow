@@ -19,8 +19,9 @@ import { validateStoreName } from "../store-name.js";
  *    broker port announces an instance id other than the last one seen (a replaced broker starts
  *    empty, election.ts "Reaching the owner"), but only while this owner holds both its locks and
  *    has not stopped: a stale owner never registers again. Each send awaits an acknowledgement
- *    for that instance; retries back off within 15 s. Terminal failure is reported and steps the
- *    owner down. Repeated same-instance announcements cannot reset this budget.
+ *    for that instance; retries back off within 15 s, which also bounds the wait for the first
+ *    announcement. Terminal failure is reported and steps the owner down. Repeated same-instance
+ *    announcements cannot reset this budget.
  * 6. `minnow:ready` to the page (local service is ready; broker confirmation is asynchronous).
  *
  * A newer owner may steal the fence lock while startup awaits (steps 2 and 3, and the lock query
@@ -335,31 +336,34 @@ async function startHost<F>(
   };
   if (broker !== null) {
     const fenced = () => stopped === null && !lock.lost.aborted && !heldHostLock.lost.aborted;
+    const bound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
+    const fail = (detail: string) => {
+      if (stopped !== null) return;
+      if (!fenced()) {
+        void stop("lockLost", false);
+        return;
+      }
+      cancelRegistration();
+      registrationError = new OwnerUnreachableError(detail);
+      console.error("Owner broker registration failed", registrationError);
+      deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
+      // Do not strand a live, unreachable owner holding both locks after terminal failure.
+      void stop("closing", true);
+    };
     const beginRegistration = (target: string) => {
       cancelRegistration();
       instance = target;
       confirmedInstance = null;
       registrationError = null;
       const timeout = Math.max(1, deps.registrationTimeoutMs ?? BROKER_REQUEST_TIMEOUT_MS);
-      const bound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
       let attempts = 0;
-      const fail = () => {
-        if (instance !== target || confirmedInstance === target || stopped !== null) return;
-        if (!fenced()) {
-          void stop("lockLost", false);
-          return;
-        }
-        cancelRegistration();
-        registrationError = new OwnerUnreachableError(
-          `broker ${target} did not acknowledge registration within ${String(bound)} ms; reload if it is an older broker`,
-        );
-        console.error("Owner broker registration failed", registrationError);
-        deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
-        // Do not strand a live, unreachable owner holding both locks after terminal failure.
-        void stop("closing", true);
-      };
       // Independent of retries and repeated announcements, including a lost acknowledgement.
-      registrationDeadline = setTimeout(fail, bound);
+      registrationDeadline = setTimeout(() => {
+        if (instance === target && confirmedInstance !== target)
+          fail(
+            `broker ${target} did not acknowledge registration within ${String(bound)} ms; reload if it is an older broker`,
+          );
+      }, bound);
       const attempt = () => {
         registrationTimer = null;
         if (instance !== target || confirmedInstance === target || stopped !== null) return;
@@ -402,6 +406,11 @@ async function startHost<F>(
       }
     };
     // The instance announcement precedes registration; an unacknowledged send proves nothing.
+    // A page's first connection hosts before its broker has answered, so the wait for that
+    // announcement is bounded too: other pages cannot reach an owner that never registers.
+    registrationDeadline = setTimeout(() => {
+      fail(`the broker did not answer within ${String(bound)} ms`);
+    }, bound);
   }
 
   const skew = openChannel(skewChannelName(database));

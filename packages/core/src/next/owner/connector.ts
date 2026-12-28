@@ -5,6 +5,8 @@ import { validateStoreName } from "../store-name.js";
  * database's owner, electing this context when there is none.
  *
  * ## Connecting
+ * A page's first connection claims the host lock if it is free (`ifAvailable`) and starts an owner,
+ * without waiting for the broker's SharedWorker to load. Otherwise, and on every later connection:
  * 1. Ask the broker for a port. `port`: connect (the first time) or reconnect (resending what is
  *    unanswered).
  * 2. `noOwner`: if this context may host (`canHost`), queue for the host lock; on the grant, start
@@ -678,6 +680,9 @@ export class OwnerConnector {
 
   async #connect(): Promise<void> {
     const retryMs = this.#options.retryMs ?? 1_000;
+    // Once: when this page's own owner cannot start, the broker is asked as usual.
+    let mayClaim =
+      this.#options.openBroker !== null && this.#broker === null && !this.#everConnected;
     for (;;) {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
@@ -685,11 +690,11 @@ export class OwnerConnector {
         this.#status = "connecting";
         this.#notifyState();
       }
-      if (this.#options.openBroker !== null && this.#broker === null && !this.#everConnected) {
-        const lock = await this.#claimFreeHost();
-        if (lock !== null) {
-          if (await this.#host(lock)) return;
-          continue;
+      if (mayClaim) {
+        mayClaim = false;
+        if (this.#options.startOwner !== null && canHost(this.#options.context())) {
+          if (await this.#host("claim")) return;
+          this.#throwIfClosed();
         }
       }
       const registeredEpoch = this.#registeredEpoch;
@@ -755,7 +760,7 @@ export class OwnerConnector {
         continue;
       }
       if (this.#registeredEpoch !== registeredEpoch) continue;
-      if (await this.#host()) return;
+      if (await this.#host("queue")) return;
     }
   }
 
@@ -838,11 +843,10 @@ export class OwnerConnector {
 
   /**
    * Takes the host lock if it is free, so that a page's first connection loads its owner while the
-   * broker's SharedWorker is still starting. The browser grants it to one page only. Null: this
-   * page may not host, or another page holds the lock or waits for it; the broker knows more.
+   * broker's SharedWorker is still starting. The browser grants it to one page only. Null: another
+   * page holds the lock or waits for it, or this page may no longer host; the broker knows more.
    */
-  async #claimFreeHost(): Promise<HeldLock | null> {
-    if (this.#options.startOwner === null || !canHost(this.#options.context())) return null;
+  async #claimHost(): Promise<HeldLock | null> {
     const claim = claimLock(this.#options.locks, hostLockName(this.#options.database));
     let lock: HeldLock | null;
     try {
@@ -853,18 +857,11 @@ export class OwnerConnector {
         (late) => late?.release(),
         () => undefined,
       );
-      this.#throwIfClosed();
       return null;
     }
-    if (lock === null) return null;
-    let usable = false;
-    try {
-      this.#throwIfClosed();
-      usable = canHost(this.#options.context()); // The page may have been hidden meanwhile.
-    } finally {
-      if (!usable) lock.release();
-    }
-    return usable ? lock : null;
+    if (lock === null || canHost(this.#options.context())) return lock;
+    lock.release();
+    return null;
   }
 
   /** Waits for the host lock. Null: another context registered an owner meanwhile. */
@@ -915,15 +912,13 @@ export class OwnerConnector {
   }
 
   /**
-   * Queues for the host lock unless `claimed` is it; with the lock, starts an owner and connects.
+   * Takes the host lock (`queue`: waits for it; `claim`: only if it is free), then starts an owner
+   * and connects. `#starting` is set before either, so that `lifecycle` and `close` end it.
    * False: someone else won.
    */
-  async #host(claimed?: HeldLock): Promise<boolean> {
+  async #host(how: "queue" | "claim"): Promise<boolean> {
     const database = this.#options.database;
-    if (this.#status === "closed") {
-      claimed?.release();
-      return false;
-    }
+    if (this.#status === "closed") return false;
     const waiting = ownedController();
     const starting: Starting = {
       waiting,
@@ -932,8 +927,11 @@ export class OwnerConnector {
     };
     this.#starting = starting;
     const signal = this.#attempt?.signal;
-    const lock = claimed ?? (await this.#queueForHost(starting));
-    if (lock === null) return false;
+    const lock = await (how === "claim" ? this.#claimHost() : this.#queueForHost(starting));
+    if (lock === null) {
+      if (this.#starting === starting) this.#starting = null;
+      return false;
+    }
     const start = this.#options.startOwner;
     if (start === null || this.#starting !== starting || signal?.aborted) {
       lock.release();

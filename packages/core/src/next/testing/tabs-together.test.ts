@@ -1,6 +1,7 @@
 /**
  * Several tabs opening one database at the same moment (a restored browser session). One hosts it;
  * the others must hear about that owner from the broker and connect, not wait for it to go away.
+ * The hosting tab may start before its broker has loaded, and the broker may never load.
  */
 import { expect, it } from "vitest";
 import { Broker } from "../owner/broker.js";
@@ -9,9 +10,14 @@ import { installNativeOwnerWorker, type NativeWorkerScope } from "../owner/nativ
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
-it.each([2, 3])(
-  "connects %i tabs that open together",
-  async (tabs) => {
+it.each([
+  { tabs: 2, deadPorts: 0 },
+  { tabs: 3, deadPorts: 0 },
+  // The first tab's broker script fails to load: its owner cannot register, and must make way.
+  { tabs: 2, deadPorts: 1 },
+])(
+  "connects $tabs tabs that open together ($deadPorts dead broker ports)",
+  async ({ tabs, deadPorts }) => {
     const registry = new FakeLockRegistry();
     const backend = new MemoryBackend();
     const broker = new Broker(registry.context());
@@ -32,7 +38,7 @@ it.each([2, 3])(
         openBroker: () => {
           const { port1, port2 } = new MessageChannel();
           ports.push(port1, port2);
-          broker.accept(port1);
+          if (ports.length > 2 * deadPorts) broker.accept(port1);
           return port2;
         },
         createOwnerWorker: () => {
@@ -51,7 +57,7 @@ it.each([2, 3])(
               queueMicrotask(() => worker.onmessage?.({ data } as MessageEvent));
             },
           };
-          installNativeOwnerWorker(scope, () => backend, {}, { locks });
+          installNativeOwnerWorker(scope, () => backend, {}, { locks, registrationBoundMs: 300 });
           return worker as unknown as Worker;
         },
       });

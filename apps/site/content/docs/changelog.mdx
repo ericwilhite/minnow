@@ -9,8 +9,8 @@ for the semver and stored-format compatibility policy.
 
 ## Unreleased
 
-- **Faster start-up in `@minnowdb/core`:** opening an existing database takes about 30% less time in Chromium. The owner worker loads faster, a tab's first connection no longer waits for the broker before it starts that worker, and replaying the log and checking OPFS files take less work. The stored format is unchanged, and no migration is needed.
-- **`@minnowdb/kysely`** no longer adds about 50 ms to loading a large app bundle in Chromium: it created an error while the bundle loaded, which made the browser parse the whole bundle twice.
+- **Faster start-up in `@minnowdb/core`:** an app that opens an existing database gets its first answers sooner. The owner worker loads faster, a tab's first connection no longer waits for the broker before it starts that worker, and replaying the log and checking OPFS files take less work. The stored format is unchanged, and no migration is needed.
+- **`@minnowdb/kysely`** no longer creates an error while an app's bundle loads, which made Chromium parse the whole bundle twice.
 
 ## 1.0.0-beta.3 — December 18, 2026
 
