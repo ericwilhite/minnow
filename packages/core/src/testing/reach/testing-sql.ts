@@ -3497,6 +3497,23 @@ export const FILTERED_SCAN_MEMORY_REACH = [
   "smaller batches",
 ] as const;
 
+/** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
+export const WIDE_ROWS_SMALL_TABLE_REACH = [
+  "stored rows, then rows in memory",
+  "rows in memory only",
+  "stored rows only",
+  "stored rows were deleted",
+  "values of 1 MB and more",
+  "a cap of 24 MiB",
+  "a cap of 32 MiB",
+  "a cap of 64 MiB",
+  "all rows",
+  "sorted with a limit",
+  "a limit",
+  "grouped",
+  "joined",
+] as const;
+
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
 export const COMPACT_JOIN_REACH = [
   "inner",

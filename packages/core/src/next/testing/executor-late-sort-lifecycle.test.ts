@@ -428,15 +428,14 @@ async function consumerAtCap(
 }
 
 it("keeps the late recipe over an outer sort only where admission can grant it", async () => {
-  // The late recipe peaks at about 80.7 MB of governed memory here (owner holdings included),
-  // the ordinary one at about 69.7 MB. At 76 MiB (79.7 MB) admission cannot grant the late recipe,
-  // so the ordinary one serves it; from 77 MiB it runs late. (Before c11261110/c3c89da4c sized
-  // against `servableNow` and held two copies of each value under tight headroom, late peaked at
-  // 85.1 MB and the switch was between 80 and 84 MiB.)
+  // The late recipe peaks at about 78.7 MB of governed memory here (owner holdings included),
+  // the ordinary one at about 66.5 MB. At 75 MiB (78.6 MB) admission cannot grant the late recipe,
+  // so the ordinary one serves it; from 76 MiB it runs late.
   const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
   for (const [mib, late] of [
     [72, false],
-    [76, false],
+    [75, false],
+    [76, true],
     [80, true],
     [88, true],
     [96, true],

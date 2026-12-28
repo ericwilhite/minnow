@@ -1242,6 +1242,8 @@ export class TableScan implements BatchSource {
 
   *#fromMemory(segment: MemorySegment): Step<SourceItem | null> {
     if (this.#memoryScan === null) {
+      // The read bound funds a step of a stored group or one of a memtable, not both.
+      for (const target of this.#targets) target.shrink();
       const { out, selection } = this.#memoryBuffers();
       const filterCols =
         this.#options.filter === null ||
