@@ -83,6 +83,8 @@ export class ExpressionMemoryError extends RangeError {
 /** Output buffers of compiled expressions, charged to one grant and freed together. */
 export class OutputArena {
   #charged = 0;
+  /** What `onVarlenRetire` hooks return, beside `#charged`. */
+  #varlen = 0;
   readonly #retire: Array<() => void> = [];
   constructor(
     readonly charge: ByteCharge,
@@ -90,6 +92,12 @@ export class OutputArena {
     /** The caller retains borrowed branch values until downstream readiness. */
     public borrowVarlen = false,
   ) {}
+
+  /**
+   * Where buffers that `retireVarlen` returns are charged, when it is not `charge`: an operator
+   * that retires them within one call can lend them the room of a step (`StepCharge`).
+   */
+  varlenCharge: ByteCharge | null = null;
 
   /** Adaptive projection steps avoid geometric over-allocation across disjoint prefixes. */
   exactVarlenGrowth = false;
@@ -126,8 +134,19 @@ export class OutputArena {
     this.#charged -= bytes;
   }
 
+  /** `take` for a buffer that an `onVarlenRetire` hook gives back with `giveVarlen`. */
+  takeVarlen(bytes: number): void {
+    if (!(this.varlenCharge ?? this.charge).allocate(bytes)) throw new ExpressionMemoryError(bytes);
+    this.#varlen += bytes;
+  }
+
+  giveVarlen(bytes: number): void {
+    (this.varlenCharge ?? this.charge).free(bytes);
+    this.#varlen -= bytes;
+  }
+
   get bytes(): number {
-    return this.#charged;
+    return this.#charged + this.#varlen;
   }
 
   /** Registered by variable assemblers, not borrowed source buffers. */
@@ -147,9 +166,9 @@ export class OutputArena {
    */
   retireVarlenBytes(): number {
     const charge = this.charge as { readonly allocated?: number };
-    const before = typeof charge.allocated === "number" ? charge.allocated : this.#charged;
+    const before = typeof charge.allocated === "number" ? charge.allocated : this.bytes;
     this.retireVarlen();
-    const after = typeof charge.allocated === "number" ? charge.allocated : this.#charged;
+    const after = typeof charge.allocated === "number" ? charge.allocated : this.bytes;
     return Math.max(0, before - after);
   }
 

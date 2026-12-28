@@ -64,6 +64,13 @@ interface HybridContext {
   readonly progressBytes?: number;
 }
 
+/** The buffers for rows that leave memory, which hold whole blocks of what is written. */
+export const HYBRID_IO_BYTES = 2 << 20;
+/**
+ * The least of them, for a plan of many aggregates: a state's row with its scratch (384 KiB, state-row.ts),
+ * the batch it is staged in and that batch's page (64 KiB each, checkpoint.ts), and the directory.
+ */
+export const LEAST_HYBRID_IO_BYTES = 640 << 10;
 /** An output batch's size: a pass keeps twice this free for it, so the rest can hold groups. */
 const OUTPUT_TARGET_BYTES = 256 << 10;
 /** Pool room the write buffers leave: one step's keys, staging page, encoder and directory. */
@@ -314,6 +321,7 @@ export class HybridAggregateOperator implements Operator {
     if (shared.resume) {
       this.#directory = shared.resume.directory;
       this.#directory.attach(this.#io, this.#ioPool);
+      this.#fillPool();
       this.#output = shared.resume.output;
       this.#level = shared.resume.level;
       for (const pending of shared.resume.pending) this.#stack.push(pending);
@@ -349,7 +357,13 @@ export class HybridAggregateOperator implements Operator {
       },
     );
   }
+  /** Rows begin to leave memory: takes the room of the usual buffers, if the grant has it. */
+  #fillPool(): void {
+    const missing = HYBRID_IO_BYTES - this.shared.ioMinimum;
+    if (missing > 0) this.#ioPool.grow(missing);
+  }
   #dir(): TapeDirectory {
+    if (this.#directory === null) this.#fillPool();
     return (this.#directory ??= new TapeDirectory(this.#io, this.#ioPool));
   }
   #measureInput(batch: Batch): void {
@@ -468,7 +482,7 @@ export class HybridAggregateOperator implements Operator {
         continuation.started = true;
         if (phase.frozen && this.#resident > 0)
           await this.#freeze(this.#resident, phase.partitions ?? undefined);
-        for await (const batch of phase.suffix.read(this.context.input)) {
+        for await (const batch of this.#rowsOf(phase.suffix)) {
           const work = runSliced(this.#push(batch), this.#slice, () => this.#check());
           if (work instanceof Promise) await work;
         }
@@ -915,6 +929,31 @@ export class HybridAggregateOperator implements Operator {
       unpin();
     }
   }
+  /**
+   * The saved input rows of `tape`. A page wider than the pool lies in the pool's one loan while
+   * its rows are routed or saved again, so the page is read in the room of that whole step.
+   */
+  async *#rowsOf(tape: HashTape): AsyncGenerator<Batch, void, undefined> {
+    const pool = this.#ioPool,
+      { grant } = this.#io.context,
+      pages = tape.read(this.context.input)[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        await pool.prepareStep(this.#grants.stepCapacity(grant), grant, this.#controller.signal);
+        const unpin = pool.pinStep();
+        let page;
+        try {
+          page = await pages.next();
+        } finally {
+          unpin();
+        }
+        if (page.done === true) return;
+        yield page.value;
+      }
+    } finally {
+      await pages.return(undefined);
+    }
+  }
   async #queue(runs: readonly HashTape[], level: number): Promise<void> {
     const slots = this.shared.pendingPasses ?? PASS_SLOTS;
     if (!Number.isSafeInteger(slots) || slots < 1 || slots > PASS_SLOTS)
@@ -930,7 +969,7 @@ export class HybridAggregateOperator implements Operator {
     this.profile.collapsed++;
     const merged = new HashTape(this.#dir());
     for (const run of runs) {
-      for await (const batch of run.read(this.context.input)) await this.#write(merged, batch);
+      for await (const batch of this.#rowsOf(run)) await this.#write(merged, batch);
       await run.release();
     }
     this.#stack.push({ run: merged, level });
@@ -1004,7 +1043,7 @@ export class HybridAggregateOperator implements Operator {
       const item = this.#stack.pop();
       if (!item) break;
       this.#newPass(item.level, item.run.rows);
-      for await (const batch of item.run.read(this.context.input)) {
+      for await (const batch of this.#rowsOf(item.run)) {
         if (this.push(batch) === "blocked") await this.ready();
       }
       await item.run.release();

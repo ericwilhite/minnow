@@ -1616,6 +1616,7 @@ export const FTS_QUERY_REACH = [
 /** A fixed-width hash pass with nothing but its minimum (next/exec/agg/hybrid-fixed-minimum.test.ts). */
 export const HYBRID_FIXED_MINIMUM_REACH = [
   "groups set aside",
+  "groups set aside through the least buffers",
   "a large dictionary",
   "refused below its minimum",
   "a bool key",
@@ -2135,6 +2136,7 @@ export const JOIN_REPLAY_PASS_REACH = [
   "a partition split again",
   "text on the probe side only",
   "rows of one key in chunks",
+  "compact buffers in chunks",
   "an output left pairs for the next one",
 ] as const;
 
@@ -2146,6 +2148,7 @@ export const JOIN_SOURCE_ORDER_REACH = [
   "pages of the build side with wide rows went on whole",
   "pages of the probe side with wide rows went on whole",
   "joined in chunks",
+  "compact buffers spilled",
 ] as const;
 
 /** next/exec/join.test.ts: joins of 2-16 columns a side (with 128-bit NUMERIC) under refused growth. */
@@ -2159,4 +2162,12 @@ export const JOIN_WIDE_PRESSURE_REACH = [
   "LEFT JOIN",
   "RIGHT JOIN",
   "FULL JOIN",
+] as const;
+
+/** next/exec/turns.test.ts: plans of operators that read their inputs in turn. */
+export const TURNS_REACH = [
+  "less than the operators' sum",
+  "a turn ended",
+  "memory went back before the plan ended",
+  "stopped in the middle",
 ] as const;

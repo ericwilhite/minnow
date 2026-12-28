@@ -1360,6 +1360,15 @@ export class TableSnapshotImpl implements TableSnapshot {
     return this.#segments;
   }
 
+  get storedRowCount(): number {
+    this.snapshot.checkRead();
+    const { groups, memtables } = this.tableView;
+    let total = 0;
+    for (let position = 0; position < groups.count; position++) total += groups.rowCount(position);
+    for (const memtable of memtables) total += memtable.visibleRows(this.snapshot.bound);
+    return total;
+  }
+
   get liveRowCount(): number {
     this.snapshot.checkRead();
     let total = 0;

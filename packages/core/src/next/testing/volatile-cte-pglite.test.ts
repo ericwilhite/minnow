@@ -44,7 +44,7 @@ const everywhere = async (sql: string): Promise<void> => {
 beforeAll(async () => {
   await pg.waitReady;
   stores.roomy = await open(256 * MIB);
-  stores.small = await open(36 * MIB);
+  stores.small = await open(28 * MIB);
   await everywhere("CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER NOT NULL,w TEXT)");
   await everywhere(
     `INSERT INTO t SELECT g,g%40,CASE WHEN g%9=0 THEN NULL ELSE repeat(chr(97+g%26),g%19*360)||g::text END FROM generate_series(1,${String(ROWS)}) x(g)`,

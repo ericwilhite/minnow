@@ -6,6 +6,7 @@
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { indexReadTarget } from "../exec/key-order.js";
 import { QueryRuntime } from "../exec/run.js";
+import { scanScratchBytes } from "../exec/table-scan.js";
 import { batchTargetFor, Governor } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import { BATCH_ROWS } from "../vector/vector.js";
@@ -65,10 +66,11 @@ it("sizes a plain scan of a retained resident source from its rows, not the cap"
   const types: PhysicalType[] = [{ kind: "int32", bits: 32 }, { kind: "text" }];
   const resident = indexReadTarget(types, CAP, ROWS);
   expect(resident).toBeLessThan(batchTargetFor(CAP, 4));
-  // Unfiltered: the minimum is exactly the resident target plus the fixed selection lists.
+  // Unfiltered: the minimum is exactly the resident target, the scan's lists of positions and the
+  // two that a filter would fill.
   const plain = await scanMinimum("SELECT id, s FROM r");
   expect(plain.rows).toHaveLength(ROWS);
-  expect(plain.minimum).toBe(resident + BATCH_ROWS * 16);
+  expect(plain.minimum).toBe(resident + scanScratchBytes(false) + BATCH_ROWS * 8);
   // Filtered (not a sort): the same target, plus the filter kernel's own buffers.
   const filtered = await scanMinimum("SELECT id, s FROM r WHERE v > 3");
   expect(filtered.rows).toHaveLength(ROWS - 4);

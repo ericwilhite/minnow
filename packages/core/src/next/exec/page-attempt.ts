@@ -1,69 +1,39 @@
 /**
- * The rows of a plan that several operators of one statement need (ir.ts `sharedPlans`): the
- * first of them to run has the plan computed once, and all read the rows kept here, each at its
- * own pace. A reader may start while another is between two batches.
+ * The rows of a page computed from the first rows of its outer side (ir.ts `pageAttempts`): the
+ * projection over the page has them computed first, and reads them here if they are the page.
  *
  * ## Memory
- * Keeping rows is optional. They take only room nobody asked for, up to a sixteenth of the cap for
- * all those of a statement, and are given back when anyone needs memory and no operator is reading
- * them. The plan runs beside its statement, which holds memory, so it never waits for any. It does
- * not run when its rows are known not to fit (`leastBytes`). Whenever the rows are not kept, each
- * operator runs its own copy of the plan.
+ * An attempt is optional. Its rows take only room nobody asked for, in the budget of the rows a
+ * statement keeps (exec/cte-rows.ts), and are given back when anyone needs memory and nobody is
+ * reading them. The plan runs beside its statement, which holds memory, so it never waits for any.
+ * Whenever the rows are not kept, the page runs.
  *
  * ## Errors
- * An operator that stops early might never have met an error of the plan. So an error only ends
- * the sharing, and an operator that reads that far meets it in its own copy. Cancellation is
- * raised at once.
+ * The page might never have met an error of the attempt. So an error only ends the attempt, and a
+ * page that reads that far meets it itself. Cancellation is raised at once.
  */
 import { MinnowError } from "../../minnow-error.js";
-import { bigintBytes } from "../memory-values.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Grant } from "../memory/governor.js";
 import type { PageAttempt, PhysicalPlan } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import { wideBytes } from "./cte-rows.js";
 import { ColumnStore } from "./column-store.js";
 import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { nullParameter } from "./parameters.js";
 import { drive, type Operator, type SourceItem, type Transfer } from "./pipeline.js";
 import { preparationGovernor, PreparationWouldWait } from "./preparation.js";
+import type { RowsBudget } from "./work-queue.js";
 import { initPlanRequest, NestedInitPlanWouldWait, QueryRuntime, type Program } from "./run.js";
 
 /** The rows no longer fit the memory they may take. */
 export class RowsRefused extends Error {}
 
-/** What the shared rows of one statement may still take. */
-export interface RowsBudget {
-  bytes: number;
-}
-export const rowsBudget = (capBytes: number): RowsBudget => ({ bytes: Math.floor(capBytes / 16) });
-
-/** Bytes of the numbers past 38 digits, or kept as those are, in the rows a batch gives. */
-export function wideBytes({ columns, selection, length }: Batch): number {
-  let bytes = 0;
-  for (const vector of columns) {
-    const { data } =
-      vector.form === "flat"
-        ? vector
-        : vector.form === "constant"
-          ? vector.value
-          : vector.dictionary;
-    if (data.layout !== "decimal" || data.coefficients.repr !== "wide") continue;
-    const { values } = data.coefficients;
-    for (let k = 0, n = selection?.count ?? length; k < n; k++) {
-      const row = selection === null ? k : (selection.rows[k] ?? 0);
-      const at =
-        vector.form === "flat" ? row : vector.form === "constant" ? 0 : (vector.codes[row] ?? 0);
-      bytes += bigintBytes(values[at] ?? 0n);
-    }
-  }
-  return bytes;
-}
-
-export class SharedRows {
+export class PageRows {
   #store: ColumnStore | null;
-  /** Operators reading the rows, and the plan while it still adds some. */
+  /** Who reads the rows, and the plan while it still adds some. */
   #users = 1;
 
   readonly #charge: ByteCharge;
@@ -71,7 +41,7 @@ export class SharedRows {
   #wide = 0;
 
   constructor(
-    types: readonly PhysicalType[],
+    readonly types: readonly PhysicalType[],
     readonly grant: Grant,
     budget: RowsBudget,
   ) {
@@ -135,15 +105,10 @@ export class SharedRows {
     this.#leave();
   }
 
-  /** `columns` of every row, in the order the plan gave them. */
-  read(
-    columns: readonly number[],
-    sink: Operator,
-    stopped: () => boolean,
-    signal: AbortSignal,
-  ): MaybePromise<void> {
+  /** Every row, in the order the plan gave them. */
+  read(sink: Operator, stopped: () => boolean, signal: AbortSignal): MaybePromise<void> {
     const store = this.#store;
-    if (store === null) throw new TypeError("Shared rows were given back");
+    if (store === null) throw new TypeError("The rows of a page were given back");
     let chunk = 0,
       open = true;
     this.#users++;
@@ -155,7 +120,7 @@ export class SharedRows {
       const ends = stopped();
       // Nobody gives back rows that are read. If it happened, the rows are not all there.
       if (!ends && this.#store !== store)
-        throw new TypeError("Shared rows were given back while they were read");
+        throw new TypeError("The rows of a page were given back while they were read");
       const from = chunk++ * store.chunkRows;
       if (ends || from >= store.rows) {
         close();
@@ -164,7 +129,7 @@ export class SharedRows {
       return {
         batch: {
           length: Math.min(store.chunkRows, store.rows - from),
-          columns: columns.map((c) => store.chunk(c, chunk - 1)),
+          columns: this.types.map((_, c) => store.chunk(c, chunk - 1)),
           selection: null,
         },
       };
@@ -183,26 +148,24 @@ export class SharedRows {
   }
 }
 
-/** One of `PhysicalPlan.sharedPlans`, compiled. */
-interface SharedPlan {
+/** One of `PhysicalPlan.pageAttempts`, compiled. */
+interface AttemptPlan {
   readonly slot: number;
   readonly plan: PhysicalPlan;
   readonly program: Program;
   readonly referencedSlots: readonly number[];
-  readonly leastBytes: number;
-  readonly attempt: PageAttempt | null;
+  readonly attempt: PageAttempt;
 }
 
-/** Runs `shared` for every operator of `parent` that shares it, and keeps its rows if it can. */
-export async function runSharedPlan(
+/** Runs `plan` before the page it stands for, and keeps its rows if they are that page. */
+export async function runPageAttempt(
   parent: QueryRuntime,
-  shared: SharedPlan,
+  plan: AttemptPlan,
   budget: RowsBudget,
 ): Promise<void> {
-  const { slot } = shared;
-  const rows = await computeRows(parent, shared, budget);
+  const rows = await computeRows(parent, plan, budget);
   parent.setInitPlanValue(
-    slot,
+    plan.slot,
     { vector: nullParameter({ kind: "bool" }), bytes: 0, ...(rows === null ? {} : { rows }) },
     rows?.grant,
     () => rows?.close(),
@@ -211,19 +174,18 @@ export async function runSharedPlan(
 
 async function computeRows(
   parent: QueryRuntime,
-  { slot, plan, program, referencedSlots, leastBytes, attempt }: SharedPlan,
+  { slot, plan, program, referencedSlots, attempt }: AttemptPlan,
   budget: RowsBudget,
-): Promise<SharedRows | null> {
+): Promise<PageRows | null> {
   parent.signal.throwIfAborted();
-  if (leastBytes > budget.bytes) return null;
   const { governor } = parent.request;
-  const label = `query#${String(parent.request.queryId)}/shared#${String(slot)}`;
+  const label = `query#${String(parent.request.queryId)}/attempt#${String(slot)}`;
   // Its statement holds memory: it never waits for more.
   const preparation = preparationGovernor(governor, label, () => true);
   const grant =
     preparation === null ? null : governor.tryAdmit({ label, minimumBytes: 0, spillable: true });
   if (preparation === null || grant === null) return null;
-  const rows = new SharedRows(
+  const rows = new PageRows(
     plan.columns.map(({ type }) => type),
     grant,
     budget,
@@ -265,11 +227,11 @@ async function computeRows(
     } finally {
       parent.leaveInitPlan();
     }
-    kept = attempt === null || isWhole(attempt, runtime, rows.rows);
+    kept = isWhole(attempt, runtime, rows.rows);
   } catch (error) {
     runtime.abort(error);
     parent.signal.throwIfAborted();
-    if (!endsSharing(error)) throw error;
+    if (!endsAttempt(error)) throw error;
   } finally {
     preparation.close();
     await runtime.close();
@@ -280,7 +242,7 @@ async function computeRows(
   return rows.kept ? rows : null;
 }
 
-/** Whether `rows` rows are the page that `attempt` was for (ir.ts `sharedPlans`). */
+/** Whether `rows` rows are the page that `attempt` was for (ir.ts `pageAttempts`). */
 function isWhole(attempt: PageAttempt, runtime: QueryRuntime, rows: number): boolean {
   const limit = runtime.limitOf(attempt.limit),
     outerLimit = runtime.limitOf(attempt.outerLimit);
@@ -291,8 +253,8 @@ function isWhole(attempt: PageAttempt, runtime: QueryRuntime, rows: number): boo
   );
 }
 
-/** Whether the operators may go on alone after `error`: anything but a defect of the engine. */
-function endsSharing(error: unknown): boolean {
+/** Whether the page may run after `error`: anything but a defect of the engine. */
+function endsAttempt(error: unknown): boolean {
   return (
     error instanceof RowsRefused ||
     error instanceof PreparationWouldWait ||

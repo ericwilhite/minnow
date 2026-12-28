@@ -15,14 +15,29 @@ vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
 it("reads three tables behind the merge of a large update", async () => {
   const rows = 70_000;
-  const store = await publicOwner({ capBytes: 24 << 20 });
+  const store = await publicOwner({ capBytes: 26 << 20 });
   const db = new MinnowDatabaseClient(store.client, { ready: Promise.resolve() });
   const { path, governor } = store.core.harness;
-  let refusedBehind = 0;
+  // The merge asks for its memory once the read holds some. The read asks again after that.
+  let large = false,
+    updated = false,
+    granted = 0,
+    refusedBehind = 0;
+  let readHolds!: () => void, mergeAsked!: () => void;
+  const reading = new Promise<void>((resolve) => (readHolds = resolve)),
+    merging = new Promise<void>((resolve) => (mergeAsked = resolve));
   const admitGroup = governor.admitGroup.bind(governor);
   vi.spyOn(governor, "admitGroup").mockImplementation(async (options) => {
+    const merge = large && options.label.endsWith("write merge credit"),
+      read = updated && options.label.startsWith("query#");
+    if (merge) await reading;
+    if (read && granted === 2) await merging;
     try {
-      return await admitGroup(options);
+      const asked = admitGroup(options);
+      if (merge) mergeAsked();
+      const grants = await asked;
+      if (read && ++granted === 2) readHolds();
+      return grants;
     } catch (error) {
       if (error instanceof BehindOwnWorkError) refusedBehind++;
       throw error;
@@ -41,12 +56,13 @@ it("reads three tables behind the merge of a large update", async () => {
       "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO kid VALUES (NEW.id, NEW.v); END",
     );
     await path.quiesce();
+    large = true;
     await db.execute("UPDATE t SET v = v + 1");
+    updated = true;
     const read = await db.query(
-      "SELECT (SELECT sum(v) FROM t)::int t, (SELECT count(*) FROM kid)::int kid, (SELECT count(*) FROM aud)::int aud",
+      "SELECT (SELECT sum(v) FROM t)::int t, (SELECT count(*) FROM kid)::int kid, (SELECT count(*) FROM aud)::int aud, (SELECT count(DISTINCT v) FROM t)::int d",
     );
-    expect(read.rows()).toEqual([{ t: rows, kid: rows, aud: 0 }]);
-    // Else the merge was over before the read, and the test shows nothing.
+    expect(read.rows()).toEqual([{ t: rows, kid: rows, aud: 0, d: 1 }]);
     expect(refusedBehind).toBeGreaterThan(0);
   } finally {
     await db.close();

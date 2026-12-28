@@ -188,15 +188,15 @@ function planning(
 }
 
 /**
- * Structural invariant for every finished `PhysicalPlan`: every `cteScan` and `sharedScan` across
- * `root`, `initPlans`, `sharedPlans`, and `ctePlans` must reference a placed slot (`>= 0`) present
- * in `ctePlans` / `sharedPlans`. Prevents any alternative or fallback plan (such as page-first
+ * Structural invariant for every finished `PhysicalPlan`: every `cteScan` across `root`,
+ * `initPlans`, `pageAttempts`, and `ctePlans` must reference a placed slot (`>= 0`) present in
+ * `ctePlans`. Prevents any alternative or fallback plan (such as page-first
  * attempts) from skipping `placeCtes` or leaving a dangling scan reference.
  */
 function assertPlacedSubplans(plan: {
   readonly root: Rel;
   readonly initPlans: PhysicalPlan["initPlans"];
-  readonly sharedPlans?: PhysicalPlan["sharedPlans"];
+  readonly pageAttempts?: PhysicalPlan["pageAttempts"];
   readonly ctePlans?: PhysicalPlan["ctePlans"];
 }): void {
   const validCtes = new Set((plan.ctePlans ?? []).map((entry) => entry.slot));
@@ -209,7 +209,7 @@ function assertPlacedSubplans(plan: {
   };
   verify(plan.root);
   for (const entry of plan.initPlans) verify(entry.plan);
-  for (const entry of plan.sharedPlans ?? []) verify(entry.plan);
+  for (const entry of plan.pageAttempts ?? []) verify(entry.plan);
   for (const entry of plan.ctePlans ?? []) verify(entry.plan);
 }
 
@@ -262,7 +262,7 @@ function physicalPlan(
     plan: placed(simplified(entry.plan), false),
   }));
   const loweredCtes: ReadonlyMap<number, Rel> = ctes?.plans() ?? new Map();
-  const { ctePlans, ...withCtes } = placeCtes(
+  const withCtes = placeCtes(
     optimizedRoot,
     optimizedInitPlans,
     new Map([...loweredCtes].map(([slot, rel]) => [slot, placed(simplified(rel), false)])),
@@ -271,20 +271,11 @@ function physicalPlan(
   );
   // Slots with one value for the whole statement: placeholders, the clock, init plans and CTEs.
   const constantSlots = new Set(initSlots);
-  for (const { slot } of ctePlans ?? []) constantSlots.add(slot);
+  for (const { slot } of withCtes.ctePlans ?? []) constantSlots.add(slot);
   for (let slot = 0; slot < plan.placeholders; slot++) constantSlots.add(slot);
   if (plan.builder.clockSlot !== null) constantSlots.add(plan.builder.clockSlot);
-  const repeated = shareRepeatedRows(
-    withCtes.root,
-    withCtes.initPlans,
-    constantSlots,
-    plan.builder,
-  );
-  const combinedShared = [...(repeated.sharedPlans ?? []), ...(withCtes.sharedPlans ?? [])];
   const result: PhysicalPlan = {
-    ...repeated,
-    ...(combinedShared.length === 0 ? {} : { sharedPlans: combinedShared }),
-    ...(ctePlans === undefined ? {} : { ctePlans }),
+    ...shareRepeatedRows(withCtes, plan.placeholders, constantSlots, plan.builder),
     ...(plan.builder.ftsQueries.length ? { ftsQueries: [...plan.builder.ftsQueries] } : {}),
     ...(plan.builder.ftsParameters.size
       ? {
@@ -302,8 +293,7 @@ function physicalPlan(
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,
   };
-  // Only a CTE that was lowered has scans to place.
-  if (loweredCtes.size > 0) assertPlacedSubplans(result);
+  if (result.ctePlans !== undefined || loweredCtes.size > 0) assertPlacedSubplans(result);
   return result;
 }
 

@@ -98,11 +98,12 @@ type Case = [
   keys: string,
   conditioned: boolean,
   history: number,
+  compact: boolean,
 ];
 /** The output buffers that one page grew left the next page no room: found by soak seeds. */
 const PINNED: Case[] = [
-  ["mark", 900, 200, 3, "few keys", true, -1733064728],
-  ["right", 200, 600, 5, "few keys", false, 479179598],
+  ["mark", 900, 200, 3, "few keys", true, -1733064728, false],
+  ["right", 200, 600, 5, "few keys", false, 479179598, false],
 ];
 
 /**
@@ -112,7 +113,7 @@ const PINNED: Case[] = [
 const GATHERED_BYTES = 3e8;
 
 async function check(
-  [kind, buildWidth, probeWidth, columns, keys, conditioned, history]: Case,
+  [kind, buildWidth, probeWidth, columns, keys, conditioned, history, compact]: Case,
   gatheredBytes = GATHERED_BYTES,
 ): Promise<void> {
   reach.beginHistory();
@@ -150,12 +151,13 @@ async function check(
     nullSafe: [false],
     residual: conditioned ? residualOf(2 + probeTexts, residual, [1, 3 + probeTexts]) : null,
     publishes: [],
+    compact,
   };
   gathered.rows = gathered.dropped = 0;
   // A spy keeps the arguments of every call: here, all the rows of the joins before.
   vi.clearAllMocks();
   const { rows: got, join, governor } = await runJoin(spec, build, probe);
-  const name = `${kind} of ${String(buildRows)}x${String(buildWidth)} and ${String(probeRows)}x${String(probeWidth)} bytes in ${String(probeTexts)} columns, ${keys}${conditioned ? ", conditioned" : ""}`;
+  const name = `${kind} of ${String(buildRows)}x${String(buildWidth)} and ${String(probeRows)}x${String(probeWidth)} bytes in ${String(probeTexts)} columns, ${keys}${conditioned ? ", conditioned" : ""}${compact ? ", compact" : ""}`;
   expect(canonical(got), name).toEqual(
     canonical(
       oracleJoin(
@@ -183,10 +185,11 @@ async function check(
     replayLoans = 0,
     swappedPartitions = 0,
   } = join.profile;
-  // Half of the least room a join is admitted with holds more than 64 KiB of build rows.
+  // Half of the least room a join is admitted with holds more than 64 KiB of build rows, and with
+  // compact buffers more than 24 KiB.
   const buildBytes = buildRows * (buildWidth + 16);
   expect(chunkPasses, `replays: ${name}`).toBeLessThanOrEqual(
-    16 + Math.ceil(buildBytes / (64 * 1024)),
+    16 + Math.ceil(buildBytes / ((compact ? 24 : 64) * 1024)),
   );
   expect(gathered.dropped, `gathered again: ${name}`).toBeLessThanOrEqual(
     gathered.rows - gathered.dropped,
@@ -204,6 +207,7 @@ async function check(
   if ((maxLevel ?? 0) > 1) reach.reach("a partition split again");
   if (buildTexts === 0 && probeTexts > 0) reach.reach("text on the probe side only");
   if (hot && chunkPasses > 0) reach.reach("rows of one key in chunks");
+  if (compact && chunkPasses > 16) reach.reach("compact buffers in chunks");
   if (gathered.dropped > 0) reach.reach("an output left pairs for the next one");
 }
 
@@ -226,6 +230,7 @@ it.each(seedsFor("next-join-replay-passes", [0x7a51, 0x7a52, 0x7a53]))(
         fc.constantFrom("spread", "one key", "few keys"),
         fc.boolean(),
         fc.integer(),
+        fc.boolean(),
         (...drawn) => check(drawn),
       ),
       { seed, numRuns: 60, endOnFailure: true },

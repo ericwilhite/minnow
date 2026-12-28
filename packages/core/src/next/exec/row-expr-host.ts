@@ -219,6 +219,30 @@ export async function evalPoolWithRetry<T>(
   }
 }
 
+/**
+ * The charge of buffers an operator returns before one of its calls ends: its grant, and where that
+ * is full the step it was admitted with (`ReservedGrant.progress`). The grant counts what its step
+ * lent and takes that back first, so others may allocate and free from it at the same time.
+ */
+export class StepCharge implements ByteCharge {
+  readonly #grant: Grant;
+  readonly #step: ByteCharge | null;
+  constructor(grant: Grant) {
+    this.#grant = grant;
+    this.#step = grant instanceof ReservedGrant ? (grant.progress?.budget ?? null) : null;
+  }
+  allocate(bytes: number): boolean {
+    return this.#grant.allocate(bytes) || this.lend(bytes);
+  }
+  /** Room of the step alone. */
+  lend(bytes: number): boolean {
+    return this.#step?.allocate(bytes) === true;
+  }
+  free(bytes: number): void {
+    this.#grant.free(bytes);
+  }
+}
+
 /** Synchronous growth helper for a `Grant`-backed arena. */
 export function grantGrow(grant: Grant): (bytes: number) => boolean {
   return (bytes: number) => {
@@ -301,11 +325,10 @@ export class RowExpressionHost implements JsonHost {
   #asyncMode = false;
   #suspendable = false;
   #rowBytes = 0;
-  #progressBytes = 0;
   #denied = 0;
   #variableCharge: ByteCharge;
   #variableGrow: ((bytes: number) => boolean) | undefined;
-  #progressBudget: ByteCharge | null = null;
+  #step: StepCharge | null = null;
 
   constructor(arena: OutputArena, options: RowExpressionHostOptions = {}) {
     this.slice = new Slice(YIELD_INTERVAL_MS);
@@ -333,13 +356,12 @@ export class RowExpressionHost implements JsonHost {
 
   /**
    * Allows a strictly synchronous host (such as a join predicate whose buffers are always retired
-   * in a synchronous `finally` before returning) to fall back to an operator's already-admitted
-   * `ReservedGrant.progress` reserve when non-loan growth hits the governor's soft ceiling.
+   * in a synchronous `finally` before returning) to fall back to the operator's step room.
    */
-  useSyncProgressFallback(grant: Grant): void {
+  useStep(step: StepCharge): void {
     if (this.#rowBytes !== 0)
       throw new Error("Cannot switch progress fallback while buffers are live");
-    this.#progressBudget = grant instanceof ReservedGrant ? (grant.progress?.budget ?? null) : null;
+    this.#step = step;
   }
 
   get onRefuse(): ((missing: number, available: number) => never) | undefined {
@@ -372,8 +394,7 @@ export class RowExpressionHost implements JsonHost {
 
   takeBytes(bytes: number): boolean {
     if (this.tryTakeBytes(bytes)) return true;
-    if (this.#progressBudget !== null && this.#progressBudget.allocate(bytes)) {
-      this.#progressBytes += bytes;
+    if (this.#step?.lend(bytes) === true) {
       this.#rowBytes += bytes;
       return true;
     }
@@ -384,14 +405,7 @@ export class RowExpressionHost implements JsonHost {
   freeBytes(bytes: number): void {
     if (bytes < 0 || bytes > this.#rowBytes) throw new Error("Row expression byte underflow");
     this.#rowBytes -= bytes;
-    const progress = this.#progressBudget;
-    const fromProgress = progress !== null ? Math.min(bytes, this.#progressBytes) : 0;
-    if (fromProgress > 0 && progress !== null) {
-      this.#progressBytes -= fromProgress;
-      progress.free(fromProgress);
-    }
-    const fromCharge = bytes - fromProgress;
-    if (fromCharge > 0) this.#variableCharge.free(fromCharge);
+    (this.#step ?? this.#variableCharge).free(bytes);
   }
 
   /** Peak row-variable bytes required by the last denied allocation, then resets the counter. */

@@ -15,6 +15,9 @@ import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
 import type { ParameterBinding } from "./parameters.js";
 const BYTES: PhysicalType = { kind: "bytes" };
 const FRAGMENT = 65536;
+/** The buffers that read the parameters back, for pages of at most `FRAGMENT` and for others. */
+const LEAST_RESTORE_IO_BYTES = 512 << 10;
+const RESTORE_IO_BYTES = 2 << 20;
 interface Slot {
   readonly type: PhysicalType;
   readonly bytes: number | null;
@@ -198,9 +201,11 @@ export class ParameterCheckpoint {
   /** Restoring parameters precedes operator construction. Its temporary I/O lane
    * is part of the SAME atomic phase admission and leaves before any operator runs. */
   phaseBinding(signal: AbortSignal): ParameterBinding {
-    const ioBytes = 2 << 20;
     const binding = this.binding();
     if (this.#slots.length === 0) return binding;
+    const ioBytes = this.#slots.some((slot) => slot?.bytes === null && slot.retained > FRAGMENT)
+      ? RESTORE_IO_BYTES
+      : LEAST_RESTORE_IO_BYTES;
     return {
       bytes: binding.bytes + ioBytes,
       logicalBytes: this.#bytes,
