@@ -1,5 +1,6 @@
 import { sharedSignal } from "../signals.js";
-import type { ChangeFeed, StatementRekeys } from "../access/changes.js";
+import type { ChangeFeed, StatementLiveImages, StatementRekeys } from "../access/changes.js";
+import { LiveImageCapture } from "./live-image-capture.js";
 import { ftsMutationScan } from "./fts-undo.js";
 import type { FtsClaimSeal } from "./fts-renderer.js";
 import { pauseIfDue, sortInSlices, taskClock, yieldTask } from "../task.js";
@@ -352,6 +353,8 @@ export type Undo =
       readonly before: number;
       readonly count: number;
       readonly prevMemtableEpoch: number | undefined;
+      /** True when live-query row images were captured for this insert step. */
+      liveImageCovered?: boolean;
     }
   | {
       /** Entries `entry … entry + count − 1` of one delta, added in order. */
@@ -409,6 +412,13 @@ export type Undo =
       readonly statement: number;
       readonly rekeys: StatementRekeys;
       readonly feed: ChangeFeed | null | undefined;
+    }
+  | {
+      /** Row images captured for live-query skip evaluation; freed on rollback. */
+      readonly kind: "liveImages";
+      readonly statement: number;
+      readonly liveImages: StatementLiveImages;
+      readonly feed: ChangeFeed;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -507,6 +517,19 @@ export class TransactionImpl implements WriteTransaction {
   readonly #touchedMarks = new Set<MarkTable>();
   readonly #touchedBuilds = new Set<IndexBuild>();
   readonly #deltaUndoRange = new WeakMap<KeyDelta, { first: number; last: number }>();
+  liveImages: LiveImageCapture | null = null;
+
+  /** Watched columns for `tableId` if live-image capture is active and within bounds, else null. */
+  liveWatchedFor(tableId: number, rowCount: number): readonly number[] | null {
+    const feed = this.hooks.watched;
+    if (!feed?.hasWatchedTables) return null;
+    return (this.liveImages ??= new LiveImageCapture()).watchedFor(
+      feed,
+      tableId,
+      rowCount,
+      this.undo,
+    );
+  }
 
   /** Appends an undo entry and updates O(1) commit/restamp/remap/preflight trackers. */
   pushUndo(entry: Undo): void {
@@ -717,6 +740,7 @@ export class TransactionImpl implements WriteTransaction {
     const length = this.#savepoints.get(savepoint.statement);
     if (length === undefined) throw new TransactionStateError("Unknown savepoint");
     this.undoTo(length);
+    this.liveImages?.afterRollbackTo(this.undo);
     for (const statement of this.#savepoints.keys())
       if (statement > savepoint.statement) this.#savepoints.delete(statement);
   }
@@ -729,6 +753,7 @@ export class TransactionImpl implements WriteTransaction {
     if (length === undefined) throw new TransactionStateError("Unknown savepoint");
     await this.undoToAsync(length);
     if (this.state !== "open") return;
+    this.liveImages?.afterRollbackTo(this.undo);
     for (const statement of this.#savepoints.keys())
       if (statement > savepoint.statement) this.#savepoints.delete(statement);
   }
@@ -1259,6 +1284,9 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
       break;
     case "rekeys":
       entry.feed?.release(entry.rekeys.bytes);
+      break;
+    case "liveImages":
+      tx.liveImages?.onUndo(entry.liveImages, entry.feed);
       break;
   }
 }
@@ -4835,6 +4863,8 @@ export class TableWriterImpl implements TableWriter {
       }
     }
     signal.throwIfAborted();
+    const undoStart = this.statement.tx.undo.length;
+    const liveCols = this.statement.tx.liveWatchedFor(this.tableId, 1);
     if (oldRowId !== null) {
       const pin = this.statement.readOwn();
       try {
@@ -4874,6 +4904,22 @@ export class TableWriterImpl implements TableWriter {
       );
     }
     signal.throwIfAborted();
+    if (liveCols !== null)
+      this.statement.tx.liveImages?.capture(
+        this.statement.tx.hooks.watched,
+        this.statement.tx.undo,
+        this.statement.ordinal,
+        this.def,
+        liveCols,
+        old?.columns ?? null,
+        next?.columns ?? null,
+        null,
+        0,
+        1,
+        null,
+        undoStart,
+        (entry) => this.statement.tx.pushUndo(entry),
+      );
     if (event !== "insert" && this.tableId !== KEY_FORWARDS_TABLE_ID)
       this.statement.noteFtsMutation(this.tableId, event);
     return inserted;
@@ -5333,6 +5379,9 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
+    const undoStart = tx.undo.length;
+    const liveCols =
+      !command && replaced === undefined ? tx.liveWatchedFor(this.tableId, plan.count) : null;
     this.statement.noteChanged(plan.count, this.tableId);
     const rowIds: number[] | null = !command && this.def.foreignKeys.length > 0 ? [] : null;
     let done = 0;
@@ -5364,7 +5413,8 @@ export class TableWriterImpl implements TableWriter {
           previous.memtable === memtable &&
           previous.before + previous.count === before &&
           this.#lastRowsCatalog === this.statement.catalog.version &&
-          this.#lastRowsCommand === commandId;
+          this.#lastRowsCommand === commandId &&
+          (previous.liveImageCovered === true) === (liveCols !== null);
         // FTS reserves one embedded flag per retained entry, not per append. An
         // extension keeps its funded flag (including true) and needs no new slot.
         if (!coalesce) tx.reserveFtsRowUndo();
@@ -5413,6 +5463,22 @@ export class TableWriterImpl implements TableWriter {
         if (done < plan.count && taskClock.due(WRITE_SLICE_MS))
           return yieldTask().then(() => this.statement.guard(next));
       }
+      if (liveCols !== null)
+        tx.liveImages?.capture(
+          tx.hooks.watched,
+          tx.undo,
+          this.statement.ordinal,
+          this.def,
+          liveCols,
+          null,
+          columns,
+          plan.rows,
+          plan.from,
+          plan.count,
+          null,
+          undoStart,
+          (entry) => tx.pushUndo(entry),
+        );
       if (rowIds !== null)
         this.#childChecks(
           columns,
@@ -6504,6 +6570,8 @@ export class TableWriterImpl implements TableWriter {
         // (first) step, admitted for all of them before any allocates (LIVE_KEY_WRITER_UNSTEPPED):
         // never refused between its halves. A wider one runs as its own steps (`#deleteSlices`),
         // all before the first insert slice.
+        const undoStart = this.statement.tx.undo.length;
+        const liveCols = this.statement.tx.liveWatchedFor(this.tableId, rowIds.length);
         const slices = this.#deleteSlices(removal);
         const remove = (plan: RowPlan): MaybePromise<void> =>
           this.statement.after(
@@ -6550,6 +6618,22 @@ export class TableWriterImpl implements TableWriter {
         );
         return this.statement.after(added, () => {
           if (this.tableId === KEY_FORWARDS_TABLE_ID) return undefined;
+          if (liveCols !== null)
+            this.statement.tx.liveImages?.capture(
+              this.statement.tx.hooks.watched,
+              this.statement.tx.undo,
+              this.statement.ordinal,
+              this.def,
+              liveCols,
+              old,
+              columns,
+              null,
+              0,
+              rowIds.length,
+              (colId) => this.#assigns(columnIds, generate, colId),
+              undoStart,
+              (entry) => this.statement.tx.pushUndo(entry),
+            );
           if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
           this.statement.triggers?.capture(
             this.tableId,
@@ -6648,7 +6732,13 @@ export class TableWriterImpl implements TableWriter {
           this.#writeSliceDue(rowIds.length)
             ? yieldTask().then(() => rowIds.length)
             : rowIds.length;
-        const pending = this.#inSteps(rowIds.length, this.#deleteColumnDefs(), remove);
+        const pending = this.#inSteps(
+          rowIds.length,
+          this.#deleteColumnDefs(
+            this.statement.tx.hooks.watched?.watchedColumns(this.tableId) ?? null,
+          ),
+          remove,
+        );
         if (triggers === undefined) return settle(pending, finish);
         return this.statement.after(pending, () =>
           this.statement.after(this.statement.fireTriggers(), finish),
@@ -6760,12 +6850,17 @@ export class TableWriterImpl implements TableWriter {
     );
   }
 
-  /** What a delete reads of its old rows: index keys, and the columns its triggers take. */
-  #deleteColumnDefs(): ColumnDef[] {
+  /** What a delete reads of its old rows: index keys, trigger columns, and watched live columns. */
+  #deleteColumnDefs(liveCols: readonly number[] | null = null): ColumnDef[] {
     const fired = this.statement.triggers?.oldColumns(this.tableId, "delete");
     const keys = this.#keyColumnDefs();
-    if (fired == null) return keys;
-    return this.def.columns.filter((column) => fired.has(column.id) || keys.includes(column));
+    if (fired == null && (liveCols === null || liveCols.length === 0)) return keys;
+    return this.def.columns.filter(
+      (column) =>
+        fired?.has(column.id) === true ||
+        liveCols?.includes(column.id) === true ||
+        keys.includes(column),
+    );
   }
 
   deleteRow(rowId: number): MaybePromise<void> {
@@ -6778,14 +6873,16 @@ export class TableWriterImpl implements TableWriter {
   /** Deletes current rows `rowIds` (≤ a chunk) and queues the keys they free for FK actions. */
   #delete(rowIds: readonly number[]): MaybePromise<void> {
     const current = this.statement.current();
+    const liveCols = this.statement.tx.liveWatchedFor(this.tableId, rowIds.length);
     // Only what it uses of the old rows: every index's key (the referenced and the primary one's
-    // are among them). A wide table's other columns are neither read nor copied.
-    const read = new Set(this.#deleteColumnDefs().map((column) => column.id));
+    // are among them), trigger columns, and watched live columns.
+    const read = new Set(this.#deleteColumnDefs(liveCols).map((column) => column.id));
     return this.#readStep(
       rowIds.length,
       () => this.statement.readRowColumns(current.internalTable(this.tableId), rowIds, read),
       (from, to) => this.#delete(rowIds.slice(from, to)),
       (old) => {
+        const undoStart = this.statement.tx.undo.length;
         const removal: stepCharges.DeleteStep = {
           old,
           plan: { rows: null, from: 0, count: rowIds.length },
@@ -6828,11 +6925,26 @@ export class TableWriterImpl implements TableWriter {
           ),
         );
         const { triggers } = this.statement;
-        return triggers === undefined
-          ? removed
-          : this.statement.after(removed, () => {
-              triggers.capture(this.tableId, "delete", old, null, null, rowIds.length);
-            });
+        if (triggers === undefined && liveCols === null) return removed;
+        return this.statement.after(removed, () => {
+          if (liveCols !== null)
+            this.statement.tx.liveImages?.capture(
+              this.statement.tx.hooks.watched,
+              this.statement.tx.undo,
+              this.statement.ordinal,
+              this.def,
+              liveCols,
+              old,
+              null,
+              null,
+              0,
+              rowIds.length,
+              null,
+              undoStart,
+              (entry) => this.statement.tx.pushUndo(entry),
+            );
+          triggers?.capture(this.tableId, "delete", old, null, null, rowIds.length);
+        });
       },
     );
   }
