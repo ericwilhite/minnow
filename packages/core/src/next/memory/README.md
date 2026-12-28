@@ -68,6 +68,9 @@ statement for something its own statement does not need.
   input after the other. The operators under such inputs take their shares of one grant, one input
   after the other, so the plan reserves for the largest input and not for the sum
   (`exec/turns.ts`).
+- **Inner plans.** A subquery that is refused beside the plan that waits for its value is refused by
+  its own statement. The outer plan gives its memory back and starts over with the subquery computed
+  first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. An admitted execution never asks for memory that another execution
   keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a

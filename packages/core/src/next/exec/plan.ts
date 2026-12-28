@@ -7718,7 +7718,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
           }
-          return runOuter(runtime, sink);
+          const first = runtime.beforeSizing?.();
+          return first === undefined
+            ? runOuter(runtime, sink)
+            : first.then(() => runOuter(runtime, sink));
         };
   return fts.wrap(program, () => nextPhysicalId++);
 }
