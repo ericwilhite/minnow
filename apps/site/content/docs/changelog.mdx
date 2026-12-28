@@ -301,8 +301,9 @@ written by 0.x or a beta are refused and left unchanged.
   `MemoryAdmissionError` at ordinary sizes, such as 20 queries of 3,000 rows, because the page counted
   up to 20 times what a row really takes. It now counts close to the real size, keeps each row once
   instead of twice, and rows with more than 16 columns take a fifth of the memory. After a commit
-  it decodes only the rows that changed. A live query that shows rows keeps them when the page has no
-  room for the next result, and catches up when another one closes. The page's limit for
+  it decodes only the rows that changed. The page leaves room for the next result of what it shows. If
+  there is none all the same, the rows stay, the live query reports the error beside them after five
+  seconds, and it catches up when another one closes. The page's limit for
   live queries is now `memoryLimitBytes` instead of a fixed 64 MiB. See
   [memory of live queries](/docs/engine/memory#memory-of-live-queries).
 - **A slow live query no longer delays the others (`@minnowdb/core`).** In 0.20.1 the new results of one

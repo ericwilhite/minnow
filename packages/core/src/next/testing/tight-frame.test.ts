@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { frameTransferList } from "../exec/frame-buffers.js";
 import type { FramePayload, WireVector } from "../owner/frame.js";
-import { tightFrame } from "./tight-frame.js";
+import { tightFrame } from "../live/tight-frame.js";
 
 const VIEWS = { bool: Uint8Array, i32: Int32Array, f32: Float32Array, f64: Float64Array };
 

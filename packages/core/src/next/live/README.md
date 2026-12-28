@@ -74,8 +74,11 @@ follows are recorded by `write/live-rekeys.ts`.
   bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its
   encoded form and decodes only the rows that changed. Memory is charged before it is used and
   counted by `owner/live-bytes.ts`, an upper bound of the heap that `testing/live-memory.test.ts`
-  measures. An update refused for what other live queries keep stays unacknowledged and waits in
-  `owner/live-account.ts` for room. A first result waits behind the updates, and only while another
+  measures. A first result leaves room for the largest result shown to arrive once more, and a
+  quarter of that for small ones; one that is eight times smaller only needs room for itself twice.
+  An update that would stay in that room, for instance because an old row keeps the text of the whole
+  last result, is made anew instead, as a reset. An update refused for what other live queries keep
+  stays unacknowledged, tells so after 5 s, and waits in `owner/live-account.ts` for room. A first result waits behind the updates, and only while another
   delivery is at work: then its subscription ends, so that it takes no memory of the owner from the
   queries that are shown, and starts again once there is room. Rows of a custom
   `decode` are walked instead: `SharedArrayBuffer` views and accessor/host objects are refused, and
