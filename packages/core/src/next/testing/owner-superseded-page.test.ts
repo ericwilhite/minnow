@@ -166,6 +166,7 @@ it("a live query opened afterwards says so in its snapshot; it never throws", as
 it.each<[string, (db: Tab["db"]) => Promise<unknown>]>([
   ["query()", (db) => db.query("SELECT 1")],
   ["ready()", (db) => db.ready()],
+  ["transaction()", (db) => db.transaction((tx) => tx.execute("CREATE TABLE t (id INT)"))],
 ])("an app that calls %s again at once, each time, does not stop the reload", async (_, call) => {
   const page = new Page(world);
   const superseded = deferred();
