@@ -318,7 +318,7 @@ export class HeldValues {
     this.#recountAt(apart, rows.length);
   }
   #recountAt(values: number, rows: number): void {
-    this.#recountAbove = 4096 + values * 1.25;
+    this.#recountAbove = 1024 + values * 1.25;
     this.#rows = rows;
   }
 }

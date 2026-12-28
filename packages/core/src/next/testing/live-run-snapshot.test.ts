@@ -1,23 +1,21 @@
 /**
- * A live sweep's cohort reads one committed state, and every plan matches its snapshot's catalog,
- * even when a commit or DDL lands while the sweep runs.
+ * Each live result reads one committed state, and its plan matches that state's catalog, even when
+ * a commit or DDL lands between the queries that started and those that wait for a place.
  *
  * A read-only transaction takes its snapshot at its first statement rather than at `begin(true)`.
- * `LiveRuntime.#sweep` must pin explicitly so every session captures the same committed state
- * instead of planning against an unpinned catalog and pinning lazily when each worker reaches its
- * `run`, after awaits. With more than eight queries (the worker cap), a commit between the first
- * eight runs and the rest split the cohort (LSN 2 and 3 delivered together), and a DROP TABLE
- * failed the late entries ("The plan was lowered at catalog version 1, the snapshot is at 4").
- * The sweep now pins each session (`EngineSession.pinSnapshot`) before it plans.
+ * `LiveRuntime.#plan` must pin it before it plans: a plan lowered at a catalog that a DDL replaces
+ * before the run pins fails ("The plan was lowered at catalog version 1, the snapshot is at 4").
  *
- * Law: live/runtime.ts's contract: "All affected queries publish in one synchronous turn" over
- * "the same committed state"; a plan executes at the catalog it was lowered at.
+ * Law: extensions/live-queries.mdx, "Results of one commit appear together": every result shows one
+ * committed state, and two of them may show different commits for a moment.
  */
 import { expect, it } from "vitest";
 import type { EngineSession } from "../owner/engine.js";
 import { setup, until } from "./live-runtime.test-support.js";
 
-const COHORT = 10;
+const QUERIES = 10;
+/** The places that queries nobody has run yet can take. */
+const PLACES = 7;
 
 /** The fixture with the first `held` live runs held at a gate the test opens. */
 async function gated(held: number) {
@@ -58,33 +56,35 @@ async function gated(held: number) {
   return { active, waiting: () => waiting, open: () => open() };
 }
 
-it("delivers one committed state to a cohort larger than the worker cap, across a commit", async () => {
-  const { active, waiting, open } = await gated(8);
+it("gives each query one committed state when a commit lands before the last ones start", async () => {
+  const { active, waiting, open } = await gated(PLACES);
   const { client } = active;
   try {
     await client.query("CREATE TABLE t (id integer PRIMARY KEY, v integer)");
     await client.query("INSERT INTO t VALUES (1, 10)");
-    const first: Array<number | null> = Array<number | null>(COHORT).fill(null);
+    const first: Array<number | null> = Array<number | null>(QUERIES).fill(null);
+    const last = [...first];
     const errors: Error[] = [];
     const handles = first.map((_, k) =>
       client.subscribeLive("SELECT count(*) AS n FROM t", [], {
         onResult(result) {
-          first[k] ??= Number(result.rows()[0]?.[0]);
+          last[k] = Number(result.rows()[0]?.[0]);
+          first[k] ??= last[k];
         },
         onError(error) {
           errors.push(error);
         },
       }),
     );
-    // The first eight runs have started and are held: the cohort's last two have not run yet.
-    await until(() => waiting() >= 8);
+    // The first runs are held: the last three queries have not started.
+    await until(() => waiting() >= PLACES);
     await client.query("INSERT INTO t VALUES (2, 20)");
     open();
     await until(() => first.every((n) => n !== null) || errors.length > 0);
     expect(errors).toEqual([]);
-    expect(first, "every query of the cohort saw the same committed state").toEqual(
-      Array<number>(COHORT).fill(1),
-    );
+    expect(first).toEqual(first.map((_, k) => (k < PLACES ? 1 : 2)));
+    await until(() => last.every((n) => n === 2) || errors.length > 0);
+    expect(errors).toEqual([]);
     for (const handle of handles) handle.close();
   } finally {
     open();
@@ -92,14 +92,14 @@ it("delivers one committed state to a cohort larger than the worker cap, across 
   }
 }, 60_000);
 
-it("runs each cohort plan at its own catalog when DDL commits mid-sweep", async () => {
-  const { active, waiting, open } = await gated(8);
+it("runs each plan at its own catalog when DDL commits before the last ones start", async () => {
+  const { active, waiting, open } = await gated(PLACES);
   const { client } = active;
   try {
     await client.query("CREATE TABLE t (id integer PRIMARY KEY, v integer)");
     await client.query("CREATE TABLE other (id integer PRIMARY KEY)");
     await client.query("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
-    const first: Array<number | null> = Array<number | null>(COHORT).fill(null);
+    const first: Array<number | null> = Array<number | null>(QUERIES).fill(null);
     const errors: Error[] = [];
     const handles = first.map((_, k) =>
       client.subscribeLive("SELECT count(*) AS n FROM t", [], {
@@ -111,12 +111,12 @@ it("runs each cohort plan at its own catalog when DDL commits mid-sweep", async 
         },
       }),
     );
-    await until(() => waiting() >= 8);
+    await until(() => waiting() >= PLACES);
     await client.query("DROP TABLE other");
     open();
     await until(() => first.every((n) => n !== null) || errors.length > 0);
     expect(errors.map((error) => error.message)).toEqual([]);
-    expect(first).toEqual(Array<number>(COHORT).fill(3));
+    expect(first).toEqual(Array<number>(QUERIES).fill(3));
     for (const handle of handles) handle.close();
   } finally {
     open();

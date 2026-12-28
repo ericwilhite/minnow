@@ -2,7 +2,7 @@
  * One connection's stream of key changes (access/key-changes.ts): every rekey and merge of every
  * table, read from the stored forwards, so it is complete for a statement of any size. Live results
  * carry no key changes of their own. They name the last one their snapshot shows, and are sent after
- * the stream has sent it (live/runtime.ts `#sweep`).
+ * the stream has sent it (live/runtime.ts `#execute`).
  *
  * The page acknowledges each part. Past `STREAM_WINDOW_BYTES` unacknowledged, the stream waits, and
  * the live results of its connection with it (`waits`).
@@ -42,6 +42,8 @@ export interface KeyStreamHost {
   /** Counts memory of parts on their way; false when there is none now. */
   charge(bytes: number): boolean;
   free(bytes: number): void;
+  /** Reads began: they hold a snapshot until `run` settles, also after `close`. */
+  started(run: Promise<void>): void;
   /** The stream no longer waits. */
   resumed(): void;
   ended(): void;
@@ -62,6 +64,11 @@ interface SentPart {
   readonly at: number;
 }
 
+interface Sender {
+  readonly ordinal: number;
+  readonly resolve: (sent: boolean) => void;
+}
+
 export const STREAM_PART_BYTES = 256 * 1024;
 export const STREAM_WINDOW_BYTES = 1024 * 1024;
 
@@ -74,7 +81,8 @@ export class KeyStream {
   #after: number | null;
   readonly #sent: SentPart[] = [];
   #unacknowledged = 0;
-  #running: Promise<void> | null = null;
+  readonly #senders: Sender[] = [];
+  #running = false;
   #again = false;
   #waits = false;
   #closed = false;
@@ -94,17 +102,35 @@ export class KeyStream {
   poke(): void {
     if (this.#closed) return;
     this.#again = true;
-    this.#running ??= this.#run().finally(() => {
-      this.#running = null;
+    if (this.#running) return;
+    this.#running = true;
+    const run = this.#run().finally(() => {
+      this.#running = false;
+      // A commit may have come after the last look.
+      if (this.#again && !this.#closed) this.poke();
+      else this.#answer(true);
     });
+    this.#host.started(run);
   }
 
-  /** Once everything up to `ordinal` is sent, or the stream waits or has ended. */
-  async sent(ordinal: number): Promise<boolean> {
-    if (this.#closed || (this.#through ?? -1) >= ordinal) return true;
-    this.poke();
-    await this.#running;
-    return !this.waits || (this.#through ?? -1) >= ordinal;
+  /**
+   * True once everything up to `ordinal` is sent, or the stream has ended; false when it waits. It
+   * does not wait for later changes: a query keeps its memory meanwhile.
+   */
+  sent(ordinal: number): Promise<boolean> {
+    if (this.#closed || (this.#through ?? -1) >= ordinal) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      this.#senders.push({ ordinal, resolve });
+      this.poke();
+    });
+  }
+  /** Answers `sent`: all of them where the stream stops. */
+  #answer(stops: boolean): void {
+    const through = this.#closed ? Infinity : (this.#through ?? -1);
+    for (const sender of this.#senders.splice(0))
+      if (sender.ordinal <= through) sender.resolve(true);
+      else if (stops) sender.resolve(!this.waits);
+      else this.#senders.push(sender);
   }
 
   acknowledge(through: number): void {
@@ -130,6 +156,7 @@ export class KeyStream {
     this.#abort.abort();
     this.#host.free(this.#unacknowledged);
     this.#unacknowledged = this.#sent.length = 0;
+    this.#answer(true);
     this.#host.ended();
   }
 
@@ -176,6 +203,7 @@ export class KeyStream {
     for (let more = true; more;) {
       if (this.#unacknowledged >= STREAM_WINDOW_BYTES) {
         this.#waits = true;
+        this.#answer(true);
         return;
       }
       const page = await view.after(this.#through, {
@@ -187,6 +215,7 @@ export class KeyStream {
       const bytes = 512 + keyChangeBytes(page.runs);
       if (!this.#host.charge(bytes)) {
         this.#waits = true;
+        this.#answer(true);
         return;
       }
       ({ more } = page);
@@ -194,6 +223,7 @@ export class KeyStream {
       this.#unacknowledged += bytes;
       this.#sent.push({ through: page.through, bytes, at: performance.now() });
       this.#peer.send({ through: page.through, gap: page.gap, runs: page.runs });
+      this.#answer(false);
     }
     this.#waits = false;
     if (waited) this.#host.resumed();

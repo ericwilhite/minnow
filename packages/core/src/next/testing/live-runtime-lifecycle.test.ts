@@ -411,64 +411,116 @@ describe("native live registration and dependency lifetimes", () => {
       reach.reach("zero charges");
     });
 
-    it(`tells of refused memory only when it goes on, and recovers alone seed=${String(seed)}`, async () => {
+    it(`memory other work holds: a shown result stays and catches up, a first one tells once seed=${String(seed)}`, async () => {
       reach.beginHistory();
       let refuse = false;
       let refusals = 0;
+      let passes = 0;
       const active = await setup(64 * 1024 * 1024, (engine, governor) => {
         hookLiveCharge(engine, governor, {
           before() {
-            if (refuse) refusals++;
-            return !refuse;
+            if (!refuse || passes-- > 0) return true;
+            refusals++;
+            return false;
           },
         });
       });
       const now = performance.now.bind(performance);
       let ahead = 0;
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + ahead);
-      const seen: string[] = [];
-      let handle: ClientLiveHandle | undefined;
       const rows = 1 + (seed % 5);
-      try {
-        await active.client.query("CREATE TABLE lifecycle_refused (v INTEGER)");
-        handle = active.client.subscribeLive(
+      const watch = () => {
+        const seen: string[] = [];
+        const handle = active.client.subscribeLive(
           "SELECT count(*)::int AS n FROM lifecycle_refused",
           [],
           {
             onResult: (result) => void seen.push(`n=${String(result.rows()[0]?.[0])}`),
-            onError: (error) => void seen.push(error.name),
+            onError: (error) =>
+              void seen.push(
+                error instanceof MemoryAdmissionError
+                  ? error.overCap
+                    ? "never fits"
+                    : "waits for memory"
+                  : error.name,
+              ),
           },
         );
-        await until(() => seen.length === 1);
-        const change = () =>
-          active.client.query(
-            `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
-          );
-        // Refused for a moment: nothing is heard of it, and no later write is needed.
+        return { seen, handle };
+      };
+      const change = () =>
+        active.client.query(
+          `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
+        );
+      /** Tried again twice more, so that whatever a try has to say has been said. */
+      const tried = async () => {
+        const before = refusals;
+        await until(() => refusals > before + 2);
+      };
+      // Other work: memory that moves.
+      const others = await active.h.governor.admit({
+        label: "other work",
+        minimumBytes: 1024,
+        spillable: false,
+      });
+      const working = setInterval(() => {
+        others.allocate(1);
+        others.free(1);
+      }, 1);
+      const open: ClientLiveHandle[] = [];
+      try {
+        await active.client.query("CREATE TABLE lifecycle_refused (v INTEGER)");
+        const shown = watch();
+        open.push(shown.handle);
+        await until(() => shown.seen.length === 1);
+        // No memory for it, for longer than the grace: its subscriber keeps what it shows.
+        passes = 0;
         refuse = true;
         await change();
-        await until(() => refusals > 0);
+        await tried();
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await tried();
+        expect(shown.seen).toEqual(["n=0"]);
+        // Room again, without a write: it catches up.
         refuse = false;
-        await until(() => seen.length === 2);
-        expect(seen).toEqual(["n=0", `n=${String(rows)}`]);
+        await until(() => shown.seen.length === 2);
+        expect(shown.seen[1]).toBe(`n=${String(rows)}`);
         reach.reach("refusal passed unheard");
-        // Refused for longer than the grace: told once, however often it is tried again.
+
+        // One that has shown nothing yet says so after the grace, once, and then loads by itself.
+        await until(() => active.engine.live?.stats.waiting === 0);
+        // Its registration has the memory; its first result has not.
+        passes = 1;
         refuse = true;
-        refusals = 0;
-        await change();
-        await until(() => refusals > 0);
-        ahead = LIVE_REFUSAL_GRACE_MS;
-        await until(() => seen.length === 3);
-        const told = refusals;
-        await until(() => refusals > told + 1);
-        expect(seen.slice(2)).toEqual(["MemoryAdmissionError"]);
-        refuse = false;
-        await until(() => seen.length === 4);
-        expect(seen[3]).toBe(`n=${String(2 * rows)}`);
+        const first = watch();
+        open.push(first.handle);
+        await tried();
+        expect(first.seen).toEqual([]);
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await tried();
+        expect(first.seen).toEqual(["waits for memory"]);
         reach.reach("refusal told once");
+        refuse = false;
+        await until(() => first.seen.at(-1) === `n=${String(rows)}`);
+
+        // With nothing else running there is nothing to wait for: the result does not fit.
+        first.handle.close();
+        clearInterval(working);
+        refuse = true;
+        await change();
+        await tried();
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await until(() => shown.seen.at(-1) === "never fits");
+        expect(shown.seen).toHaveLength(3);
+        refuse = false;
+        await change();
+        await until(() => shown.seen.at(-1) === `n=${String(3 * rows)}`);
+        reach.reach("refusal with nothing else running");
       } finally {
         clock.mockRestore();
-        handle?.close();
+        clearInterval(working);
+        others.close();
+        for (const handle of open) handle.close();
         await active.close();
       }
       expect(active.h.governor.usedBytes).toBe(0);

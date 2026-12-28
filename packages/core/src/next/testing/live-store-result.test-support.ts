@@ -1,5 +1,6 @@
 import { decodeResult, type ResultInput } from "../owner/result.js";
 import { StreamDictionaries } from "../owner/frame.js";
+import { liveResultBytes } from "../owner/live-bytes.js";
 /** Synthetic port-boundary result source for receiving admission laws, without native sizing. */
 import { ProtocolClient, type ClientLiveOptions, type ClientLiveHandle } from "../owner/client.js";
 export class MetadataClient extends ProtocolClient {
@@ -25,7 +26,12 @@ export class MetadataClient extends ProtocolClient {
             },
             1,
             1,
-            { reset: true, keysThrough: 0, rekeys: [] },
+            {
+              reset: true,
+              keysThrough: 0,
+              rekeys: [],
+              size: liveResultBytes(this.result.columns, this.result.frames),
+            },
           ),
         ).catch((error: unknown) =>
           options.onError(error instanceof Error ? error : new Error(String(error))),

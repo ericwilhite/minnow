@@ -82,6 +82,7 @@ import { groupRootOf, type Memtable } from "./memtable.js";
 import type { KeyDelta } from "./key-hash.js";
 import { MAX_KEY_BYTES, type RunEntry, type RunReader } from "./runs.js";
 import {
+  groupDeletedCount,
   groupDeletions,
   resolveTableView,
   type Shared,
@@ -212,15 +213,6 @@ function missingStatistics(column: ColumnDef | undefined, rows: number): ColumnS
     missing !== null &&
     (missing.validity === null || ((missing.validity[0] ?? 0) & 1) !== 0);
   return { nullCount: valid ? 0 : rows, min: null, max: null, dictionarySize: null };
-}
-
-/** Count without allocating a deletion-position array during table totals. */
-function groupDeletedCount(view: TableView, groupId: number, bound: number): number {
-  const after = view.foldedThrough;
-  return (
-    (view.groupDeletes.byGroup.get(groupId)?.countBetween(after, bound) ?? 0) +
-    (view.groupSources.get(groupId)?.deletions.countBetween(after, bound) ?? 0)
-  );
 }
 
 /**

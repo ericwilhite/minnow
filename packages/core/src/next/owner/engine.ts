@@ -245,8 +245,8 @@ export interface EngineSession {
   begin(readOnly: boolean, signal: AbortSignal): Promise<void>;
   /**
    * Takes the open transaction's snapshot now, synchronously, as its first statement would: a
-   * live sweep pins every session of a cohort in one turn, before it plans, so the cohort reads
-   * one committed state and its plans match their snapshot's catalog (live/runtime.ts `#sweep`).
+   * live query pins it before it plans, so that its plan matches its snapshot's catalog
+   * (live/runtime.ts `#plan`).
    */
   pinSnapshot(): void;
   /** Commits the open transaction; resolves when acknowledged per durability mode. */

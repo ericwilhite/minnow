@@ -180,7 +180,8 @@ export class DeliveredRows<R extends object> implements LiveRowSource<R> {
     const fields = copied ? { ...before } : this.#newRow();
     for (const field of this.#fields) {
       if (field === this.#key) {
-        if (!copied) setField(fields, field.name, this.#keyValue);
+        // Before the row is compared with the old one, which may have had another key.
+        setField(fields, field.name, this.#keyValue);
         continue;
       }
       const { name, at } = field;

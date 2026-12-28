@@ -4511,12 +4511,12 @@ export const LIVE_LIFECYCLE_REACH = [
   "recovered proof excludes unaffected tables",
   "refusal passed unheard",
   "refusal told once",
+  "refusal with nothing else running",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
 
 export const LIVE_ERROR_REACH = [
-  "error baseline evictable",
   "diagnostic admission retirement",
   "one unacknowledged error",
   "error burst coalesced",
@@ -4559,16 +4559,15 @@ export const LIVE_RUNTIME_REACH = [
 ] as const;
 
 export const LIVE_ADMISSION_CLOSE_REACH = [
-  "cohort durability",
+  "commit durability",
   "begin",
+  "room",
   "next frame",
   "next end",
   "frame durability",
-  "adoption",
   "done",
   "cleaned",
   "dependencies",
-  "history",
   "copy",
   "deliver",
   "handle",

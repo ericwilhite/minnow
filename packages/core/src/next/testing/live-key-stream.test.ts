@@ -129,6 +129,8 @@ class Page {
       (message.t === "done" && message.liveVersion !== undefined)
     ) {
       const { keysThrough = 0 } = message;
+      const size = message.t === "live" ? message.size : message.liveSize;
+      if (size === undefined) throw new Error("A result comes without its size");
       if (this.opened !== null)
         expect(this.through, "a result shows a change not sent").toBeGreaterThanOrEqual(
           keysThrough,
@@ -138,6 +140,7 @@ class Page {
         rekeys: [],
         reset: true,
         ...message,
+        size,
         t: "live",
         version,
       });
@@ -471,6 +474,7 @@ describe("the stream of key changes", () => {
             }),
           release: () => undefined,
         }),
+        started: () => undefined,
         durable: () => null,
         charge: (n) => {
           bytes += n;
@@ -514,12 +518,13 @@ describe("live queries by an old key", () => {
           "CREATE TABLE q (id INTEGER PRIMARY KEY)",
           "INSERT INTO q VALUES (1)",
         );
-        const shown = new Map<string, unknown[][]>();
-        for (const query of [
+        const queries = [
           "SELECT id, v FROM p WHERE id = -1",
           "SELECT n FROM c WHERE p = -1 ORDER BY n",
           "SELECT v FROM p WHERE id IN (-1, 6) ORDER BY v",
-        ])
+        ];
+        const shown = new Map<string, unknown[][]>();
+        for (const query of queries)
           client.subscribeLive(query, [], {
             onResult(result) {
               shown.set(query, result.rows());
@@ -529,7 +534,9 @@ describe("live queries by an old key", () => {
             },
           });
         const expected = async (...rows: unknown[][][]) => {
-          await until(() => JSON.stringify([...shown.values()]) === JSON.stringify(rows));
+          await until(
+            () => JSON.stringify(queries.map((q) => shown.get(q))) === JSON.stringify(rows),
+          );
         };
         await expected([[-1, "a"]], [[1]], [["a"], ["c"]]);
         await sql("UPDATE p SET id = 2 WHERE id = -1");
@@ -600,7 +607,7 @@ describe("rows that changed their key where no forwards are stored", () => {
       await sql("BEGIN", ...statements.filter((s) => s !== "BEGIN" && s !== "COMMIT"), "COMMIT");
       await until(() => page.results.length === 2);
       const { reset = false, rekeys = [] } = page.results[1] ?? {};
-      const seen = changedKeys({ keysThrough: 0, reset, rekeys });
+      const seen = changedKeys({ reset, rekeys });
       expect(seen).toEqual({
         reset: false,
         from: expected.map(([from]) => from),

@@ -81,6 +81,7 @@ import {
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
+import { liveResultBytes } from "./live-bytes.js";
 import {
   ledgerAction,
   ledgerIdentity,
@@ -2176,40 +2177,50 @@ class Connection {
     const handle = runtime.subscribe(
       request.text,
       request.params,
-      (result) => {
+      (result, more) => {
+        const size = liveResultBytes(result.columns, result.frames);
         if (initial) {
           initial = false;
-          this.post({
-            t: "done",
-            seq: request.seq,
-            columns: result.columns,
-            frames: result.frames,
-            liveVersion: result.version,
-            liveReset: result.reset,
-            keysThrough: result.keysThrough,
-            summary: {
-              command: "SELECT",
-              rowCount: result.frames.reduce((n, frame) => n + frame.rowCount, 0),
-              counts: null,
-              lsn: result.lsn,
-              replayed: false,
-              closedEarly: false,
-              transaction: "idle",
-              catalogVersion: this.#server.engine.catalogVersion,
+          this.post(
+            {
+              t: "done",
+              seq: request.seq,
+              columns: result.columns,
+              frames: result.frames,
+              liveVersion: result.version,
+              liveReset: result.reset,
+              liveSize: size,
+              keysThrough: result.keysThrough,
+              summary: {
+                command: "SELECT",
+                rowCount: result.frames.reduce((n, frame) => n + frame.rowCount, 0),
+                counts: null,
+                lsn: result.lsn,
+                replayed: false,
+                closedEarly: false,
+                transaction: "idle",
+                catalogVersion: this.#server.engine.catalogVersion,
+              },
             },
-          });
+            [...result.transfer],
+          );
         } else
-          this.post({
-            t: "live",
-            seq: request.seq,
-            version: result.version,
-            lsn: result.lsn,
-            reset: result.reset,
-            keysThrough: result.keysThrough,
-            ...(result.rekeys.length === 0 ? {} : { rekeys: result.rekeys }),
-            columns: result.columns,
-            frames: result.frames,
-          });
+          this.post(
+            {
+              t: "live",
+              seq: request.seq,
+              version: result.version,
+              ...(more ? { more } : {}),
+              size,
+              lsn: result.lsn,
+              reset: result.reset,
+              keysThrough: result.keysThrough,
+              ...(result.rekeys.length === 0 ? {} : { rekeys: result.rekeys }),
+              columns: result.columns,
+              frames: result.frames,
+            },
+            [...result.transfer],
+          );
       },
       (error, version) => {
         initial = false;
@@ -2222,6 +2233,7 @@ class Connection {
         this.#updateAlive();
         this.post({ t: "liveEnded", seq: request.seq, reason: "unacknowledged" });
       },
+      this,
       () => this.#keyStream?.stream ?? null,
     );
     // A cache admission can retire this peer before its handle has reached the map.

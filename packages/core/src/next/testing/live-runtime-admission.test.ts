@@ -6,16 +6,15 @@ import { setup, until } from "./live-runtime.test-support.js";
 const reach = createReach("next-live-admission-close", LIVE_ADMISSION_CLOSE_REACH);
 afterAll(() => reach.assertReached());
 const phases = [
-  "cohort durability",
+  "commit durability",
   "begin",
+  "room",
   "next frame",
   "next end",
   "frame durability",
-  "adoption",
   "done",
   "cleaned",
   "dependencies",
-  "history",
   "copy",
   "deliver",
 ] as const;
@@ -49,7 +48,7 @@ for (const seed of seedsFor("next-live-admission-close", [8866, 8867]))
                 const accepted = cache.charge(bytes);
                 if (armed) {
                   calls++;
-                  trip(calls === 1 ? "dependencies" : calls === 2 ? "history" : "copy");
+                  trip(["dependencies", "room"][calls - 1] ?? "copy");
                 }
                 return accepted;
               },
@@ -61,7 +60,7 @@ for (const seed of seedsFor("next-live-admission-close", [8866, 8867]))
           const durableSpy = vi.spyOn(engine, "durable").mockImplementation((lsn) => {
             const wait = durable(lsn);
             if (!armed) return wait;
-            const point = calls === 0 ? "cohort durability" : "frame durability";
+            const point = calls === 0 ? "commit durability" : "frame durability";
             return Promise.resolve(wait).then(() => {
               trip(point);
             });
@@ -89,18 +88,7 @@ for (const seed of seedsFor("next-live-admission-close", [8866, 8867]))
                   next: async () => {
                     const frame = await next();
                     trip(frame === null ? "next end" : "next frame");
-                    if (frame?.adopt === undefined) return frame;
-                    const adopt = frame.adopt.bind(frame);
-                    return {
-                      ...frame,
-                      adopt(take: Parameters<typeof adopt>[0]) {
-                        // governor.ts law8 and ResultFrame.adopt require atomic ownership change.
-                        // Cancel after the complete capability, never inside cache.takeFrom.
-                        const bytes = adopt(take);
-                        if (bytes !== null) trip("adoption");
-                        return bytes;
-                      },
-                    };
+                    return frame;
                   },
                 },
                 done: execution.done.then((value) => {

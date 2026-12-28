@@ -9,7 +9,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { Governor } from "../memory/governor.js";
 import { Harness } from "../write/test-support.js";
 import { readKeyChanges } from "../owner/live-keys.js";
-import type { ClientLiveDelivery } from "../owner/client.js";
+import type { LiveDeliveryInfo } from "../owner/client.js";
 
 /** Native notification dispatch is a task after commit bookkeeping. Cross that boundary before
  * interpreting a momentarily idle runtime as completion of the just-committed invalidation. */
@@ -19,7 +19,7 @@ export const until = (check: () => boolean): Promise<void> => pollUntil(check, 1
 /** For `setup`: no key change is stored. */
 export const WITHOUT_FORWARDS = { now: () => Date.now(), retentionMs: 0 };
 /** The integer keys that a delivery says changed (retention 0). */
-export function changedKeys({ rekeys, reset }: ClientLiveDelivery) {
+export function changedKeys({ rekeys, reset }: Pick<LiveDeliveryInfo, "rekeys" | "reset">) {
   const changes = rekeys.flatMap((run) => readKeyChanges(run));
   return { reset, from: changes.map(({ from }) => from), to: changes.map(({ to }) => to) };
 }

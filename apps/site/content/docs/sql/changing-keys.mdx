@@ -178,7 +178,8 @@ A live query for an old key keeps showing the row after its key changes. Two mor
 a form to follow:
 
 - A `"ready"` snapshot has `keyChanges`: the changed keys of all tables since the last snapshot, as
-  `{ table, from, to }`.
+  `{ table, from, to }`. When a commit changes keys but no row of the result, you get no new snapshot: the
+  next one lists them. `onKeyChanges` tells you about them at once.
 - With the `key` and `table` options, a row whose key changed is one change of the type `"rekey"` in
   `changes`, not a delete and an insert. So a list can keep the row's component and its selection.
 
