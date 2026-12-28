@@ -45,22 +45,28 @@ function errorsMadeBy(source: string): string[] {
 }
 
 describe("engine module evaluation", () => {
-  it.each(["worker/auto", "worker/opfs", "worker/indexeddb", "index"])(
-    "makes no error (%s)",
-    async (entry) => {
-      const bundled = await build({
-        entryPoints: [fileURLToPath(new URL(`./entries/${entry}.ts`, import.meta.url))],
-        bundle: true,
-        platform: "browser",
-        format: "iife",
-        globalName: "engine",
-        write: false,
-      });
-      const source = bundled.outputFiles[0]?.text ?? "";
-      expect(source.length).toBeGreaterThan(1_000_000);
-      expect(errorsMadeBy(source)).toEqual([]);
-    },
-  );
+  it.each([
+    ["worker/auto", 1_000_000],
+    ["worker/opfs", 1_000_000],
+    ["worker/indexeddb", 1_000_000],
+    ["worker/memory", 1_000_000],
+    ["index", 1_000_000],
+    ["client", 10_000],
+    ["live", 1_000],
+    ["broker", 1_000],
+  ])("makes no error (%s)", async (entry, atLeast) => {
+    const bundled = await build({
+      entryPoints: [fileURLToPath(new URL(`./entries/${entry}.ts`, import.meta.url))],
+      bundle: true,
+      platform: "browser",
+      format: "iife",
+      globalName: "engine",
+      write: false,
+    });
+    const source = bundled.outputFiles[0]?.text ?? "";
+    expect(source.length).toBeGreaterThan(atLeast);
+    expect(errorsMadeBy(source)).toEqual([]);
+  });
 
   it("sees an error made by a constant, a subclass or a plain call", () => {
     expect(

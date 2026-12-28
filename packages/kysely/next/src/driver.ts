@@ -90,7 +90,9 @@ function deferred<T>(): Deferred<T> {
   });
   return { promise, resolve, reject };
 }
-const rollback = new Error("native Kysely rollback");
+/** Ends a transaction that rolls back. A class, not a shared instance: an error made while an app's
+ * bundle loads makes V8 parse the whole bundle again (about 50 ms for 4 MB). */
+class RollbackSignal extends Error {}
 
 class Connection implements DatabaseConnection {
   #executor: NativeSqlDriver | SqlExecutor;
@@ -156,14 +158,14 @@ class Connection implements DatabaseConnection {
           await tx.execute(`SET TRANSACTION ISOLATION LEVEL ${settings.isolationLevel}`);
         this.#executor = tx;
         ready.resolve(undefined);
-        if ((await end.promise) === "rollback") throw rollback;
+        if ((await end.promise) === "rollback") throw new RollbackSignal("native Kysely rollback");
       },
       { readOnly: settings.accessMode === "read only" },
     );
     const settled = task.then(
       () => undefined,
       (error: unknown) => {
-        if (error !== rollback) throw error;
+        if (!(error instanceof RollbackSignal)) throw error;
       },
     );
     // Observe both paths before awaiting BEGIN. A rejected BEGIN must release the FIFO hold.
