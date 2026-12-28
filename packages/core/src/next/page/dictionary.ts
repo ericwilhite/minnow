@@ -104,9 +104,10 @@ export class DictionaryBuilder {
   #equals(entry: number, source: Uint8Array, start: number, end: number): boolean {
     const entryStart = this.#fixed ? entry * 16 : (this.offsets[entry] ?? 0);
     const entryEnd = this.#fixed ? entryStart + 16 : (this.offsets[entry + 1] ?? 0);
-    if (entryEnd - entryStart !== end - start) return false;
-    for (let k = 0; k < end - start; k++)
-      if (this.bytes[entryStart + k] !== source[start + k]) return false;
+    const len = end - start;
+    if (entryEnd - entryStart !== len) return false;
+    const bytes = this.bytes;
+    for (let k = 0; k < len; k++) if (bytes[entryStart + k] !== source[start + k]) return false;
     return true;
   }
 
@@ -115,13 +116,18 @@ export class DictionaryBuilder {
     if (this.#frozen) return -1;
     const hash = hashBytes(source, start, end);
     const slots = this.#slots;
+    let emptySlot = -1;
     if (slots.length > 0) {
       const mask = slots.length - 1;
       let slot = hash & mask;
+      const hashes = this.hashes;
       for (;;) {
         const found = slots[slot] ?? 0;
-        if (found === 0) break;
-        if ((this.hashes[found - 1] ?? 0) === hash && this.#equals(found - 1, source, start, end))
+        if (found === 0) {
+          emptySlot = slot;
+          break;
+        }
+        if ((hashes[found - 1] ?? 0) === hash && this.#equals(found - 1, source, start, end))
           return found - 1;
         slot = (slot + 1) & mask;
       }
@@ -129,15 +135,26 @@ export class DictionaryBuilder {
     const length = end - start;
     if (!this.#ensure(this.size + 1, this.byteLength + length)) return -1;
     const entry = this.size;
-    this.bytes.set(source.subarray(start, end), this.byteLength);
-    this.byteLength += length;
+    const dst = this.byteLength;
+    const bytes = this.bytes;
+    if (length <= 32) {
+      for (let k = 0; k < length; k++) bytes[dst + k] = source[start + k] ?? 0;
+    } else {
+      bytes.set(source.subarray(start, end), dst);
+    }
+    this.byteLength = dst + length;
     this.hashes[entry] = hash;
     if (!this.#fixed) this.offsets[entry + 1] = this.byteLength;
     this.size = entry + 1;
-    const mask = this.#slots.length - 1;
-    let slot = hash & mask;
-    while ((this.#slots[slot] ?? 0) !== 0) slot = (slot + 1) & mask;
-    this.#slots[slot] = entry + 1;
+    if (this.#slots === slots && emptySlot >= 0) {
+      slots[emptySlot] = entry + 1;
+    } else {
+      const curSlots = this.#slots;
+      const mask = curSlots.length - 1;
+      let slot = hash & mask;
+      while ((curSlots[slot] ?? 0) !== 0) slot = (slot + 1) & mask;
+      curSlots[slot] = entry + 1;
+    }
     return entry;
   }
 

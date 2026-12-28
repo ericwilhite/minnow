@@ -23,6 +23,7 @@ import {
   TIMESTAMP_NEG_INFINITY,
   TIMESTAMP_POS_INFINITY,
   DatetimeSyntaxError,
+  daysFromCivil,
   parseDate,
   parseTimestamp,
   timestampFromDate,
@@ -70,6 +71,109 @@ import { JsonScan } from "./kernels/json-scan.js";
 import { canonicalJsonb } from "./kernels/jsonb-canonical.js";
 import { canonicalJsonbSync, FAST_JSONB_BYTES, NO_ROOM } from "./kernels/jsonb-canonical-sync.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
+
+const POW10: readonly number[] = [
+  1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/**
+ * Parses a plain ASCII `YYYY-MM-DD` (year 0001..9999) slice directly into days since 2000-01-01;
+ * returns `null` for any other format, BC/infinity, whitespace, or invalid calendar date so the
+ * caller falls back to `parseDate`.
+ */
+function parseAsciiIsoDate(bytes: Uint8Array, s: number, e: number): number | null {
+  if (e - s !== 10 || bytes[s + 4] !== 0x2d || bytes[s + 7] !== 0x2d) return null;
+  const d0 = (bytes[s] ?? 0) - 0x30;
+  const d1 = (bytes[s + 1] ?? 0) - 0x30;
+  const d2 = (bytes[s + 2] ?? 0) - 0x30;
+  const d3 = (bytes[s + 3] ?? 0) - 0x30;
+  const d4 = (bytes[s + 5] ?? 0) - 0x30;
+  const d5 = (bytes[s + 6] ?? 0) - 0x30;
+  const d6 = (bytes[s + 8] ?? 0) - 0x30;
+  const d7 = (bytes[s + 9] ?? 0) - 0x30;
+  if (
+    (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) < 0 ||
+    d0 > 9 ||
+    d1 > 9 ||
+    d2 > 9 ||
+    d3 > 9 ||
+    d4 > 9 ||
+    d5 > 9 ||
+    d6 > 9 ||
+    d7 > 9
+  )
+    return null;
+  const y = d0 * 1000 + d1 * 100 + d2 * 10 + d3;
+  const m = d4 * 10 + d5;
+  const d = d6 * 10 + d7;
+  if (y < 1 || m < 1 || m > 12 || d < 1) return null;
+  const maxDay =
+    m === 2
+      ? y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)
+        ? 29
+        : 28
+      : m === 4 || m === 6 || m === 9 || m === 11
+        ? 30
+        : 31;
+  if (d > maxDay) return null;
+  return daysFromCivil(y, m, d);
+}
+
+/**
+ * Parses a plain ASCII decimal slice (`[+-]?(digits[.digits]|.digits)`) directly into a safe
+ * float64 integer scaled by `10^targetScale`, returning `null` if rounding, exponent, whitespace,
+ * special values, syntax errors, or > `maxDigits` / `maxBound` require the full BigInt cast path.
+ */
+function parseAsciiScaledDecimal(
+  bytes: Uint8Array,
+  s: number,
+  e: number,
+  targetScale: number,
+  maxDigits: number,
+  maxBound: number,
+): number | null {
+  let pos = s;
+  let neg = false;
+  if (pos >= e) return null;
+  const b0 = bytes[pos] ?? 0;
+  if (b0 === 0x2d) {
+    neg = true;
+    pos++;
+  } else if (b0 === 0x2b) {
+    pos++;
+  }
+  if (pos >= e) return null;
+  let intVal = 0;
+  let sigDigits = 0;
+  let hadDigit = false;
+  let seenDot = false;
+  let fracDigits = 0;
+  for (; pos < e; pos++) {
+    const ch = bytes[pos] ?? 0;
+    if (ch >= 0x30 && ch <= 0x39) {
+      hadDigit = true;
+      const d = ch - 0x30;
+      if (seenDot) {
+        fracDigits++;
+        if (fracDigits > targetScale) return null;
+      }
+      if (intVal !== 0 || d !== 0) {
+        sigDigits++;
+        if (sigDigits > maxDigits) return null;
+      }
+      intVal = intVal * 10 + d;
+    } else if (ch === 0x2e && !seenDot) {
+      seenDot = true;
+    } else {
+      return null;
+    }
+  }
+  if (!hadDigit) return null;
+  const shift = targetScale - fracDigits;
+  const scaled = shift === 0 ? intVal : intVal * (POW10[shift] ?? 1);
+  if (scaled > maxBound) return null;
+  return neg && scaled !== 0 ? -scaled : scaled;
+}
 
 const UNCONSTRAINED_NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
@@ -1544,19 +1648,46 @@ export class BatchInputSource implements BatchSource {
       case "date": {
         await this.#requireCharge(count * 4);
         const values = new Int32Array(count);
-        for (let i = 0; i < count; i++) {
-          if (!validAt(i)) continue;
-          const str = columnStringAt(col, start + i, colIndex);
-          try {
-            values[i] = parseDate(str);
-          } catch (error) {
-            if (error instanceof DatetimeSyntaxError)
-              throw new ParameterBindError(error.message, colIndex, "22007");
-            throw new ExecutionError(
-              error instanceof Error ? error.message : String(error),
-              "MINNOW_DATETIME_RANGE",
-              "22008",
-            );
+        if (col.kind === "utf8") {
+          const bytes = col.bytes;
+          const offsets = col.offsets;
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            const s = offsets[start + i] ?? 0;
+            const e = offsets[start + i + 1] ?? 0;
+            const parsed = parseAsciiIsoDate(bytes, s, e);
+            if (parsed !== null) {
+              values[i] = parsed;
+              continue;
+            }
+            const str = columnStringAt(col, start + i, colIndex);
+            try {
+              values[i] = parseDate(str);
+            } catch (error) {
+              if (error instanceof DatetimeSyntaxError)
+                throw new ParameterBindError(error.message, colIndex, "22007");
+              throw new ExecutionError(
+                error instanceof Error ? error.message : String(error),
+                "MINNOW_DATETIME_RANGE",
+                "22008",
+              );
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            if (!validAt(i)) continue;
+            const str = columnStringAt(col, start + i, colIndex);
+            try {
+              values[i] = parseDate(str);
+            } catch (error) {
+              if (error instanceof DatetimeSyntaxError)
+                throw new ParameterBindError(error.message, colIndex, "22007");
+              throw new ExecutionError(
+                error instanceof Error ? error.message : String(error),
+                "MINNOW_DATETIME_RANGE",
+                "22008",
+              );
+            }
           }
         }
         return { form: "flat", type, length: count, validity, data: { layout: "i32", values } };
@@ -1964,6 +2095,84 @@ export class BatchInputSource implements BatchSource {
     colIndex: number,
     slice: Slice,
   ): Promise<FlatVector> {
+    // Fast direct safe-float64 path for constrained NUMERIC(p, s) (0 <= s <= 12) when values fit
+    // without rounding, exponent, or overflow beyond 15 scaled digits (no TextDecoder/BigInt/cast).
+    if (
+      type.precision !== null &&
+      type.scale !== null &&
+      type.scale >= 0 &&
+      type.scale <= 12 &&
+      (col.kind === "utf8" || col.kind === "f64" || col.kind === "i32")
+    ) {
+      const targetScale = type.scale;
+      const maxDigits = Math.min(type.precision, 15);
+      const maxBound = (POW10[maxDigits] ?? 1e15) - 1;
+      await this.#requireCharge(count * 8);
+      const safe = new Float64Array(count);
+      let fastOk = true;
+      if (col.kind === "utf8") {
+        const bytes = col.bytes;
+        const offsets = col.offsets;
+        for (let i = 0; i < count; i++) {
+          if (!validAt(i)) continue;
+          const s = offsets[start + i] ?? 0;
+          const e = offsets[start + i + 1] ?? 0;
+          const parsed = parseAsciiScaledDecimal(bytes, s, e, targetScale, maxDigits, maxBound);
+          if (parsed === null) {
+            fastOk = false;
+            break;
+          }
+          safe[i] = parsed;
+        }
+      } else if (col.kind === "i32") {
+        const mul = POW10[targetScale] ?? 1;
+        const src = col.values;
+        for (let i = 0; i < count; i++) {
+          if (!validAt(i)) continue;
+          const scaled = (src[start + i] ?? 0) * mul;
+          if (Math.abs(scaled) > maxBound) {
+            fastOk = false;
+            break;
+          }
+          safe[i] = scaled === 0 ? 0 : scaled;
+        }
+      } else {
+        const mul = POW10[targetScale] ?? 1;
+        const maxF64Bound = Math.min(maxBound, 1e14);
+        const src = col.values;
+        for (let i = 0; i < count; i++) {
+          if (!validAt(i)) continue;
+          const v = src[start + i] ?? 0;
+          if (!Number.isFinite(v)) {
+            fastOk = false;
+            break;
+          }
+          const scaled = Math.round(v * mul);
+          if (Math.abs(scaled) > maxF64Bound || scaled / mul !== v) {
+            fastOk = false;
+            break;
+          }
+          safe[i] = scaled === 0 ? 0 : scaled;
+        }
+      }
+      if (fastOk) {
+        return {
+          form: "flat",
+          type,
+          length: count,
+          validity,
+          data: {
+            layout: "decimal",
+            scale: targetScale,
+            scales: null,
+            coefficients: { repr: "safe", values: safe },
+            specials: null,
+          },
+        };
+      }
+      this.#freeScratch(count * 8);
+    }
+
     const coeffs = new Array<bigint>(count).fill(0n);
     const scales = new Uint16Array(count);
     let specials: Uint8Array | null = null;
