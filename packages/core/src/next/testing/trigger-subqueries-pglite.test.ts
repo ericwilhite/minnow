@@ -41,14 +41,17 @@ const SETUP = [
   "CREATE TABLE p (id INT PRIMARY KEY, v INT CHECK (v < 5000), w INT)",
   "CREATE TABLE c (id INT PRIMARY KEY, p INT CHECK (p < 3000) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE)",
   "CREATE INDEX c_p ON c (p)",
+  // With an action beside CASCADE, only batches move keys.
+  "CREATE TABLE d (id INT PRIMARY KEY, p INT REFERENCES p (id) ON DELETE CASCADE ON UPDATE SET NULL)",
   "CREATE TABLE log (id INT, v INT)",
   "INSERT INTO p SELECT g, g, g % 7 FROM generate_series(1, 300) s(g)",
   "INSERT INTO c SELECT g, 1 + g % 300 FROM generate_series(1, 600) s(g)",
+  "INSERT INTO d SELECT g, g * 3 FROM generate_series(1, 100) s(g)",
 ];
 beforeEach(async () => {
   owner = await publicOwner({ capBytes: 64 << 20 });
   db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-  await pg.exec("DROP TABLE IF EXISTS c, p, log, lim, ruled CASCADE");
+  await pg.exec("DROP TABLE IF EXISTS c, d, p, log, lim, ruled CASCADE");
   for (const sql of SETUP) {
     await db.execute(sql);
     await pg.exec(sql);
@@ -86,6 +89,7 @@ const expected = (sql: string): Promise<Answer> =>
 const TABLES = [
   "SELECT id, v, w FROM p ORDER BY id",
   "SELECT id, p FROM c ORDER BY id",
+  "SELECT id, p FROM d ORDER BY id",
   "SELECT id, v FROM log ORDER BY id, v",
 ];
 async function compareTables(why: string): Promise<void> {
@@ -96,7 +100,7 @@ async function compareTables(why: string): Promise<void> {
 
 const LOG = "INSERT INTO log VALUES (NEW.id, NEW.v)";
 const OLD_LOG = "INSERT INTO log VALUES (OLD.id, OLD.v)";
-/** Moves that fail on the rows of SETUP: only batches can run them, so nothing else gives the error. */
+/** Moves that fail on the rows of SETUP. */
 const FAILING = [
   ["UPDATE p SET id = id + 3 * (SELECT max(n) FROM lim)", "23514"],
   ["UPDATE p SET id = id + 1000, v = v + 5 * (SELECT max(n) FROM lim)", "23514"],
@@ -113,8 +117,21 @@ const MOVES = [
   "DELETE FROM p WHERE id > (SELECT max(n) + 7 FROM lim)",
 ];
 
-for (const triggers of [false, true])
-  it(`moves and removes keys as PostgreSQL does, ${triggers ? "with" : "without"} triggers`, async () => {
+for (const [triggers, action] of [
+  [false, "CASCADE"],
+  [false, "SET NULL"],
+  [true, "SET NULL"],
+] as const)
+  it(`moves and removes keys as PostgreSQL does, ${triggers ? "with" : "without"} triggers, ${action === "CASCADE" ? "ON UPDATE CASCADE alone" : "SET NULL beside CASCADE"}`, async () => {
+    if (action === "CASCADE")
+      for (const sql of [
+        "DROP TABLE d",
+        "CREATE TABLE d (id INT PRIMARY KEY, p INT REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "INSERT INTO d SELECT g, g * 3 FROM generate_series(1, 100) s(g)",
+      ]) {
+        await db.execute(sql);
+        await pg.exec(sql);
+      }
     if (triggers) {
       await trigger("UPDATE", LOG);
       await trigger("DELETE", OLD_LOG);
@@ -134,9 +151,11 @@ for (const triggers of [false, true])
       await compareTables(sql);
       expect(await expected(TABLES[0] ?? ""), `changes nothing: ${sql}`).not.toEqual(before);
     }
-    // Without triggers, only statements that move a key need batches.
+    // Without triggers, only statements that move a key need batches, and not where every key follows.
     const batched = MOVES.filter((sql) => triggers || sql.startsWith("UPDATE p SET id"));
-    expect(triggerBatchWork.statements).toBeGreaterThanOrEqual(FAILING.length + batched.length);
+    if (action === "CASCADE") expect(triggerBatchWork.statements).toBe(0);
+    else
+      expect(triggerBatchWork.statements).toBeGreaterThanOrEqual(FAILING.length + batched.length);
   });
 
 for (const [how, batches, checks] of [
@@ -149,8 +168,9 @@ for (const [how, batches, checks] of [
     if (!checks)
       for (const sql of [
         "DROP TABLE c",
+        "DROP TABLE d",
         "DROP TABLE p",
-        ...SETUP.filter((sql) => / [pc] /.test(sql)),
+        ...SETUP.filter((sql) => / [pcd] /.test(sql)),
       ]) {
         const plain = sql.replace(/ CHECK \([^)]*\)/, "");
         await db.execute(plain);
@@ -185,8 +205,6 @@ for (const batches of [true, false])
       "CREATE TABLE ruled (id INT PRIMARY KEY, n INT CHECK (n < 400), twice INT GENERATED ALWAYS AS (n * 2) STORED, at TIMESTAMPTZ)",
       "INSERT INTO ruled (id, n) SELECT g, 0 FROM generate_series(0, 6) s(g)",
       "ALTER TABLE p ADD COLUMN at TIMESTAMPTZ",
-      // MERGE takes no table whose keys have an explicit ON UPDATE action.
-      "DROP TABLE c",
     ]) {
       await db.execute(sql);
       await pg.exec(sql);
@@ -232,7 +250,7 @@ it("refuses with 53200 what memory stopped, whatever else could run it", async (
     new MemoryAdmissionError("a batch", 1, 0, "waits for a query"),
   );
   const refusal = { sqlState: "53200", overCap: false };
-  // Only batches move keys beside a subquery.
+  // Only batches move keys beside a subquery where an action is not CASCADE.
   await expect(db.execute(MOVE)).rejects.toMatchObject(refusal);
   await compareTables("a key move");
   // A few rows fire their triggers one by one, many end with the refusal.

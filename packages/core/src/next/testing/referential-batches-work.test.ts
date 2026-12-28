@@ -183,9 +183,9 @@ it("without memory to find the first broken rule, a large statement names the on
   const parents = 6_000;
   await db.execute("CREATE TABLE p (id INT PRIMARY KEY)");
   await db.execute(
-    `CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON UPDATE CASCADE, CONSTRAINT must CHECK (id <> ${String(parents)} OR pid = id))`,
+    `CREATE TABLE c (id INT PRIMARY KEY, pid INT DEFAULT 0 REFERENCES p (id) ON UPDATE SET DEFAULT, CONSTRAINT must CHECK (id <> ${String(parents)} OR pid = id))`,
   );
-  await db.execute(`INSERT INTO p SELECT g FROM generate_series(1, ${String(parents)}) s(g)`);
+  await db.execute(`INSERT INTO p SELECT g FROM generate_series(0, ${String(parents)}) s(g)`);
   await db.execute(`INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`);
   let writes = 0;
   let refused = 0;
@@ -212,7 +212,7 @@ it("without memory to find the first broken rule, a large statement names the on
     count(this);
     return applyFollowBatch.apply(this, input);
   });
-  await expect(db.execute("UPDATE p SET id = id + 100000")).rejects.toMatchObject({
+  await expect(db.execute("UPDATE p SET id = id + 100000 WHERE id > 0")).rejects.toMatchObject({
     sqlState: "23514",
     constraintName: "must",
   });
@@ -230,20 +230,24 @@ it.each([
 ])(
   "ON DELETE %s and %s: a flush between any two lookups of the actions changes nothing",
   async (first, second) => {
-    const parents = 3_000;
     let renewed = 0;
     /** The statement's end and the children it leaves, with or without a new view each time. */
-    const run = async (sql: string, refused: boolean, renews: boolean): Promise<unknown> => {
+    const run = async (
+      sql: string,
+      parents: number,
+      refused: boolean,
+      renews: boolean,
+    ): Promise<readonly unknown[]> => {
       for (const text of [
         "DROP TABLE IF EXISTS c",
         "DROP TABLE IF EXISTS d",
         "DROP TABLE IF EXISTS p",
         "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
-        `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 0 REFERENCES p (id) ON DELETE ${first}, CONSTRAINT must CHECK (id <> ${refused ? "1500" : "0"} OR (x IS NOT NULL AND x = id)))`,
+        `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 0 REFERENCES p (id) ON DELETE ${first}, CONSTRAINT must CHECK (id <> ${String(refused ? parents / 2 : 0)} OR (x IS NOT NULL AND x = id)))`,
         `CREATE TABLE d (id INT PRIMARY KEY, x INT REFERENCES p (id) ON DELETE ${second})`,
         `INSERT INTO p SELECT g, g FROM generate_series(0, ${String(parents)}) s(g)`,
         `INSERT INTO c SELECT g, g FROM generate_series(1, ${String(parents)}) s(g)`,
-        "INSERT INTO d VALUES (1, 1502)",
+        `INSERT INTO d VALUES (1, ${String(parents / 2 + 2)})`,
       ])
         await db.execute(text);
       if (renews) {
@@ -279,12 +283,21 @@ it.each([
       const left = "SELECT count(*)::int, count(x)::int, max(x) FROM";
       return [end, await rows(`${left} c`), await rows(`${left} d`)];
     };
+    // Beside changed keys, SET DEFAULT goes one parent row after the other.
+    const few = first === "SET DEFAULT" ? 300 : 3_000;
     for (const refused of [false, true])
-      for (const sql of [
-        "DELETE FROM p WHERE id > 0",
-        `MERGE INTO p USING (SELECT g FROM generate_series(1, ${String(parents)}) s(g)) s ON p.id = s.g WHEN MATCHED AND p.v % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET id = p.id + 100000`,
-      ])
-        expect(await run(sql, refused, true), sql).toEqual(await run(sql, refused, false));
+      for (const [sql, parents] of [
+        ["DELETE FROM p WHERE id > 0", 3_000],
+        [
+          `MERGE INTO p USING (SELECT g FROM generate_series(1, ${String(few)}) s(g)) s ON p.id = s.g WHEN MATCHED AND p.v % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET id = p.id + 100000`,
+          few,
+        ],
+      ] as const) {
+        const kept = await run(sql, parents, refused, false);
+        expect(await run(sql, parents, refused, true), sql).toEqual(kept);
+        // Refused by a rule or not at all.
+        expect(JSON.stringify(kept), sql).not.toContain("0A000");
+      }
     expect(renewed).toBeGreaterThan(0);
   },
 );

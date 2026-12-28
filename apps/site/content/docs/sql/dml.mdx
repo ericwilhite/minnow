@@ -48,7 +48,8 @@ RETURNING product_id, name, unit_price
 ```
 
 Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows. The assignments and the condition of
-`DO UPDATE` cannot contain a subquery.
+`DO UPDATE` cannot contain a subquery, and cannot set a column of the conflict key or of the primary
+key (`0A000`): change a key with an `UPDATE`.
 
 ## Update
 
@@ -134,6 +135,8 @@ A subquery in `ON`, `WHEN`, or an action cannot read a column of the target or t
 the value in the source query instead, as one more column.
 
 The source is a table, a view, or a query. Name its columns after the alias when it is a list of rows, as in `USING (VALUES ('TEA-1', 4.5)) AS s(sku, unit_price)`.
+
+One case fails with SQLSTATE `0A000` and changes nothing: a `MERGE` that deletes a row and gives its key to another row, while child rows still reference the deleted row through `ON DELETE CASCADE`, `SET NULL`, or `SET DEFAULT`. Delete the row in a statement of its own first, in the same transaction.
 
 ```sql
 TRUNCATE TABLE staged_products
