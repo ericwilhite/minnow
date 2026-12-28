@@ -64,6 +64,15 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - A stream whose request is not `live` (below) and whose frames stay unreleased for
  *   `ABANDONED_STREAM_MS` is treated as abandoned: cancelled, frames released, `SessionLostError`.
  *
+ * ## Live results
+ * - A commit's changed results go out in one turn of the owner (live/runtime.ts). Each is a `live`
+ *   message of its own; all but the last on a connection carry `more`, and the client hands them out
+ *   together with the last one, so that whoever reads several of them renders once.
+ * - Any other message ends the turn too, and so does the loss of the connection, after which the
+ *   client subscribes again. A client without subscription `seq` ignores its results.
+ * - The client acknowledges a result once it is installed. Until then the owner keeps it charged
+ *   and sends no newer one, so what a turn keeps on the page is bounded by the owner's live share.
+ *
  * ## Cancellation and its acknowledgement
  * - `cancel { target }` asks the owner to stop request `target`. Its acknowledgement is the
  *   target's terminal reply, which always follows:
@@ -239,6 +248,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
 import type { PhysicalType } from "../types.js";
 import type { WireError } from "./errors.js";
 import type { FramePayload, WireInputColumn } from "./frame.js";
+import type { LiveResultBytes } from "./live-bytes.js";
 
 /** A session's transaction state as the owner reports it. */
 export type TransactionState = "idle" | "open" | "failed" | "timedOut";
@@ -745,6 +755,7 @@ export interface Done {
   /** Initial live result acknowledgement token; the request slot itself is settled. */
   readonly liveVersion?: number;
   readonly liveReset?: boolean;
+  readonly liveSize?: LiveResultBytes;
   readonly keyChanges?: readonly RekeyEffect[];
   readonly t: "done";
   readonly seq: number;
@@ -812,6 +823,13 @@ export interface Live {
   readonly t: "live";
   readonly seq: number;
   readonly version: number;
+  /**
+   * Another result of the same turn follows on this connection: the client hands them out together
+   * once one without `more` or any other message arrives.
+   */
+  readonly more?: true;
+  /** What the client will keep for this result, which the owner counts (live-bytes.ts). */
+  readonly size: LiveResultBytes;
   readonly columns: readonly WireColumnMeta[] | null;
   readonly frames: readonly FramePayload[];
 }

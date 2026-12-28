@@ -9,9 +9,13 @@ follows are recorded by `write/live-rekeys.ts`.
 - **`LiveRuntime`** belongs to one owner and attaches lazily to the write path's `ChangeFeed`.
   Table-dependency proofs limit re-execution to affected tables; catalog changes, snapshot
   replacement, and missed notifications fall back to full invalidation.
-- **Cohorts:** Affected subscriptions pin one committed snapshot synchronously, execute up to
-  eight queries concurrently, and deliver updates in one deferred task after commit bookkeeping
-  and writer release.
+- **Runs:** Up to eight queries run at once, fewer after a refusal for memory. Each pins its own
+  committed snapshot when it starts, and a commit during a run marks the query again: it runs once
+  more after it, never twice at once. Those longest out of date go first, cheap ones before dear
+  ones of the same age, and the last place is only for a cheap one.
+- **Turns:** The changed results of a round are sent in one turn, once all are there or
+  `LIVE_TOGETHER_MS` after the first; later ones share turns by the same rule. `Live.more` tells the client
+  that another result of the turn follows, and it hands them out together.
 - **Protocol & backpressure:** `ProtocolClient.subscribeLive()` returns synchronous `refresh()`
   and `close()` handles. Subscriptions queue in the client request window (re-subscriptions on
   reconnect bypass the 4,096 / 256 caps so already-open live queries are never dropped).
@@ -28,10 +32,14 @@ follows are recorded by `write/live-rekeys.ts`.
 
 ## Results that did not change
 
-- `sameLiveResult` (`live/equal.ts`, tested by `testing/live-equal.test.ts`) compares two results by value, since a commit can move a value
-  to another place in the frames. The owner does not send a result equal to the retained one. The
-  page does not decode one equal to the last it installed: a ready store keeps its snapshot, version
-  included, and notifies nobody; after loading or an error it publishes the same rows again.
+- Results are compared by value, since a commit can move a value to another place in the frames.
+- The owner keeps no result, only a 128-bit fingerprint of its encoded frames
+  (`live/fingerprint.ts`), and sends no result with the fingerprint of the one before it, whatever
+  rows were written or deleted meanwhile. The exception is a key that moved in a table the query
+  reads: its notice goes out also when no row of the result changed.
+- The page (`sameLiveResult`, `live/equal.ts`, tested by `testing/live-equal.test.ts`) does not decode
+  a result equal to the last it installed: a ready store keeps its snapshot, version included, and
+  notifies nobody; after loading or an error it publishes the same rows again.
 - `LiveStore.refresh()` of a ready store shows no `"loading"`. A failover does.
 
 ## Rekey continuity
@@ -45,10 +53,14 @@ follows are recorded by `write/live-rekeys.ts`.
 
 ## Memory bounds and snapshot replacement
 
-- **Owner side:** All live metadata, retained baselines, parameter captures, and diagnostic scratch
-  (capped at 64 KiB, 32 graph nodes, 64 fields, depth 8) are charged to the governor, using at most
-  one quarter of ordinary owner capacity. Transient `MemoryAdmissionError` (`overCap: false`) keeps
-  the last good rows and retries on a 1 s poll, reporting an error only after a 5 s grace window.
+- **Owner side:** All live metadata, parameter captures, results until they are acknowledged, and
+  diagnostic scratch (capped at 64 KiB, 32 graph nodes, 64 fields, depth 8) are charged to the
+  governor, using at most one quarter of ordinary owner capacity. A run takes the room for its
+  expected result before it starts, so that no query runs for a result that cannot be kept. A frame's memory goes
+  back to the execution at once and the live share pays for the bytes it keeps. A result that was
+  finished can always be sent. After a transient `MemoryAdmissionError` (`overCap: false`) the query
+  runs again by itself, soon at first and then every second; a subscriber with rows keeps them, one
+  without hears of it once after 5 s.
 - **Client side:** Receiving stores (`owner/live-store.ts`) share a budget of `memoryLimitBytes` per
   client (`ProtocolClient.liveMemoryBytes`, by default the owner's default for the device), further
   bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its

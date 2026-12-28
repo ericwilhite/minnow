@@ -1,7 +1,7 @@
 /**
- * The live runtime keeps the governor's `evictableBytes`/`pinnedBytes` and the set of
- * subscriptions with unknown dependencies as running totals (live/runtime.ts `LiveTotals`). Law: they
- * equal the scan over open subscriptions they replace, at every point a caller can observe.
+ * The live runtime keeps the governor's `pinnedBytes` and the set of subscriptions with
+ * unknown dependencies as running totals (live/runtime.ts `LiveTotals`). Law: they equal the scan
+ * over open subscriptions they replace, at every point a caller can observe.
  */
 import { expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -13,7 +13,7 @@ import type { LiveHandle } from "../live/runtime.js";
 import { until } from "./live-runtime.test-support.js";
 
 for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
-  it(`running totals equal the scan through subscribe, commit, ack, eviction and close (${String(seed)})`, async () => {
+  it(`running totals equal the scan through subscribe, commit, ack and close (${String(seed)})`, async () => {
     const random = mulberry32(seed);
     const owner = await openOwner({
       backend: new MemoryBackend(),
@@ -34,6 +34,7 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
     });
     const runtime = owner.engine.live;
     if (runtime === undefined) throw new Error("Live runtime missing");
+    const base = runtime.retainedBytes;
     const audit = () => {
       const { tracked, scanned } = runtime.auditTotals();
       expect(tracked).toEqual(scanned);
@@ -84,8 +85,7 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
           audit();
         }
       }
-      // Acknowledge every pending delivery so retained baselines are evictable, then apply
-      // governor pressure so live-cache eviction actually runs and is audited.
+      // Once every result is acknowledged the runtime keeps none of them, only the subscriptions.
       // Keep acknowledging: a subscription has one unacknowledged result at most, so one that
       // arrives after the others were acknowledged holds back the run its table's change asked for.
       await until(() => {
@@ -93,53 +93,13 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
           for (const version of sub.pending.splice(0)) sub.handle.ack(version, true);
         return runtime.stats.running === 0 && runtime.stats.dirty === 0;
       });
-      if (runtime.auditTotals().tracked.evictable === 0) {
-        const sub = {
-          handle: null as unknown as LiveHandle,
-          pending: [] as number[],
-          acks: true,
-        };
-        sub.handle = runtime.subscribe(
-          "SELECT id, v FROM a",
-          [],
-          (result) => {
-            audit();
-            queueMicrotask(() => sub.handle.ack(result.version));
-          },
-          () => audit(),
-          () => undefined,
-        );
-        open.push(sub);
-        await until(() => runtime.auditTotals().tracked.evictable > 0);
-      }
       audit();
-      const evictableBefore = runtime.auditTotals().tracked.evictable;
-      expect(evictableBefore).toBeGreaterThan(0);
-      const usable = runtime.governor.capBytes - runtime.governor.reserveBytes;
-      const pressureBytes = Math.max(
-        1,
-        Math.min(
-          usable - 1024,
-          usable - runtime.governor.usedBytes + Math.ceil(evictableBefore / 2),
-        ),
-      );
-      const grant = await runtime.governor.admit({
-        label: "live-runtime-totals-eviction",
-        minimumBytes: pressureBytes,
-        spillable: false,
-      });
-      try {
-        audit();
-        expect(runtime.auditTotals().tracked.evictable).toBeLessThan(evictableBefore);
-      } finally {
-        grant.close();
-      }
-      audit();
+      expect(runtime.retainedBytes).toBe(base + runtime.auditTotals().tracked.pinned);
       expect(runtime.auditTotals().tracked.unknown).toBeLessThanOrEqual(open.length);
     } finally {
       for (const sub of open) sub.handle.close();
       audit();
-      expect(runtime.auditTotals().tracked).toEqual({ evictable: 0, pinned: 0, unknown: 0 });
+      expect(runtime.auditTotals().tracked).toEqual({ pinned: 0, unknown: 0 });
       await db.close();
     }
   });

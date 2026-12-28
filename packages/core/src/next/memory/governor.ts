@@ -377,6 +377,8 @@ export interface MemoryGovernor {
   readonly passingBytes?: number;
   readonly loanedBytes?: number;
   readonly evictableCacheBytes?: number;
+  /** What parked cursors and other outside callers hold (`waitForCaller`). */
+  readonly callerHeldBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
   otherWorkHeldBytes?(holdings: WaitingHoldings): number;
   /** Bytes held by the unique open underlying grants in `grants` (never double-counting wrappers). */
@@ -489,7 +491,11 @@ export interface MemoryGovernor {
     readonly nameless?: true;
   }): void;
   registerCache(cache: EvictableCache): {
-    charge(bytes: number): boolean;
+    /**
+     * False when there is no room, or while a request waits for memory. `ahead` takes what is free
+     * even then: for a small, bounded charge that finishes work and is given back soon.
+     */
+    charge(bytes: number, ahead?: boolean): boolean;
     release(bytes: number): void;
     /** Transfers existing ordinary allocated bytes from this governor's live grant; no admission. */
     takeFrom?(source: unknown, bytes: number): boolean;
@@ -5245,16 +5251,17 @@ export class Governor implements MemoryGovernor {
         this.activity++;
         return true;
       },
-      charge: (bytes: number): boolean => {
+      charge: (bytes: number, ahead = false): boolean => {
         this.assertMutable();
         // An unregistered cache takes nothing because no eviction could return it.
         if (!active) return false;
         if (
-          this.#loans.length > 0 ||
-          this.#reads.length > 0 ||
-          this.#holders.length > 0 ||
-          this.#session.length > 0 ||
-          this.#admissions.length > 0
+          !ahead &&
+          (this.#loans.length > 0 ||
+            this.#reads.length > 0 ||
+            this.#holders.length > 0 ||
+            this.#session.length > 0 ||
+            this.#admissions.length > 0)
         )
           return false;
         if (this.#missing(bytes, false) > 0) return false;

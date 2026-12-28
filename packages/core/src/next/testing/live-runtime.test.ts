@@ -467,7 +467,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
 
   const pressureDefaults = [8814, 8815, 8816, 8817, 8818, 8819, 8820, 8821, 8822, 8823, 8824, 8825];
   it.each(seedsFor("next-live-pressure", pressureDefaults))(
-    "refuses oversized retained state under a small cap and drains cancellation seed=%i",
+    "refuses a result above the live share under a small cap and drains cancellation seed=%i",
     async (seed) => {
       reach.beginHistory();
       const active = await setup(32 * 1024 * 1024);
@@ -491,7 +491,8 @@ describe("native live-query runtime and MessageChannel transport", () => {
         const table = active.h.path.catalog.tables.find((table) => table.name === "pressure");
         if (table === undefined) throw new Error("Pressure table missing");
         // Isolate live retention from the SQL mutation-input spool's separate progress recipe.
-        for (let i = 0; i < 6; i++) {
+        // More than the live share, a quarter of 28 MiB.
+        for (let i = 0; i < 8; i++) {
           await autocommit(active.h.path, (statement) =>
             statement.table(table.id).insert(batch(texts([payload])), null),
           );

@@ -9,7 +9,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { ProtocolClient, type ClientLiveOptions } from "../owner/client.js";
+import { ProtocolClient, type ClientLiveOptions, type ClientResult } from "../owner/client.js";
+import { liveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
 import { SUMMARY, encodeRows, encodedColumn } from "./live-encoded-rows.test.fixture.js";
 
@@ -34,7 +35,7 @@ const result = (count: number, one = 5) =>
       (n) => (n === 2 ? 0 : n - 1),
     ),
     summary: { ...SUMMARY, rowCount: count, lsn: one },
-  }) as never;
+  }) as unknown as ClientResult;
 
 function page(liveMemoryBytes: number) {
   const client = new ReplayClient({ liveMemoryBytes: liveMemoryBytes + LIVE_ERROR_SCRATCH_BYTES });
@@ -51,8 +52,10 @@ function page(liveMemoryBytes: number) {
       store,
       /** Delivers as the client does: a refusal comes back as the query's error. */
       deliver: (count: number, one?: number) => {
-        const delivery = { reset: version++ === 0, keyChanges: [] };
-        void Promise.resolve(options?.onResult(result(count, one), version, 1, delivery)).catch(
+        const rows = result(count, one);
+        const size = liveResultBytes(rows.columns, rows.frames);
+        const delivery = { reset: version++ === 0, keyChanges: [], size };
+        void Promise.resolve(options?.onResult(rows, version, 1, delivery)).catch(
           (error: unknown) => options?.onError(error as Error),
         );
         return turn();

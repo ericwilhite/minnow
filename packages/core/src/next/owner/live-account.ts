@@ -21,10 +21,30 @@ export class LiveAccount {
   }
   used = 0;
   readonly #waiting = new Set<Waiting>();
+  /** What each shown result will need for its next delivery, at least. */
+  readonly #updates = new Map<object, number>();
+  #headroom: number | null = 0;
   #waking = false;
   free(bytes: number): void {
     this.used = Math.max(0, this.used - bytes);
     this.wake();
+  }
+  /** The most that the next delivery of one of the shown results needs beside it. */
+  get headroom(): number {
+    if (this.#headroom === null) {
+      this.#headroom = 0;
+      for (const bytes of this.#updates.values()) this.#headroom = Math.max(this.#headroom, bytes);
+    }
+    return this.#headroom;
+  }
+  /** `bytes`: null once `store` shows nothing any more. */
+  updates(store: object, bytes: number | null): void {
+    const before = this.#updates.get(store) ?? 0;
+    if (bytes === null) this.#updates.delete(store);
+    else this.#updates.set(store, bytes);
+    if (this.#headroom === null) return;
+    if ((bytes ?? 0) >= this.#headroom) this.#headroom = bytes ?? 0;
+    else if (before === this.#headroom) this.#headroom = null;
   }
   /** Resolves once no more than `below` bytes are used, or when `signal` aborts. */
   room(below: number, first: boolean, signal: AbortSignal): Promise<void> {

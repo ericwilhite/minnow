@@ -4,30 +4,27 @@ import { createReach, LIVE_ERROR_REACH } from "../../testing/reach.js";
 import type { LiveHandle } from "../live/runtime.js";
 import type { composeEngine } from "../owner/compose.js";
 import type { ClientLiveHandle } from "../owner/client.js";
-import type { Governor, EvictableCache } from "../memory/governor.js";
+import { deterministicAdmissionError } from "../memory-values.js";
 import { decodeColumn } from "../write/columns.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
 const errorReach = createReach("next-live-errors", LIVE_ERROR_REACH);
 afterAll(() => errorReach.assertReached());
 
-function controlLiveAdmission(refused: () => boolean, capture?: (cache: EvictableCache) => void) {
-  return (engine: ReturnType<typeof composeEngine>, governor: Governor) => {
-    const register = governor.registerCache.bind(governor);
-    const spy = vi.spyOn(governor, "registerCache").mockImplementationOnce((options) => {
-      capture?.(options);
-      const cache = register(options);
-      return {
-        ...cache,
-        takeFrom: (source: unknown, bytes: number) => !refused() && cache.takeFrom(source, bytes),
+/** While `refused`, a live run ends as a query whose result does not fit even alone. */
+function controlLiveAdmission(refused: () => boolean) {
+  return (engine: ReturnType<typeof composeEngine>) => {
+    const open = engine.openSession.bind(engine);
+    engine.openSession = (...args) => {
+      const session = open(...args);
+      if (args[0] !== "live") return session;
+      const run = session.run.bind(session);
+      session.run = (...request) => {
+        if (refused()) throw deterministicAdmissionError("live test result", 2, 1);
+        return run(...request);
       };
-    });
-    try {
-      expect(engine.live).toBeDefined();
-      expect(spy).toHaveBeenCalledTimes(1);
-    } finally {
-      spy.mockRestore();
-    }
+      return session;
+    };
   };
 }
 
@@ -43,15 +40,9 @@ describe("native live-query runtime and MessageChannel transport", () => {
           const rekey = mode === "query";
           const reject = (seed + modeIndex) % 2 !== 0;
           let refuse = false;
-          let cache: EvictableCache | undefined;
           const active = await setup(
             128 * 1024 * 1024,
-            controlLiveAdmission(
-              () => refuse,
-              (registered) => {
-                cache = registered;
-              },
-            ),
+            controlLiveAdmission(() => refuse),
           );
           let handle: ClientLiveHandle | undefined;
           let release: (() => void) | undefined;
@@ -161,17 +152,6 @@ describe("native live-query runtime and MessageChannel transport", () => {
               await until(
                 () => stats().subscriptions === 1 && stats().waiting === 1 && stats().running === 0,
               );
-            }
-            if (action === "none") {
-              // Error copy credit must not pin the last acknowledged owner baseline.
-              expect(cache).toBeDefined();
-              const evictable = cache?.evictableBytes ?? 0;
-              expect(
-                evictable,
-                "an unacknowledged error leaves the good baseline evictable",
-              ).toBeGreaterThan(0);
-              expect(cache?.evict(1)).toBe(evictable);
-              errorReach.reach("error baseline evictable");
             }
             const heldBytes = active.engine.live?.retainedBytes;
             const steps = 4 + Math.floor(random() * 8);

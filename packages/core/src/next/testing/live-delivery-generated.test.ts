@@ -15,6 +15,7 @@ import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { sameLiveValue } from "../live/rows.js";
 import { ProtocolClient, type ClientLiveOptions } from "../owner/client.js";
+import { liveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
 import { decodeResult } from "../owner/result.js";
 import {
@@ -169,7 +170,11 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
             const expected = decodeResult<Row>(structuredClone(input)).rows();
             const before = store.getSnapshot().rows;
             const copies = before.map((row) => structuredClone({ ...row }));
-            await client.options?.onResult(input as never, version, 1, { reset, keyChanges: [] });
+            await client.options?.onResult(input as never, version, 1, {
+              reset,
+              keyChanges: [],
+              size: liveResultBytes(input.columns, input.frames),
+            });
             const now = store.getSnapshot();
             if (now.status === "error") throw now.error;
             expect(now.rows.length).toBe(expected.length);

@@ -1,0 +1,218 @@
+/**
+ * Many live queries on little memory: any number of them, results of any size, a page and an owner
+ * with room for all or for some, and other work that takes memory away for a while.
+ *
+ * Law (site docs, live queries, "How many fit"): a live query that shows rows keeps them without an
+ * error when there is no room, and catches up by itself when there is. One without rows waits its
+ * turn, says so after five seconds, and loads once there is room. No write is refused for them.
+ */
+import { afterAll, expect, it, vi } from "vitest";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { createReach } from "../../testing/reach.js";
+import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { ProtocolClient } from "../owner/client.js";
+import { LiveStore } from "../owner/live-store.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+
+interface LiveRow extends Record<string, unknown> {
+  readonly id: number;
+  readonly v: number;
+  readonly pad: string;
+}
+const reach = createReach("live queries under memory pressure", [
+  "one live query",
+  "hundreds of live queries",
+  "results of thousands of rows",
+  "more results than the owner's share holds at once",
+  "a commit that changes every result",
+  "a commit while other work holds the memory",
+  "a page with room for some of the results",
+  "loaded without a write once others closed",
+]);
+afterAll(() => reach.assertReached());
+
+const ROWS = 3_000;
+const PAD_LENGTH = 500;
+/** The owner's share for live queries: a quarter of what is left beside its reserve. */
+const OWNER_SHARE = 0.2;
+
+/** Another page on the owner, with its own memory for live queries. */
+async function page(owner: Awaited<ReturnType<typeof publicOwner>>, liveMemoryBytes?: number) {
+  const client = new ProtocolClient(liveMemoryBytes === undefined ? {} : { liveMemoryBytes });
+  const channel = new MessageChannel();
+  owner.server.accept(channel.port2);
+  await client.connect(channel.port1);
+  return {
+    client,
+    db: new MinnowDatabaseClient(client, { ready: Promise.resolve() }),
+    close: () => {
+      client.close();
+      channel.port1.close();
+      channel.port2.close();
+    },
+  };
+}
+interface Watched {
+  readonly store: LiveStore<LiveRow>;
+  readonly from: number;
+  /** It has shown rows. */
+  shown: boolean;
+}
+
+const SIZES = [
+  [1, 3_000],
+  [8, 2_000],
+  [40, 400],
+  [250, 50],
+  [60, 250],
+] as const;
+
+for (const seed of seedsFor(
+  "next-live-pressure-generated",
+  [0x1f0e1, 0x1f0e2, 0x1f0e3, 0x1f0e4, 0x1f0e5],
+))
+  it(`live queries stay and catch up whatever the memory (seed ${String(seed)})`, async () => {
+    reach.beginHistory();
+    const random = mulberry32(seed);
+    const int = (n: number) => Math.floor(random() * n);
+    const [count, limit] = SIZES[seed % SIZES.length] ?? SIZES[0];
+    const capBytes = [32, 40, 64][int(3)] ?? 32;
+    const owner = await publicOwner({ capBytes: capBytes << 20 });
+    const writer = await page(owner);
+    const wrong: string[] = [];
+    const model = Array.from({ length: ROWS }, (_, at) => ({
+      id: at + 1,
+      v: 0,
+      pad: String(at).padEnd(PAD_LENGTH, "p"),
+    }));
+    const sql = `SELECT id, v, pad FROM t WHERE id > $1 ORDER BY id LIMIT ${String(limit)}`;
+    const expected = (from: number) => model.slice(from, from + limit);
+    let others = null as Grant | null;
+    const pages = [writer];
+    try {
+      await writer.db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)");
+      for (let at = 0; at < ROWS; at += 1_000)
+        await writer.db.insert("t", model.slice(at, at + 1_000));
+
+      // How much one of them keeps on a page.
+      const first = writer.db.liveQuery<LiveRow>(sql, [0]);
+      first.subscribe(() => undefined);
+      await vi.waitFor(() => expect(first.getSnapshot().status).toBe("ready"), 20_000);
+      const oneBytes = first.usedBytes;
+      await first.close();
+
+      const tight = count > 1 && random() < 0.5;
+      const reader = await page(
+        owner,
+        tight ? Math.ceil(oneBytes * count * 0.7) + 65_536 : undefined,
+      );
+      pages.push(reader);
+      const watched: Watched[] = [];
+      const watch = (from: number) => {
+        const store = reader.db.liveQuery<LiveRow>(
+          sql,
+          [from],
+          random() < 0.5 ? { key: "id" as never } : {},
+        );
+        const one: Watched = { store, from, shown: false };
+        store.subscribe(() => {
+          const now = store.getSnapshot();
+          if (now.status === "ready") one.shown = true;
+          else if (now.status === "error" && (one.shown || !isWaiting(now.error)))
+            wrong.push(`${one.shown ? "shown" : "first"} ${String(from)}: ${String(now.error)}`);
+        });
+        watched.push(one);
+      };
+      for (let at = 0; at < count; at++) watch(int(ROWS - Math.min(limit, ROWS - 1)));
+
+      if (count === 1) reach.reach("one live query");
+      if (count >= 200) reach.reach("hundreds of live queries");
+      if (limit >= 1_000) reach.reach("results of thousands of rows");
+      if (count * limit * (PAD_LENGTH + 16) > capBytes * 1024 * 1024 * OWNER_SHARE)
+        reach.reach("more results than the owner's share holds at once");
+
+      /** Every live query that has rows has the current ones, and all have some unless the page is full. */
+      const settled = async (after: string, all = !tight) => {
+        await vi.waitFor(
+          () => {
+            const late = watched.filter(({ store, from, shown }) => {
+              const now = store.getSnapshot();
+              const rows = expected(from);
+              if (!shown && !all) return false;
+              return (
+                now.status !== "ready" ||
+                now.rows.length !== rows.length ||
+                now.rows.some((row, at) => row.v !== rows[at]?.v)
+              );
+            });
+            expect(late.length, `${after}: late of ${String(watched.length)}`).toBe(0);
+          },
+          { timeout: 40_000, interval: 10 },
+        );
+        for (const { store, from, shown } of watched)
+          if (shown) expect(store.getSnapshot().rows).toEqual(expected(from));
+        expect(wrong, after).toEqual([]);
+      };
+      if (tight)
+        await vi.waitFor(() => expect(watched.some((one) => one.shown)).toBe(true), 20_000);
+      await settled("loading");
+
+      for (let step = 1; step <= 8; step++) {
+        const roll = random();
+        if (others === null && roll < 0.3) {
+          const { governor } = owner.engine.live ?? {};
+          const free =
+            governor === undefined
+              ? 0
+              : governor.capBytes - governor.reserveBytes - governor.usedBytes;
+          others =
+            governor?.tryAdmit({
+              label: "other work",
+              minimumBytes: Math.max(0, free - (1 << 20)),
+              spillable: false,
+            }) ?? null;
+          setTimeout(
+            () => {
+              others?.close();
+              others = null;
+            },
+            50 + int(400),
+          );
+        }
+        if (others !== null) reach.reach("a commit while other work holds the memory");
+        if (random() < 0.6) {
+          await writer.db.execute("UPDATE t SET v = $1", [step]);
+          for (const [at, row] of model.entries()) model[at] = { ...row, v: step };
+          reach.reach("a commit that changes every result");
+        } else {
+          const id = 1 + int(ROWS);
+          await writer.db.execute("UPDATE t SET v = $1 WHERE id = $2", [step, id]);
+          const row = model[id - 1];
+          if (row !== undefined) model[id - 1] = { ...row, v: step };
+        }
+        if (random() < 0.7) await settled(`step ${String(step)}`);
+      }
+      await settled("the last commit");
+      if (tight) {
+        const missing = watched.filter(({ shown }) => !shown).length;
+        if (missing > 0) reach.reach("a page with room for some of the results");
+        for (const one of watched.splice(0, Math.ceil(count * 0.6))) await one.store.close();
+        await settled("others closed", true);
+        if (missing > 0) reach.reach("loaded without a write once others closed");
+      }
+      expect(LiveStore.clientUsedBytes(reader.client)).toBeLessThanOrEqual(
+        reader.client.liveMemoryBytes,
+      );
+      for (const { store } of watched) await store.close();
+      expect(LiveStore.clientUsedBytes(reader.client)).toBe(0);
+    } finally {
+      others?.close();
+      for (const one of pages) one.close();
+      await owner.close();
+    }
+  }, 120_000);
+
+/** Memory that others hold, which comes back. */
+const isWaiting = (error: unknown): boolean =>
+  error instanceof MemoryAdmissionError && !error.overCap;

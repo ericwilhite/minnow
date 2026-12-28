@@ -1,6 +1,8 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
 import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { RekeyEffect } from "../access/changes.js";
+import { LIVE_REFUSAL_GRACE_MS, LIVE_REFUSAL_RETRY_MS } from "../live/constants.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import {
   SnapshotClient,
   type SnapshotExportOptions,
@@ -83,6 +85,7 @@ import {
   type WireFlat,
   type WireVector,
 } from "./frame.js";
+import type { LiveResultBytes } from "./live-bytes.js";
 import {
   CURSOR_HOLDS_SESSION_MESSAGE,
   DEFAULT_RESULT_WINDOW_BYTES,
@@ -92,6 +95,7 @@ import {
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
+  type Live,
   type OwnerMessage,
   type PreparedStatementKind,
   type Request,
@@ -221,6 +225,12 @@ export interface ProtocolTask {
   sent(): boolean;
 }
 
+/** What comes with the rows of a live result. */
+export interface LiveDeliveryInfo {
+  readonly reset: boolean;
+  readonly keyChanges: readonly RekeyEffect[];
+  readonly size: LiveResultBytes;
+}
 /** Internal bridge for the live store's lossless decoder/external store. Delivery is backpressured until
  * the consumer's promise settles. Resolve after atomic decode/install; reject before installation
  * to preserve the last accepted watermark. Downstream listener errors must be isolated separately.
@@ -231,7 +241,7 @@ export interface ClientLiveOptions {
     result: ClientResult,
     version: number,
     generation: number,
-    delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] },
+    delivery: LiveDeliveryInfo,
   ): void | Promise<void>;
   onError(error: Error): void | Promise<void>;
   onLoading?(): void;
@@ -249,7 +259,7 @@ type QueuedLiveDelivery =
       readonly result: ClientResult;
       readonly version: number;
       readonly token: number;
-      readonly delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] };
+      readonly delivery: LiveDeliveryInfo;
     }
   | {
       readonly kind: "error";
@@ -276,6 +286,9 @@ interface ClientLiveState {
    * query that was already open.
    */
   restarting: boolean;
+  /** Since when the owner has had no memory for it (`performance.now()`), and whether it was told. */
+  refusedSince: number | null;
+  refusalReported: boolean;
   generation: number;
   token: number;
   closed: boolean;
@@ -594,6 +607,8 @@ export class ProtocolClient {
   readonly #normalWaiters: WaiterQueue = new Set();
   readonly #live = new Set<ClientLiveState>();
   readonly #liveBySeq = new Map<number, ClientLiveState>();
+  /** Live results of a turn whose last one is still to come (`Live.more`). */
+  #liveTurn: Live[] = [];
   readonly #session0 = {
     transaction: "idle" as TransactionState,
     unresolvedControl: 0,
@@ -1233,6 +1248,8 @@ export class ProtocolClient {
       seq: -1,
       waiter: null,
       restarting: false,
+      refusedSince: null,
+      refusalReported: false,
       generation: this.#generation,
       token: 0,
       closed: false,
@@ -1274,8 +1291,11 @@ export class ProtocolClient {
       this.#port?.postMessage({ t: "cancel", target: state.seq, close: true });
     state.seq = -1;
   }
-  /** `restarting`: the client subscribes again on its own (`ClientLiveState.restarting`). */
-  #startLive(state: ClientLiveState, restarting = false): void {
+  /**
+   * `restarting`: the client subscribes again on its own (`ClientLiveState.restarting`).
+   * `again`: the owner had no memory for it a moment ago, which its subscriber need not know.
+   */
+  #startLive(state: ClientLiveState, restarting = false, again = false): void {
     if (this.#replaced !== null) {
       this.#liveError(state, this.#replaced);
       return;
@@ -1290,7 +1310,7 @@ export class ProtocolClient {
     state.restarting = restarting;
     state.generation = generation;
     try {
-      state.options.onLoading?.();
+      if (!again) state.options.onLoading?.();
     } catch {
       /* Consumer isolation. */
     }
@@ -1300,10 +1320,38 @@ export class ProtocolClient {
     const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
       live: state,
     });
-    void request.promise.catch((error: unknown) => {
-      if (!state.closed && !this.#closed && state.token === token && !state.initialErrorHandled)
-        this.#liveError(state, error);
-    });
+    void request.promise.then(
+      () => {
+        state.refusedSince = null;
+        state.refusalReported = false;
+      },
+      (error: unknown) => {
+        if (state.closed || this.#closed || state.token !== token || state.initialErrorHandled)
+          return;
+        if (error instanceof MemoryAdmissionError && !error.overCap)
+          this.#liveRefused(state, error);
+        else this.#liveError(state, error);
+      },
+    );
+  }
+  /**
+   * The owner had no memory left to register it: it asks again until it has a place. Its subscriber
+   * hears of that only if it goes on, as for a first result (`live/runtime.ts`).
+   */
+  #liveRefused(state: ClientLiveState, error: MemoryAdmissionError): void {
+    const now = performance.now();
+    state.refusedSince ??= now;
+    if (!state.refusalReported && now - state.refusedSince >= LIVE_REFUSAL_GRACE_MS) {
+      state.refusalReported = true;
+      this.#liveError(state, error);
+    }
+    const { token } = state;
+    const timer: unknown = setTimeout(() => {
+      if (state.closed || this.#closed || state.token !== token) return;
+      this.#retireLive(state);
+      this.#startLive(state, true, true);
+    }, LIVE_REFUSAL_RETRY_MS);
+    (timer as { unref?: () => void }).unref?.();
   }
   /** One that still waits for a window slot keeps its place: no owner knows it yet. */
   #restartLives(): void {
@@ -1325,7 +1373,7 @@ export class ProtocolClient {
     state: ClientLiveState,
     result: ClientResult,
     version: number,
-    delivery: { readonly reset: boolean; readonly keyChanges: readonly RekeyEffect[] },
+    delivery: LiveDeliveryInfo,
   ): void {
     this.#queueLive(state, { kind: "result", result, version, delivery, token: state.token });
   }
@@ -2810,9 +2858,42 @@ export class ProtocolClient {
     welcome.reject(error);
   }
 
+  /** Hands out the results of a turn at once: whoever reads several of them renders once. */
+  #endLiveTurn(): void {
+    const turn = this.#liveTurn;
+    if (turn.length === 0) return;
+    this.#liveTurn = [];
+    for (const message of turn) {
+      const state = this.#liveBySeq.get(message.seq);
+      if (state?.generation !== this.#generation) continue;
+      try {
+        const dictionaries = new StreamDictionaries();
+        for (const frame of message.frames) dictionaries.apply(frame);
+        const summary = {
+          ...emptySummary(),
+          command: "SELECT",
+          lsn: message.lsn ?? null,
+          rowCount: message.frames.reduce((n, frame) => n + frame.rowCount, 0),
+        };
+        this.#deliverLive(
+          state,
+          makeResult(message.columns ?? [], message.frames, summary, dictionaries),
+          message.version,
+          {
+            reset: message.reset ?? false,
+            keyChanges: message.keyChanges ?? [],
+            size: message.size,
+          },
+        );
+      } catch (error) {
+        this.#liveError(state, error, message.version);
+      }
+    }
+  }
   #receive(message: OwnerMessage): void {
     this.#lastHeardAt = performance.now();
     this.#lastMessageAt = this.#lastHeardAt;
+    if (message.t !== "live") this.#endLiveTurn();
     switch (message.t) {
       case "welcome": {
         if (
@@ -2889,29 +2970,10 @@ export class ProtocolClient {
         }
         this.#refuseHandshake(new ConnectionRefusedError(message.reason, message.ownerProtocol));
         return;
-      case "live": {
-        const state = this.#liveBySeq.get(message.seq);
-        if (state?.generation !== this.#generation) return;
-        try {
-          const dictionaries = new StreamDictionaries();
-          for (const frame of message.frames) dictionaries.apply(frame);
-          const summary = {
-            ...emptySummary(),
-            command: "SELECT",
-            lsn: message.lsn ?? null,
-            rowCount: message.frames.reduce((n, frame) => n + frame.rowCount, 0),
-          };
-          this.#deliverLive(
-            state,
-            makeResult(message.columns ?? [], message.frames, summary, dictionaries),
-            message.version,
-            { reset: message.reset ?? false, keyChanges: message.keyChanges ?? [] },
-          );
-        } catch (error) {
-          this.#liveError(state, error, message.version);
-        }
+      case "live":
+        this.#liveTurn.push(message);
+        if (message.more !== true) this.#endLiveTurn();
         return;
-      }
       case "liveEnded": {
         const state = this.#liveBySeq.get(message.seq);
         if (state !== undefined && !state.closed) {
@@ -3093,12 +3155,13 @@ export class ProtocolClient {
           if (pending.cursor !== null) pending.cursor.done = message.summary;
           pending.cursor?.wake?.();
           pending.resolve(result);
-          if (message.liveVersion !== undefined) {
+          if (message.liveVersion !== undefined && message.liveSize !== undefined) {
             const state = this.#liveBySeq.get(message.seq);
             if (state !== undefined)
               this.#deliverLive(state, result, message.liveVersion, {
                 reset: message.liveReset ?? true,
                 keyChanges: message.keyChanges ?? [],
+                size: message.liveSize,
               });
           }
         } else pending.cursor?.wake?.();
