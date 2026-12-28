@@ -719,6 +719,36 @@ export class QueryRuntime {
   resultCopySourceProgress(bytes: number): void {
     this.#resultCopySourceProgress = bytes;
   }
+  #reservationFallback: Program | null = null;
+  get reservationFallback(): Program | null {
+    return this.#reservationFallback;
+  }
+  setReservationFallback(program: Program | null): void {
+    this.#reservationFallback = program;
+  }
+  /** Clears per-recipe sizing state before switching to an alternative program. */
+  resetSizing(): void {
+    this.#readBounds = null;
+    this.#nonRetainingReads = false;
+    this.#readBytes = 0;
+    this.#progressBytes = 0;
+    this.#savedProgressBytes = 0;
+    this.#resultCopySourceProgress = null;
+    this.#resultRowProgress = null;
+    this.#resultProgressOverride = null;
+    this.#resultOwnedMinimum = false;
+    this.#modifyResultRow = null;
+    this.#jsonDocumentSizing = null;
+    this.#hasMemorySegmentScan = false;
+    this.#stepOwners = null;
+    this.#aggregateLanes = null;
+    this.#operatorProgress = null;
+    this.#sharedAggregateSteps = null;
+    this.#parameterSlotBytes = undefined;
+    this.#growthSlack = 0;
+    this.fullBatches = false;
+    this.#reservationFallback = null;
+  }
   resultCopies(copies: number): void {
     if (!Number.isSafeInteger(copies) || copies < 1)
       throw new TypeError("Positive result multiplicity required");
@@ -1899,6 +1929,7 @@ export class QueryRuntime {
       // The reservation is installed: preparation ends, and its unused credit returns.
       const installed = (slots: ParameterSlots) => {
         attach(slots);
+        this.#reservationFallback = null;
         if (this.governor instanceof PreparationGovernor) this.governor.finish();
       };
       return bound instanceof Promise ? bound.then(installed) : installed(bound);
@@ -3246,18 +3277,34 @@ export class QueryExecution implements Execution {
       this.#restarts = 0;
     } else this.#restarts++;
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
+    const fallback = runtime.reservationFallback;
     runtime.abort(RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
-    await preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    let nextProgram = program;
+    try {
+      await preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    } catch (regrowError) {
+      if (fallback !== null && regrowError instanceof MemoryAdmissionError && !this.#aborted) {
+        // An optional recipe (e.g. late-materialized wide Top-N) needed more memory than is
+        // available beside concurrent holders. Prepare again from scratch with its smaller
+        // ordinary fallback plan.
+        preparation.resetForFallback();
+        this.#restartNeed = 0;
+        this.#restarts = 0;
+        nextProgram = fallback;
+      } else {
+        throw regrowError;
+      }
+    }
     const fresh = this.#newRuntime();
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;
     if (grant === null) throw new TypeError("execution result grant missing");
     this.#bind(fresh, grant);
-    return this.#attempt(program);
+    return this.#attempt(nextProgram);
   }
 
   /**

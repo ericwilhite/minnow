@@ -6437,7 +6437,32 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unionAllRecipes.size === 0
               ? entries
               : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
-          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+          const fallbackOnRefusal =
+            fallback !== null && aggregatePlanners.size === 0 && options.spooled === undefined
+              ? fallback
+              : null;
+          if (fallbackOnRefusal === null) {
+            return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+          }
+          runtime.setReservationFallback(fallbackOnRefusal);
+          const recover = (error: unknown): MaybePromise<void> => {
+            if (!(error instanceof MemoryAdmissionError) || runtime.isAborted) throw error;
+            runtime.resetSizing();
+            return fallbackOnRefusal(runtime, sink);
+          };
+          let reserved: MaybePromise<void>;
+          try {
+            reserved = runtime.reserve(direct);
+          } catch (error) {
+            return recover(error);
+          }
+          if (reserved instanceof Promise) {
+            return reserved.then(
+              () => recipe(runtime, sink, []),
+              (error: unknown) => recover(error),
+            );
+          }
+          return recipe(runtime, sink, []);
         }
         runtime.enablePhases();
         const state: Phases = {
@@ -7302,7 +7327,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Preserve an existing cheaper strategy before changing source retention.
         if (
           overCap &&
-          !(fallback !== null && aggregatePlanners.size === 0) &&
+          !(fallback !== null && aggregatePlanners.size === 0 && minimum > servable) &&
           (yield* readValue(runtime.retryResidentSources(sources)))
         ) {
           // Retaining resident memory sources drops the publication envelope; retry full batches
@@ -7369,8 +7394,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         aggregatePlanners.size === 0 ? fallback : null,
       );
       if (smaller !== null) {
-        runtime.sourceBounds(new Map());
-        runtime.readMinimum(0, 0);
+        runtime.resetSizing();
         return yield* readValue(smaller(runtime, sink));
       }
       return yield* readValue(execute());
