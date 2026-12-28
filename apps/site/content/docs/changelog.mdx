@@ -617,6 +617,11 @@ written by 0.x or a beta are refused and left unchanged.
   Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
   operator now reserves room for the rows it reads, and a scan of a small table no longer reserves a
   whole batch.
+- **Smaller buffers when a query needs many (`@minnowdb/core`).** The inputs that a join or a `UNION`
+  reads one after the other now use the same memory. A query with many joins starts them with small
+  buffers, which grow with the rows, and its scans read smaller batches before the query is refused. A
+  subquery that finds no memory because its own query holds it no longer fails: the query starts again
+  and computes the subquery first.
 - **Queries that repeat a subquery (`@minnowdb/core`).** A filter with many conditions that contain the
   same `EXISTS` or `IN` subquery made the query reserve memory for each copy, and failed with `53200`
   even over empty tables. The groups, distinct rows, and windows that a query repeats are now one part
