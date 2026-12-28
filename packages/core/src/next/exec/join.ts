@@ -689,9 +689,9 @@ class Shared {
   readonly correlated: number;
   readonly charge: Charge;
   readonly pool: Pool;
-  readonly files: SpillFiles;
-  readonly pages: PageWriter;
-  readonly io: SpillIo;
+  #files: SpillFiles | null = null;
+  #pages: PageWriter | null = null;
+  #io: SpillIo | null = null;
   readonly scratch: KeyScratch;
   readonly #scratchBuf = new ArrayBuffer(
     BATCH_ROWS * 28 + (FANOUT + 1) * 4 + (BATCH_ROWS >>> 5) * 4,
@@ -764,7 +764,11 @@ class Shared {
   readonly trackRowState: boolean;
   #probeOut: ColumnStore | null = null;
   readonly #probeGatherTypes: readonly PhysicalType[];
-  #probeOutOptions: { readonly targetBytes: number; readonly chunkRows: number };
+  #probeOutOptions: {
+    readonly targetBytes: number;
+    readonly chunkRows: number;
+    readonly varlenBytes: number;
+  };
   readonly probeGatherColumns: readonly number[];
   readonly unusedProbe: ReadonlySet<number>;
   #probeDicts: ReadonlyArray<ProbeTextDict | null> | null = null;
@@ -772,7 +776,13 @@ class Shared {
   readonly outColumns: Vector[];
   readonly markOutColumns: Vector[];
   readonly allBuildVarlenCaptured: boolean;
-  readonly buildOut: ColumnStore;
+  #buildOut: ColumnStore | null = null;
+  #buildOutOptions: {
+    readonly targetBytes: number;
+    readonly chunkRows: number;
+    readonly varlenBytes: number;
+    readonly skipped?: ReadonlySet<number>;
+  };
   readonly markOut: FlatVector;
   readonly probeNulls: readonly Vector[];
   readonly buildNulls: readonly Vector[];
@@ -793,7 +803,13 @@ class Shared {
    */
   readonly dictCaptureCols: ReadonlyMap<number, number>;
   buffers: JoinBuffers;
-  readonly buildPart: ColumnStore;
+  #buildPart: ColumnStore | null = null;
+  readonly #buildPartTypes: readonly PhysicalType[];
+  #buildPartOptions: {
+    readonly targetBytes: number;
+    readonly chunkRows: number;
+    readonly varlenBytes: number;
+  };
   /** Rows per chunk of each output store once memory is short (`tightOutputRows`). */
   readonly #tightRows: Readonly<Record<"probeOut" | "buildOut" | "buildPart", number>>;
   readonly profile: HashJoinProfile = {
@@ -869,26 +885,6 @@ class Shared {
       varlenBytes: this.buffers.outputVarlen,
     };
     this.pool = new Pool(this.charge, poolSize);
-    this.files = new SpillFiles(
-      context.spill,
-      context.queryId,
-      loanGuardedSpillCharge(context.grant, this.charge),
-    );
-    this.pages = new PageWriter(this.pool, 16 * 1024);
-    this.io = new SpillIo(
-      this.pool,
-      this.files,
-      this.pages,
-      context,
-      () => {
-        this.checkAborted();
-      },
-      () => this.pace(),
-    );
-    this.io.onPage = (run, columns, rows, header) => {
-      this.noteRunTiers(run, columns, rows);
-      this.keyPage(run, columns, rows, (header.run & 0x1000) !== 0 ? "probe" : "build");
-    };
     this.scratch = new KeyScratch(this.layout, BATCH_ROWS, this.charge, this.pool);
     if (spec.kind === "mark")
       for (let i = this.correlated; i < this.layout.types.length; i++) {
@@ -908,11 +904,7 @@ class Shared {
       if (!keyCols.has(c)) droppedBuild.add(c);
     }
     this.droppedBuild = droppedBuild;
-    this.buildOut = new ColumnStore(
-      spec.buildTypes,
-      this.pool,
-      droppedBuild.size > 0 ? { ...output, skipped: droppedBuild } : output,
-    );
+    this.#buildOutOptions = droppedBuild.size > 0 ? { ...output, skipped: droppedBuild } : output;
     this.markOut = {
       form: "flat",
       type: { kind: "bool" },
@@ -970,11 +962,8 @@ class Shared {
     }
     if (gatherObserver !== null) gatherObserver(context.relId, this.gatherColumns);
     const gatherTypes = this.gatherColumns.map((c) => columnOf(spec.buildTypes, c));
-    this.buildPart = new ColumnStore(
-      gatherTypes,
-      this.pool,
-      allGatherVarlenCaptured ? { ...output, varlenBytes: 64 } : output,
-    );
+    this.#buildPartTypes = gatherTypes;
+    this.#buildPartOptions = allGatherVarlenCaptured ? { ...output, varlenBytes: 64 } : output;
     // Prune unread probe columns that no used build column reuses as its key vector.
     const neededByBuild = new Set<number>();
     for (let c = 0; c < this.buildColumns.length; c++) {
@@ -1033,6 +1022,59 @@ class Shared {
    * More rows are ready than a small store holds: makes the stores full-sized, if the grant has
    * the room. Between batches only: what the stores held is gone.
    */
+  get files(): SpillFiles {
+    return (this.#files ??= new SpillFiles(
+      this.context.spill,
+      this.context.queryId,
+      loanGuardedSpillCharge(this.context.grant, this.charge),
+    ));
+  }
+
+  get hasFiles(): boolean {
+    return this.#files !== null;
+  }
+
+  get pages(): PageWriter {
+    return (this.#pages ??= new PageWriter(this.pool, 16 * 1024));
+  }
+
+  get io(): SpillIo {
+    if (this.#io === null) {
+      const io = new SpillIo(
+        this.pool,
+        this.files,
+        this.pages,
+        this.context,
+        () => {
+          this.checkAborted();
+        },
+        () => this.pace(),
+      );
+      io.onPage = (run, columns, rows, header) => {
+        this.noteRunTiers(run, columns, rows);
+        this.keyPage(run, columns, rows, (header.run & 0x1000) !== 0 ? "probe" : "build");
+      };
+      this.#io = io;
+    }
+    return this.#io;
+  }
+
+  get buildOut(): ColumnStore {
+    return (this.#buildOut ??= new ColumnStore(
+      this.spec.buildTypes,
+      this.pool,
+      this.#buildOutOptions,
+    ));
+  }
+
+  get buildPart(): ColumnStore {
+    return (this.#buildPart ??= new ColumnStore(
+      this.#buildPartTypes,
+      this.pool,
+      this.#buildPartOptions,
+    ));
+  }
+
   get probeOut(): ColumnStore {
     return (this.#probeOut ??= new ColumnStore(
       this.#probeGatherTypes,
@@ -1051,6 +1093,23 @@ class Shared {
   closeProbeOut(): void {
     this.#probeOut?.close();
   }
+
+  closeBuildOut(): void {
+    this.#buildOut?.close();
+  }
+
+  closeBuildPart(): void {
+    this.#buildPart?.close();
+  }
+
+  closePages(): void {
+    this.#pages?.close();
+  }
+
+  closeFiles(): Promise<void> {
+    return this.#files === null ? Promise.resolve() : this.#files.closeAll();
+  }
+
   growOutputs(): boolean {
     if (++this.#outgrown < this.#growAfter) return false;
     this.#outgrown = 0;
@@ -1062,8 +1121,10 @@ class Shared {
     this.#missingOutputs = 0;
     if (this.#probeOut !== null) this.#probeOut.release(BATCH_ROWS);
     else this.#probeOutOptions = { ...this.#probeOutOptions, chunkRows: BATCH_ROWS };
-    this.buildOut.release(BATCH_ROWS);
-    this.buildPart.release(BATCH_ROWS);
+    if (this.#buildOut !== null) this.#buildOut.release(BATCH_ROWS);
+    else this.#buildOutOptions = { ...this.#buildOutOptions, chunkRows: BATCH_ROWS };
+    if (this.#buildPart !== null) this.#buildPart.release(BATCH_ROWS);
+    else this.#buildPartOptions = { ...this.#buildPartOptions, chunkRows: BATCH_ROWS };
     this.smallOutputs = false;
     return true;
   }
@@ -1186,7 +1247,8 @@ class Shared {
   }
 
   reset(store: ColumnStore): void {
-    this.io.reset(store);
+    store.reset(this.pool.owes);
+    this.pool.settle();
   }
 
   /**
@@ -1203,8 +1265,20 @@ class Shared {
         ...this.#probeOutOptions,
         chunkRows: Math.min(this.#probeOutOptions.chunkRows, this.#tightRows.probeOut),
       };
-    for (const name of ["buildOut", "buildPart"] as const)
-      this[name].release(Math.min(this[name].chunkRows, this.#tightRows[name]));
+    if (this.#buildOut !== null)
+      this.#buildOut.release(Math.min(this.#buildOut.chunkRows, this.#tightRows.buildOut));
+    else
+      this.#buildOutOptions = {
+        ...this.#buildOutOptions,
+        chunkRows: Math.min(this.#buildOutOptions.chunkRows, this.#tightRows.buildOut),
+      };
+    if (this.#buildPart !== null)
+      this.#buildPart.release(Math.min(this.#buildPart.chunkRows, this.#tightRows.buildPart));
+    else
+      this.#buildPartOptions = {
+        ...this.#buildPartOptions,
+        chunkRows: Math.min(this.#buildPartOptions.chunkRows, this.#tightRows.buildPart),
+      };
     this.resetKeys();
     this.pool.settle();
   }
@@ -1218,9 +1292,13 @@ class Shared {
     } else if (this.#probeOutOptions.chunkRows > this.#tightRows.probeOut) {
       this.#probeOutOptions = { ...this.#probeOutOptions, chunkRows: this.#tightRows.probeOut };
     }
-    if (this.buildPart.chunkRows > this.#tightRows.buildPart)
-      this.buildPart.release(this.#tightRows.buildPart);
-    else this.buildPart.reset(true);
+    if (this.#buildPart !== null) {
+      if (this.#buildPart.chunkRows > this.#tightRows.buildPart)
+        this.#buildPart.release(this.#tightRows.buildPart);
+      else this.#buildPart.reset(true);
+    } else if (this.#buildPartOptions.chunkRows > this.#tightRows.buildPart) {
+      this.#buildPartOptions = { ...this.#buildPartOptions, chunkRows: this.#tightRows.buildPart };
+    }
   }
 
   /**
@@ -1253,8 +1331,8 @@ class Shared {
       return;
     }
     if (this.#probeOut !== null) this.#probeOut.reset(true);
-    this.buildOut.reset(true);
-    this.buildPart.reset(true);
+    if (this.#buildOut !== null) this.#buildOut.reset(true);
+    if (this.#buildPart !== null) this.#buildPart.reset(true);
   }
 
   /**
@@ -2826,7 +2904,7 @@ class Prober {
   /** A resumable key job of the current phase (hashing, then lookups). */
   #job: SlicedJob<number> | null = null;
   /** The room of one output pair, when no more fits (`#pairBatch`). */
-  readonly #pairStep: RowStep;
+  #pairStep: RowStep | null = null;
   #routeHashed = false;
   #identity = false;
   #directMatched = -1;
@@ -2855,9 +2933,7 @@ class Prober {
   #codeHeadsDictionary: FlatVector | null = null;
   #codeHeadsDictionaryId = -1;
 
-  constructor(readonly shared: Shared) {
-    this.#pairStep = new RowStep(shared.io, "join", "one pair of rows");
-  }
+  constructor(readonly shared: Shared) {}
 
   /** Frees the dictionary memos and the code-indexed head cache. */
   release(): void {
@@ -2933,7 +3009,7 @@ class Prober {
     this.#chain = 0;
     this.#carry = 0;
     this.#carryPreFiltered = false;
-    this.#pairStep.end();
+    this.#pairStep?.end();
     this.#csrPos = -1;
     this.#rangeLocated = false;
     this.#rangePos = -1;
@@ -5438,19 +5514,20 @@ class Prober {
    */
   #pairBatch(batch: Batch, level: Level, n: number, cls: number, skipResidual = false): Step {
     const step = this.#pairStep;
+    if (step === null) return this.#gatherPairs(batch, level, n, cls, skipResidual, false);
     if (!step.held) return this.#gatherPairs(batch, level, n, cls, skipResidual, false);
     try {
       return this.#gatherPairs(batch, level, n, cls, skipResidual, true);
     } finally {
       // Not when the pair asked again: its new room is not held yet.
-      if (this.#pairStep.held) this.#pairStep.end();
+      if (this.#pairStep?.held) this.#pairStep.end();
     }
   }
 
   /** Asks for one pair's room. Probe rows staged for spilled partitions are written first if they fill it. */
   async #askPair(level: Level, bytes: number): Promise<void> {
     if (this.shared.pool.room < bytes) await level.writeStaging("probe");
-    await this.#pairStep.ask(bytes);
+    await (this.#pairStep ??= new RowStep(this.shared.io, "join", "one pair of rows")).ask(bytes);
   }
 
   /** `#pairBatch`; `held`: the room of one pair is held, and that pair is taken alone. */
@@ -11962,8 +12039,8 @@ export class HashJoin {
       this.#level.close();
       for (const filter of this.runtimeFilters) filter.close();
       shared.closeProbeOut();
-      shared.buildOut.close();
-      shared.buildPart.close();
+      shared.closeBuildOut();
+      shared.closeBuildPart();
       shared.scratch.encoded?.close();
       shared.scratch.encodedParts?.close();
       for (const c of shared.compat) {
@@ -11972,7 +12049,7 @@ export class HashJoin {
         c?.build.encoded?.close();
         c?.build.encodedParts?.close();
       }
-      shared.pages.close();
+      shared.closePages();
       shared.pool.close();
     } finally {
       shared.profile.peakHeldBytes = shared.charge.peak;
@@ -11995,7 +12072,7 @@ export class HashJoin {
       this.cleanupError ??= error;
     });
     const phaseWork = this.#phaseWork;
-    const drain = shared.files.needsDrain || phaseWork !== null;
+    const drain = (shared.hasFiles && shared.files.needsDrain) || phaseWork !== null;
     const finish = (failed: boolean, error?: unknown) => {
       try {
         if (drain) this.#releaseOwned();
@@ -12007,8 +12084,8 @@ export class HashJoin {
       else resolve();
     };
     const closing = phaseWork
-      ? phaseWork.catch(() => undefined).then(() => shared.files.closeAll())
-      : shared.files.closeAll();
+      ? phaseWork.catch(() => undefined).then(() => shared.closeFiles())
+      : shared.closeFiles();
     // Resident completion remains synchronous. Spill pages, stores, pool and grant stay
     // owned until every append and file close has stopped borrowing their charged buffers.
     if (!drain) this.#releaseOwned();
