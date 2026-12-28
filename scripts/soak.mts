@@ -93,8 +93,16 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/live-queries-generated.test.ts",
   },
   {
+    name: "next-live-key-stream",
+    file: "packages/core/src/next/testing/live-key-stream.test.ts",
+  },
+  {
     name: "next-mutable-keys",
     file: "packages/core/src/next/testing/mutable-keys-generated.test.ts",
+  },
+  {
+    name: "next-mutable-keys-designs",
+    file: "packages/core/src/next/testing/mutable-keys-designs.test.ts",
   },
   {
     name: "next-mutable-keys-live",
@@ -231,6 +239,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
   },
   {
+    name: "interaction-simulator-rekeying-constraints",
+    file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
+  },
+  {
     name: "interaction-simulator-schema",
     file: "packages/core/src/testing/interaction-simulator-schema.test.ts",
   },
@@ -260,6 +272,7 @@ const SUITES: Suite[] = [
     name: "next-compaction-generated",
     file: "packages/core/src/next/testing/compaction-generated.test.ts",
   },
+  { name: "next-write-key-moves", file: "packages/core/src/next/write/key-moves.test.ts" },
   { name: "next-write-merges", file: "packages/core/src/next/write/merge.test.ts" },
   {
     name: "next-write-extent-deltas",

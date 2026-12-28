@@ -145,3 +145,23 @@ it("SQL reaches the table of forwards by no name", async () => {
     sqlState: "0A000",
   });
 });
+
+it("a reference to a row that is not here is brought up to date when it is written again", async () => {
+  await run(
+    "CREATE TABLE orders (id INT PRIMARY KEY)",
+    `CREATE TABLE lines (order_id INT REFERENCES orders (id) NOT ENFORCED, line INT,
+       PRIMARY KEY (order_id, line))`,
+    `CREATE TABLE notes (id INT PRIMARY KEY, order_id INT, line INT,
+       FOREIGN KEY (order_id, line) REFERENCES lines (order_id, line) NOT ENFORCED)`,
+    "INSERT INTO orders VALUES (-1)",
+    "INSERT INTO notes VALUES (1, -1, 5)",
+    "UPDATE orders SET id = 9",
+  );
+  const notes = "SELECT id, order_id, line FROM notes";
+  expect(await rows(`${notes} WHERE order_id = -1`)).toEqual([[1, -1, 5]]);
+  await run("INSERT INTO lines VALUES (9, 5)", "UPDATE notes SET order_id = order_id, line = line");
+  for (const order of [-1, 9])
+    expect(await rows(`${notes} WHERE order_id = ${String(order)} AND line = 5`)).toEqual([
+      [1, 9, 5],
+    ]);
+});

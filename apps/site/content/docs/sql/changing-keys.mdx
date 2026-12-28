@@ -127,6 +127,9 @@ It does not follow an old key in these cases:
   row. Use temporary keys that are never used twice.
 - When a parent's key changes, `ON UPDATE` can give a child a key that another row had before. This is
   allowed, and that key then finds the child again.
+- A `NOT ENFORCED` reference to a row that is not in this database, whose key contains a reference of its
+  own, keeps the old key when that reference changes; it is brought up to date when a statement writes
+  it again, as in `UPDATE notes SET order_id = order_id, line = line` after the row has arrived.
 
 ## Keys outside the database
 
