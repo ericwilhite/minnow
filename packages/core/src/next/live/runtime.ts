@@ -1057,7 +1057,7 @@ export class LiveRuntime {
   /** Sends the finished results in one turn, unless the rest of their round will end soon. */
   #sendFinished(): void {
     if (this.#finished.length === 0) {
-      if (this.#places.size === 0) this.#freeCopy();
+      this.#freeCopy();
       return;
     }
     const left = this.#finishedAt + LIVE_TOGETHER_MS - performance.now();
@@ -1111,7 +1111,9 @@ export class LiveRuntime {
     for (const entry of this.#queue)
       if (this.#ready(entry) && inRound(entry, entry.since)) yield [entry, 0];
   }
+  /** Gives the room for the copy back, unless a run just ended whose result is not sent yet. */
   #freeCopy(): void {
+    for (const { entry } of this.#places) if (entry.stage !== null) return;
     this.#free(this.#copyBytes);
     this.#copyBytes = 0;
   }
