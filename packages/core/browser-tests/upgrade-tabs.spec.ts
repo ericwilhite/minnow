@@ -7,7 +7,7 @@
  * it accepted and reloads once, or only reports in "prompt" mode; no acknowledged row is lost or
  * stored twice.
  */
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import { test } from "./fixtures.js";
 import { withApp, type TabWindow } from "./upgrade-tabs-app.js";
 import {
@@ -314,6 +314,24 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await app.open("new");
       await app.refused("old", "appVersion");
       expect(await openLive()).toBe("shows SupersededError");
+    });
+  });
+
+  test(`${store}: a live query opened after an import replaced the database shows it and does not throw`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      const pages = [await app.open("importer"), await app.open("beside")];
+      await app.answers("importer", current);
+      await app.answers("beside", current);
+      const openLive = (page: Page) =>
+        page.evaluate(() => (window as TabWindow).minnowTab?.openLive());
+      for (const page of pages) expect(await openLive(page)).toBe("ready");
+      await pages[0]?.evaluate(() => (window as TabWindow).minnowTab?.replace());
+      await expect
+        .poll(() => app.site.of("beside", "error").at(-1)?.name)
+        .toBe("DatabaseReplacedError");
+      for (const page of pages) expect(await openLive(page)).toBe("shows DatabaseReplacedError");
     });
   });
 }

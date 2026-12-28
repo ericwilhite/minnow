@@ -51,6 +51,9 @@ runTab({
       await tx.execute("INSERT INTO log (id) VALUES ($1)", [second]);
     }),
   ids: async () => (await client().query("SELECT id FROM log")).rows().map((row) => String(row.id)),
+  replace: async () => {
+    await client().importSnapshot(await client().exportSnapshot());
+  },
   openLive: () =>
     new Promise((resolve) => {
       const store = client().liveQuery("SELECT COUNT(*) AS c FROM log");

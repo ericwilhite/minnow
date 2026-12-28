@@ -3,14 +3,15 @@
  * storage: a stale cache beside a newer tab that cannot host, a superseded tab whose database went
  * straight to another old tab, a newer tab that
  * closes as it takes over, a broker that says nothing, a server that is away while the host
- * tab closes, and a superseded page that the browser keeps without running it. Builds and tabs as
+ * tab closes, and a page that
+ * the browser keeps without running it. Builds and tabs as
  * in upgrade-tabs.spec.ts.
  *
  * Authority: /docs/engine/workers, "A tab that is too old", "Keep the worker files of older
  * builds" and "Without a shared broker". A page reloads by itself about once a minute at most, comes
  * back without its user when the database can be used again, and never holds up the others.
  */
-import { expect, type Page } from "@playwright/test";
+import { expect, type BrowserContext, type Page } from "@playwright/test";
 import { test } from "./fixtures.js";
 import { withApp, type App, type TabWindow } from "./upgrade-tabs-app.js";
 import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs-site.js";
@@ -47,6 +48,18 @@ async function expectIdle(app: App, tabs: readonly string[]): Promise<void> {
     expect.soft(late, `longest block of ${tabs[i] ?? ""}, in ms`).toBeLessThan(500);
     expect.soft(share, `share of the time ${tabs[i] ?? ""} runs`).toBeLessThan(0.25);
   }
+}
+
+async function freeze(context: BrowserContext, page: Page): Promise<() => Promise<void>> {
+  const session = await context.newCDPSession(page);
+  await session.send("Debugger.enable");
+  await page.evaluate(() => document.dispatchEvent(new Event("freeze")));
+  await session.send("Debugger.pause");
+  return async () => {
+    await session.send("Debugger.resume");
+    await session.send("Debugger.disable");
+    await page.evaluate(() => document.dispatchEvent(new Event("resume")));
+  };
 }
 
 /** `old` superseded by an incompatible `new`, after a reload that got the old build again. */
@@ -221,32 +234,27 @@ for (const store of ["opfs", "indexeddb"] as const) {
     });
   });
 
-  // A page in the back/forward cache, or one that the browser froze, runs no code. The debugger
-  // stops this one: Playwright's browsers keep no page in that cache, and Chromium's own command
-  // to freeze a page leaves its timers running.
+  // A page that the browser froze, or that is in the back/forward cache, was told so and then runs
+  // no code. The debugger stops this one: Playwright's browsers keep no page in that cache, and
+  // Chromium's own command to freeze a page leaves its timers running.
   for (const state of ["superseded", "connected"] as const)
-    test(`${store}: a ${state} tab that the browser has stopped does not hold up the others`, async ({
+    test(`${store}: a ${state} tab that the browser froze does not hold up the others`, async ({
       context,
       browserName,
     }) => {
       test.skip(browserName !== "chromium", "Only Chromium lets a test stop a page");
       await withApp(context, store, current, async (app) => {
         const next = state === "superseded" ? incompatible : current;
-        let page: Page;
-        if (state === "superseded") {
-          page = await app.open("old", { work: "write" });
-          await app.answers("old", current);
-          await supersedeStale(app, ["old"], "new");
-        } else {
+        if (state === "connected") {
           await app.open("new", { work: "write" });
           await app.answers("new", current);
-          page = await app.open("old", { work: "write" });
-          await app.answers("old", current);
         }
-        const session = await context.newCDPSession(page);
-        await session.send("Debugger.enable");
-        await session.send("Debugger.pause");
+        const page = await app.open("old", { work: "write" });
+        await app.answers("old", current);
+        if (state === "superseded") await supersedeStale(app, ["old"], "new");
+        const resume = await freeze(context, page);
         const stopped = Date.now();
+        await page.context().pages()[0]?.waitForTimeout(500);
         await app.close("new");
         await app.open("next", { work: "write" });
         await app.answers("next", next);
@@ -255,8 +263,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
           app.site.of("old", "error").filter(({ t }) => t > stopped + 500),
           "the old tab ran no code",
         ).toEqual([]);
-        await session.send("Debugger.resume");
-        await session.send("Debugger.disable");
+        await resume();
         await app.answersAfter(["next"], Date.now() + 1_000);
         await app.audit("next", [current, incompatible]);
       });
