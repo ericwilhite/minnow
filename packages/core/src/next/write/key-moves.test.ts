@@ -641,6 +641,51 @@ describe("key forwards", () => {
     }
   });
 
+  it("a gap in the history stays when older changes expire after it", async () => {
+    let now = 0;
+    const harness = new Harness();
+    harness.keyForwarding = { now: () => now, retentionMs: DAY };
+    try {
+      const path = await harness.open();
+      const table = await create(path, tableInput("p", [column("id", INT, false)]));
+      const insert = (keys: readonly number[]) =>
+        autocommit(path, (statement) => statement.table(table).insert(batch(ints(keys)), null));
+      const move = (keys: readonly number[]) =>
+        autocommit(path, (statement) =>
+          rekey(
+            statement,
+            INTEGERS,
+            table,
+            keys.map((key) => [key, key + 1000]),
+          ),
+        );
+      const keys = Array.from({ length: 300 }, (_, k) => k + 1);
+      await insert(keys);
+      await move(keys);
+      /** Whether one who heard the first 200 changes is told that others are missing. */
+      const isGap = async (): Promise<boolean> => {
+        const view = path.pin();
+        try {
+          return (await path.keyChanges.after(view, 200)).gap;
+        } finally {
+          view.release();
+        }
+      };
+      expect(await isGap()).toBe(false);
+      now = 2 * DAY;
+      // Change 250 goes with its key; those before it are deleted later, some by each statement.
+      await insert([250]);
+      expect(await isGap()).toBe(true);
+      for (const key of [2001, 2002, 2003]) {
+        await insert([key]);
+        await move([key]);
+        expect(await isGap(), `after the change of ${String(key)}`).toBe(true);
+      }
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("names a key by its table, its form and its bytes", () => {
     const short = keyRef(7, new Uint8Array(200));
     const long = keyRef(7, new Uint8Array(201));

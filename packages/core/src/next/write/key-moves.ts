@@ -571,7 +571,8 @@ export class KeyMoves {
       const kept = forwards.findIndex(({ expiresAt }) => expiresAt > this.clock.now);
       const expired = kept < 0 ? forwards : forwards.slice(0, kept);
       await this.#steps(expired, forwardBytes, (part) => this.#writer().delete(part));
-      lost = expired.at(-1)?.ordinal ?? lost;
+      // (A key that was taken may have ended a later one already.)
+      lost = Math.max(lost, expired.at(-1)?.ordinal ?? 0);
       cleaned = kept < 0 ? next - 1 : need(forwards[kept]).ordinal - 1;
       if (kept >= 0) break;
       await pause();
