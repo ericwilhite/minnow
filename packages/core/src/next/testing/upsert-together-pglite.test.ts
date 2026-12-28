@@ -907,9 +907,32 @@ it("reads only needed old columns from durable groups during UPDATE and ON CONFL
       openedColIds.add(stored.columnId);
       return origOpen(space, stored, options);
     });
+    const observedReadSlots: Array<{ defined: number; unread: number }> = [];
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+    const { read: origRead } = TableWriterImpl.prototype;
+    vi.spyOn(TableWriterImpl.prototype, "read").mockImplementation(function (
+      this: TableWriterImpl,
+      locators,
+      columns,
+    ) {
+      const out = origRead.call(this, locators, columns);
+      const record = <T extends readonly unknown[]>(vecs: T): T => {
+        let defined = 0;
+        let unread = 0;
+        for (const v of vecs) {
+          if (v === undefined) unread++;
+          else defined++;
+        }
+        observedReadSlots.push({ defined, unread });
+        return vecs;
+      };
+      return out instanceof Promise ? out.then(record) : record(out);
+    });
 
-    // 1. Full-row upsert on durable rows: only indexed old columns (id, g) should be opened.
+    // 1. Full-row upsert on durable rows: only indexed old columns (id, g) should be opened,
+    // and the 18 unread column slots must be structurally undefined (not missing-value constants).
     openedColIds.clear();
+    observedReadSlots.length = 0;
     const upd1 = makeRows("u1").slice(0, 40);
     await db.upsert("wide_sel", upd1);
     const pgUpd1Vals = upd1
@@ -925,6 +948,8 @@ it("reads only needed old columns from durable groups during UPDATE and ON CONFL
       `INSERT INTO wide_sel (${pgInitCols.join(", ")}) VALUES ${pgUpd1Vals} ON CONFLICT (id) DO UPDATE SET ${pgSetAll}`,
     );
     expect(openedColIds.size).toBe(2);
+    expect(observedReadSlots.length).toBeGreaterThan(0);
+    expect(observedReadSlots.every((s) => s.defined === 2 && s.unread === 18)).toBe(true);
 
     // 2. Partial DO UPDATE reading OLD.c3 and assigning c1, c2: skips assigned unindexed c1, c2.
     await db.compact();
@@ -1031,5 +1056,153 @@ it("reads only needed old columns from durable groups during UPDATE and ON CONFL
     );
   } finally {
     await db.close();
+  }
+});
+
+it("keeps unread old columns structurally undefined across live queries, rekeys, FTS, triggers, RETURNING, CHECK/generated, FK actions, and WAL reopen", async () => {
+  const backend = new MemoryBackend();
+  const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 32 << 20 });
+  const waitForRows = async <T extends object>(
+    store: ReturnType<typeof db.liveQuery<T>>,
+    pred: (rows: readonly T[]) => boolean,
+  ): Promise<readonly T[]> => {
+    const cur = store.getSnapshot();
+    if (cur.status === "ready" && pred(cur.rows)) return cur.rows;
+    return await new Promise<readonly T[]>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        unsub();
+        reject(new Error(`liveQuery timed out; last=${JSON.stringify(store.getSnapshot())}`));
+      }, 10_000);
+      const unsub = store.subscribe(() => {
+        const snap = store.getSnapshot();
+        if (snap.status === "error") {
+          clearTimeout(timer);
+          unsub();
+          reject(snap.error instanceof Error ? snap.error : new Error(String(snap.error)));
+        } else if (snap.status === "ready" && pred(snap.rows)) {
+          clearTimeout(timer);
+          unsub();
+          resolve(snap.rows);
+        }
+      });
+    });
+  };
+  try {
+    // Primary key is column 2 (not column 0), so old[0] (pad1) is structurally undefined during
+    // full-row upserts and updates — proving captureRekey, deleteRows, triggers, and FK follow
+    // never touch old[0] or any other unread column.
+    await db.execute(
+      "CREATE TABLE down_t (pad1 TEXT, pad2 TEXT, id INT PRIMARY KEY, body TEXT, score INT CHECK (score >= 0), g TEXT GENERATED ALWAYS AS (coalesce(pad1, '') || ':' || id::text) STORED)",
+    );
+    await db.execute("CREATE INDEX idx_down_g ON down_t (g)");
+    await db.execute(
+      "CREATE TABLE down_child (cid INT PRIMARY KEY, pid INT REFERENCES down_t (id))",
+    );
+    await db.execute("CREATE TABLE down_audit (id INT, old_pad2 TEXT, new_g TEXT)");
+    await db.execute(
+      "CREATE TRIGGER down_au AFTER UPDATE ON down_t FOR EACH ROW BEGIN INSERT INTO down_audit (id, old_pad2, new_g) VALUES (OLD.id, OLD.pad2, NEW.g); END",
+    );
+    await db.execute(
+      "INSERT INTO down_t (pad1, pad2, id, body, score) VALUES ('p1_a', 'p2_a', 1, 'alpha quartz', 10), ('p1_b', 'p2_b', 2, 'beta granite', 20)",
+    );
+    await db.execute("INSERT INTO down_child (cid, pid) VALUES (101, 1), (102, 2)");
+    await db.compact();
+
+    const live = db.liveQuery<{ id: number; pad1: string; body: string; g: string }>(
+      "SELECT id, pad1, body, g FROM down_t ORDER BY id",
+    );
+    try {
+      const initRows = await waitForRows(live, (rows) => rows.length === 2);
+      expect(initRows).toEqual([
+        { id: 1, pad1: "p1_a", body: "alpha quartz", g: "p1_a:1" },
+        { id: 2, pad1: "p1_b", body: "beta granite", g: "p1_b:2" },
+      ]);
+
+      // 1. Full-row upsert (pad1 is unread -> old[0] === undefined; id, g, pad2 are read).
+      await db.upsert("down_t", [
+        { id: 1, pad1: "p1_a2", pad2: "p2_a2", body: "gamma obsidian", score: 15 },
+      ]);
+      const afterUpsert = await waitForRows(
+        live,
+        (rows) => rows.find((r) => r.id === 1)?.pad1 === "p1_a2",
+      );
+      expect(afterUpsert).toEqual([
+        { id: 1, pad1: "p1_a2", body: "gamma obsidian", g: "p1_a2:1" },
+        { id: 2, pad1: "p1_b", body: "beta granite", g: "p1_b:2" },
+      ]);
+
+      // 2. FTS search sees the updated body and no longer matches the replaced token.
+      expect(
+        (await db.query("SELECT id FROM down_t WHERE MATCH(body) AGAINST 'obsidian'")).tuples(),
+      ).toEqual([[1]]);
+      expect(
+        (await db.query("SELECT id FROM down_t WHERE MATCH(body) AGAINST 'quartz'")).tuples(),
+      ).toEqual([]);
+
+      // 3. Rekeying non-column-0 PK + FK child follow + RETURNING + live query patch.
+      const ret = await db.execute(
+        "UPDATE down_t SET id = 11, pad1 = 'p1_r', pad2 = 'p2_r', body = 'delta basalt', score = 30 WHERE id = 1 RETURNING id, pad1, g",
+      );
+      expect(ret.tuples()).toEqual([[11, "p1_r", "p1_r:11"]]);
+      const afterRekey = await waitForRows(
+        live,
+        (rows) => rows.some((r) => r.id === 11) && !rows.some((r) => r.id === 1),
+      );
+      expect(afterRekey).toEqual([
+        { id: 2, pad1: "p1_b", body: "beta granite", g: "p1_b:2" },
+        { id: 11, pad1: "p1_r", body: "delta basalt", g: "p1_r:11" },
+      ]);
+      expect((await db.query("SELECT cid, pid FROM down_child ORDER BY cid")).tuples()).toEqual([
+        [101, 11],
+        [102, 2],
+      ]);
+
+      // 4. CHECK violation still rejects an invalid full-row upsert cleanly without corrupting state.
+      await expect(
+        db.upsert("down_t", [{ id: 2, pad1: "bad", pad2: "bad", body: "bad", score: -5 }]),
+      ).rejects.toThrow();
+
+      // 5. AFTER UPDATE trigger captured real OLD.pad2 and NEW.g for both updates.
+      expect(
+        (
+          await db.query("SELECT id, old_pad2, new_g FROM down_audit ORDER BY id, old_pad2")
+        ).tuples(),
+      ).toEqual([
+        [1, "p2_a", "p1_a2:1"],
+        [1, "p2_a2", "p1_r:11"],
+      ]);
+    } finally {
+      await live.close();
+    }
+  } finally {
+    await db.close();
+  }
+
+  // 6. WAL replay + statistics after closing and reopening on the same backend.
+  const reopened = await MinnowDatabase.open({ backend, memoryLimitBytes: 32 << 20 });
+  try {
+    expect(
+      (
+        await reopened.query("SELECT id, pad1, pad2, body, score, g FROM down_t ORDER BY id")
+      ).tuples(),
+    ).toEqual([
+      [2, "p1_b", "p2_b", "beta granite", 20, "p1_b:2"],
+      [11, "p1_r", "p2_r", "delta basalt", 30, "p1_r:11"],
+    ]);
+    expect((await reopened.query("SELECT cid, pid FROM down_child ORDER BY cid")).tuples()).toEqual(
+      [
+        [101, 11],
+        [102, 2],
+      ],
+    );
+    expect(
+      (await reopened.query("SELECT id FROM down_t WHERE MATCH(body) AGAINST 'basalt'")).tuples(),
+    ).toEqual([[11]]);
+    // Range query exercises segment/group statistics (min/max) on score after reopen.
+    expect(
+      (await reopened.query("SELECT id FROM down_t WHERE score >= 25 ORDER BY id")).tuples(),
+    ).toEqual([[11]]);
+  } finally {
+    await reopened.close();
   }
 });

@@ -112,7 +112,7 @@ export interface TableRowTriggers {
   capture(
     tableId: number,
     event: TriggerEvent,
-    old: readonly Vector[] | null,
+    old: ReadonlyArray<Vector | undefined> | null,
     next: readonly Vector[] | null,
     rows: Uint16Array | null,
     count: number,
@@ -247,7 +247,8 @@ export interface TableWriteOptions {
 export interface PrefetchedRows {
   readonly locators: readonly number[];
   readonly columnIds: readonly number[];
-  readonly values: readonly Vector[];
+  /** Catalog-order vectors; slots outside `readColumns` are `undefined` (structurally unreadable). */
+  readonly values: ReadonlyArray<Vector | undefined>;
   /** Columns populated in `values` (catalog column ids); absent means every column is populated. */
   readonly readColumns?: ReadonlySet<number>;
 }
@@ -264,10 +265,13 @@ export interface TableWriter {
   delete(batch: Batch, written: Selection | null): MaybePromise<number>;
   /**
    * The rows at `locators` as the statement's view has them: a flat vector for every column
-   * (or, when `columns` is given, flat vectors for those column ids and missing-value constants
-   * for the rest).
+   * (or, when `columns` is given, flat vectors for those column ids and `undefined` for unread
+   * columns so no downstream caller can mistake an unread column for a real value).
    */
-  read(locators: readonly number[], columns?: ReadonlySet<number>): MaybePromise<readonly Vector[]>;
+  read(
+    locators: readonly number[],
+    columns?: ReadonlySet<number>,
+  ): MaybePromise<ReadonlyArray<Vector | undefined>>;
   /**
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,
    * tried in order; an empty list means every unique index, for a bare `DO NOTHING`) is already

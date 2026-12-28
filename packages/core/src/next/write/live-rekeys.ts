@@ -30,8 +30,8 @@ export function rekeyBytes(table: TableDef): number {
 
 export function captureRekey(
   table: TableDef,
-  old: readonly Vector[],
-  next: readonly Vector[],
+  old: ReadonlyArray<Vector | undefined>,
+  next: ReadonlyArray<Vector | undefined>,
   row: number,
   fromRowId: number,
   toRowId: number,
@@ -52,7 +52,8 @@ export function captureRekey(
     let bound = 0;
     for (const id of index.columnIds) {
       const vector = vectors[table.columns.findIndex((column) => column.id === id)];
-      if (vector === undefined) return "reset";
+      if (vector === undefined)
+        throw new TypeError("Unread primary-key column in live rekey capture");
       bound += 1 + keyValueBytes(vector.type) + keyInputBytes(vector, plan);
     }
     if (bound > keys.writer.initialBytes) return "reset";
@@ -65,15 +66,16 @@ export function captureRekey(
       table.columns.findIndex((column) => column.id === id),
     );
     const selection = { rows: Uint16Array.of(row), count: 1 };
-    const encode = (vectors: readonly Vector[]) => {
+    const encode = (vectors: ReadonlyArray<Vector | undefined>) => {
+      const keyVectors = positions.map((position) => required(vectors[position]));
       const result = encodeKeyBatch(
         "equality",
-        positions.map((position) => ({
-          vector: required(vectors[position]),
+        keyVectors.map((vector) => ({
+          vector,
           direction: "asc" as const,
           nulls: "first" as const,
         })),
-        { length: vectors[0]?.length ?? 0, selection },
+        { length: required(keyVectors[0]).length, selection },
         keys,
       );
       if (result.encoded !== 1 || keys.key(0).length > KEY_BYTES)
@@ -86,7 +88,7 @@ export function captureRekey(
       fromKey.length === toKey.length && fromKey.every((byte, i) => byte === toKey[i])
     );
     const slot = { flat: null, index: -1 } as Parameters<typeof sourceSlot>[2];
-    const image = (vectors: readonly Vector[]) =>
+    const image = (vectors: ReadonlyArray<Vector | undefined>) =>
       positions.map((position) => {
         const vector = vectors[position];
         if (vector === undefined) throw new Error("Missing live key column");

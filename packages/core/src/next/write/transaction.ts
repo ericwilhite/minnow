@@ -1823,16 +1823,16 @@ export class StatementImpl implements Statement {
     );
   }
 
-  /** As `readRows`, only the columns in `read`; every other is its missing value, a constant. */
+  /** As `readRows`, only the columns in `read`; every other slot is `undefined` (unreadable). */
   readRowColumns(
     table: TableSnapshotImpl,
     rowIds: readonly number[],
     read: ReadonlySet<number>,
     unchanged?: ReadonlySet<number>,
-  ): MaybePromise<Vector[]> {
+  ): MaybePromise<Array<FlatVector | undefined>> {
     const known = new KnownReadBytes();
     return this.readWithBudget(
-      (checkKnown) => readRowColumns(table, rowIds, read, undefined, true, known, checkKnown),
+      (checkKnown) => readRowColumns(table, rowIds, read, undefined, true, known, checkKnown, true),
       () => (unchanged === undefined ? known.total : known.totalFor(unchanged)),
     );
   }
@@ -4554,7 +4554,7 @@ const WRITE_SLICE_MS = 2;
 /** The old versions of rows an update writes again. */
 interface ReplacedRows {
   readonly rowIds: readonly number[];
-  readonly old: readonly Vector[];
+  readonly old: ReadonlyArray<Vector | undefined>;
   /** Unique indexes whose keys the new versions keep. */
   readonly sameKeys: ReadonlySet<number> | undefined;
   /** Whether the update writes this column. */
@@ -4787,8 +4787,8 @@ export class TableWriterImpl implements TableWriter {
   }
 
   #captureLiveRekeys(
-    old: readonly Vector[],
-    next: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
+    next: ReadonlyArray<Vector | undefined>,
     rowIds: readonly number[],
     start: number,
     nextRowIds: readonly number[] | null,
@@ -5335,7 +5335,7 @@ export class TableWriterImpl implements TableWriter {
     return next();
   }
 
-  #keyColumns(index: IndexDef, columns: readonly Vector[]): KeyColumn[] {
+  #keyColumns(index: IndexDef, columns: ReadonlyArray<Vector | undefined>): KeyColumn[] {
     return index.columnIds.map((columnId) => ({
       vector: need(columns[this.#columnIndex(columnId)]),
       direction: "asc",
@@ -5349,7 +5349,7 @@ export class TableWriterImpl implements TableWriter {
    * Allocation refusal is distinct from a full batch and never silently drops a completed tail. */
   *#encode(
     index: IndexDef,
-    columns: readonly Vector[],
+    columns: ReadonlyArray<Vector | undefined>,
     rows: Uint16Array | null,
     count: number,
     from = 0,
@@ -5451,7 +5451,7 @@ export class TableWriterImpl implements TableWriter {
     }
   }
 
-  #hasNullKey(index: IndexDef, columns: readonly Vector[], row: number): boolean {
+  #hasNullKey(index: IndexDef, columns: ReadonlyArray<Vector | undefined>, row: number): boolean {
     for (const columnId of index.columnIds)
       if (isNullAt(need(columns[this.#columnIndex(columnId)]), row)) return true;
     return false;
@@ -6078,7 +6078,10 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
-  read(locators: readonly number[], columns?: ReadonlySet<number>): MaybePromise<Vector[]> {
+  read(
+    locators: readonly number[],
+    columns?: ReadonlySet<number>,
+  ): MaybePromise<Array<FlatVector | undefined>> {
     const table = (this.#inputView ?? this.statement.view).internalTable(this.tableId);
     const rowIds = locators.map((locator) => table.rowId(locator));
     if (columns === undefined || columns.size >= this.def.columns.length) {
@@ -6157,7 +6160,7 @@ export class TableWriterImpl implements TableWriter {
     rows: Uint16Array,
     prefetched: PrefetchedRows | undefined,
     neededIds: ReadonlySet<number>,
-  ): Vector[] | undefined {
+  ): Array<Vector | undefined> | undefined {
     if (prefetched === undefined) return undefined;
     const locators = batch.columns[0];
     if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
@@ -6171,6 +6174,11 @@ export class TableWriterImpl implements TableWriter {
       return undefined;
     if (readColumns !== undefined) {
       for (const id of neededIds) if (!readColumns.has(id)) return undefined;
+    }
+    for (let c = 0; c < columns.length; c++) {
+      const column = need(columns[c]);
+      if (readColumns !== undefined && !neededIds.has(column.id)) continue;
+      if (values[c] === undefined) return undefined;
     }
     const found = new Uint16Array(rows.length);
     let at = -1;
@@ -6191,9 +6199,11 @@ export class TableWriterImpl implements TableWriter {
           (readColumns !== undefined && !neededIds.has(column.id)) || values[c]?.form === "flat",
       )
     )
-      return values as Vector[];
+      return columns.map((column, c) =>
+        readColumns !== undefined && !neededIds.has(column.id) ? undefined : values[c],
+      );
     return columns.map((column, c) => {
-      if (readColumns !== undefined && !neededIds.has(column.id)) return need(values[c]);
+      if (readColumns !== undefined && !neededIds.has(column.id)) return undefined;
       const chunk = new ColumnChunk(column.type);
       chunk.append(need(values[c]), found, 0, found.length);
       return chunk.view();
@@ -6324,7 +6334,7 @@ export class TableWriterImpl implements TableWriter {
     sources: ReadonlyArray<{ readonly vector: Vector; readonly rows: Uint16Array }>,
     generate: boolean,
     /** The old rows when the caller read them already (`#prefetchedOld`). */
-    prefetched?: Vector[],
+    prefetched?: Array<Vector | undefined>,
   ): MaybePromise<void> {
     const halves = (from: number, to: number) =>
       this.#update(
@@ -6626,7 +6636,7 @@ export class TableWriterImpl implements TableWriter {
    * before the read, and a statement's steps may be cut anywhere (its unique, foreign-key and
    * FTS checks wait for its end).
    */
-  #readStep<T extends readonly Vector[]>(
+  #readStep<T extends ReadonlyArray<Vector | undefined>>(
     count: number,
     read: () => MaybePromise<T>,
     half: (from: number, to: number) => MaybePromise<void>,
@@ -6636,7 +6646,7 @@ export class TableWriterImpl implements TableWriter {
     const use = (old: T): MaybePromise<void> => {
       let bytes = 0;
       for (const vector of old)
-        if (vector.form === "flat")
+        if (vector?.form === "flat")
           bytes += dataBytes(
             vector.type,
             count,
@@ -6887,7 +6897,7 @@ export class TableWriterImpl implements TableWriter {
   #deleteRows(
     table: TableSnapshotImpl,
     rowIds: readonly number[],
-    old: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
     from = 0,
     count = rowIds.length,
   ): MaybePromise<void> {
@@ -6916,7 +6926,7 @@ export class TableWriterImpl implements TableWriter {
     table: TableSnapshotImpl,
     live: Memtable,
     ids: readonly number[],
-    old: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
     from: number,
     end: number,
     keys: PackedKeys[],
@@ -6945,8 +6955,8 @@ export class TableWriterImpl implements TableWriter {
         cursor = from;
       }
       const noNulls = index.columnIds.every((id) => {
-        const vector = old[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
+        const vector = need(old[this.#columnIndex(id)]);
+        return vector.form === "flat" && vector.validity === null;
       });
       const delta = live.deltas.get(index.id);
       const keyCols = this.#keyColumns(index, old);

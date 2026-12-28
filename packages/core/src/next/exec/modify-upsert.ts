@@ -862,9 +862,15 @@ export class UpsertWriter implements Operator {
   ): Promise<Updates | null> {
     const n = this.table.columns.length;
     const { length } = proposed;
-    const tooLarge = (values: readonly Vector[], selection: Selection | null): boolean =>
+    const tooLarge = (
+      values: ReadonlyArray<Vector | undefined>,
+      selection: Selection | null,
+    ): boolean =>
       rows.length > ROW_BY_ROW &&
-      values.reduce((sum, vector) => sum + varlenBytes(vector, selection), 0) > BATCH_TARGET_BYTES;
+      values.reduce(
+        (sum, vector) => (vector === undefined ? sum : sum + varlenBytes(vector, selection)),
+        0,
+      ) > BATCH_TARGET_BYTES;
     this.pool.trimStep();
     releaseIdle(this.grant);
     const locators = Array.from(rows, (row) => this.#batchConflicts.locators[row] ?? -1);
@@ -878,7 +884,7 @@ export class UpsertWriter implements Operator {
     const words = Math.ceil(length / 32);
     const bytes = read.reduce(
       (sum, column) =>
-        column.form === "flat" ? sum + flatBytes(column) + (codes === null ? 0 : 4 * words) : sum,
+        column?.form === "flat" ? sum + flatBytes(column) + (codes === null ? 0 : 4 * words) : sum,
       codes?.byteLength ?? 0,
     );
     await ensurePoolRoom(this.pool, this.grant, bytes, this.signal, this.#rowHost?.onRefuse);
