@@ -38,7 +38,7 @@ export interface NativeCommandExecutionScope {
   >;
   /** Capture original follow identities after uniqueness, before named AFTER work. New
    * accepted rows on an existing token need a fresh checkpoint; completed ranges never re-probe. */
-  readonly following: Pick<RegistryFollowing, "prepare" | "movesPending" | "close">;
+  readonly following: Pick<RegistryFollowing, "prepare" | "wrote" | "movesPending" | "close">;
   /** Concrete root supplies original-member deferral; absent only in callback-only fixtures. */
   readonly followUnique?: NativeFollowUnique;
   readonly charge: ByteCharge;
@@ -217,6 +217,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       command,
       "unique",
       async (row, s) => {
+        if (row.newRowId !== null) this.scope.following.wrote(row.tableId);
         if (!(await this.scope.followUnique?.defer(row, s))) await checks.verifyUnique(row, s);
       },
       signal,
