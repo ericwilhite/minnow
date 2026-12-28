@@ -279,7 +279,7 @@ import {
   type OperatorIdentity,
 } from "./run.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
-import { collectTopNConstProbes } from "../lower/can-raise.js";
+import { collectTopNConstProbes } from "../ir/can-raise.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
