@@ -10,12 +10,8 @@ import {
   type SimulatedQueryResult,
   type SimulationDriver,
 } from "../src/testing/interaction-simulator.js";
-import {
-  defaultErrorRegistry,
-  fromWireError,
-  toWireError,
-  type WireError,
-} from "../src/next/owner/errors.js";
+import { fromWireError, toWireError, type WireError } from "../src/next/owner/errors.js";
+import { defaultErrorRegistry } from "../src/next/testing/error-registry.js";
 import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**

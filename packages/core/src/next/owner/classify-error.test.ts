@@ -63,11 +63,11 @@ import {
   SupersededError,
   TransactionIdleTimeoutError,
   WritePathFailedError,
-  defaultErrorRegistry,
   fromWireError,
   ownerErrorRegistry,
   toWireError,
 } from "./errors.js";
+import { defaultErrorRegistry } from "../testing/error-registry.js";
 import { ProtocolError } from "./protocol.js";
 import { publishedUnopened } from "./snapshot-import-outcome.js";
 import { MinnowError } from "../../minnow-error.js";
