@@ -590,6 +590,40 @@ describe("DML value parameterization (owner plan cache)", () => {
       }
     }
 
+    // ON CONFLICT DO UPDATE SET literals are not lifted into `dmlSlots`, and `liftedSlotsAreEquivalent`
+    // rejects any `modify` root carrying `onConflict !== null` even when `kind === "insert"`.
+    const conflictText = parameterize(
+      "INSERT INTO dml (id, val, note) VALUES (1, 2, 'x') ON CONFLICT (id) DO UPDATE SET val = 3",
+      true,
+    );
+    expect(conflictText?.text).toBe(
+      "INSERT INTO dml (id, val, note) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET val = 3",
+    );
+    const baseInsert = next.lowerer.lowerParameterized(ins, next.context());
+    expect(baseInsert.kind).toBe("parameterized");
+    if (baseInsert.kind === "parameterized" && baseInsert.statement.kind === "modify") {
+      const basePlan = baseInsert.statement.plan;
+      expect(basePlan.root.op).toBe("modify");
+      if (basePlan.root.op === "modify") {
+        const withConflict = {
+          ...basePlan,
+          root: {
+            ...basePlan.root,
+            onConflict: {
+              arbiters: [1],
+              indexId: 1,
+              action: "nothing" as const,
+              assignments: [],
+              where: null,
+            },
+          },
+        };
+        const slots = new Set([0, 1, 2]);
+        expect(liftedSlotsAreEquivalent(basePlan, slots, slots)).toBe(true);
+        expect(liftedSlotsAreEquivalent(withConflict, slots, slots)).toBe(false);
+      }
+    }
+
     // Expressions and casts inside VALUES / SET are not lifted as standalone values.
     expect(parameterize("INSERT INTO dml (id, val) VALUES (1 + 2, 3::integer)", true)).toBeNull();
   });
