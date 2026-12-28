@@ -298,9 +298,10 @@ written by 0.x or a beta are refused and left unchanged.
   `MinnowDatabaseClient` method, and `catalog()` returns the typed `SchemaCatalog`. New exported types:
   `SnapshotExportProgress`, `SnapshotImportProgress`, and `ConnectionRefusedReason` (the type of
   `ConnectionRefusedError.reason`). The published type declarations compile with `skipLibCheck: false`.
-- **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
-  64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
-  otherwise. A value you pass always wins.
+- **Larger default memory cap (`@minnowdb/core`).** The default `memoryLimitBytes` is
+  128 MiB on devices that report 2 GB of memory or less, 256 MiB at 4 GB or less, and 512 MiB
+  otherwise (it was 256 MiB in the betas). Live queries keep their rows on the page under a second
+  limit of the same size. A value you pass always wins. See [memory](/docs/engine/memory).
 - **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
   does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
   subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
