@@ -145,6 +145,8 @@ export class Site {
   policy: string | null = null;
   /** The network is gone: pages and files get no answer. The test's own reports still arrive. */
   away = false;
+  /** Files that arrive only after so many milliseconds, by URL. */
+  readonly slow = new Map<string, number>();
   /** Files that answer 404. */
   readonly missing = new Set<string>();
   /** Files that a cache still holds as the first build with that URL had them. */
@@ -206,9 +208,14 @@ export class Site {
         if (file === undefined) continue;
         const text = this.replaced.get(url.pathname);
         if (url.pathname === candidate.worker) this.workers.push(candidate);
-        response
-          .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
-          .end(text ?? file);
+        setTimeout(
+          () => {
+            response
+              .writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
+              .end(text ?? file);
+          },
+          this.slow.get(url.pathname) ?? 0,
+        );
         return;
       }
       response.writeHead(404, { "cache-control": "no-store" }).end();

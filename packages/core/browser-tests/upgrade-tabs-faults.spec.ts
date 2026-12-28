@@ -17,6 +17,8 @@ const MOST_STARTS = 10;
 const LONGEST_STALL_MS = 3_000;
 /** A page tries a worker file that is gone for 15 s (engine/workers.mdx), and then reloads. */
 const FILE_GONE_MS = 22_000;
+/** Longer than a tab that does nothing with the host lock keeps it (5 s). */
+const SLOW_FILE_MS = 8_000;
 
 let current: Build;
 let newer: Build;
@@ -100,6 +102,26 @@ for (const store of ["opfs", "indexeddb"] as const) {
         if (whenSuperseded === "reload") await app.audit("old", [current, newer]);
       });
     });
+
+  test(`${store}: three tabs opened together wait for one slow worker file, and start one worker`, async ({
+    context,
+  }) => {
+    await withApp(context, store, current, async (app) => {
+      app.site.slow.set(current.worker, SLOW_FILE_MS);
+      const opened = Date.now();
+      const tabs = ["a", "b", "c"];
+      await Promise.all(tabs.map((tab) => app.open(tab, { work: "write" })));
+      for (const tab of tabs) await app.answers(tab, current, SLOW_FILE_MS + 20_000);
+      const times = tabs.map((tab) => (app.site.of(tab, "answer")[0]?.t ?? 0) - opened);
+      test.info().annotations.push({
+        type: "first answers of the tabs",
+        description: times.map((ms) => `${String(Math.round(ms))} ms`).join(", "),
+      });
+      expect(startsOf(app, current), "starts of the worker").toBe(1);
+      expect(Math.max(...times)).toBeLessThan(SLOW_FILE_MS + 3_000);
+      await app.audit("a", [current]);
+    });
+  });
 
   test(`${store}: a tab whose worker file is gone leaves the database to an older tab that can host`, async ({
     context,
