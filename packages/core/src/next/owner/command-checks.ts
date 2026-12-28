@@ -700,6 +700,23 @@ export class NativeCommandChecks {
       return new UniqueViolationError(table.id, indexId, key.slice(), names);
     });
   }
+  /** The refusal (23503) of a child that got the key of `row` when no row held it any more. */
+  missingParentRefusal(
+    child: TableDef,
+    fk: ForeignKeyDef,
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    signal: AbortSignal,
+  ): Promise<Error> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
+        key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
+      return new ForeignKeyViolationError(child.id, fk.id, "missingParent", key.slice(), {
+        tableName: child.name,
+        constraintName: fk.name,
+      });
+    });
+  }
   /** Whether two rows of one parent table left the same key. */
   sameParentKeyLeft(
     a: Pick<AcceptedCommandRow, "tableId" | "images">,

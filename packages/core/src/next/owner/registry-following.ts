@@ -46,7 +46,11 @@ export interface RegistryFollowingScope {
   readonly targets: RegistryTargets;
   readonly checks: Pick<
     NativeCommandChecks,
-    "captureChildren" | "parentKeyHolder" | "sameParentKeyLeft" | "takenKeyRefusal"
+    | "captureChildren"
+    | "missingParentRefusal"
+    | "parentKeyHolder"
+    | "sameParentKeyLeft"
+    | "takenKeyRefusal"
   >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
@@ -231,8 +235,9 @@ export class RegistryFollowing {
    * The children of a key that its row left late (`#leftLate`) are recorded here too, whatever its
    * action does with them: from the first action on, the key has the children of both rows.
    * A deleted row whose key another one took leaves children that its action is to change, but the
-   * key has those of the other row too: refused, as by transaction.ts `#refuseReusedKeys`. */
-  prepare(command: CommandToken, signal: AbortSignal): Promise<void> {
+   * key has those of the other row too: refused, as by transaction.ts `#refuseReusedKeys`.
+   * `own`: the rows are those the statement itself wrote, not its actions. */
+  prepare(command: CommandToken, signal: AbortSignal, own = false): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (command.rootId !== this.scope.rootId) invalid();
       let first = true;
@@ -246,8 +251,11 @@ export class RegistryFollowing {
           )) {
             this.#check(inner);
             if (entry.kind !== "follow") {
-              if (entry.event === "parentDelete" && entry.kind !== "noAction")
+              if (entry.event === "parentDelete" && entry.kind !== "noAction") {
                 await this.#keyTaken(entry, row, inner);
+                if (own && this.#getsDefault(entry, row))
+                  await this.#reserve(entry, row, null, inner, true);
+              }
               if (entry.event === "parentUpdate" && entry.kind !== "noAction")
                 if (await this.#leftLate(entry, row, first, inner)) {
                   await this.#reserve(entry, row, null, inner);
@@ -352,6 +360,21 @@ export class RegistryFollowing {
       throw reusedKeyRefusal(catalog.table(row.tableId) ?? invalid(), child);
     if (fk.onUpdate === "cascade" || fk.onUpdate === "follow")
       await this.#reserve(entry, row, range, signal);
+  }
+  /**
+   * Whether a MERGE deleted `row` and wrote others, and an action may then give a child the default
+   * of its column. If that is the key of `row`, the child is not one of `row`: a join has no order of
+   * rows, so the deleted ones act as if they came first.
+   */
+  #getsDefault(entry: ReferentialEntry, row: AcceptedCommandRow): boolean {
+    const { child, fk } = this.#parentKey(entry);
+    return (
+      this.#written.has(row.tableId) &&
+      child.foreignKeys.some(
+        ({ onUpdate, columnIds }) =>
+          onUpdate === "setDefault" && columnIds.some((id) => fk.columnIds.includes(id)),
+      )
+    );
   }
   /** Resolve active origin first; stale IDs cannot read a binding from an earlier command. */
   require(id: number, signal: AbortSignal): Promise<RowTargetRange> {
@@ -625,12 +648,16 @@ export class RegistryFollowing {
   movesPending(tableId: number): boolean {
     return (this.#toMove.get(tableId) ?? 0) > 0;
   }
-  /** Records the children of the key `row` left as those of `entry`, until it has run. */
+  /**
+   * Records the children of the key `row` left as those of `entry`, until it has run. `only`: it
+   * never acts on others, which are refused if no row holds the key.
+   */
   async #reserve(
     entry: ReferentialEntry,
     row: AcceptedCommandRow,
     captured: RowTargetRange | null,
     signal: AbortSignal,
+    only = false,
   ): Promise<void> {
     const { child, fk } = this.#parentKey(entry),
       { checks, directory, targets } = this.scope,
@@ -650,6 +677,7 @@ export class RegistryFollowing {
     view.setFloat64(0, this.scope.rootId, true);
     view.setFloat64(8, row.images.row, true);
     view.setFloat64(16, row.tableId, true);
+    view.setUint8(25, Number(only));
     await directory.put(LATE_KEY, entry.id, record);
     this.#check(signal);
     this.#leftLateOnce = true;
@@ -704,13 +732,17 @@ export class RegistryFollowing {
     return this.#work(signal, async (stop) => {
       const heir = await this.#heir(entry, parent, originalId, stop);
       if (heir !== "none") return heir === "own";
-      const late = await this.scope.directory.get(LATE_KEY, entry.id, this.#record ?? invalid());
+      const { checks, directory } = this.scope,
+        record = this.#record ?? invalid(),
+        late = await directory.get(LATE_KEY, entry.id, record);
       this.#check(stop);
       if (!late) return true;
-      // A child that came to the key later stays with the row that holds it, if one still does.
-      const { fk } = this.#parentKey(entry),
-        holder = await this.scope.checks.parentKeyHolder(parent, fk.parentIndexId, stop);
+      const only = viewOf(record).getUint8(25) !== 0,
+        // A child that came to the key later stays with the row that holds it, if one still does.
+        { child, fk } = this.#parentKey(entry),
+        holder = await checks.parentKeyHolder(parent, fk.parentIndexId, stop);
       this.#check(stop);
+      if (holder === null && only) throw await checks.missingParentRefusal(child, fk, parent, stop);
       return holder === null;
     });
   }

@@ -578,6 +578,12 @@ export const REUSED_KEY_REACH = [
   "accepted, a trigger, native commands",
   "accepted, no deleted key is taken",
   "accepted, a changed key is taken",
+  "the default is a deleted key that is taken",
+  "a child gets the key of a deleted row, ON DELETE CASCADE",
+  "a child gets the key of a deleted row, ON DELETE SET NULL",
+  "a child gets the key of a deleted row, ON DELETE SET DEFAULT",
+  "a child gets the key of a deleted row, ON DELETE RESTRICT",
+  "a child gets the key of a deleted row, ON DELETE NO ACTION",
   "PostgreSQL refuses it",
 ] as const;
 

@@ -596,7 +596,9 @@ written by 0.x or a beta are refused and left unchanged.
   now fails with `23505`, as in PostgreSQL; before, it never ended. With two foreign keys over one
   column, one with `ON UPDATE NO ACTION`, `RESTRICT`, `SET NULL`, or `SET DEFAULT` and a later one that
   follows, an `UPDATE` of several rows could move child rows that the first key refuses or clears; the
-  keys now act in the order they were made. See
+  keys now act in the order they were made. A `MERGE` could delete or clear a child row that
+  `ON UPDATE SET DEFAULT` had just given the key of a deleted row; it now fails with `23503`, or the
+  child row stays with the row that took the key. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
