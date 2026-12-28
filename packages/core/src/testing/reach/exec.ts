@@ -2160,3 +2160,11 @@ export const JOIN_WIDE_PRESSURE_REACH = [
   "RIGHT JOIN",
   "FULL JOIN",
 ] as const;
+
+/** next/exec/turns.test.ts: plans of operators that read their inputs in turn. */
+export const TURNS_REACH = [
+  "less than the operators' sum",
+  "a turn ended",
+  "memory went back before the plan ended",
+  "stopped in the middle",
+] as const;

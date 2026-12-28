@@ -30,6 +30,7 @@ import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapsho
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
   BesideOthersError,
+  Governor,
   STORAGE_FULL_HOLDS,
   type CallerHoldings,
   type Grant,
@@ -39,7 +40,13 @@ import {
   type StatementHoldings,
 } from "../memory/governor.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
-import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
+import {
+  baseGovernor,
+  PreparationGovernor,
+  PreparationWouldWait,
+  preparationGovernor,
+} from "./preparation.js";
+import { TurnPool, type Turns } from "./turns.js";
 import {
   CardinalityError,
   ExecutionError,
@@ -1592,12 +1599,19 @@ export class QueryRuntime {
       return (
         inputs + entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0)
       );
+    const turns = this.#turns,
+      byNode = turns === null ? null : new Float64Array(turns.size);
+    let operators = 0;
+    const count = (rel: OperatorIdentity, bytes: number) => {
+      if (turns === null || byNode === null) operators += bytes;
+      else byNode[turns.nodeOf(rel.id)] = (byNode[turns.nodeOf(rel.id)] ?? 0) + bytes;
+    };
     const priorDocuments = this.#documentProgress;
     this.#documentProgress = Math.max(priorDocuments, jsonParams.minProgress);
     try {
-      let protectedBytes = 0;
       for (const entry of entries) {
         const minimum = entry.minimum + extraFor(entry.rel.id);
+        count(entry.rel, minimum);
         const canBorrow =
           (entry.loanSlots ?? 0) > 0 ||
           this.#stepOwners?.has(entry.rel.id) === true ||
@@ -1611,10 +1625,13 @@ export class QueryRuntime {
         const shared = recipe
           ? aggregateSharedBytes(recipe.layout, recipe.kind, slots, lanes)
           : null;
-        protectedBytes +=
+        count(
+          entry.rel,
           this.#laneBytes(entry.rel, undefined, progress, slots, largestInput, minimum) +
-          (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
+            (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0)),
+        );
       }
+      if (turns !== null && byNode !== null) operators = turns.peak(byNode);
       let result = 0;
       if (this.plan.root.op === "modify" && this.spoolsModifyInput()) {
         // The spooled row's step sits beside the window, not inside it: count both lanes as the
@@ -1627,13 +1644,7 @@ export class QueryRuntime {
           this.#resultStep(inputs, largestInput, slots) +
             (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
         );
-      return (
-        inputs +
-        entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0) +
-        protectedBytes +
-        this.#readBytes +
-        result
-      );
+      return inputs + operators + this.#readBytes + result;
     } finally {
       this.#documentProgress = priorDocuments;
     }
@@ -1824,6 +1835,18 @@ export class QueryRuntime {
       parts.push({ label: `${prefix}/${label}`, minimumBytes, spillable });
       return index;
     };
+    // With turns, what an operator holds is taken of one grant for all of them when it opens.
+    const turns = atomic ? this.#turns : null,
+      byNode = turns === null ? null : new Float64Array(turns.size),
+      later: Array<{ label: string; minimumBytes: number; node: number }> = [];
+    const addShare = (rel: OperatorIdentity, label: string, minimumBytes: number) => {
+      if (turns === null || byNode === null) return add(label, minimumBytes);
+      const node = turns.nodeOf(rel.id);
+      byNode[node] = (byNode[node] ?? 0) + minimumBytes;
+      later.push({ label: `${prefix}/${label}`, minimumBytes, node });
+      return -later.length;
+    };
+    const part = (index: number) => (index < 0 ? later[-index - 1] : parts[index]);
     const parameterPart = add("parameters", binding.bytes);
     const ioPart = add("read-step", atomic ? this.#readBytes : 0);
     const resultParts = atomic
@@ -1860,7 +1883,8 @@ export class QueryRuntime {
           this.#parameterSlotBytes,
           lanes,
         );
-        if (peak !== null) sharedParts.set(entry.rel.id, add(`${key(entry)}/step-peak`, peak));
+        if (peak !== null)
+          sharedParts.set(entry.rel.id, addShare(entry.rel, `${key(entry)}/step-peak`, peak));
       }
     }
     this.#sharedAggregateSteps = sharedParts.size === 0 ? null : new Set(sharedParts.keys());
@@ -1891,11 +1915,17 @@ export class QueryRuntime {
       return {
         entry,
         capacity,
-        base: add(`${key(entry)}/minimum`, entryMinimum),
-        progress: add(`${key(entry)}/progress`, sharedParts.has(entry.rel.id) ? 0 : capacity),
+        base: addShare(entry.rel, `${key(entry)}/minimum`, entryMinimum),
+        progress: addShare(
+          entry.rel,
+          `${key(entry)}/progress`,
+          sharedParts.has(entry.rel.id) ? 0 : capacity,
+        ),
         extra: add(`${key(entry)}/growth`, 0, true),
       };
     });
+    const poolPart =
+      turns === null || byNode === null ? null : add("operators", turns.peak(byNode));
     const resultSaving =
       this.#resultProgressOverride === null
         ? Math.max(
@@ -1928,8 +1958,26 @@ export class QueryRuntime {
         for (const grant of grants) if (!retained.has(grant)) grant.close();
       });
       for (const grant of grants) this.#meter(grant);
+      const governor = baseGovernor(this.governor);
+      const pool =
+        turns === null ||
+        byNode === null ||
+        poolPart === null ||
+        grants[poolPart] === undefined ||
+        !(governor instanceof Governor)
+          ? null
+          : new TurnPool(governor, turns, grants[poolPart], byNode);
+      const taken = new Map<number, Grant>();
       const at = (index: number) => {
-        const grant = grants[index];
+        const own = index < 0 ? later[-index - 1] : undefined;
+        let grant = own === undefined ? grants[index] : taken.get(index);
+        if (own !== undefined && grant === undefined) {
+          grant = pool?.take(own.node, own.label, own.minimumBytes);
+          if (grant !== undefined) {
+            taken.set(index, grant);
+            this.#meter(grant);
+          }
+        }
         if (!grant) throw new TypeError("missing native minimum part");
         return grant;
       };
@@ -1944,15 +1992,15 @@ export class QueryRuntime {
         const fixed = at(base),
           growth = at(extra),
           lane = at(shared?.index ?? extraProgress);
-        const capacity = shared?.capacity ?? parts[extraProgress]?.minimumBytes ?? 0;
+        const capacity = shared?.capacity ?? part(extraProgress)?.minimumBytes ?? 0;
         // Installation is synchronous. Count constructed owners, so an interrupted
         // install cannot leave references for helpers that were never created.
         if (shared) sharedUses.set(shared.index, (sharedUses.get(shared.index) ?? 0) + 1);
         const share = new ReservedGrant(
           fixed,
           growth,
-          parts[base]?.minimumBytes ?? 0,
-          atomic ? new StepLoans(lane, capacity, parts[extraProgress]?.label ?? lane.label) : null,
+          part(base)?.minimumBytes ?? 0,
+          atomic ? new StepLoans(lane, capacity, part(extraProgress)?.label ?? lane.label) : null,
           bounded,
           () => {
             if (shared) {
@@ -2011,7 +2059,7 @@ export class QueryRuntime {
           }
         }
         this.params.slots = merged ?? slots.slots;
-        for (const { entry, base, progress: lane, extra, capacity } of operators) {
+        const open = ({ entry, base, progress: lane, extra, capacity }: (typeof operators)[0]) => {
           const sharedIndex = sharedParts.get(entry.rel.id);
           const share = phase(
             base,
@@ -2022,7 +2070,31 @@ export class QueryRuntime {
           );
           this.#meter(share, entry.rel, false);
           (this.#reserved ??= new Map()).set(key(entry), share);
-          this.dispose(() => share.close());
+          return share;
+        };
+        if (pool === null || turns === null) {
+          for (const operator of operators) {
+            const share = open(operator);
+            this.dispose(() => share.close());
+          }
+          return;
+        }
+        retained.add(pool.grant);
+        this.#pool = pool;
+        this.dispose(() => {
+          this.#pool = null;
+          pool.close();
+        });
+        const unopened = (this.#unopened = new Map<string, () => void>());
+        for (const { entry } of operators) {
+          // The operators that run are listed in the plan's order, not in that of their turns.
+          this.profile(entry.rel);
+          // An operator's loans may share a lane, so they open with it.
+          unopened.set(key(entry), () => {
+            for (const operator of operators)
+              if (operator.entry.rel.id === entry.rel.id && unopened.delete(key(operator.entry)))
+                pool.opened(turns.nodeOf(entry.rel.id), open(operator));
+          });
         }
       };
       // The reservation is installed: preparation ends, and its unused credit returns.
@@ -2377,17 +2449,42 @@ export class QueryRuntime {
     return profile;
   }
 
+  #turns: Turns | null = null;
+  /** The plan's operators that read their inputs in turn, before it reserves. */
+  readsInTurn(turns: Turns | null): void {
+    this.#turns = baseGovernor(this.governor) instanceof Governor ? turns : null;
+  }
+  #pool: TurnPool | null = null;
+  /** The operators' shares that `#pool` still has, by label. */
+  #unopened: Map<string, () => void> | null = null;
+  #share(label: string): ReservedGrant | undefined {
+    this.#unopened?.get(label)?.();
+    return this.#reserved?.get(label);
+  }
+  /**
+   * Runs `input`, one of the inputs that operator `rel` reads in turn: what is open under it when it
+   * ends closes there, and the next one can use its memory.
+   */
+  inTurn(rel: number, input: number, body: () => MaybePromise<void>): MaybePromise<void> {
+    const pool = this.#pool;
+    if (pool?.turns.has(rel) !== true) return body();
+    return this.resource(body, () => pool.end(pool.turns.nodeOf(input)), true);
+  }
+
   /**
    * Whether `admit(label)` now gives the plan's own share, which stays open when the phase or the
    * recursion level that takes it ends. Any other grant closes with it.
    */
   isLastingShare(label: string): boolean {
-    return !this.#repeating && this.#reserved?.has(label) === true;
+    return (
+      !this.#repeating &&
+      (this.#reserved?.has(label) === true || this.#unopened?.has(label) === true)
+    );
   }
 
   /** Independent loan owner installed by the atomic plan reservation. */
   loan(rel: OperatorIdentity, slot: number): Grant {
-    const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
+    const grant = this.#share(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
     if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
     return this.#repeating ? grant.lease() : grant;
   }
@@ -2407,7 +2504,7 @@ export class QueryRuntime {
     rel?: OperatorIdentity,
   ): MaybePromise<Grant> {
     this.signal.throwIfAborted();
-    const reserved = this.#reserved?.get(label);
+    const reserved = this.#share(label);
     if (reserved !== undefined) {
       if (!this.#repeating) this.#reserved?.delete(label);
       if (rel !== undefined) {
@@ -2607,6 +2704,7 @@ export class QueryRuntime {
       this.#documentProgress = 0;
       this.#savedProgressBytes = 0;
       this.#reserved?.clear();
+      this.#unopened = null;
       this.#phaseParts?.clear();
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their
       // metering closures and per-phase arrays for every later restore admission.

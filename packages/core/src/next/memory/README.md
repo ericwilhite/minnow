@@ -64,6 +64,10 @@ statement for something its own statement does not need.
   asks for grows with what each of its operators reads, and one wide table does not make every join
   above the others pay for it. Groups, distinct rows and windows that a statement repeats are one
   part of its plan with several readers (`lower/shared-rows.ts`), so they reserve once.
+- **In turn.** A join reads its build side to the end before its probe side, and a set operation one
+  input after the other. The operators under such inputs take their shares of one grant, one input
+  after the other, so the plan reserves for the largest input and not for the sum
+  (`exec/turns.ts`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
   it needs is part of the step. An admitted execution never asks for memory that another execution
   keeps: it spills, or goes on within its minimum. Where an aggregate hands its spilled groups to a
