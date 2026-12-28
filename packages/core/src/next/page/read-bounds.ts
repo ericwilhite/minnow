@@ -632,13 +632,35 @@ export function boundSource(
         if (segment.liveRowCount !== 0) certificate.unknown();
         if (segment.readHint !== undefined && source.columns.length > 0) {
           let capacity = Math.min(governor.capBytes, 65536);
+          // Unretained memory segments charge WORK (2 * MAX_BLOB_BYTES + 512 KiB) plus per-column
+          // overhead. Try a non-blocking grant of that size once first so warm sizing never throws
+          // and retries PageBudgetError, falling back to the 64 KiB minimum under memory pressure.
+          const preferredMemCapacity = Math.min(
+            governor.capBytes,
+            2 * MAX_BLOB_BYTES + 512 * 1024 + 65536 + source.columns.length * 256,
+          );
+          let tryPreferred =
+            preferredMemCapacity > capacity &&
+            preferredMemCapacity <= governor.capBytes - governor.reserveBytes;
           for (;;) {
-            const grant = yield* readValue(
-              scratchMinimum(governor, "read-step/memory-sizing", capacity, signal),
-            );
-            const budget = new SizingBudget(grant, capacity);
+            signal.throwIfAborted();
+            const immediate = tryPreferred
+              ? governor.tryAdmit({
+                  label: "read-step/memory-sizing",
+                  minimumBytes: preferredMemCapacity,
+                  spillable: false,
+                })
+              : null;
+            tryPreferred = false;
+            const grant =
+              immediate ??
+              (yield* readValue(
+                scratchMinimum(governor, "read-step/memory-sizing", capacity, signal),
+              ));
+            const budgetCapacity = immediate === null ? capacity : preferredMemCapacity;
+            const budget = new SizingBudget(grant, budgetCapacity);
             let retry = false,
-              required = capacity,
+              required = budgetCapacity,
               totalOutput = 0,
               largestOutput = 0,
               resident = 0,
@@ -753,7 +775,7 @@ export function boundSource(
               ))
                 throw error;
               retry = true;
-              required = Math.max(capacity * 2, budget.required);
+              required = Math.max(budgetCapacity * 2, budget.required);
             } finally {
               grant.close();
             }
@@ -776,10 +798,10 @@ export function boundSource(
               largestValue = Math.max(largestValue, output);
               break;
             }
-            if (capacity === governor.capBytes)
+            if (budgetCapacity === governor.capBytes)
               throw new MemoryAdmissionError(
                 "read-step/memory-sizing",
-                Math.max(required, capacity + 1),
+                Math.max(required, budgetCapacity + 1),
                 governor.capBytes,
               );
             capacity = Math.min(required, governor.capBytes);

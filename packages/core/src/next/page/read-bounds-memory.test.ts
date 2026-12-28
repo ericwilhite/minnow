@@ -4,6 +4,8 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
+import { MAX_BLOB_BYTES } from "../storage/extents.js";
+import { PageBudgetError } from "./reader.js";
 import { INT32_MAX, type PhysicalType } from "../types.js";
 import { boundSource } from "./read-bounds.js";
 
@@ -105,3 +107,125 @@ it.each(seedsFor("next-legacy-memory-minimum", [0xc41d, 0xc41e]))(
     reach.assertReached();
   },
 );
+
+it("admits preferred memory-sizing capacity without retry and terminates retries under pressure or tight caps", async () => {
+  const workCharge = 2 * MAX_BLOB_BYTES + 512 * 1024 + 2048;
+  const makeView = (
+    chargeBytes: number,
+    attempts: number[],
+    onSummary?: (cap: number) => void,
+  ) => ({
+    pages: {
+      peek: () => null,
+      read: () => {
+        throw new Error("unexpected page read");
+      },
+    },
+    table: () => ({
+      columns: [{ id: 1 }, { id: 2 }],
+      segments: [
+        {
+          kind: "memory" as const,
+          rowCount: 4096,
+          liveRowCount: 4096,
+          readHint: () => {
+            throw new Error("expected readSummary");
+          },
+          readSummary: (
+            _req: { columns: readonly number[]; chunk: number; rows: number },
+            ctx: { budget: { allocate(n: number): boolean; free(n: number): void } },
+          ) => {
+            attempts.push(chargeBytes);
+            onSummary?.(chargeBytes);
+            if (!ctx.budget.allocate(chargeBytes)) throw new PageBudgetError(chargeBytes);
+            ctx.budget.free(chargeBytes);
+            return {
+              rowBytes: 64,
+              totalBytes: 4096 * 64,
+              residentBytes: 4 * 1024 * 1024,
+              scratchBytes: chargeBytes,
+              ioBytes: MAX_BLOB_BYTES,
+            };
+          },
+        },
+      ],
+    }),
+  });
+  const source = {
+    id: 1,
+    tableId: 1,
+    columns: [1, 2],
+    types: [{ kind: "int32" as const, bits: 32 as const }, { kind: "text" as const }],
+    windowBytes: 0,
+    stagingBytes: 4096,
+    rows: null,
+  };
+
+  // Warm path: unretained memory segment fits in the preferred non-blocking grant on attempt 1.
+  const warmAttempts: number[] = [];
+  const warmGov = new Governor(32 * 1024 * 1024);
+  const warmBound = await boundSource(
+    makeView(workCharge, warmAttempts),
+    source,
+    warmGov,
+    new AbortController().signal,
+    4096,
+  );
+  expect(warmAttempts).toHaveLength(1);
+  expect(warmBound.unretainedMemory).toBe(true);
+  expect(warmGov.usedBytes).toBe(0);
+
+  // Under memory pressure: preferred grant is unavailable, falls back to 64 KiB and succeeds for retained work.
+  const pressureAttempts: number[] = [];
+  const pressureGov = new Governor(8 * 1024 * 1024);
+  const blocker = pressureGov.tryAdmit({
+    label: "other",
+    minimumBytes: 7 * 1024 * 1024,
+    spillable: false,
+  });
+  expect(blocker).not.toBeNull();
+  try {
+    const pressureBound = await boundSource(
+      makeView(8192, pressureAttempts),
+      source,
+      pressureGov,
+      new AbortController().signal,
+      4096,
+    );
+    expect(pressureAttempts).toHaveLength(1);
+    expect(pressureBound.bytes).toBeGreaterThan(0);
+  } finally {
+    blocker?.close();
+  }
+  expect(pressureGov.usedBytes).toBe(0);
+
+  // Exceeding preferredMemCapacity: retries past preferred capacity and succeeds cleanly.
+  const hugeCharge = 4 * 1024 * 1024;
+  const retryAttempts: number[] = [];
+  const retryGov = new Governor(16 * 1024 * 1024);
+  const retryBound = await boundSource(
+    makeView(hugeCharge, retryAttempts),
+    source,
+    retryGov,
+    new AbortController().signal,
+    4096,
+  );
+  expect(retryAttempts).toHaveLength(2);
+  expect(retryBound.bytes).toBeGreaterThan(0);
+  expect(retryGov.usedBytes).toBe(0);
+
+  // Exceeding capBytes: terminates with MemoryAdmissionError instead of looping.
+  const capAttempts: number[] = [];
+  const tightGov = new Governor(4 * 1024 * 1024);
+  await expect(
+    boundSource(
+      makeView(5 * 1024 * 1024, capAttempts),
+      source,
+      tightGov,
+      new AbortController().signal,
+      4096,
+    ),
+  ).rejects.toThrow(MemoryAdmissionError);
+  expect(capAttempts.length).toBeLessThanOrEqual(2);
+  expect(tightGov.usedBytes).toBe(0);
+});

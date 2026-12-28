@@ -32,9 +32,10 @@ import {
   tableInput,
   texts,
 } from "./test-support.js";
-import { ChunkReader } from "../page/reader.js";
+import { ChunkReader, PageBudgetError } from "../page/reader.js";
 import { bigintBytes } from "../memory/governor.js";
 import { beginTask, taskClock } from "../exec/pipeline.js";
+import { MemoryReads, type MemoryReadSource } from "./memory-read.js";
 
 const MiB = 1024 * 1024;
 const reach = createReach("bounded memory reads", MEMORY_READ_BOUND_STATES);
@@ -1549,3 +1550,215 @@ for (const seed of seedsFor("next-bounded-memory-destination", [0xb04e]))
   }, 120000);
 
 it("reaches all bounded provider dimensions", () => reach.assertReached());
+
+it("matches #summarySync and #summary exactly across types, retention, missing columns, and tight budgets", async () => {
+  const h = new Harness();
+  await h.open();
+  let snapshot: Snapshot | null = null;
+  try {
+    let tableId = 0;
+    const cols = kinds.map((k, idx) =>
+      column(
+        `c${String(idx)}`,
+        k === "array"
+          ? { kind: "array", element: INT }
+          : k === "json"
+            ? { kind: "json", binary: false }
+            : k === "decimal"
+              ? { kind: "decimal", precision: null, scale: null }
+              : { kind: k },
+      ),
+    );
+    await autocommit(h.path, async (s) => {
+      tableId =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("all_types", [column("id", INT, false), ...cols]),
+          })
+        ).id ?? 0;
+    });
+    const vectors = kinds.map((k) => input(k, 10, 12, true));
+    await autocommit(h.path, (s) =>
+      s
+        .table(tableId)
+        .insert(batch(ints(Array.from({ length: 10 }, (_, k) => k)), ...vectors), null),
+    );
+    // Add a schema-only column after insert so `missing` is also exercised.
+    const beforeAlter = h.path.pin();
+    const origCols = (() => {
+      try {
+        const snap = beforeAlter.table(tableId, { budget: new Budget() });
+        if (snap instanceof Promise) throw new Error("unexpected async table");
+        return snap.columns.map((c) => ({ ...column(c.name, c.type, c.nullable), id: c.id }));
+      } finally {
+        beforeAlter.release();
+      }
+    })();
+    await autocommit(h.path, (s) =>
+      s.changeCatalog({
+        kind: "alterTable",
+        tableId,
+        table: tableInput("all_types", [
+          ...origCols,
+          { ...column("added_text", { kind: "text" }), missing: texts(["fallback"]) },
+        ]),
+      }),
+    );
+    snapshot = h.path.pin();
+    const tbl = snapshot.table(tableId, { budget: new Budget() });
+    if (tbl instanceof Promise) throw new Error("unexpected async table");
+    const seg = tbl.segments.find((s) => s.kind === "memory");
+    if (seg?.kind !== "memory" || seg.readSummary === undefined)
+      throw new Error("missing memory segment summary");
+    const readSummary = seg.readSummary.bind(seg);
+    const allIds = tbl.columns.map((c) => c.id);
+    const firstId = allIds[0];
+    const secondId = allIds[1];
+    const lastId = allIds[allIds.length - 1];
+    if (firstId === undefined || secondId === undefined || lastId === undefined)
+      throw new Error("expected columns");
+
+    // Compare synchronous fast path (fresh taskClock) against #during/#summary (forced via due taskClock).
+    for (const colIds of [allIds, [firstId, secondId], [lastId]]) {
+      const syncBudget = new Budget();
+      const asyncBudget = new Budget();
+      const req = { columns: colIds, chunk: 0, rows: 10 };
+
+      const notDueSpy = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      let syncResult;
+      try {
+        syncResult = readSummary(req, {
+          budget: syncBudget,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        notDueSpy.mockRestore();
+      }
+      expect(syncResult instanceof Promise).toBe(false);
+      const syncSummary = await syncResult;
+
+      // Force taskClock.due() so #summarySync returns null and falls through to #during -> #summary.
+      const dueSpy = vi.spyOn(taskClock, "due").mockReturnValue(true);
+      let asyncSummary;
+      try {
+        asyncSummary = await readSummary(req, {
+          budget: asyncBudget,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        dueSpy.mockRestore();
+      }
+
+      expect(syncSummary).toEqual(asyncSummary);
+      expect(Object.isFrozen(syncSummary)).toBe(true);
+      expect(syncBudget.peak).toBe(asyncBudget.peak);
+      expect(syncBudget.used).toBe(0);
+      expect(asyncBudget.used).toBe(0);
+
+      // Budget 1 byte below peak must throw PageBudgetError identically on both paths.
+      const tightNotDue = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      try {
+        const tightSync = new Budget(syncBudget.peak - 1);
+        expect(() =>
+          readSummary(req, {
+            budget: tightSync,
+            pages: h.space,
+            signal: new AbortController().signal,
+          }),
+        ).toThrow(PageBudgetError);
+        expect(tightSync.used).toBe(0);
+
+        // Budget below 1024 must throw PageBudgetError identically.
+        const tinySync = new Budget(512);
+        expect(() =>
+          readSummary(req, {
+            budget: tinySync,
+            pages: h.space,
+            signal: new AbortController().signal,
+          }),
+        ).toThrow(PageBudgetError);
+        expect(tinySync.used).toBe(0);
+      } finally {
+        tightNotDue.mockRestore();
+      }
+    }
+
+    // Duplicate column must throw RangeError on sync path.
+    const dupNotDue = vi.spyOn(taskClock, "due").mockReturnValue(false);
+    try {
+      expect(() =>
+        readSummary(
+          { columns: [firstId, firstId], chunk: 0, rows: 10 },
+          { budget: new Budget(), pages: h.space, signal: new AbortController().signal },
+        ),
+      ).toThrow(RangeError);
+    } finally {
+      dupNotDue.mockRestore();
+    }
+
+    // Retained vs unretained parity via direct MemoryReads source.
+    const textColDef = tbl.columns.find((c) => c.type.kind === "text");
+    const decColDef = tbl.columns.find((c) => c.type.kind === "decimal");
+    if (textColDef === undefined || decColDef === undefined)
+      throw new Error("missing text/decimal columns");
+    for (const isRetained of [true, false]) {
+      const textVec = input("text", 4, 8, false);
+      const decVec = input("decimal", 4, 0, true);
+      let watchCalls = 0;
+      const src: MemoryReadSource = {
+        rowCount: 4,
+        column: (id) =>
+          id === textColDef.id ? textColDef : id === decColDef.id ? decColDef : undefined,
+        resident: (id) => (id === textColDef.id ? textVec : id === decColDef.id ? decVec : null),
+        publishedRoot: () => {
+          throw new Error("unexpected publishedRoot");
+        },
+        summary: (id) => (id === textColDef.id ? { max: 12, sum: 40 } : null),
+        retained: () => isRetained,
+        check: () => undefined,
+        watch: () => {
+          watchCalls++;
+          return () => undefined;
+        },
+      };
+      const reads = new MemoryReads(src);
+      const syncB = new Budget();
+      const asyncB = new Budget();
+      const req = { columns: [textColDef.id, decColDef.id], chunk: 0, rows: 4 };
+      const notDueSpy = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      let syncOut;
+      try {
+        syncOut = reads.summary(req, {
+          budget: syncB,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        notDueSpy.mockRestore();
+      }
+      expect(syncOut instanceof Promise).toBe(false);
+      expect(watchCalls).toBe(0);
+      const dueSpy = vi.spyOn(taskClock, "due").mockReturnValue(true);
+      let asyncOut;
+      try {
+        asyncOut = await reads.summary(req, {
+          budget: asyncB,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        dueSpy.mockRestore();
+      }
+      expect(watchCalls).toBe(1);
+      expect(syncOut).toEqual(asyncOut);
+      expect(syncB.peak).toBe(asyncB.peak);
+      expect(syncB.used).toBe(0);
+    }
+  } finally {
+    snapshot?.release();
+    await h.close();
+  }
+});
