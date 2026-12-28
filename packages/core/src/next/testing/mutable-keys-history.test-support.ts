@@ -389,6 +389,7 @@ export class History {
       seen.add(at);
       rows.push(this.#row(table, key));
     }
+    if (this.plain) this.#keepValuesApart(table, rows);
     const on = table.unique[0];
     if (on === undefined || conflict === "refuse" || !draw.chance(0.5))
       return this.#insert(table, rows, conflict, guard, this.#way());
@@ -407,6 +408,22 @@ export class History {
     });
     const action = guard === null ? draw.one(["skip", "replace"] as const) : conflict;
     return this.#insert(table, given, action, guard, this.#way("batch"), on);
+  }
+  /**
+   * PostgreSQL checks a unique column after each row, Minnow when the statement ends (docs: ddl). So
+   * no row takes a value from another that the statement writes too.
+   */
+  #keepValuesApart(table: Shaped, rows: Row[]): void {
+    const written = new Set(rows.map((row) => token(sure(keyOf(row, table.key)))));
+    for (const column of table.unique)
+      rows.forEach((row, at) => {
+        const holder = this.model
+          .all(table.name)
+          .find((one) => one[column] !== null && one[column] === row[column]);
+        const key = holder === undefined ? null : token(sure(keyOf(holder, table.key)));
+        if (key !== null && key !== token(sure(keyOf(row, table.key))) && written.has(key))
+          rows[at] = { ...row, [column]: null };
+      });
   }
   #insert(
     table: Shaped,
