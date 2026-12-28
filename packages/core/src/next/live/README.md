@@ -71,8 +71,10 @@ follows are recorded by `write/live-rekeys.ts`.
   bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its
   encoded form and decodes only the rows that changed. Memory is charged before it is used and
   counted by `owner/live-bytes.ts`, an upper bound of the heap that `testing/live-memory.test.ts`
-  measures. A delivery refused for what other live queries keep stays unacknowledged and waits in
-  `owner/live-account.ts` for room, updates before first results. Rows of a custom
+  measures. An update refused for what other live queries keep stays unacknowledged and waits in
+  `owner/live-account.ts` for room. A first result waits behind the updates, and only while another
+  delivery is at work: then its subscription ends, so that it takes no memory of the owner from the
+  queries that are shown, and starts again once there is room. Rows of a custom
   `decode` are walked instead: `SharedArrayBuffer` views and accessor/host objects are refused, and
   an `ArrayBuffer` counts with its whole capacity.
 - **Snapshot replacement:** `databaseReplaced` runs `onReset("databaseReplaced")` synchronously,

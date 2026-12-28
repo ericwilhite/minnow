@@ -185,6 +185,10 @@ export class LiveStore<R extends object = Row> {
   #settled = 0;
   /** What it would have had to keep at the last refusal. */
   #refused = 0;
+  /** Its first result had no room on the page: it subscribes again once there is some. */
+  #unheld = false;
+  /** Says after a while that a first result has no room; `told` once it did. */
+  #late: ReturnType<typeof setTimeout> | "told" | null = null;
   /** The last refusal that ends when other live queries make room. */
   #crowded: MemoryAdmissionError | null = null;
   #source = 0;
@@ -299,7 +303,9 @@ export class LiveStore<R extends object = Row> {
     ));
   }
   #allocate(bytes: number, always = false): boolean {
-    if (this.#closed || !isByteCount(bytes)) return false;
+    // A refusal would say that room is missing, and wait for it.
+    if (!isByteCount(bytes)) throw new RangeError("A live query keeps a whole number of bytes");
+    if (this.#closed) return false;
     if (!always && (bytes > this.#cap - this.#used || bytes > this.#limit - this.#account.used))
       return false;
     this.#used += bytes;
@@ -391,8 +397,16 @@ export class LiveStore<R extends object = Row> {
     controller?.abort(LIVE_ABORT_REASON);
     this.#handle?.close();
     this.#handle = null;
+    this.#unheld = false;
+    this.#onTime();
+    this.#account.wake();
     this.#wait?.resolve();
     this.#wait = null;
+  }
+  /** Its first result is there, or it is not wanted any more. */
+  #onTime(): void {
+    if (this.#late !== null && this.#late !== "told") clearTimeout(this.#late);
+    this.#late = null;
   }
   #loading(): void {
     if (this.#closed || this.#replacement !== null) return;
@@ -401,6 +415,8 @@ export class LiveStore<R extends object = Row> {
     this.#abort = ownedController();
     this.#gcToken.abort = this.#abort;
     previous?.abort(LIVE_ABORT_REASON);
+    if (this.#unheld) return;
+    this.#onTime();
     // A query that is shown and only runs again keeps its rows and stays ready.
     if (!this.#refreshing || this.#state.getSnapshot().status !== "ready") this.#state.loading();
   }
@@ -444,6 +460,7 @@ export class LiveStore<R extends object = Row> {
       this.#settle();
       return;
     }
+    if (this.#late !== "told") this.#onTime();
     const token = this.#token;
     let charged = 0;
     const wire = prepareLiveError(error, (bytes) => {
@@ -459,8 +476,9 @@ export class LiveStore<R extends object = Row> {
     this.#state.error(owned);
     if (this.#current(token)) this.#settle();
   }
-  #start(): void {
-    if (this.#handle !== null || this.#starting || this.#closed) return;
+  /** `again`: there may be room now for the first result that was given back. */
+  #start(again = false): void {
+    if (this.#handle !== null || this.#starting || this.#closed || (this.#unheld && !again)) return;
     if (this.#replacement !== null) {
       this.#state.error(this.#replacement);
       this.#settle();
@@ -514,9 +532,10 @@ export class LiveStore<R extends object = Row> {
     }
   }
   /**
-   * Installs a delivery, once other live queries leave the room for it. Its acknowledgement waits
-   * as long, so the owner sends no newer one meanwhile. Rows already shown stay: they are late,
-   * not wrong. A query that has none yet says after a while why it still loads.
+   * Installs a delivery, once other live queries leave the room for it. The acknowledgement of an
+   * update waits as long, so the owner sends no newer one meanwhile. Rows already shown stay: they
+   * are late, not wrong. A first result is given back when nothing at work here will make room: the
+   * owner would keep its memory from the queries that are shown.
    */
   async #deliver(
     input: ClientResult,
@@ -524,30 +543,52 @@ export class LiveStore<R extends object = Row> {
     signal: AbortSignal,
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
-    let late: ReturnType<typeof setTimeout> | null = null;
+    this.#account.started();
     try {
       for (;;) {
         this.#settled = this.#used;
         try {
           await this.#accept(input, token, signal, delivery);
+          if (this.#current(token)) this.#onTime();
           return;
         } catch (error) {
           // Not a refusal from inside the application's decoder: room on the page ends none.
           if (error === null || error !== this.#crowded) throw error;
           if (!this.#current(token, signal)) return;
-          late ??= setTimeout(() => {
-            if (!this.#current(token, signal)) return;
+          this.#late ??= setTimeout(() => {
+            this.#late = "told";
             if (this.#input === null) this.#error(error);
             else this.#settle();
           }, LIVE_REFUSAL_GRACE_MS);
-          const needed = this.#refused - this.#settled;
-          await this.#account.room(this.#limit - needed, this.#input === null, signal);
+          const bytes = this.#refused - this.#settled,
+            kind = this.#input === null ? "first" : "update";
+          this.#account.ended();
+          const room = await this.#account.room(bytes, this.#limit, kind, signal);
+          this.#account.started();
+          if (room) continue;
+          this.#giveBack(bytes, signal);
+          return;
         }
       }
     } finally {
-      if (late !== null) clearTimeout(late);
-      this.#account.wake();
+      this.#account.ended();
     }
+  }
+  /** Ends the subscription of a first result that has no room, until there are `bytes` for it. */
+  #giveBack(bytes: number, signal: AbortSignal): void {
+    this.#unheld = true;
+    this.#handle?.close();
+    this.#handle = null;
+    void this.#account.room(bytes, this.#limit, "unheld", signal).then(() => {
+      if (signal.aborted || this.#closed) return;
+      try {
+        this.#start(true);
+      } catch (error) {
+        this.#error(error);
+      } finally {
+        this.#unheld = false;
+      }
+    });
   }
   async #accept(
     input: ClientResult,
@@ -754,8 +795,10 @@ export class LiveStore<R extends object = Row> {
     });
     this.#wait = { promise, resolve };
     try {
-      if (this.#handle === null) this.#start();
-      else if (this.#state.getSnapshot().status !== "loading") {
+      if (this.#handle === null) {
+        this.#unheld = false;
+        this.#start();
+      } else if (this.#state.getSnapshot().status !== "loading") {
         this.#refreshing = true;
         try {
           this.#handle.refresh();

@@ -71,11 +71,13 @@ const SIZES = [
   [40, 400],
   [250, 50],
   [60, 250],
+  // More than run at once, each with a result that is a good part of the owner's share.
+  [24, 2_000],
 ] as const;
 
 for (const seed of seedsFor(
   "next-live-pressure-generated",
-  [0x1f0e1, 0x1f0e2, 0x1f0e3, 0x1f0e4, 0x1f0e5],
+  [0x1f0e1, 0x1f0e2, 0x1f0e3, 0x1f0e4, 0x1f0e5, 0x1f0e6],
 ))
   it(`live queries stay and catch up whatever the memory (seed ${String(seed)})`, async () => {
     reach.beginHistory();
@@ -251,3 +253,70 @@ for (const seed of seedsFor(
 /** Memory that others hold, which comes back. */
 const isWaiting = (error: unknown): boolean =>
   error instanceof MemoryAdmissionError && !error.overCap;
+
+it("queries without room ask again when 6 of 24 close, without a write", async () => {
+  const owner = await publicOwner({ capBytes: 40 << 20 });
+  const writer = await page(owner);
+  const pages = [writer];
+  try {
+    await writer.db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)");
+    await writer.db.insert(
+      "t",
+      // Texts that differ: one text many times over takes less once the table is flushed.
+      Array.from({ length: 1_000 }, (_, at) => ({
+        id: at + 1,
+        v: 0,
+        pad: String(at).padEnd(PAD_LENGTH, "p"),
+      })),
+    );
+    const sql = "SELECT id, v, pad FROM t WHERE id > $1 ORDER BY id";
+    const open = (db: MinnowDatabaseClient, from: number) => {
+      const store = db.liveQuery<LiveRow>(sql, [from]);
+      store.subscribe(() => undefined);
+      return store;
+    };
+    const ready = (stores: ReadonlyArray<LiveStore<LiveRow>>) =>
+      stores.filter((store) => store.getSnapshot().status === "ready");
+    const one = open(writer.db, 0);
+    await vi.waitFor(() => expect(ready([one])).toHaveLength(1), 20_000);
+    const { usedBytes } = one;
+    await one.close();
+    // 20 of them, of which a fifth stays free for updates.
+    const reader = await page(owner, 20 * usedBytes + 65_536);
+    pages.push(reader);
+    const stores = Array.from({ length: 24 }, (_, from) => open(reader.db, from));
+    await vi.waitFor(
+      () => {
+        expect(ready(stores).length).toBeGreaterThan(12);
+        // The others left the owner: it keeps nothing for them.
+        expect(owner.engine.live?.stats).toMatchObject({ running: 0, dirty: 0, waiting: 0 });
+        expect(owner.engine.live?.stats.subscriptions).toBe(ready(stores).length);
+      },
+      { timeout: 20_000, interval: 10 },
+    );
+    const shown = ready(stores),
+      without = stores.filter((store) => !shown.includes(store));
+    expect(without.length).toBeGreaterThanOrEqual(6);
+    // The shown ones follow a commit meanwhile.
+    await writer.db.execute("UPDATE t SET v = 1 WHERE id = 500");
+    await vi.waitFor(
+      () => {
+        for (const store of shown)
+          expect(store.getSnapshot().rows.find((row) => row.id === 500)?.v).toBe(1);
+      },
+      { timeout: 20_000, interval: 10 },
+    );
+    for (const store of shown.slice(0, 6)) await store.close();
+    await vi.waitFor(() => expect(ready(without).length).toBeGreaterThanOrEqual(5), {
+      timeout: 20_000,
+      interval: 10,
+    });
+    for (const store of ready(without))
+      expect(store.getSnapshot().rows.find((row) => row.id === 500)?.v).toBe(1);
+    for (const store of stores) await store.close();
+    expect(LiveStore.clientUsedBytes(reader.client)).toBe(0);
+  } finally {
+    for (const each of pages) each.close();
+    await owner.close();
+  }
+}, 120_000);
