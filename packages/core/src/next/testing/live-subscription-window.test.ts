@@ -165,19 +165,20 @@ it.each([300, 1_000, 4_000])(
     const seen = subscribe(client, count);
     await vi.waitFor(
       () => {
-        // The cursor and 255 of them. The refused ones know why.
-        expect(outcome(seen)).toEqual({ read: 255, refused: count - 255 });
+        // The cursor, the stream of key changes that live queries need, and 254 of them.
+        // The refused ones know why.
+        expect(outcome(seen)).toEqual({ read: 254, refused: count - 254 });
       },
       { timeout: 10_000, interval: 10 },
     );
-    for (const { errors } of seen.slice(255)) {
+    for (const { errors } of seen.slice(254)) {
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatchObject({ name: "RangeError", message: FULL });
     }
     // With the cursor closed, they subscribe as any other.
     cursor.close();
     await cursor.done.catch(() => undefined);
-    for (const { errors, handle } of seen.slice(255)) {
+    for (const { errors, handle } of seen.slice(254)) {
       errors.length = 0;
       handle.refresh();
     }
@@ -201,8 +202,9 @@ it("a live query closed while it waits never reaches the owner, and the others r
     1,
   );
   expect(closed.flatMap((one) => [...one.values, ...one.errors])).toEqual([]);
-  // 192 went at once (256 less the 64 slots kept for transactions), half of them closed after it.
-  expect(posted.filter((message) => message.t === "subscribe")).toHaveLength(96 + 500);
+  // 191 went at once (256 less the 64 slots kept for transactions and the stream of key changes),
+  // and 95 of them closed after it.
+  expect(posted.filter((message) => message.t === "subscribe")).toHaveLength(95 + 500);
   expect(client.pendingCount).toBe(0);
 });
 

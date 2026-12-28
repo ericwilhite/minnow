@@ -3097,6 +3097,7 @@ export const MUTABLE_KEYS_LIVE_REACH = [
   "a view by an old key",
   "a keyed row under a new key",
   "a row merged into another of the result",
+  "a row merged into one that then got another key",
   "several keys retired in one commit",
   "swap",
   "shift",

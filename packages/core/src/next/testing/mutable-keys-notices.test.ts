@@ -316,6 +316,84 @@ describe("live results", () => {
     expect(told[0]?.changes.some((one) => (one as unknown[])[0] === "rekey")).toBe(false);
   });
 
+  it.each([
+    ["the default retention", undefined],
+    ["a retention of 0", 0],
+  ])(
+    "a merge into a row that then gets another key is a delete and a rekey, with %s",
+    async (_, retention) => {
+      if (retention !== undefined) {
+        await world.close();
+        await start(retention);
+      }
+      const { told } = await watch(second, LIST);
+      await first.transaction(async (tx) => {
+        await tx.mergeKey("orders", -1, 7);
+        await tx.execute("UPDATE orders SET order_id = 8 WHERE order_id = 7");
+      });
+      await soon(() => {
+        expect(told).toEqual([
+          {
+            rows: [8],
+            keyChanges: retention === 0 ? [] : [change(-1, 7), change(7, 8)],
+            changes: [
+              ["delete", -1],
+              ["rekey", 7, 8, 1, 0],
+            ],
+          },
+        ]);
+      });
+    },
+  );
+
+  it("the results of one commit share one list of its rekeys", async () => {
+    const all = await Promise.all([1, 2].map(() => watch(second, LIST)));
+    await rekey(-1, 9);
+    await soon(() => {
+      for (const { told } of all) expect(told).toMatchObject([{ keyChanges: [change(-1, 9)] }]);
+    });
+    expect(all[0]?.told[0]?.keyChanges).toBe(all[1]?.told[0]?.keyChanges);
+    expect(Object.isFrozen(all[0]?.told[0]?.keyChanges)).toBe(true);
+  });
+
+  describe("with a retention of 0", () => {
+    beforeEach(async () => {
+      await world.close();
+      await start(0);
+    });
+
+    it("a row that takes the key of a deleted row of the result is no rekey", async () => {
+      const { told } = await watch(second, LIST);
+      await first.transaction(async (tx) => {
+        await tx.execute("DELETE FROM orders WHERE order_id = 7");
+        await tx.execute("UPDATE orders SET order_id = 7 WHERE order_id = -1");
+      });
+      await soon(() => {
+        expect(told).toEqual([
+          {
+            rows: [7],
+            keyChanges: [],
+            changes: [
+              ["delete", -1],
+              ["update", 7],
+              ["move", 7],
+            ],
+          },
+        ]);
+      });
+    });
+
+    it("a merge deletes the source and keeps the target", async () => {
+      const { told } = await watch(second, LIST);
+      await first.mergeKey("orders", -1, 7);
+      await soon(() => {
+        expect(told).toMatchObject([{ rows: [7], keyChanges: [] }]);
+      });
+      expect(told[0]?.changes).toContainEqual(["delete", -1]);
+      expect(told[0]?.changes.some((one) => (one as unknown[])[0] === "rekey")).toBe(false);
+    });
+  });
+
   it("an update carries the rekeys of every table, also of ones the query does not read", async () => {
     const { told } = await watch(second, LIST);
     await first.transaction(async (tx) => {

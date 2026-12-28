@@ -14,6 +14,7 @@ import { liveResultBytes, type LiveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
 import { guardTurns } from "./live-spin.test-support.js";
 import { SUMMARY, encodeRows, encodedColumn } from "./live-encoded-rows.test.fixture.js";
+import { NO_KEYS } from "./live-runtime.test-support.js";
 
 /** One live query as its owner sees it. */
 interface Subscribed {
@@ -73,7 +74,8 @@ function page(liveMemoryBytes: number) {
         const size = { ...liveResultBytes(rows.columns, rows.frames), ...counted };
         const send = () => {
           const { options } = subscribed;
-          const delivery = { reset: version++ === 0, keysThrough: 0, rekeys: [], size };
+          const reset = version++ === 0;
+          const delivery = { reset, keysThrough: 0, rekeys: [], size, ...NO_KEYS };
           void Promise.resolve(options.onResult(rows, version, 1, delivery)).catch(
             (error: unknown) => options.onError(error as Error),
           );

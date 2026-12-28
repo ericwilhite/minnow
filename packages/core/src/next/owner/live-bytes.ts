@@ -295,16 +295,9 @@ function stringOverhead(type: PhysicalType, length: number): number {
   }
 }
 
-/** What a delivery's key changes hold while it is installed, and what a keyed snapshot keeps. */
-export function keyChangeBytes(runs: readonly KeyChangeRun[], table: string | undefined) {
-  let work = 0,
-    kept = 0;
-  for (const run of runs) {
-    work += run.bytes;
-    if (run.table === table) kept += run.count * (KEY_CHANGE + 2 * STRING) + 2 * run.bytes;
-  }
-  return { work, kept };
-}
+/** What the key changes of a delivery hold while it is installed (`readKeyChanges`). */
+export const rekeyBytes = (runs: readonly KeyChangeRun[]): number =>
+  runs.reduce((sum, run) => sum + run.count * (KEY_CHANGE + 2 * STRING) + 3 * run.bytes, 0);
 
 export function liveMetadataBytes(columns: readonly WireColumnMeta[]): number {
   let bytes = 256;

@@ -200,6 +200,9 @@ export class History {
   /** How often a rekey moves every row of its table. Parents then start with enough rows. */
   wide = 0;
   #wides = 0;
+  /** How often a transaction merges two rows and then gives the one that stays another key. */
+  chained = 0;
+  #merged: { readonly table: Shaped; readonly key: Key } | null = null;
 
   get tables(): readonly Shaped[] {
     return this.world.tables;
@@ -306,6 +309,10 @@ export class History {
 
   next(inTransaction = false): Step {
     const { draw } = this;
+    if (inTransaction && this.chained > 0) {
+      const chained = this.#chain();
+      if (chained !== null) return chained;
+    }
     const table = draw.chance(0.5) ? sure(this.tables[0]) : draw.one(this.tables);
     const live = this.#live(table);
     const dice = draw.below(100);
@@ -324,6 +331,21 @@ export class History {
         return null;
       },
     };
+  }
+
+  /** A merge, or the rekey that follows one. */
+  #chain(): Step | null {
+    const merged = this.#merged;
+    this.#merged = null;
+    if (merged !== null) {
+      const { table } = merged;
+      const key = this.model.current(table.name, merged.key);
+      if (this.model.has(table.name, key))
+        return this.#move(table, [[key, this.#free(table)]], ["rekey"]);
+    }
+    const table = this.draw.one(this.tables);
+    const live = this.#live(table);
+    return live.length > 1 && this.draw.chance(this.chained) ? this.#merge(table, live) : null;
   }
 
   #way(...without: readonly Way[]): Way {
@@ -661,6 +683,7 @@ export class History {
     // The row that SET DEFAULT names must stay.
     const spare = (key: Key): boolean => this.model.current(table.name, key).at(-1) === FALLBACK;
     if (spare(from)) return this.#anyInsert(table);
+    if (!spare(to)) this.#merged = { table, key: to };
     const twice =
       this.model.has(table.name, this.model.current(table.name, to)) &&
       token(this.model.current(table.name, from)) === token(this.model.current(table.name, to));

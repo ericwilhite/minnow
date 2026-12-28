@@ -77,9 +77,23 @@ export const LIVE_IDENTITY_REACH = [
   "chain",
   "shift",
   "unrelated",
+  "merge",
+  "take over",
+  "take over without forwards",
+  "take over a new key without forwards",
   "new identity hop",
   "new identity insert",
   "zero charges",
+] as const;
+
+export const KEY_HISTORY_REACH = [
+  "a stream starts again behind a listener",
+  "a live query needs changes that the page no longer has",
+  "a result waits for changes that did not arrive yet",
+  "a listener joins others",
+  "a new owner",
+  "the last commits are lost",
+  "changes expire before they are sent",
 ] as const;
 
 export const LIVE_BINARY_VALUE_REACH = [

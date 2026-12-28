@@ -69,6 +69,10 @@ it("a live query opened after the database was replaced says so in its snapshot;
     expect(live.getSnapshot()).toHaveProperty("error.code", "MINNOW_DATABASE_REPLACED");
     stop();
   }
+  for (const client of [db, beside])
+    expect(await outcome(client.onKeyChanges(() => undefined))).toBeInstanceOf(
+      DatabaseReplacedError,
+    );
   await db.close();
   await beside.close();
 });

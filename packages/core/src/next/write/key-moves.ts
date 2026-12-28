@@ -401,8 +401,8 @@ export class KeyMoves {
     return changes.length === 0 ? null : changes;
   }
 
-  /** Records what `changed` found, once the rows are written. */
-  async moved(table: TableDef, changes: ChangedKeys): Promise<void> {
+  /** Records what `changed` found, once the rows are written. `merged`: no row got the new key. */
+  async moved(table: TableDef, changes: ChangedKeys, merged = false): Promise<void> {
     const stored = await this.#start();
     const lastRow = this.#statement.lastRowBefore(table.id);
     // A row this statement wrote already left the key it began with when it was first written.
@@ -410,7 +410,7 @@ export class KeyMoves {
     if (this.stored.any || this.#written) await this.#moveEnds(table, changes, repeated);
     if (this.#spent) await this.#restore(table, changes.filter(repeated));
     if (!this.#follows) {
-      this.#watch(table, changes, repeated);
+      if (!merged) this.#watch(table, changes, repeated);
       return;
     }
     const expiresAt = Math.min(Number.MAX_SAFE_INTEGER, this.clock.now + this.clock.retentionMs);

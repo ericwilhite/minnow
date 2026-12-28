@@ -931,8 +931,9 @@ export interface Live {
    */
   readonly keysThrough?: number;
   /**
-   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys changed
-   * since the last acknowledged result, so that a keyed diff can name a `rekey`.
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys
+   * that rows got since the last acknowledged result, so that a keyed diff can name a `rekey`. A
+   * merge is not in it: no row got a key.
    */
   readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */

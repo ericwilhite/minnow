@@ -2240,7 +2240,7 @@ export class StatementImpl implements Statement {
     if (removed instanceof Promise) await removed;
     this.parentChecks.length = waiting;
     const keys = this.moves?.changed(table, old, next, [rowId]) ?? null;
-    if (keys !== null) await this.moves?.moved(table, keys);
+    if (keys !== null) await this.moves?.moved(table, keys, true);
   }
 
   table(tableId: number, options: TableWriteOptions = {}): TableWriterImpl {

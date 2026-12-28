@@ -2416,6 +2416,11 @@ class Connection {
       },
       request.after ?? null,
     );
+    // Its admission can retire this peer too, as that of a live query can.
+    if (this.#state === "closed" || this.#server.steppingDown !== null) {
+      stream.close();
+      return;
+    }
     this.#keyStream = { seq, stream };
     this.#watchIfNeeded();
     this.#updateAlive();

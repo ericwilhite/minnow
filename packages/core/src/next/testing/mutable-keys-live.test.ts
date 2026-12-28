@@ -6,7 +6,9 @@
  * Each rekey is told once and in order, with the results that follow it, and to `onKeyChanges`
  * in every tab before those results, also when no query reads the table and when the owner changed
  * between the commit and the notice. A keyed result reports a rekeyed row as one change, unless it
- * showed the new key before, and its changes applied in order give the new rows. New rows bring all
+ * showed the new key before, and its changes applied in order give the new rows. A row that took the
+ * key of a deleted one goes on as that one, since an old key names the row that has its current key
+ * now. New rows bring all
  * rekeys since the last ones, however many, and also when they come as a reset. With
  * forwarding turned off the changes still apply in order, and nothing tells of a rekey.
  *
@@ -121,19 +123,28 @@ class Watched {
     expect(byNumber(held.values())).toEqual(byNumber(next));
     // A row keeps its number under every key, unless an upsert replaced it: then it has a new one.
     const numbers = new Set(rows.map(({ n }) => n));
+    /** Rows that go on as a deleted one whose key they took: its old key leads to them. */
+    const took = new Set<number>();
     for (const [from, row] of renamed) {
       const { n } = sure(before.get(from));
-      expect(row.n === n || !numbers.has(row.n), `${label} mixes up two rows`).toBe(true);
+      if (row.n === n || !numbers.has(row.n)) continue;
+      const taken =
+        !next.some((one) => one.n === n) &&
+        keyChanges.some((one) => one.table === table && one.to === from);
+      expect(taken, `${label} mixes up two rows`).toBe(true);
+      took.add(row.n);
     }
     const shown = new Set(next.map((row) => row[key]));
     for (const [from, { n }] of before) {
       const to = next.find((row) => row.n === n)?.[key];
-      if (to !== undefined && !shown.has(from) && !before.has(to)) {
+      if (to !== undefined && !shown.has(from) && !before.has(to) && !took.has(n)) {
         expect(renamed.get(from)?.n, `${label} leaves out ${show(from)}`).toBe(n);
         this.reached("a keyed row under a new key");
       }
-      if (keyChanges.some((one) => one.table === table && one.from === from && before.has(one.to)))
-        this.reached("a row merged into another of the result");
+      const merged = keyChanges.find((one) => one.table === table && one.from === from);
+      if (merged === undefined || !before.has(merged.to)) continue;
+      this.reached("a row merged into another of the result");
+      if (renamed.has(merged.to)) this.reached("a row merged into one that then got another key");
     }
   }
   async close(): Promise<void> {
@@ -212,6 +223,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
         const expected = new Expected(world, model);
         const history = new History(world, model, draw);
         history.wide = 0.25;
+        history.chained = 0.5;
         // One listener in each tab. Live queries of the second table come from the second tab.
         const heard: KeyChange[][] = [[], []];
         const errors: unknown[] = [];
@@ -331,6 +343,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
                   await settled(errors, () => {
                     expect(one.rows, `${one.name} at first`).toEqual(fresh);
                   });
+                  one.checked = show(one.rows);
                 }
               begun = true;
               turns = new Set();

@@ -56,7 +56,8 @@ for (const store of ["indexeddb", "opfs"] as const) {
     expect(seen[0]).toEqual({ notice: [change] });
     expect(seen.filter((one) => "view" in one)).toEqual(
       expect.arrayContaining([
-        { view: "list", keys: [7, 900001], keyChanges: [change], changes: ["rekey"] },
+        // The order is the last row now, so the other one has another place too.
+        { view: "list", keys: [7, 900001], keyChanges: [change], changes: ["rekey", "move"] },
         { view: "detail", keys: [900001], keyChanges: [change], changes: ["rekey"] },
       ]),
     );

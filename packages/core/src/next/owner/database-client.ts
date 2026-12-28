@@ -364,10 +364,6 @@ function resolvedKeys(keys: readonly KeyInput[], { columns, parts }: ResolvedKey
   return current;
 }
 
-/** A public method whose body is still to come. */
-const notImplemented = (method: string, ...args: readonly unknown[]): Promise<never> =>
-  Promise.reject(new Error(`${method} is not implemented yet (${String(args.length)} arguments)`));
-
 /** A signal that ends with the caller's or by `close()`, when the client closes. */
 function closableLink(signal: AbortSignal | undefined) {
   const closing = ownedController();
@@ -844,11 +840,19 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
     return this.#admin({ op: "catalog" }, options.signal);
   }
-  onKeyChanges(
+  async onKeyChanges(
     listener: (changes: readonly KeyChange[]) => void,
-    options?: KeyChangeOptions,
+    options: KeyChangeOptions = {},
   ): Promise<() => Promise<void>> {
-    return notImplemented("onKeyChanges", listener, options);
+    this.check();
+    const { onError, signal } = options;
+    if (typeof listener !== "function") throw new TypeError("onKeyChanges needs a listener");
+    signal?.throwIfAborted();
+    const { keyHistory } = this.shared.protocol;
+    const stop = await this.track(keyHistory.listen(listener, onError, signal));
+    return async () => {
+      stop();
+    };
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {

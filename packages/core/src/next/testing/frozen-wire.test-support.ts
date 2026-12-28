@@ -8,7 +8,7 @@
  * it does not know). What changes with the protocol version (requests, results) is not here.
  */
 const ENGINE = 1_000_000;
-const VERSIONS = { protocol: 12, minProtocol: 12, engine: ENGINE };
+const VERSIONS = { protocol: 13, minProtocol: 13, engine: ENGINE };
 /** The build that a client asks the owner to make way for, and that client. */
 const SUCCESSOR = { ...VERSIONS, clientId: "00112233445566778899aabbccddeeff" };
 
@@ -61,7 +61,7 @@ export const FROZEN_TIMES = {
 
 /** On the database's BroadcastChannel. */
 export const FROZEN_SIGNALS = {
-  whoOwns: { t: "whoOwns", protocol: 12, broker: "0011223344556677" },
+  whoOwns: { t: "whoOwns", protocol: 13, broker: "0011223344556677" },
   owner: {
     t: "owner",
     ...VERSIONS,
@@ -106,7 +106,7 @@ export const FROZEN_BROKER = {
     instance: "0011223344556677",
     v: 1,
     ...REGISTRATION,
-    protocol: 12,
+    protocol: 13,
     build: "",
     lockHolder: null,
   },
@@ -133,8 +133,8 @@ export const FROZEN_WORKER = {
     database: "db",
     build: "",
     settings: {
-      protocol: 12,
-      minProtocol: 12,
+      protocol: 13,
+      minProtocol: 13,
       appVersion: 0,
       minAppVersion: 0,
       ownerId: "8899aabbccddeeff",
@@ -193,9 +193,9 @@ export const FROZEN_MESSAGES = {
   hello: {
     t: "hello",
     databaseId: null,
-    protocol: 12,
-    minProtocol: 12,
-    maxProtocol: 12,
+    protocol: 13,
+    minProtocol: 13,
+    maxProtocol: 13,
     capabilities: [],
     build: "",
     engine: ENGINE,
@@ -210,7 +210,7 @@ export const FROZEN_MESSAGES = {
   welcome: {
     t: "welcome",
     databaseId: 1n,
-    protocol: 12,
+    protocol: 13,
     capabilities: [],
     build: "",
     engine: ENGINE,
@@ -228,15 +228,15 @@ export const FROZEN_MESSAGES = {
   refusedVersion: {
     t: "refused",
     reason: "version",
-    ownerProtocol: 12,
-    ownerMinProtocol: 12,
+    ownerProtocol: 13,
+    ownerMinProtocol: 13,
     ownerBuild: "",
   },
   refusedSuperseded: {
     t: "refused",
     reason: "superseded",
-    ownerProtocol: 12,
-    ownerMinProtocol: 12,
+    ownerProtocol: 13,
+    ownerMinProtocol: 13,
     ownerBuild: "",
     successor: SUCCESSOR,
   },

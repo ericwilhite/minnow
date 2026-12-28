@@ -1,8 +1,9 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
 import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { KeyChangeRun } from "../access/key-changes.js";
+import { KEY_CHANGES_LABEL, KeyHistory, ToldKeys } from "./key-history.js";
+import { LiveAccount } from "./live-account.js";
 import { LIVE_REFUSAL_GRACE_MS, LIVE_REFUSAL_RETRY_MS } from "../live/constants.js";
-import { MemoryAdmissionError } from "../memory-values.js";
 import {
   SnapshotClient,
   type SnapshotExportOptions,
@@ -62,6 +63,7 @@ import {
  */
 import { SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { Fifo } from "../fifo.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
@@ -230,12 +232,18 @@ export interface LiveDeliveryInfo {
  * to preserve the last accepted watermark. Downstream listener errors must be isolated separately.
  * Generation changes cancel old deliveries without replaying SQL.
  */
+/** What a subscriber gets with a live result. */
+export interface ClientLiveDelivery extends LiveDeliveryInfo {
+  /** The key changes since the last result that called `install`. Hold them to keep them. */
+  readonly keys: ToldKeys;
+  install(): void;
+}
 export interface ClientLiveOptions {
   onResult(
     result: ClientResult,
     version: number,
     generation: number,
-    delivery: LiveDeliveryInfo,
+    delivery: ClientLiveDelivery,
   ): void | Promise<void>;
   onError(error: Error): void | Promise<void>;
   onLoading?(): void;
@@ -263,9 +271,12 @@ type QueuedLiveDelivery =
     };
 
 interface ClientLiveState {
-  readonly sql: string;
+  /** Null for the stream of key changes. */
+  readonly sql: string | null;
   params: readonly WireValue[];
   readonly options: ClientLiveOptions;
+  /** The last key change that its installed results show; null before the first of them. */
+  keysThrough: number | null;
   delivering: boolean;
   pendingRestart: boolean;
   initialErrorHandled: boolean;
@@ -615,7 +626,11 @@ export class ProtocolClient {
   #releasedAdministration = 0;
   readonly #priorityWaiters: WaiterQueue = new Set();
   readonly #normalWaiters: WaiterQueue = new Set();
+  /** The stream of key changes is the first of them, while there is one. */
   readonly #live = new Set<ClientLiveState>();
+  #keyStream: ClientLiveState | null = null;
+  /** For `onKeyChanges` and live results. */
+  readonly keyHistory: KeyHistory;
   readonly #liveBySeq = new Map<number, ClientLiveState>();
   /** Live results of a turn whose last one is still to come (`Live.more`). */
   #liveTurn: Live[] = [];
@@ -711,6 +726,23 @@ export class ProtocolClient {
 
   constructor(options: ProtocolClientOptions = {}) {
     this.liveMemoryBytes = options.liveMemoryBytes ?? defaultMemoryLimitBytes();
+    this.keyHistory = new KeyHistory({
+      account: LiveAccount.of(this),
+      liveMemoryBytes: this.liveMemoryBytes,
+      open: () => {
+        this.#openKeyStream();
+      },
+      close: () => {
+        this.#closeKeyStream();
+      },
+      connected: () => this.connected,
+      lives: () =>
+        [...this.#live].flatMap(({ sql, keysThrough }) => (sql === null ? [] : (keysThrough ?? 0))),
+      lower: (ordinal) => {
+        for (const live of this.#live)
+          if (live.keysThrough !== null) live.keysThrough = Math.min(live.keysThrough, ordinal);
+      },
+    });
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
     this.engine = options.engine ?? ENGINE_VERSION;
@@ -758,7 +790,7 @@ export class ProtocolClient {
     return this.#preparedKinds.size;
   }
   get liveCount(): number {
-    return this.#live.size;
+    return this.#live.size - (this.#keyStream === null ? 0 : 1);
   }
 
   /** Whether the owner holds pins for this client: an open transaction or an open cursor. */
@@ -1098,6 +1130,7 @@ export class ProtocolClient {
       live.params = EMPTY_LIVE_PARAMS;
       this.#supersededLives.push(live);
     }
+    this.#keyStream = null;
     this.#keepsLives = keepLives;
     if (!keepLives) this.endLives();
     this.#welcome?.reject(error);
@@ -1227,6 +1260,8 @@ export class ProtocolClient {
     }
     this.#live.clear();
     this.#liveBySeq.clear();
+    this.#keyStream = null;
+    this.keyHistory.close(formatted(new ClientClosedError()));
     // Pending releases and their timer go: `bye` makes the owner release every frame anyway.
     this.#takeReleases();
     this.#port?.postMessage({ t: "bye" });
@@ -1264,29 +1299,14 @@ export class ProtocolClient {
     params: readonly WireValue[],
     options: ClientLiveOptions,
   ): ClientLiveHandle {
-    // A client that is superseded, or whose database was replaced (which also closes it), says so in
-    // the query's snapshot: this may run inside a render.
-    const ended = this.#superseded !== null || this.#replaced !== null;
-    if (this.#closed && !ended) throw new ClientClosedError();
-    const state: ClientLiveState = {
-      sql,
-      params: structuredClone(params),
-      options,
-      delivering: false,
-      pendingRestart: false,
-      initialErrorHandled: false,
-      queued: null,
-      seq: -1,
-      waiter: null,
-      restarting: false,
-      refusedSince: null,
-      refusalReported: false,
-      generation: this.#generation,
-      token: 0,
-      closed: false,
-    };
-    if (this.#closed && !ended) throw new ClientClosedError();
-    if (!ended) this.#live.add(state);
+    // An ended client says so in the query's snapshot: this may run inside a render.
+    if (this.#closed && !this.#ended) throw new ClientClosedError();
+    const state = this.#liveState(sql, structuredClone(params), options);
+    if (this.#closed && !this.#ended) throw new ClientClosedError();
+    if (!this.#ended) {
+      if (this.#keyStream === null) this.#openKeyStream();
+      this.#live.add(state);
+    }
     this.#startLive(state);
     this.onActivity?.();
     return {
@@ -1302,10 +1322,66 @@ export class ProtocolClient {
           this.#retireLive(state);
           state.params = EMPTY_LIVE_PARAMS;
           this.#live.delete(state);
+          this.keyHistory.settle();
           this.onActivity?.();
         }
       },
     };
+  }
+  #liveState(
+    sql: string | null,
+    params: readonly WireValue[],
+    options: ClientLiveOptions,
+  ): ClientLiveState {
+    return {
+      sql,
+      params,
+      options,
+      keysThrough: null,
+      delivering: false,
+      pendingRestart: false,
+      initialErrorHandled: false,
+      queued: null,
+      seq: -1,
+      waiter: null,
+      restarting: false,
+      refusedSince: null,
+      refusalReported: false,
+      generation: this.#generation,
+      token: 0,
+      closed: false,
+    };
+  }
+  /** Superseded, or its database was replaced (which also closes it). */
+  get #ended(): boolean {
+    return this.#superseded !== null || this.#replaced !== null;
+  }
+  /** Opens the stream of key changes, or lets it start anew. An ended client tells its listeners. */
+  #openKeyStream(): void {
+    if (this.#closed && !this.#ended) return;
+    if (this.#keyStream !== null) this.#retireLive(this.#keyStream);
+    else {
+      this.#keyStream = this.#liveState(null, EMPTY_LIVE_PARAMS, {
+        onResult: () => undefined,
+        onError: (error) => {
+          this.keyHistory.failed(error, this.#ended);
+        },
+      });
+      const lives = [...this.#live];
+      this.#live.clear();
+      for (const live of [this.#keyStream, ...lives]) this.#live.add(live);
+      this.onActivity?.();
+    }
+    this.#startLive(this.#keyStream, true);
+  }
+  #closeKeyStream(): void {
+    const stream = this.#keyStream;
+    if (stream === null) return;
+    this.#keyStream = null;
+    this.#live.delete(stream);
+    stream.closed = true;
+    this.#retireLive(stream);
+    this.onActivity?.();
   }
   #retireLive(state: ClientLiveState): void {
     state.token++;
@@ -1348,9 +1424,14 @@ export class ProtocolClient {
       return;
     }
     if (this.#closed) return;
-    const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
-      live: state,
-    });
+    const after = state.sql === null ? this.keyHistory.opens(generation) : undefined;
+    const request = this.#request(
+      state.sql === null
+        ? { t: "keyChangesOpen", ...(after === undefined ? {} : { after }) }
+        : { t: "subscribe", text: state.sql, params: state.params },
+      null,
+      { live: state },
+    );
     void request.promise.then(
       () => {
         state.refusedSince = null;
@@ -1359,7 +1440,8 @@ export class ProtocolClient {
       (error: unknown) => {
         if (state.closed || this.#closed || state.token !== token || state.initialErrorHandled)
           return;
-        if (error instanceof MemoryAdmissionError && !error.overCap)
+        // The stream of key changes asks again by itself (`KeyHistory.failed`).
+        if (state.sql !== null && error instanceof MemoryAdmissionError && !error.overCap)
           this.#liveRefused(state, error);
         else this.#liveError(state, error);
       },
@@ -1408,6 +1490,18 @@ export class ProtocolClient {
   ): void {
     this.#queueLive(state, { kind: "result", result, version, delivery, token: state.token });
   }
+  /** The key changes that `job` shows and the last installed result did not. */
+  #keysOf(
+    state: ClientLiveState,
+    { delivery, token }: Extract<QueuedLiveDelivery, { kind: "result" }>,
+  ): ToldKeys | Promise<ToldKeys> {
+    if (state.keysThrough === null) return ToldKeys.none;
+    return this.keyHistory.between(
+      state.keysThrough,
+      delivery.keysThrough,
+      () => !state.closed && state.token === token,
+    );
+  }
   #queueLive(state: ClientLiveState, job: QueuedLiveDelivery): void {
     if (state.closed || job.token !== state.token) return;
     if (state.delivering) {
@@ -1421,7 +1515,25 @@ export class ProtocolClient {
       .then(() => {
         if (state.closed || job.token !== state.token) return;
         if (job.kind === "error") return state.options.onError(job.error);
-        return state.options.onResult(job.result, job.version, generation, job.delivery);
+        const { result, version, delivery, token } = job;
+        const deliver = async (keys: ToldKeys): Promise<void> => {
+          if (state.closed || token !== state.token) return;
+          keys.hold();
+          try {
+            await state.options.onResult(result, version, generation, {
+              ...delivery,
+              keys,
+              install: () => {
+                if (token === state.token) state.keysThrough = delivery.keysThrough;
+              },
+            });
+          } finally {
+            keys.release();
+          }
+        };
+        // Without a wait where the changes are here: results of one commit show in one turn.
+        const keys = this.#keysOf(state, job);
+        return keys instanceof ToldKeys ? deliver(keys) : keys.then(deliver);
       })
       .then(
         () => {
@@ -1429,8 +1541,11 @@ export class ProtocolClient {
         },
         (error: unknown) => {
           // A failed error listener is isolated; it must not recursively enqueue another error.
-          if (job.kind === "result" && !state.closed && state.token === job.token)
-            this.#liveError(state, error);
+          if (job.kind !== "result" || state.closed || state.token !== job.token) return;
+          // Never sent again: this error tells that they are missing.
+          if (error instanceof MemoryAdmissionError && error.label === KEY_CHANGES_LABEL)
+            state.keysThrough = job.delivery.keysThrough;
+          this.#liveError(state, error);
         },
       )
       .finally(() => {
@@ -2768,6 +2883,7 @@ export class ProtocolClient {
       }
       this.#liveError(live, error);
     }
+    this.#keyStream = null;
     this.#welcome?.reject(error);
     this.#welcome = null;
     for (const pending of [...this.#pending.values()]) this.#fail(pending, error);
@@ -2921,6 +3037,21 @@ export class ProtocolClient {
         this.#liveTurn.push(message);
         if (message.more !== true) this.#endLiveTurn();
         return;
+      case "keyChangesOpened": {
+        const pending = this.#pending.get(message.seq);
+        const state = this.#liveBySeq.get(message.seq);
+        if (pending === undefined) return;
+        this.#settle(message.seq);
+        pending.resolve(makeResult([], [], emptySummary(), pending.dictionaries));
+        if (state?.generation === this.#generation) this.keyHistory.opened(message.through);
+        return;
+      }
+      case "keyChanges": {
+        if (this.#liveBySeq.get(message.seq)?.generation !== this.#generation) return;
+        this.keyHistory.part(message);
+        this.#port?.postMessage({ t: "liveAck", target: message.seq, version: message.through });
+        return;
+      }
       case "liveEnded": {
         const state = this.#liveBySeq.get(message.seq);
         if (state !== undefined && !state.closed) {

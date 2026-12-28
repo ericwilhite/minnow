@@ -171,6 +171,8 @@ await stop();
 - It starts with the changes made after the `await`. It does not tell about earlier ones.
 - It keeps working when another tab takes over the database, and then tells what happened in between.
 - A key that is still in use is not told. For a swap you hear nothing.
+- A merge is told like any other change: from the temporary key to the key it was merged into.
+- A tab that has no contact for longer than old keys are kept does not hear what it missed.
 
 ### Live queries
 
@@ -182,6 +184,7 @@ a form to follow:
   next one lists them. `onKeyChanges` tells you about them at once.
 - With the `key` and `table` options, a row whose key changed is one change of the type `"rekey"` in
   `changes`, not a delete and an insert. So a list can keep the row's component and its selection.
+  When two rows of the result are merged, the temporary one is deleted and the other one stays.
 
 ```ts
 const orders = db.liveQuery("SELECT order_id, status FROM orders", [], {
@@ -229,6 +232,8 @@ changes a key stores nothing extra.
 With `keyForwardRetentionMs: 0`, Minnow remembers no old keys and follows none, as PostgreSQL. A key
 that a row left is free for another row. References still move as described above, and `mergeKey` still
 works, but it cannot be repeated: the second call fails with `MissingKeyError`.
+`onKeyChanges` then tells nothing and `keyChanges` is empty. A live query with `key` and `table` still
+reports a row with a new key as one `"rekey"` change.
 
 ## Choose temporary keys
 
