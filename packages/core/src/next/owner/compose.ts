@@ -740,35 +740,38 @@ class ComposedEngine implements CatalogOwnerEngine {
       !this.#drifted(exact.lowered)
     )
       return exact;
-    const parameterized = this.#options.planner.parameterize(text);
-    if (parameterized !== null) {
-      const key = `${prefix}normalized\u0000${parameterized.key}`;
-      let cached = this.#plans.get(key);
-      if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
-        this.#plans.delete(key);
-        cached = undefined;
+    for (let dml = true; ; dml = false) {
+      const parameterized = this.#options.planner.parameterize(text, dml);
+      if (parameterized !== null) {
+        const key = `${prefix}normalized\u0000${parameterized.key}`;
+        let cached = this.#plans.get(key);
+        if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
+          this.#plans.delete(key);
+          cached = undefined;
+        }
+        if (
+          cached === undefined ||
+          (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
+        ) {
+          const result = this.#options.planner.lowerParameterized(parameterized, context);
+          cached =
+            result.kind === "notParameterizable"
+              ? result
+              : {
+                  kind: "parameterized",
+                  template: result,
+                  planned: toPlanned(result.statement),
+                };
+          this.#plans.set(key, cached);
+        }
+        if (cached.kind === "parameterized")
+          return {
+            ...cached.planned,
+            text,
+            parameterization: { template: cached.template, text: parameterized },
+          };
       }
-      if (
-        cached === undefined ||
-        (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
-      ) {
-        const result = this.#options.planner.lowerParameterized(parameterized, context);
-        cached =
-          result.kind === "notParameterizable"
-            ? result
-            : {
-                kind: "parameterized",
-                template: result,
-                planned: toPlanned(result.statement),
-              };
-        this.#plans.set(key, cached);
-      }
-      if (cached.kind === "parameterized")
-        return {
-          ...cached.planned,
-          text,
-          parameterization: { template: cached.template, text: parameterized },
-        };
+      if (!dml || parameterized?.dmlSlots === undefined) break;
     }
     if (exact !== undefined) this.#plans.delete(textKey);
     const planned = toPlanned(this.#options.planner.lower(text, context));

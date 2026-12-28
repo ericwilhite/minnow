@@ -590,10 +590,9 @@ export class MemoryReads {
         targetBytes: input.targetBytes,
       };
       const colShapes = new Array<MemoryOutputLayout>(colCount);
-      let colIsVarlen: Uint8Array | null = null;
-      let colVarlenBytes: Float64Array | null = null;
-      let colVectors: Array<FlatVector | null> | null = null;
-      let colMissing: Array<FlatVector | null> | null = null;
+      let varlen:
+        | readonly [Uint8Array, Float64Array, Array<FlatVector | null>, Array<FlatVector | null>]
+        | null = null;
       const seenSet: Set<number> | null = colCount > 8 ? new Set<number>() : null;
       let allFastVarlen = true;
       let totalFastVarlen = 0;
@@ -611,23 +610,18 @@ export class MemoryReads {
         if (missing === null && vector === null) return null;
         if (isVarlen) {
           offsetBytes += 4;
-          if (
-            colIsVarlen === null ||
-            colVarlenBytes === null ||
-            colVectors === null ||
-            colMissing === null
-          ) {
-            colIsVarlen = new Uint8Array(colCount);
-            colVarlenBytes = new Float64Array(colCount);
-            colVectors = new Array<FlatVector | null>(colCount).fill(null);
-            colMissing = new Array<FlatVector | null>(colCount).fill(null);
-          }
-          colIsVarlen[c] = 1;
-          colMissing[c] = missing;
-          colVectors[c] = vector;
+          varlen ??= [
+            new Uint8Array(colCount),
+            new Float64Array(colCount),
+            new Array<FlatVector | null>(colCount).fill(null),
+            new Array<FlatVector | null>(colCount).fill(null),
+          ];
+          varlen[0][c] = 1;
+          varlen[3][c] = missing;
+          varlen[2][c] = vector;
           if (missing !== null) {
             const bytes = memoryValueBytes(missing, 0) * rows;
-            colVarlenBytes[c] = bytes;
+            varlen[1][c] = bytes;
             totalFastVarlen += bytes;
           } else if (
             vector !== null &&
@@ -636,7 +630,7 @@ export class MemoryReads {
           ) {
             const sOff = vector.data.offsets;
             const bytes = (sOff[input.startRow + rows] ?? 0) - (sOff[input.startRow] ?? 0);
-            colVarlenBytes[c] = bytes;
+            varlen[1][c] = bytes;
             totalFastVarlen += bytes;
           } else {
             allFastVarlen = false;
@@ -658,24 +652,19 @@ export class MemoryReads {
         outputBytes = fullFastBytes;
         exactColumnTotals = true;
       } else {
-        const widths = colIsVarlen !== null ? new Float64Array(rows) : null;
-        if (
-          colIsVarlen !== null &&
-          colVarlenBytes !== null &&
-          colVectors !== null &&
-          colMissing !== null &&
-          widths !== null
-        ) {
+        const widths = varlen !== null ? new Float64Array(rows) : null;
+        if (varlen !== null && widths !== null) {
+          const [isV, vBytes, vVecs, vMissing] = varlen;
           for (let c = 0; c < colCount; c++) {
-            if (colIsVarlen[c] === 0) continue;
+            if (isV[c] === 0) continue;
             let colSum = 0;
-            const missing = colMissing[c];
+            const missing = vMissing[c];
             if (missing !== null && missing !== undefined) {
               const bytes = memoryValueBytes(missing, 0);
               for (let r = 0; r < rows; r++) widths[r] = (widths[r] ?? 0) + bytes;
               colSum = bytes * rows;
             } else {
-              const vector = colVectors[c];
+              const vector = vVecs[c];
               if (vector === null || vector === undefined) return null;
               for (let r = 0; r < rows; r++) {
                 const b = memoryValueBytes(vector, input.startRow + r);
@@ -683,7 +672,7 @@ export class MemoryReads {
                 colSum += b;
               }
             }
-            colVarlenBytes[c] = colSum;
+            vBytes[c] = colSum;
           }
         }
         let payload = 0;
@@ -705,21 +694,15 @@ export class MemoryReads {
         const shape = colShapes[c];
         if (id === undefined || shape === undefined) throw new RangeError("Missing memory column");
         let bytes = 0;
-        if (
-          colIsVarlen !== null &&
-          colVarlenBytes !== null &&
-          colVectors !== null &&
-          colMissing !== null &&
-          colIsVarlen[c] === 1
-        ) {
+        if (varlen !== null && varlen[0][c] === 1) {
           if (exactColumnTotals) {
-            bytes = colVarlenBytes[c] ?? 0;
+            bytes = varlen[1][c] ?? 0;
           } else {
-            const missing = colMissing[c];
+            const missing = varlen[3][c];
             if (missing !== null && missing !== undefined) {
               bytes = memoryValueBytes(missing, 0) * count;
             } else {
-              const vector = colVectors[c];
+              const vector = varlen[2][c];
               if (vector === null || vector === undefined) return null;
               for (let r = 0; r < count; r++) bytes += memoryValueBytes(vector, input.startRow + r);
             }

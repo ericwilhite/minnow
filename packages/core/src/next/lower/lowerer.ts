@@ -240,7 +240,7 @@ export interface Lowerer {
    * placeholder, and the cache key texts differing only in those values share; null when there
    * is nothing to lift. Pure text work, no parse: cheap enough to run on every execution.
    */
-  parameterize(text: string): ParameterizedText | null;
+  parameterize(text: string, dmlValues?: boolean): ParameterizedText | null;
   /**
    * The plan every text with `parameterized.key` shares, or a NotParameterizable marker for the
    * key. The plan cache rule:

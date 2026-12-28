@@ -342,15 +342,6 @@ interface CachedGroupBound {
 const MAX_CACHED_GROUP_BOUNDS = 4096;
 const groupBoundCaches = new WeakMap<SpaceReader, Map<string, CachedGroupBound>>();
 
-function groupBoundCacheFor(pages: SpaceReader): Map<string, CachedGroupBound> {
-  let cache = groupBoundCaches.get(pages);
-  if (cache === undefined) {
-    cache = new Map();
-    groupBoundCaches.set(pages, cache);
-  }
-  return cache;
-}
-
 interface CachedMemoryBound {
   readonly maxBytes: number;
   readonly io: number;
@@ -363,83 +354,38 @@ interface CachedMemoryBound {
 const MAX_CACHED_MEMORY_BOUNDS = 2048;
 const memoryBoundCaches = new WeakMap<SpaceReader, Map<string, CachedMemoryBound>>();
 
-function memoryBoundCacheFor(pages: SpaceReader): Map<string, CachedMemoryBound> {
-  let cache = memoryBoundCaches.get(pages);
+function boundCacheFor<T>(
+  map: WeakMap<SpaceReader, Map<string, T>>,
+  pages: SpaceReader,
+): Map<string, T> {
+  let cache = map.get(pages);
   if (cache === undefined) {
     cache = new Map();
-    memoryBoundCaches.set(pages, cache);
+    map.set(pages, cache);
   }
   return cache;
 }
 
-function validCachedMemoryBound(
-  memoryBounds: Map<string, CachedMemoryBound>,
-  key: string,
-  governor: MemoryGovernor,
-): CachedMemoryBound | undefined {
-  const hit = memoryBounds.get(key);
-  const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
-  if (hit === undefined || hit.minSizingCap > availableRoom || hit.minSizingCap > governor.capBytes)
-    return undefined;
-  return hit;
+function putBounded<T>(cache: Map<string, T>, key: string, value: T, limit: number): void {
+  if (cache.size >= limit) {
+    const firstKey = cache.keys().next().value;
+    if (firstKey !== undefined) cache.delete(firstKey);
+  }
+  cache.set(key, value);
 }
 
-function memoryBoundKey(
-  tableId: number,
-  ident: {
-    readonly id: number;
-    readonly epoch: number;
-    readonly schemaVersion: number;
-    readonly retained: boolean;
-  },
-  rowCount: number,
-  rows: number,
-  stagingBytes: number,
-  target: number,
-  prefixRows: number,
-  batchRows: number,
-  spanRows: number,
-  columnsKey: string,
-  typesKey: string,
-): string {
-  return `${String(tableId)}|${String(ident.id)}:${String(ident.epoch)}:${String(ident.schemaVersion)}:${ident.retained ? "1" : "0"}|${String(rowCount)}:${String(rows)}|${String(stagingBytes)}|${String(target)}|${String(prefixRows)}|${String(batchRows)}|${String(spanRows)}|${columnsKey}|${typesKey}`;
-}
-
-function validCachedGroupBound(
-  groupBounds: Map<string, CachedGroupBound>,
+function validCachedBound<T extends { readonly minSizingCap: number }>(
+  cache: Map<string, T>,
   key: string,
-  root: BlobRef,
   governor: MemoryGovernor,
-  pages: SpaceReader,
-): CachedGroupBound | undefined {
-  const hit = groupBounds.get(key);
+): T | undefined {
+  const hit = cache.get(key);
   const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
-  if (
-    hit === undefined ||
+  return hit === undefined ||
     hit.minSizingCap > availableRoom ||
-    hit.minSizingCap > governor.capBytes ||
-    pages.peek(root) === null
-  )
-    return undefined;
-  return hit;
-}
-
-function groupBoundKey(
-  tableId: number,
-  root: BlobRef,
-  rows: number,
-  windowBytes: number,
-  target: number,
-  batchRows: number,
-  single: boolean,
-  bitmapBytes: number,
-  columnsKey: string,
-  typesKey: string,
-  copies: number,
-  spanRows: number,
-  coarse: boolean,
-): string {
-  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}|${coarse ? "1" : "0"}|${String(spanRows)}`;
+    hit.minSizingCap > governor.capBytes
+    ? undefined
+    : hit;
 }
 
 export function boundSource(
@@ -471,6 +417,59 @@ export function boundSource(
   const typesKey = source.types.map((t) => t.kind).join(",");
   const memoryCacheEligible =
     source.segments === undefined && !source.selectedRow && source.locators === undefined;
+  const columnsKey = memoryCacheEligible ? source.columns.join(",") : "";
+  const batchRowsKey = source.batchRows ?? 0;
+  const memKeyOf = (
+    ident: {
+      readonly id: number;
+      readonly epoch: number;
+      readonly schemaVersion: number;
+      readonly retained: boolean;
+    },
+    rowCount: number,
+    rows: number,
+  ): string =>
+    [
+      source.tableId,
+      ident.id,
+      ident.epoch,
+      ident.schemaVersion,
+      ident.retained ? 1 : 0,
+      rowCount,
+      rows,
+      source.stagingBytes,
+      target,
+      prefixRows,
+      batchRowsKey,
+      spanRows,
+      columnsKey,
+      typesKey,
+    ].join("|");
+  const groupKeyOf = (
+    root: BlobRef,
+    rows: number,
+    windowBytes: number,
+    bitmapBytes: number,
+  ): string =>
+    [
+      source.tableId,
+      root.extent.offset,
+      root.extent.length,
+      root.offset,
+      root.length,
+      root.checksum,
+      rows,
+      windowBytes,
+      target,
+      batchRowsKey,
+      single ? 1 : 0,
+      bitmapBytes,
+      columnsKey,
+      typesKey,
+      copies,
+      coarse ? 1 : 0,
+      spanRows,
+    ].join("|");
   const cacheEligibleBase =
     directoryCache !== undefined && memoryCacheEligible && source.domainColumn === undefined;
   let preloadedTable: ReturnType<Snapshot["table"]> | undefined;
@@ -487,10 +486,9 @@ export function boundSource(
           readonly segmentCount?: number;
         };
         const visits = lazy.segmentCount ?? table.segments.length;
-        const groupBounds = directoryCache === undefined ? null : groupBoundCacheFor(view.pages);
-        const memoryBounds = memoryBoundCacheFor(view.pages);
-        const columnsKey = source.columns.join(",");
-        const batchRowsKey = source.batchRows ?? 0;
+        const groupBounds =
+          directoryCache === undefined ? null : boundCacheFor(groupBoundCaches, view.pages);
+        const memoryBounds = boundCacheFor(memoryBoundCaches, view.pages);
         let maximum = 0;
         let io = 0;
         let largestValue = 0;
@@ -524,20 +522,8 @@ export function boundSource(
               allHit = false;
               break;
             }
-            const memKey = memoryBoundKey(
-              source.tableId,
-              ident,
-              segment.rowCount,
-              rows,
-              source.stagingBytes,
-              target,
-              prefixRows,
-              batchRowsKey,
-              spanRows,
-              columnsKey,
-              typesKey,
-            );
-            const hit = validCachedMemoryBound(memoryBounds, memKey, governor);
+            const memKey = memKeyOf(ident, segment.rowCount, rows);
+            const hit = validCachedBound(memoryBounds, memKey, governor);
             if (hit === undefined) {
               allHit = false;
               break;
@@ -554,28 +540,11 @@ export function boundSource(
             break;
           }
           const bitmapBytes = segment.group.deletions?.length ?? 0;
-          const key = groupBoundKey(
-            source.tableId,
-            segment.group.root,
-            rows,
-            windowBytes,
-            target,
-            batchRowsKey,
-            single,
-            bitmapBytes,
-            columnsKey,
-            typesKey,
-            copies,
-            spanRows,
-            coarse,
-          );
-          const hit = validCachedGroupBound(
-            groupBounds,
-            key,
-            segment.group.root,
-            governor,
-            view.pages,
-          );
+          const key = groupKeyOf(segment.group.root, rows, windowBytes, bitmapBytes);
+          const hit =
+            view.pages.peek(segment.group.root) === null
+              ? undefined
+              : validCachedBound(groupBounds, key, governor);
           if (hit === undefined) {
             allHit = false;
             break;
@@ -620,10 +589,8 @@ export function boundSource(
     const windowBytes = fullColumns ? source.windowBytes : 0;
     const retention = source.retain === false && fullColumns ? { retain: false } : {};
     const cacheEligible = cacheEligibleBase && retention.retain !== false;
-    const groupBounds = cacheEligible ? groupBoundCacheFor(view.pages) : null;
-    const memoryBounds = memoryCacheEligible ? memoryBoundCacheFor(view.pages) : null;
-    const columnsKey = cacheEligible || memoryCacheEligible ? source.columns.join(",") : "";
-    const batchRowsKey = source.batchRows ?? 0;
+    const groupBounds = cacheEligible ? boundCacheFor(groupBoundCaches, view.pages) : null;
+    const memoryBounds = memoryCacheEligible ? boundCacheFor(memoryBoundCaches, view.pages) : null;
     const sizingPages: SpaceReader =
       retention.retain === false
         ? {
@@ -734,24 +701,9 @@ export function boundSource(
         if (segment.liveRowCount !== 0) certificate.unknown();
         if (segment.readHint !== undefined && source.columns.length > 0) {
           const memIdent = memoryBounds === null ? null : (segment.sizingIdentity?.() ?? null);
-          const memCacheKey =
-            memIdent === null
-              ? null
-              : memoryBoundKey(
-                  source.tableId,
-                  memIdent,
-                  segment.rowCount,
-                  rows,
-                  source.stagingBytes,
-                  target,
-                  prefixRows,
-                  batchRowsKey,
-                  spanRows,
-                  columnsKey,
-                  typesKey,
-                );
+          const memCacheKey = memIdent === null ? null : memKeyOf(memIdent, segment.rowCount, rows);
           if (memCacheKey !== null && memoryBounds !== null) {
-            const hit = validCachedMemoryBound(memoryBounds, memCacheKey, governor);
+            const hit = validCachedBound(memoryBounds, memCacheKey, governor);
             if (hit !== undefined) {
               if (hit.unretained) unretainedMemory = true;
               maximum = Math.max(maximum, hit.maxBytes);
@@ -931,18 +883,19 @@ export function boundSource(
               largestValue = Math.max(largestValue, output);
               valueBytes = Math.max(valueBytes, segValueBytes);
               if (memCacheKey !== null && memoryBounds !== null) {
-                if (memoryBounds.size >= MAX_CACHED_MEMORY_BOUNDS) {
-                  const firstKey = memoryBounds.keys().next().value;
-                  if (firstKey !== undefined) memoryBounds.delete(firstKey);
-                }
-                memoryBounds.set(memCacheKey, {
-                  maxBytes: segMax,
-                  io: segIo,
-                  largestValue: output,
-                  valueBytes: segValueBytes,
-                  unretained: segUnretained,
-                  minSizingCap: Math.max(65536, budget.required),
-                });
+                putBounded(
+                  memoryBounds,
+                  memCacheKey,
+                  {
+                    maxBytes: segMax,
+                    io: segIo,
+                    largestValue: output,
+                    valueBytes: segValueBytes,
+                    unretained: segUnretained,
+                    minSizingCap: Math.max(65536, budget.required),
+                  },
+                  MAX_CACHED_MEMORY_BOUNDS,
+                );
               }
               break;
             }
@@ -997,30 +950,13 @@ export function boundSource(
       const segBitmapBytes = segment.group.deletions?.length ?? 0;
       const segCacheKey =
         groupBounds !== null
-          ? groupBoundKey(
-              source.tableId,
-              segment.group.root,
-              rows,
-              windowBytes,
-              target,
-              batchRowsKey,
-              single,
-              segBitmapBytes,
-              columnsKey,
-              typesKey,
-              copies,
-              spanRows,
-              coarse,
-            )
+          ? groupKeyOf(segment.group.root, rows, windowBytes, segBitmapBytes)
           : null;
       if (segCacheKey !== null && groupBounds !== null) {
-        const hit = validCachedGroupBound(
-          groupBounds,
-          segCacheKey,
-          segment.group.root,
-          governor,
-          view.pages,
-        );
+        const hit =
+          view.pages.peek(segment.group.root) === null
+            ? undefined
+            : validCachedBound(groupBounds, segCacheKey, governor);
         if (hit !== undefined) {
           if (hit.maxBytes > maximum) maximum = hit.maxBytes;
           if (hit.io > io) io = hit.io;
@@ -1615,19 +1551,20 @@ export function boundSource(
               budget.free(arrayBytes);
             }
             if (segCacheKey !== null && groupBounds !== null) {
-              if (groupBounds.size >= MAX_CACHED_GROUP_BOUNDS) {
-                const firstKey = groupBounds.keys().next().value;
-                if (firstKey !== undefined) groupBounds.delete(firstKey);
-              }
-              groupBounds.set(segCacheKey, {
-                maxBytes: segMax,
-                io: segIo,
-                largestValue: segLargestValue,
-                valueBytes: segValueBytes,
-                minSizingCap: Math.max(capacity, budget.required),
-                safeFloatMask: segSafeFloatMask,
-                rowCount: segment.rowCount,
-              });
+              putBounded(
+                groupBounds,
+                segCacheKey,
+                {
+                  maxBytes: segMax,
+                  io: segIo,
+                  largestValue: segLargestValue,
+                  valueBytes: segValueBytes,
+                  minSizingCap: Math.max(capacity, budget.required),
+                  safeFloatMask: segSafeFloatMask,
+                  rowCount: segment.rowCount,
+                },
+                MAX_CACHED_GROUP_BOUNDS,
+              );
             }
           } catch (error) {
             if (!(

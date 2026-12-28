@@ -1097,7 +1097,11 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
           if (lowered.kind !== "query" && lowered.kind !== "modify") return refused;
           const first = parameterized.placeholders;
           const lifted = new Set(parameterized.types.map((_, index) => first + index));
-          if (!liftedSlotsAreEquivalent(lowered.plan, lifted)) return refused;
+          const dmlSlots =
+            parameterized.dmlSlots === undefined
+              ? undefined
+              : new Set(parameterized.dmlSlots.map((index) => first + index));
+          if (!liftedSlotsAreEquivalent(lowered.plan, lifted, dmlSlots)) return refused;
           // A lifted slot whose type lowering did not keep (a placeholder typed by its context).
           if (
             parameterized.types.some((type, index) => {
