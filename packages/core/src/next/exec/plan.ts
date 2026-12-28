@@ -1,4 +1,9 @@
-import { compileFastPoint, tryFastPoint } from "./fast-point.js";
+import {
+  compileFastInitPlan,
+  compileFastPoint,
+  tryFastInitPlanSync,
+  tryFastPoint,
+} from "./fast-point.js";
 import { resultFrameMetadataBytes } from "./result-sink.js";
 import { MODIFY_TARGET_SET_BYTES, targetSetRoom, tracksTargets } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
@@ -1676,6 +1681,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
     };
+    const fastInitSpec = compileFastInitPlan(subPlan);
     return {
       slot: entry.slot,
       originalRoot: entry.plan,
@@ -1683,6 +1689,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       program: compilePlan(subPlan, options.controls),
       referencedSlots,
       slotMap,
+      ...(fastInitSpec === null
+        ? {}
+        : {
+            tryFastScalar: (parent: QueryRuntime): "ok" | "bail" =>
+              tryFastInitPlanSync(parent, subPlan, fastInitSpec, entry.slot, referencedSlots),
+          }),
     };
   };
   const compiledInitPlans = plan.initPlans.map(compileInner);
@@ -1803,7 +1815,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
-    { rel: IndexRel; keyMinimum: (runtime: QueryRuntime) => number }
+    {
+      rel: IndexRel;
+      keyMinimum: (runtime: QueryRuntime) => number;
+      usesDeferredSlot: boolean;
+    }
   >();
   interface IndexWorkspace {
     identity: OperatorIdentity;
@@ -2699,6 +2715,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         lookupSizing.set(rel.id, {
           rel,
           keyMinimum: (runtime) => keyMinimum(runtime.governor.capBytes, runtime),
+          usesDeferredSlot: collectRelParamSlots(rel).some((slot) => slot >= plan.placeholderCount),
         });
         const fullKeys = (runtime: QueryRuntime) => {
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
@@ -4860,11 +4877,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 : rel.kind === "semi" || rel.kind === "anti"
                   ? lk.types
                   : [...lk.types, ...rk.types];
-            outputTarget = new ProjectOperator(output, { ...context, input: joinTypes }, downstream);
+            outputTarget = new ProjectOperator(
+              output,
+              { ...context, input: joinTypes },
+              downstream,
+            );
           }
           const joined = join?.probe(outputTarget);
-          const probeTarget =
-            joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
+          const probeTarget = joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
           const probe =
             lk.exprs === null
               ? probeTarget
@@ -7125,9 +7145,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 lookup.rel.page !== undefined &&
                 lookup.rel.page.instead !== true) ||
               !holdsAcrossAdmission(runtime.governor) ||
-              compiledInitPlans.length > 0 ||
-              keySlots.size > 0 ||
-              runtime.hasPendingInitPlans
+              lookup.usesDeferredSlot
                 ? null
                 : yield* readValue(
                     lookupSegments(

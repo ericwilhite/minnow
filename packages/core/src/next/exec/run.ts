@@ -418,6 +418,9 @@ export class QueryRuntime {
       (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
     );
   }
+  get hasParentPendingInitPlans(): boolean {
+    return this.#parentInitRuntime?.hasPendingInitPlans ?? false;
+  }
   isPendingInitPlan(slot: number): boolean {
     if (this.#pendingInitSlotSet?.has(slot) === true) return true;
     const parent = this.#parentInitRuntime;
@@ -3928,6 +3931,8 @@ export interface InnerPlan {
   readonly plan: PhysicalPlan;
   readonly program: Program;
   readonly referencedSlots: readonly number[];
+  /** Optional synchronous fast-path evaluator for simple scalar initPlans. */
+  readonly tryFastScalar?: (parent: QueryRuntime) => "ok" | "bail";
 }
 
 /** Where the rows of an inner plan go. */
@@ -4228,6 +4233,7 @@ export async function admitInner(
 export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promise<void> {
   const { slot } = inner;
   parent.signal.throwIfAborted();
+  if (inner.tryFastScalar?.(parent) === "ok") return;
   const type = parent.plan.parameters[slot];
   if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;
