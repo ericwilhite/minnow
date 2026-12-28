@@ -1776,9 +1776,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     const condition = conditionColumns(join);
     if (condition === null) return [];
     const read = existence(join) ? condition : joinOutputDemand.get(join.id);
-    return Array.from({ length: storeWidth }, (_, c) => c).filter(
-      (c) => c >= width || (read !== undefined && !read.has(from + c)),
-    );
+    if (read === undefined && width >= storeWidth) return [];
+    const out: number[] = [];
+    for (let c = 0; c < storeWidth; c++) {
+      if (c >= width || (read !== undefined && !read.has(from + c))) out.push(c);
+    }
+    return out;
   };
   const compoundCopies = new Map<number, number>();
   const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
@@ -4658,12 +4661,29 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const actual = runtime ? starRel(runtime, rel) : rel;
           if (actual.op !== "join") throw new Error("Star join changed operator");
           const lt = types(actual.left),
-            rt = types(actual.right),
-            lk = keyProjection(lt, actual.leftKeys),
-            rk = keyProjection(rt, actual.rightKeys),
-            predicateTypes = [...lt, ...rt];
-          const hasVariableLeftKey = lk.exprs.some(variableWidthExpr);
-          const hasVariableRightKey = rk.exprs.some(variableWidthExpr);
+            rt = types(actual.right);
+          const leftIdentity = actual.leftKeys.every((expr) => expr.op === "column");
+          const rightIdentity = actual.rightKeys.every((expr) => expr.op === "column");
+          const lk = leftIdentity
+            ? {
+                exprs: null as readonly ScalarExpr[] | null,
+                indexes: actual.leftKeys.map((expr) => (expr as { readonly index: number }).index),
+                types: lt,
+              }
+            : keyProjection(lt, actual.leftKeys);
+          const rk = rightIdentity
+            ? {
+                exprs: null as readonly ScalarExpr[] | null,
+                indexes: actual.rightKeys.map((expr) => (expr as { readonly index: number }).index),
+                types: rt,
+              }
+            : keyProjection(rt, actual.rightKeys);
+          const predicateTypes =
+            rel.residual !== null || (rel.filter !== undefined && rel.filter !== null)
+              ? [...lt, ...rt]
+              : lt;
+          const hasVariableLeftKey = lk.exprs !== null && lk.exprs.some(variableWidthExpr);
+          const hasVariableRightKey = rk.exprs !== null && rk.exprs.some(variableWidthExpr);
           const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
           const hasVariablePredicate =
             (rel.residual !== null && variableWidthExpr(rel.residual)) ||
@@ -4763,22 +4783,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   },
                   phases.get(runtime)?.savedJoins.get(rel.id),
                 );
-          const output = columns(lk.types).slice(0, lt.length);
-          if (rel.kind === "mark")
-            output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
-          else if (rel.kind !== "semi" && rel.kind !== "anti")
-            for (let c = 0; c < rt.length; c++)
-              output.push({
-                op: "column",
-                index: lk.types.length + c,
-                type: at(rt, c),
-              });
-          const joinTypes =
-            rel.kind === "mark"
-              ? [...lk.types, { kind: "bool" } as const]
-              : rel.kind === "semi" || rel.kind === "anti"
-                ? lk.types
-                : [...lk.types, ...rk.types];
+          const outputIdentity =
+            rel.kind === "mark" || rel.kind === "semi" || rel.kind === "anti"
+              ? leftIdentity
+              : leftIdentity && rightIdentity;
           // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
           // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
           const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
@@ -4809,39 +4817,67 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
                 }
               : undefined;
-          const build = new ProjectOperator(
-            rk.exprs,
-            {
-              ...context,
-              arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
-              input: rt,
-            },
+          const buildTarget: Operator =
             join === null
               ? DISCARD
               : runtime === undefined || rel.keySlots === undefined
                 ? join.build
-                : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build),
-            hasVariableRightKey ? keyProgress : undefined,
-          );
+                : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build);
+          const build =
+            rk.exprs === null
+              ? buildTarget
+              : new ProjectOperator(
+                  rk.exprs,
+                  {
+                    ...context,
+                    arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
+                    input: rt,
+                  },
+                  buildTarget,
+                  hasVariableRightKey ? keyProgress : undefined,
+                );
           const gate =
             join === null || lookup === null || runtime === undefined
               ? null
               : lookup.gate(runtime, join, build, lk, () => right(runtime, build, []));
-          const joined = join?.probe(
-            new ProjectOperator(output, { ...context, input: joinTypes }, downstream),
-          );
-          const probe = new ProjectOperator(
-            lk.exprs,
-            {
-              ...untilStopped(context, stops),
-              arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
-              input: lt,
-            },
-            joined === undefined
-              ? (new ProjectOperator(output, { ...context, input: joinTypes }, downstream), DISCARD)
-              : (gate?.before(joined) ?? joined),
-            hasVariableLeftKey ? keyProgress : undefined,
-          );
+          let outputTarget: Operator;
+          if (outputIdentity) {
+            outputTarget = downstream;
+          } else {
+            const output = columns(lk.types).slice(0, lt.length);
+            if (rel.kind === "mark")
+              output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
+            else if (rel.kind !== "semi" && rel.kind !== "anti")
+              for (let c = 0; c < rt.length; c++)
+                output.push({
+                  op: "column",
+                  index: lk.types.length + c,
+                  type: at(rt, c),
+                });
+            const joinTypes =
+              rel.kind === "mark"
+                ? [...lk.types, { kind: "bool" } as const]
+                : rel.kind === "semi" || rel.kind === "anti"
+                  ? lk.types
+                  : [...lk.types, ...rk.types];
+            outputTarget = new ProjectOperator(output, { ...context, input: joinTypes }, downstream);
+          }
+          const joined = join?.probe(outputTarget);
+          const probeTarget =
+            joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
+          const probe =
+            lk.exprs === null
+              ? probeTarget
+              : new ProjectOperator(
+                  lk.exprs,
+                  {
+                    ...untilStopped(context, stops),
+                    arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
+                    input: lt,
+                  },
+                  probeTarget,
+                  hasVariableLeftKey ? keyProgress : undefined,
+                );
           return { join, build, probe, gate, spec, keyArena, setKeyGrant, hasVariableKey };
         };
         let base = 0;
@@ -4963,7 +4999,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   throw error;
                 } finally {
                   state?.joins.delete(rel.id);
-                  await Promise.allSettled([probe.closed, build.closed]);
+                  const probeClosed = probe instanceof ProjectOperator ? probe.closed : undefined;
+                  const buildClosed = build instanceof ProjectOperator ? build.closed : undefined;
+                  if (probeClosed !== undefined || buildClosed !== undefined)
+                    await Promise.allSettled([probeClosed, buildClosed]);
                   gate?.close();
                   keyArena?.close();
                   dedicatedKeyGrant?.close();
@@ -5378,7 +5417,21 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         return;
       }
-      for (const child of Object.values(value)) inspectCompile(child, nextRelId);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) inspectCompile(value[i], nextRelId);
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key in record) {
+        if (
+          key === "output" ||
+          key === "type" ||
+          key === "columns" ||
+          !Object.prototype.hasOwnProperty.call(record, key)
+        )
+          continue;
+        inspectCompile(record[key], nextRelId);
+      }
     };
     inspectCompile(plan.root, plan.root.id);
     for (const [id, bytes] of maxByRel) {
