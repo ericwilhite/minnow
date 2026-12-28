@@ -46,11 +46,15 @@ for (const seed of seedsFor("next-live-admission-close", [8866, 8867]))
               ...cache,
               charge(bytes) {
                 const accepted = cache.charge(bytes);
-                if (armed) {
-                  calls++;
-                  trip(["dependencies", "room"][calls - 1] ?? "copy");
-                }
+                const point = armed ? ["dependencies", "room"].at(calls++) : undefined;
+                if (point !== undefined) trip(point);
                 return accepted;
+              },
+              // The finished result changes from the memory admitted for its run to the account.
+              takeFrom(source, bytes) {
+                const taken = cache.takeFrom(source, bytes);
+                trip("copy");
+                return taken;
               },
             };
           });

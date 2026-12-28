@@ -377,6 +377,8 @@ export interface MemoryGovernor {
   readonly passingBytes?: number;
   readonly loanedBytes?: number;
   readonly evictableCacheBytes?: number;
+  /** What the registered caches hold until an outside event (`EvictableCache.pinnedBytes`). */
+  readonly pinnedCacheBytes?: number;
   /** What parked cursors and other outside callers hold (`waitForCaller`). */
   readonly callerHeldBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */

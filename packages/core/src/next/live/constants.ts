@@ -9,9 +9,8 @@ export const LIVE_ERROR_ROOM_BYTES = 16 * 1024;
 export const LIVE_ERROR_MAX_BYTES = 64 * 1024;
 
 /**
- * How long a live query without a result may be refused memory that other work holds before its
- * subscriber is told. It is tried again all the while, told or not. One that has a result keeps it
- * and is never told: it catches up.
+ * How long a live query may go without memory that other work holds before its subscriber is told.
+ * It runs again, told or not.
  */
 export const LIVE_REFUSAL_GRACE_MS = 5_000;
 /** How long the page waits before it asks again for a live query the owner had no memory for. */

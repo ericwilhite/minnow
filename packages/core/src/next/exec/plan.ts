@@ -6164,12 +6164,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 entry.loanSlots = strategy.loans;
                 if (
                   direct.minimum < strategy.minimum &&
-                  runtime.minimumBytes(entries) >
-                    Math.min(
-                      runtime.sizingBytes,
-                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
-                        Infinity,
-                    )
+                  runtime.minimumBytes(entries) > runtime.servableBytes()
                 )
                   strategy = direct;
               }
@@ -6592,18 +6587,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           }
         })();
       });
-    /** The most admission can grant this statement now: the cap less lifetime holdings. */
-    const servableCap = (): number =>
-      Math.min(
-        runtime.sizingBytes,
-        runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
-      );
     /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
     const smallerProgram = (least: () => number, other: Program | null): Program | null => {
       const smaller = options.spooled ?? other;
-      // Most statements have neither, and `servableCap` is not cheap.
+      // Most statements have neither, and `servableBytes` is not cheap.
       if (smaller === null && !expansionTightens(runtime)) return null;
-      if (least() <= servableCap()) return null;
+      if (least() <= runtime.servableBytes()) return null;
       if (smaller === null) tightenExpansion(runtime);
       return smaller ?? genericProgram;
     };
@@ -7130,11 +7119,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             : 0;
         const producerRoom = Math.max(
           0,
-          runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
+          runtime.request.governor.capBytes -
+            runtime.request.governor.usedBytes -
+            runtime.resultRoomWanted +
+            creditBytes,
         );
-        const servable =
-          runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
-        const budgetRoom = Math.min(runtime.sizingBytes, producerRoom, servable);
+        const servable = runtime.servableBytes();
+        const budgetRoom = Math.min(producerRoom, servable);
         const overCap = minimum > budgetRoom;
         // Leave at least one row-width (`progress`) of headroom when a multi-row scan batch would
         // consume nearly the entire servable budget, so downstream single-row expressions such as
@@ -7221,8 +7212,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         if (
           !compactValues &&
-          (minimum > Math.min(runtime.sizingBytes, servable) ||
-            (progress > 0 && minimum + progress > Math.min(runtime.sizingBytes, servable)))
+          (minimum > servable || (progress > 0 && minimum + progress > servable))
         ) {
           // Over the cap (or leaving less than one row-width of headroom beside servable memory):
           // size out-of-line values at the two copies a scan holds rather than the four-copy
@@ -7494,7 +7484,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         };
         runtime.sourceBounds(new Map([[project.id, payload]]));
         runtime.readMinimum(payload.io, payload.progress);
-        if (runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) > cap) {
+        // Its batches do not shrink further: those of the generic recipe do, down to single rows.
+        if (
+          runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) >
+          runtime.servableBytes()
+        ) {
           runtime.sourceBounds(new Map());
           runtime.readMinimum(0, 0);
           return yield* readValue(genericProgram(runtime, sink));

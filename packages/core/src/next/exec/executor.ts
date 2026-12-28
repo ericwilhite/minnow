@@ -244,6 +244,17 @@ export interface PreparedPlan {
   execute(request: ExecuteRequest): Execution;
 }
 
+/**
+ * Room for rows that the caller keeps until the query has ended. It is admitted together with the
+ * plan's own memory, so the plan sizes itself beside it, never takes it, and nothing is held while
+ * the two wait. The plan comes first: a plan whose least memory leaves less room gets it all the same.
+ */
+export interface ResultRoom {
+  readonly bytes: number;
+  /** The room, with `bytes` or less: the caller closes it. Not called by a run without a plan. */
+  granted(room: Grant): void;
+}
+
 interface ExecuteBase {
   /** Shared admitted row rules, also used by native FK actions. Required for NEW RETURNING
    * with column restrictions, so failed batch preparation can replay in complete-row order. */
@@ -274,6 +285,8 @@ interface ExecuteBase {
    * may then use memory other holders keep idle (`Grant.takesIdle`).
    */
   readonly endsByItself?: boolean;
+  /** Room beside the plan for the rows that the caller keeps. */
+  readonly resultRoom?: ResultRoom;
   /** Credit window of the result stream (default `RESULT_WINDOW_BYTES`). */
   readonly resultWindowBytes?: number;
   /** Optional maximum rows per result frame (null/absent: byte-bounded framing only). */

@@ -49,6 +49,14 @@ for (const columns of [3, 40])
     }
   });
 
+it("rows so wide that a full frame is little more than half full count as they came", () => {
+  for (const columns of [60, 100, 150, 250]) {
+    const each = 2 ** Math.floor(Math.log2((64 * 1024) / (16 * columns)));
+    const came = sized(100 * each, columns, each);
+    expect(came.bytes, `${String(columns)} columns`).toBe(came.counted);
+  }
+});
+
 it("a result without rows has a size, and one frame counts as it came", () => {
   expect(new ResultSize().bytes).toBe(0);
   const one = sized(5, 3, 5);

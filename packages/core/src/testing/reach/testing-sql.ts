@@ -4437,8 +4437,10 @@ export const LIVE_LIFECYCLE_REACH = [
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
   "refusal passed unheard",
+  "refusal told beside a result",
   "refusal told once",
   "refusal with nothing else running",
+  "error waits for room",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
