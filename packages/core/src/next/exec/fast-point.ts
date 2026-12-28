@@ -47,7 +47,7 @@ import { blobOf } from "../page/reader.js";
 import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { isValid, setValid } from "../vector/validity.js";
-import { allocateFlat, type FlatVector, type Vector } from "../vector/vector.js";
+import { allocateData, type FlatVector, type Vector } from "../vector/vector.js";
 import { pauseIfDue } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import { isPromise, type Operator } from "./pipeline.js";
@@ -775,48 +775,13 @@ function allocSmallFlat(
   safeInt64: boolean,
   varlenBytes: number,
 ): FlatVector {
-  const validity = new Uint32Array((count + 31) >>> 5);
-  let data: FlatVector["data"];
-  switch (type.kind) {
-    case "bool":
-      data = { layout: "bool", values: new Uint8Array(count) };
-      break;
-    case "int32":
-    case "date":
-      data = { layout: "i32", values: new Int32Array(count) };
-      break;
-    case "int64":
-    case "time":
-    case "timestamp":
-      data = {
-        layout: "int64",
-        values: safeInt64
-          ? { repr: "safe", values: new Float64Array(count) }
-          : { repr: "int64", values: new BigInt64Array(count) },
-      };
-      break;
-    case "float32":
-      data = { layout: "f32", values: new Float32Array(count) };
-      break;
-    case "float64":
-      data = { layout: "f64", values: new Float64Array(count) };
-      break;
-    case "uuid":
-      data = { layout: "fixed16", bytes: new Uint8Array(count * 16) };
-      break;
-    case "text":
-    case "bytes":
-    case "enum":
-      data = {
-        layout: "varlen",
-        bytes: new Uint8Array(varlenBytes),
-        offsets: new Int32Array(count + 1),
-      };
-      break;
-    default:
-      return allocateFlat(type, count);
-  }
-  return { form: "flat", type, length: count, validity, data };
+  return {
+    form: "flat",
+    type,
+    length: count,
+    validity: new Uint32Array((count + 31) >>> 5),
+    data: allocateData(type, count, varlenBytes, safeInt64 ? "safe" : "int64"),
+  };
 }
 
 function clearValidityIfAllValid(vec: FlatVector, count: number): void {
@@ -1478,7 +1443,7 @@ function sliceWindow(
   return { start, end: limit === null ? count : Math.min(count, start + limit) };
 }
 
-function singleRowResultBytes(plan: PhysicalPlan, runtime: QueryRuntime): number {
+function fastResultBytes(plan: PhysicalPlan, runtime: QueryRuntime, rows = 1, pad = 4096): number {
   const windowBytes = runtime.request.resultWindowBytes ?? 4 * 1024 * 1024;
   return Math.min(
     windowBytes,
@@ -1487,10 +1452,10 @@ function singleRowResultBytes(plan: PhysicalPlan, runtime: QueryRuntime): number
       resultFrameMetadataBytes(plan.columns.length) +
         columnStoreFixedBytes(
           plan.columns.map((c) => c.type),
-          1,
+          rows,
           64,
         ) +
-        4096,
+        pad,
     ),
   );
 }
@@ -1697,8 +1662,8 @@ export function tryFastInitPlanSync(
       Uint32Array.of(pos),
       parent,
       grant,
-      directoryCacheFor(parent.view.pages),
-      new MetadataReader(parent.view.pages, metadataCachesFor(parent.view.pages)),
+      null,
+      null,
       openReaders,
       openedRoots,
       borrowedMemSegs,
@@ -2047,7 +2012,7 @@ function residentSegmentFitsFast(
   try {
     for (let c = 0; c < spec.fetchTypes.length; c++) {
       const type = at(spec.fetchTypes, c);
-      if (type.kind !== "text" && type.kind !== "bytes" && type.kind !== "enum") continue;
+      if (!isVarlenType(type)) continue;
       const colId = at(spec.fetchColumnIds, c);
       let totalBytes = 0;
       for (let i = 0; i < count; i++) {
@@ -2153,8 +2118,16 @@ function sizeFetchedSegments(
   locators: Float64Array,
   count: number,
   retained: boolean,
+  reuseGrant: Grant | null = null,
 ): MaybePromise<boolean> {
   if (count === 0) return true;
+  if (count === 1) {
+    const segIdx = locatorSegment(locators[0] ?? 0);
+    const seg = table.segmentAt ? table.segmentAt(segIdx) : table.segments[segIdx];
+    if (seg === undefined) return false;
+    if (seg.kind === "memory")
+      return residentSegmentFitsFast(seg, spec, locators, 1, segIdx, retained);
+  }
   // Collect distinct segment indices, sorted descending (memory segments first).
   const distinctSegs: number[] = [];
   for (let i = 0; i < count; i++) {
@@ -2173,8 +2146,9 @@ function sizeFetchedSegments(
     distinctSegs.sort((a, b) => b - a);
   }
 
-  const caches = metadataCachesFor(runtime.view.pages);
-  const metadata = new MetadataReader(runtime.view.pages, caches);
+  let metadata: MetadataReader | null = null;
+  const getMetadata = (): MetadataReader =>
+    (metadata ??= new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages)));
 
   const checkRootCols = (root: GroupRoot): boolean => {
     const cols = root.columns;
@@ -2202,16 +2176,19 @@ function sizeFetchedSegments(
       }
       const rootRef = seg.group.root;
       const cap = Math.max(65536, parseCharge(rootRef.length) + rootRef.length);
-      const readGrantMaybe = admitSizingGrant(runtime, "read-step/sizing", cap);
+      const borrowed = reuseGrant !== null && reuseGrant.held >= cap && reuseGrant.allocated === 0;
+      const readGrantMaybe = borrowed
+        ? reuseGrant
+        : admitSizingGrant(runtime, "read-step/sizing", cap);
       const withReadGrant = (readGrant: Grant | null): MaybePromise<boolean> => {
         if (readGrant === null) return false;
         const closeReadGrant = () => {
           if (readGrant.allocated > 0) readGrant.free(readGrant.allocated);
-          readGrant.close();
+          if (!borrowed) readGrant.close();
         };
         let asyncHeld = false;
         try {
-          const rootMaybe = metadata.groupRoot(rootRef, readGrant);
+          const rootMaybe = getMetadata().groupRoot(rootRef, readGrant);
           if (isPromise(rootMaybe)) {
             asyncHeld = true;
             return rootMaybe.then(
@@ -2321,8 +2298,8 @@ function reserveSingleRow(
     state: { readonly transferred: boolean; readonly committed: boolean },
     bail: () => MaybePromise<void>,
   ) => EmitOutcome,
+  resultBytes = fastResultBytes(plan, runtime),
 ): MaybePromise<void> | false {
-  const resultBytes = singleRowResultBytes(plan, runtime);
   if (scratchBytes + resultBytes > runtime.sizingBytes) return false;
   runtime.beginFastReservation(scratchBytes, resultBytes);
   const reserved = runtime.reserve(leaf === null ? [] : [{ rel: leaf, minimum: scratchBytes }]);
@@ -2606,66 +2583,25 @@ function tryFastRows(
   indexWidth: number,
   fallback: () => MaybePromise<void>,
 ): MaybePromise<void> | false {
-  const windowBytes = runtime.request.resultWindowBytes ?? 4 * 1024 * 1024;
-  const resultBytes = Math.min(
-    windowBytes,
-    Math.max(
-      4096,
-      resultFrameMetadataBytes(plan.columns.length) +
-        columnStoreFixedBytes(
-          plan.columns.map((c) => c.type),
-          8,
-          64,
-        ) +
-        16384,
-    ),
-  );
+  const resultBytes = fastResultBytes(plan, runtime, 8, 16384);
 
   // Reserve and emit an empty result (used for LIMIT 0 and statically empty ranges).
-  const runEmpty = (): MaybePromise<void> | false => {
-    const scratchBytes = FAST_SCRATCH_BASE_BYTES;
-    if (scratchBytes + resultBytes > runtime.sizingBytes) return false;
-    runtime.beginFastReservation(scratchBytes, resultBytes);
-    const reserved = runtime.reserve([{ rel: spec.leaf, minimum: scratchBytes }]);
-    const finishEmpty = (): MaybePromise<void> => {
-      const grants = runtime.takeFastGrants();
-      if (runtime.signal.aborted) {
-        grants?.scratch.close();
-        grants?.result?.close();
-        runtime.signal.throwIfAborted();
-      }
-      if (grants === null) return fallback();
-      const transfer = { transferred: false, committed: false };
-      try {
-        const emitted = emitFastEmpty(
-          runtime,
-          sink,
-          plan,
-          spec,
-          grants.result,
-          () => {
-            transfer.transferred = true;
-          },
-          () => {
-            transfer.committed = true;
-          },
-        );
-        if (emitted === "bail") {
-          if (!transfer.transferred) grants.result?.close();
-          if (!transfer.committed) return fallback();
-          return;
+  const runEmpty = (): MaybePromise<void> | false =>
+    reserveSingleRow(
+      plan,
+      runtime,
+      FAST_SCRATCH_BASE_BYTES,
+      spec.leaf,
+      fallback,
+      (scratch, result, onTransfer, onCommit) => {
+        try {
+          return emitFastEmpty(runtime, sink, plan, spec, result, onTransfer, onCommit);
+        } finally {
+          closeGrant(scratch);
         }
-        if (emitted instanceof Promise) return emitted;
-      } catch (error) {
-        if (!transfer.transferred) grants.result?.close();
-        throw error;
-      } finally {
-        if (grants.scratch.allocated > 0) grants.scratch.free(grants.scratch.allocated);
-        grants.scratch.close();
-      }
-    };
-    return isPromise(reserved) ? reserved.then(finishEmpty) : finishEmpty();
-  };
+      },
+      resultBytes,
+    );
 
   // Phase 1 & 2: Parameter/key evaluation + lookup sizing cursor pass (`LOOKUP_SIZING_LABEL`).
   let sizingGrant: Grant | null = null;
@@ -2674,10 +2610,13 @@ function tryFastRows(
     for (let i = sizingKeyBatches.length - 1; i >= 0; i--) sizingKeyBatches[i]?.close();
     sizingKeyBatches.length = 0;
     if (sizingGrant !== null) {
-      if (sizingGrant.allocated > 0) sizingGrant.free(sizingGrant.allocated);
-      sizingGrant.close();
+      closeGrant(sizingGrant);
       sizingGrant = null;
     }
+  };
+  const onSizingError = (error: unknown): never => {
+    closeSizingGrant();
+    throw error;
   };
 
   const runSizingWithAccess = (
@@ -2699,10 +2638,19 @@ function tryFastRows(
       res: CursorCollectResult,
       sizingAsync: boolean,
     ): MaybePromise<void> | false => {
-      closeSizingGrant();
+      for (let i = sizingKeyBatches.length - 1; i >= 0; i--) sizingKeyBatches[i]?.close();
+      sizingKeyBatches.length = 0;
+      if (sizingGrant !== null && sizingGrant.allocated > 0)
+        sizingGrant.free(sizingGrant.allocated);
       const asyncNow = wentAsync || sizingAsync;
-      if (runtime.signal.aborted) runtime.signal.throwIfAborted();
-      if (res.kind !== "ok") return asyncNow ? fallback() : false;
+      if (runtime.signal.aborted) {
+        closeSizingGrant();
+        runtime.signal.throwIfAborted();
+      }
+      if (res.kind !== "ok") {
+        closeSizingGrant();
+        return asyncNow ? fallback() : false;
+      }
 
       const sizingLocators = res.locators;
       const sizingCount = res.count;
@@ -2715,12 +2663,16 @@ function tryFastRows(
         tableAsync: boolean,
       ): MaybePromise<void> | false => {
         const nowAsync = asyncNow || tableAsync;
-        if (runtime.signal.aborted) runtime.signal.throwIfAborted();
+        if (runtime.signal.aborted) {
+          closeSizingGrant();
+          runtime.signal.throwIfAborted();
+        }
 
         const afterGroupSizing = (
           fits: boolean,
           sizeAsync: boolean,
         ): MaybePromise<void> | false => {
+          closeSizingGrant();
           const sizedAsync = nowAsync || sizeAsync;
           if (runtime.signal.aborted) runtime.signal.throwIfAborted();
           if (!fits) return sizedAsync ? fallback() : false;
@@ -2815,18 +2767,36 @@ function tryFastRows(
         if (table === null || sizingCount === 0 || spec.fetchColumnIds.length === 0) {
           return afterGroupSizing(true, false);
         }
-        const sized = sizeFetchedSegments(spec, runtime, table, sizingLocators, sizingCount, false);
+        let sized: MaybePromise<boolean>;
+        try {
+          sized = sizeFetchedSegments(
+            spec,
+            runtime,
+            table,
+            sizingLocators,
+            sizingCount,
+            false,
+            sizingGrant,
+          );
+        } catch (error) {
+          return onSizingError(error);
+        }
         return isPromise(sized)
-          ? sized.then((ok) => afterGroupSizing(ok, true) as MaybePromise<void>)
+          ? sized.then((ok) => afterGroupSizing(ok, true) as MaybePromise<void>, onSizingError)
           : afterGroupSizing(sized, false);
       };
 
       if (sizingCount === 0 || spec.fetchColumnIds.length === 0) {
         return afterTable(null, false);
       }
-      const tableMaybe = runtime.sourceView().table(spec.leaf.tableId, { budget: DENY_ALL });
+      let tableMaybe: MaybePromise<TableSnapshot>;
+      try {
+        tableMaybe = runtime.sourceView().table(spec.leaf.tableId, { budget: DENY_ALL });
+      } catch (error) {
+        return onSizingError(error);
+      }
       return isPromise(tableMaybe)
-        ? tableMaybe.then((t) => afterTable(t, true) as MaybePromise<void>)
+        ? tableMaybe.then((t) => afterTable(t, true) as MaybePromise<void>, onSizingError)
         : afterTable(tableMaybe, false);
     };
 
@@ -3036,252 +3006,6 @@ function executeFastRowsAfterReserve(
     return;
   };
 
-  const finishWithLocators = (
-    locators: Float64Array,
-    locatorCount: number,
-    orderSatisfied: boolean,
-  ): MaybePromise<void> => {
-    try {
-      if (runtime.signal.aborted) runtime.signal.throwIfAborted();
-      if (locatorCount === 0) {
-        return finishEmit(
-          emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
-        );
-      }
-
-      // Apply offset/limit if not already handled by an ordered range cursor.
-      let activeStart = 0;
-      let activeEnd = locatorCount;
-      if (spec.sortKeys.length === 0 && !orderSatisfied) {
-        const win = sliceWindow(locatorCount, offsetVal, limitVal);
-        activeStart = win.start;
-        activeEnd = win.end;
-        if (activeStart >= activeEnd) {
-          return finishEmit(
-            emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
-          );
-        }
-      }
-      const fetchCount = activeEnd - activeStart;
-
-      // Reuse the table view from Phase 4 (which is `recipe.table` when retained).
-      let table = cachedTable;
-      if (table === null) {
-        const tableMaybe = runtime.sourceView().table(spec.leaf.tableId, { budget: DENY_ALL });
-        if (isPromise(tableMaybe)) {
-          tableMaybe.catch(() => undefined);
-          cleanup();
-          return fallback();
-        }
-        table = tableMaybe;
-      }
-
-      const directories = directoryCacheFor(runtime.view.pages);
-      const execMetadata = new MetadataReader(
-        runtime.view.pages,
-        metadataCachesFor(runtime.view.pages),
-      );
-
-      // Check if all locators belong to a single segment (99.9% fast path).
-      const firstLoc = locators[activeStart] ?? 0;
-      const firstSegIdx = locatorSegment(firstLoc);
-      let singleSeg = true;
-      for (let i = 1; i < fetchCount; i++) {
-        if (locatorSegment(locators[activeStart + i] ?? 0) !== firstSegIdx) {
-          singleSeg = false;
-          break;
-        }
-      }
-
-      const emitFetched = (
-        fetchedVectors: FlatVector[] | null,
-        origIdx: Int32Array | null,
-      ): MaybePromise<void> => {
-        try {
-          if (runtime.signal.aborted) runtime.signal.throwIfAborted();
-          if (fetchedVectors === null) {
-            cleanup();
-            return fallback();
-          }
-
-          // Order & slice (in-memory for 1..64 rows).
-          let finalCount = fetchCount;
-          let selection: { rows: Uint16Array; count: number } | null = null;
-          if (spec.sortKeys.length > 0 && !orderSatisfied) {
-            const idx = new Uint16Array(fetchCount);
-            for (let i = 0; i < fetchCount; i++) idx[i] = i;
-            if (fetchCount > 1) {
-              idx.sort((a, b) => {
-                for (const sk of spec.sortKeys) {
-                  const cmp = compareRowSlots(at(fetchedVectors, sk.fetchIndex), a, b, sk);
-                  if (cmp !== 0) return cmp;
-                }
-                return a - b;
-              });
-            }
-            const win = sliceWindow(fetchCount, offsetVal, limitVal);
-            finalCount = win.end - win.start;
-            if (finalCount === 0) {
-              return finishEmit(
-                emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
-              );
-            }
-            const sliced =
-              win.start === 0 && win.end === fetchCount ? idx : idx.subarray(win.start, win.end);
-            selection = { rows: sliced, count: finalCount };
-          } else if (singleSeg && fetchCount > 1 && origIdx !== null) {
-            let identity = true;
-            for (let i = 0; i < fetchCount; i++) {
-              if (origIdx[i] !== i) {
-                identity = false;
-                break;
-              }
-            }
-            if (!identity) {
-              const inv = new Uint16Array(fetchCount);
-              for (let i = 0; i < fetchCount; i++) inv[origIdx[i] ?? 0] = i;
-              selection = { rows: inv, count: fetchCount };
-            }
-          }
-
-          const outCols = new Array<FlatVector>(spec.outputExprs.length);
-          const vecLen = selection === null ? finalCount : fetchCount;
-          for (let c = 0; c < spec.outputExprs.length; c++) {
-            const expr = at(spec.outputExprs, c);
-            if (expr.kind === "fetch") {
-              outCols[c] = at(fetchedVectors, expr.fetchIndex);
-            } else {
-              const scalar = resolveOutputScalar(expr, execSlots, runtime);
-              if (scalar === null) {
-                cleanup();
-                return fallback();
-              }
-              const mat = materializeScalarSlot(scalar, 0, vecLen);
-              if (mat === null) {
-                cleanup();
-                return fallback();
-              }
-              outCols[c] = mat;
-            }
-          }
-
-          const emitted = installResultAndEmit(
-            runtime,
-            sink,
-            plan,
-            outCols,
-            finalCount,
-            selection,
-            resultGrant,
-            onTransfer,
-            onCommit,
-            !spec.hasDuplicateOutputs,
-          );
-          return finishEmit(emitted, () => {
-            recordProfile(runtime, spec.leaf, fetchCount);
-            recordProfile(runtime, spec.innerProject, fetchCount);
-            recordProfile(runtime, spec.sort ?? spec.limit, finalCount);
-            recordProfile(runtime, spec.outerProject, finalCount);
-            runtime.pipeline();
-          });
-        } catch (error) {
-          cleanup();
-          if (transfer.committed || isFatalFastError(error, runtime.signal)) throw error;
-          return fallback();
-        }
-      };
-
-      if (spec.fetchColumnIds.length === 0) {
-        return emitFetched([], null);
-      }
-
-      const finishFetch = (
-        res: MaybePromise<FlatVector[] | null>,
-        origSnap: Int32Array | null,
-      ): MaybePromise<void> =>
-        isPromise(res)
-          ? res.then(
-              (vecs) => emitFetched(vecs, origSnap),
-              (error: unknown) => {
-                cleanup();
-                if (isFatalFastError(error, runtime.signal)) throw error;
-                return fallback();
-              },
-            )
-          : emitFetched(res, origSnap);
-
-      if (singleSeg) {
-        const seg = table.segmentAt ? table.segmentAt(firstSegIdx) : table.segments[firstSegIdx];
-        if (seg === undefined) {
-          cleanup();
-          return fallback();
-        }
-        let asc = true;
-        for (let i = 0; i < fetchCount; i++) {
-          const pos = locatorPosition(locators[activeStart + i] ?? 0);
-          if (pos >= seg.rowCount) {
-            cleanup();
-            return fallback();
-          }
-          SCRATCH_POSITIONS[i] = pos;
-          SCRATCH_ORIG_IDX[i] = i;
-          if (i > 0 && pos < (SCRATCH_POSITIONS[i - 1] ?? 0)) asc = false;
-        }
-        if (!asc) {
-          for (let i = 1; i < fetchCount; i++) {
-            const p = SCRATCH_POSITIONS[i] ?? 0;
-            const o = SCRATCH_ORIG_IDX[i] ?? 0;
-            let j = i - 1;
-            while (j >= 0 && (SCRATCH_POSITIONS[j] ?? 0) > p) {
-              SCRATCH_POSITIONS[j + 1] = SCRATCH_POSITIONS[j] ?? 0;
-              SCRATCH_ORIG_IDX[j + 1] = SCRATCH_ORIG_IDX[j] ?? 0;
-              j--;
-            }
-            SCRATCH_POSITIONS[j + 1] = p;
-            SCRATCH_ORIG_IDX[j + 1] = o;
-          }
-        }
-        const origSnap = asc ? null : Int32Array.from(SCRATCH_ORIG_IDX.subarray(0, fetchCount));
-        return finishFetch(
-          fetchFromOneSegment(
-            seg,
-            spec.fetchColumnIds,
-            spec.fetchTypes,
-            SCRATCH_POSITIONS.subarray(0, fetchCount),
-            runtime,
-            scratchGrant,
-            directories,
-            execMetadata,
-            openReaders,
-            openedRoots,
-            borrowedMemSegs,
-          ),
-          origSnap,
-        );
-      }
-      return finishFetch(
-        fetchFromMultipleSegments(
-          table,
-          spec.fetchColumnIds,
-          spec.fetchTypes,
-          locators.subarray(activeStart, activeEnd),
-          runtime,
-          scratchGrant,
-          directories,
-          execMetadata,
-          openReaders,
-          openedRoots,
-          borrowedMemSegs,
-        ),
-        null,
-      );
-    } catch (error) {
-      cleanup();
-      if (transfer.committed || isFatalFastError(error, runtime.signal)) throw error;
-      return fallback();
-    }
-  };
-
   if (spec.outputExprs.some((expr) => expr.kind === "param" && !expr.isInitPlan)) {
     try {
       const slots = bindFastParams(plan, runtime, scratchGrant);
@@ -3296,7 +3020,240 @@ function executeFastRowsAfterReserve(
       return fallback();
     }
   }
-  return finishWithLocators(locators, locatorCount, orderSatisfied);
+
+  try {
+    if (runtime.signal.aborted) runtime.signal.throwIfAborted();
+    if (locatorCount === 0) {
+      return finishEmit(
+        emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
+      );
+    }
+
+    // Apply offset/limit if not already handled by an ordered range cursor.
+    let activeStart = 0;
+    let activeEnd = locatorCount;
+    if (spec.sortKeys.length === 0 && !orderSatisfied) {
+      const win = sliceWindow(locatorCount, offsetVal, limitVal);
+      activeStart = win.start;
+      activeEnd = win.end;
+      if (activeStart >= activeEnd) {
+        return finishEmit(
+          emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
+        );
+      }
+    }
+    const fetchCount = activeEnd - activeStart;
+
+    // Reuse the table view from Phase 4 (which is `recipe.table` when retained).
+    let table = cachedTable;
+    if (table === null) {
+      const tableMaybe = runtime.sourceView().table(spec.leaf.tableId, { budget: DENY_ALL });
+      if (isPromise(tableMaybe)) {
+        tableMaybe.catch(() => undefined);
+        cleanup();
+        return fallback();
+      }
+      table = tableMaybe;
+    }
+
+    // Check if all locators belong to a single segment (99.9% fast path).
+    const firstLoc = locators[activeStart] ?? 0;
+    const firstSegIdx = locatorSegment(firstLoc);
+    let singleSeg = true;
+    for (let i = 1; i < fetchCount; i++) {
+      if (locatorSegment(locators[activeStart + i] ?? 0) !== firstSegIdx) {
+        singleSeg = false;
+        break;
+      }
+    }
+
+    const emitFetched = (
+      fetchedVectors: FlatVector[] | null,
+      origIdx: Int32Array | null,
+    ): MaybePromise<void> => {
+      try {
+        if (runtime.signal.aborted) runtime.signal.throwIfAborted();
+        if (fetchedVectors === null) {
+          cleanup();
+          return fallback();
+        }
+
+        // Order & slice (in-memory for 1..64 rows).
+        let finalCount = fetchCount;
+        let selection: { rows: Uint16Array; count: number } | null = null;
+        if (spec.sortKeys.length > 0 && !orderSatisfied) {
+          const idx = new Uint16Array(fetchCount);
+          for (let i = 0; i < fetchCount; i++) idx[i] = i;
+          if (fetchCount > 1) {
+            idx.sort((a, b) => {
+              for (const sk of spec.sortKeys) {
+                const cmp = compareRowSlots(at(fetchedVectors, sk.fetchIndex), a, b, sk);
+                if (cmp !== 0) return cmp;
+              }
+              return a - b;
+            });
+          }
+          const win = sliceWindow(fetchCount, offsetVal, limitVal);
+          finalCount = win.end - win.start;
+          if (finalCount === 0) {
+            return finishEmit(
+              emitFastEmpty(runtime, sink, plan, spec, resultGrant, onTransfer, onCommit),
+            );
+          }
+          const sliced =
+            win.start === 0 && win.end === fetchCount ? idx : idx.subarray(win.start, win.end);
+          selection = { rows: sliced, count: finalCount };
+        } else if (singleSeg && fetchCount > 1 && origIdx !== null) {
+          let identity = true;
+          for (let i = 0; i < fetchCount; i++) {
+            if (origIdx[i] !== i) {
+              identity = false;
+              break;
+            }
+          }
+          if (!identity) {
+            const inv = new Uint16Array(fetchCount);
+            for (let i = 0; i < fetchCount; i++) inv[origIdx[i] ?? 0] = i;
+            selection = { rows: inv, count: fetchCount };
+          }
+        }
+
+        const outCols = new Array<FlatVector>(spec.outputExprs.length);
+        const vecLen = selection === null ? finalCount : fetchCount;
+        for (let c = 0; c < spec.outputExprs.length; c++) {
+          const expr = at(spec.outputExprs, c);
+          if (expr.kind === "fetch") {
+            outCols[c] = at(fetchedVectors, expr.fetchIndex);
+          } else {
+            const scalar = resolveOutputScalar(expr, execSlots, runtime);
+            if (scalar === null) {
+              cleanup();
+              return fallback();
+            }
+            const mat = materializeScalarSlot(scalar, 0, vecLen);
+            if (mat === null) {
+              cleanup();
+              return fallback();
+            }
+            outCols[c] = mat;
+          }
+        }
+
+        const emitted = installResultAndEmit(
+          runtime,
+          sink,
+          plan,
+          outCols,
+          finalCount,
+          selection,
+          resultGrant,
+          onTransfer,
+          onCommit,
+          !spec.hasDuplicateOutputs,
+        );
+        return finishEmit(emitted, () => {
+          recordProfile(runtime, spec.leaf, fetchCount);
+          recordProfile(runtime, spec.innerProject, fetchCount);
+          recordProfile(runtime, spec.sort ?? spec.limit, finalCount);
+          recordProfile(runtime, spec.outerProject, finalCount);
+          runtime.pipeline();
+        });
+      } catch (error) {
+        cleanup();
+        if (transfer.committed || isFatalFastError(error, runtime.signal)) throw error;
+        return fallback();
+      }
+    };
+
+    if (spec.fetchColumnIds.length === 0) {
+      return emitFetched([], null);
+    }
+
+    const finishFetch = (
+      res: MaybePromise<FlatVector[] | null>,
+      origSnap: Int32Array | null,
+    ): MaybePromise<void> =>
+      isPromise(res)
+        ? res.then(
+            (vecs) => emitFetched(vecs, origSnap),
+            (error: unknown) => {
+              cleanup();
+              if (isFatalFastError(error, runtime.signal)) throw error;
+              return fallback();
+            },
+          )
+        : emitFetched(res, origSnap);
+
+    if (singleSeg) {
+      const seg = table.segmentAt ? table.segmentAt(firstSegIdx) : table.segments[firstSegIdx];
+      if (seg === undefined) {
+        cleanup();
+        return fallback();
+      }
+      let asc = true;
+      for (let i = 0; i < fetchCount; i++) {
+        const pos = locatorPosition(locators[activeStart + i] ?? 0);
+        if (pos >= seg.rowCount) {
+          cleanup();
+          return fallback();
+        }
+        SCRATCH_POSITIONS[i] = pos;
+        SCRATCH_ORIG_IDX[i] = i;
+        if (i > 0 && pos < (SCRATCH_POSITIONS[i - 1] ?? 0)) asc = false;
+      }
+      if (!asc) {
+        for (let i = 1; i < fetchCount; i++) {
+          const p = SCRATCH_POSITIONS[i] ?? 0;
+          const o = SCRATCH_ORIG_IDX[i] ?? 0;
+          let j = i - 1;
+          while (j >= 0 && (SCRATCH_POSITIONS[j] ?? 0) > p) {
+            SCRATCH_POSITIONS[j + 1] = SCRATCH_POSITIONS[j] ?? 0;
+            SCRATCH_ORIG_IDX[j + 1] = SCRATCH_ORIG_IDX[j] ?? 0;
+            j--;
+          }
+          SCRATCH_POSITIONS[j + 1] = p;
+          SCRATCH_ORIG_IDX[j + 1] = o;
+        }
+      }
+      const origSnap = asc ? null : Int32Array.from(SCRATCH_ORIG_IDX.subarray(0, fetchCount));
+      return finishFetch(
+        fetchFromOneSegment(
+          seg,
+          spec.fetchColumnIds,
+          spec.fetchTypes,
+          SCRATCH_POSITIONS.subarray(0, fetchCount),
+          runtime,
+          scratchGrant,
+          null,
+          null,
+          openReaders,
+          openedRoots,
+          borrowedMemSegs,
+        ),
+        origSnap,
+      );
+    }
+    return finishFetch(
+      fetchFromMultipleSegments(
+        table,
+        spec.fetchColumnIds,
+        spec.fetchTypes,
+        locators.subarray(activeStart, activeEnd),
+        runtime,
+        scratchGrant,
+        directoryCacheFor(runtime.view.pages),
+        new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages)),
+        openReaders,
+        openedRoots,
+        borrowedMemSegs,
+      ),
+      null,
+    );
+  } catch (error) {
+    cleanup();
+    if (transfer.committed || isFatalFastError(error, runtime.signal)) throw error;
+    return fallback();
+  }
 }
 
 type StoredChunk = GroupRoot["columns"][number];
@@ -3463,8 +3420,8 @@ function fetchFromOneSegment(
   positions: Uint32Array,
   runtime: QueryRuntime,
   scratchGrant: Grant,
-  directories: ReturnType<typeof directoryCacheFor>,
-  metadata: MetadataReader,
+  directories: ReturnType<typeof directoryCacheFor> | null,
+  metadata: MetadataReader | null,
   openReaders: ChunkPages[],
   openedRoots: Array<Held<GroupRoot>>,
   borrowedMemSegs: MemorySegment[],
@@ -3474,6 +3431,9 @@ function fetchFromOneSegment(
   const out = new Array<FlatVector>(colCount);
 
   if (seg.kind === "group") {
+    const dirs = directories ?? directoryCacheFor(runtime.view.pages);
+    const meta =
+      metadata ?? new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages));
     const gatherCols = (
       held: Held<GroupRoot>,
       pos: Uint32Array,
@@ -3484,7 +3444,7 @@ function fetchFromOneSegment(
         colCount > 1 &&
         runtime.view.pages.transactionalReads === true &&
         engineChunkReads(runtime.request.reads)
-          ? new FetchAhead(runtime, directories, function* () {
+          ? new FetchAhead(runtime, dirs, function* () {
               for (const id of fetchColumnIds) {
                 const chunk = cols.find((candidate) => candidate.columnId === id);
                 if (chunk === undefined) return;
@@ -3512,7 +3472,7 @@ function fetchFromOneSegment(
             activePos,
             runtime,
             scratchGrant,
-            directories,
+            dirs,
             openReaders,
             ahead,
           );
@@ -3548,7 +3508,7 @@ function fetchFromOneSegment(
       return fetched;
     };
 
-    const rootMaybe = metadata.groupRoot(seg.group.root, scratchGrant);
+    const rootMaybe = meta.groupRoot(seg.group.root, scratchGrant);
     if (isPromise(rootMaybe)) {
       const ownedPos =
         positions.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(positions) : positions;

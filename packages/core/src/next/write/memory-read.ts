@@ -547,6 +547,22 @@ export class MemoryReads {
     return this.#during(context, (ctx, check) => this.#hint(request, ctx, check));
   }
 
+  #syncColumnType(cols: readonly number[], index: number, seen: Set<number> | null): PhysicalType {
+    const id = cols[index];
+    if (id === undefined) throw new RangeError("Invalid memory read columns");
+    if (seen !== null) {
+      if (seen.has(id)) throw new RangeError("Invalid memory read columns");
+      seen.add(id);
+    } else {
+      for (let j = 0; j < index; j++) {
+        if (cols[j] === id) throw new RangeError("Invalid memory read columns");
+      }
+    }
+    const type = this.source.column(id)?.type;
+    if (type === undefined) throw new RangeError("Invalid memory read columns");
+    return type;
+  }
+
   /**
    * Synchronous resident fast path for `hint`: avoids allocating a per-call `AbortController`,
    * snapshot watch, `SpaceReader` wrapper, generator, and `Object.freeze` transitions when every
@@ -584,18 +600,8 @@ export class MemoryReads {
       let rowBytes = 0;
       let offsetBytes = 0;
       for (let c = 0; c < colCount; c++) {
-        const id = cols[c];
-        if (id === undefined) throw new RangeError("Invalid memory read columns");
-        if (seenSet !== null) {
-          if (seenSet.has(id)) throw new RangeError("Invalid memory read columns");
-          seenSet.add(id);
-        } else {
-          for (let j = 0; j < c; j++) {
-            if (cols[j] === id) throw new RangeError("Invalid memory read columns");
-          }
-        }
-        const type = this.source.column(id)?.type;
-        if (type === undefined) throw new RangeError("Invalid memory read columns");
+        const type = this.#syncColumnType(cols, c, seenSet);
+        const id = cols[c] ?? 0;
         const layout = layoutOf(type);
         const isVarlen = layout === "varlen";
         colShapes[c] = frozenLayoutOf(type);
@@ -770,6 +776,35 @@ export class MemoryReads {
     return this.#during(context, (ctx, check) => this.#summary(request, ctx, check));
   }
 
+  #allRetained(firstChunk: number, endChunk: number): boolean {
+    for (let chunk = firstChunk; chunk < endChunk; chunk++)
+      if (this.source.retained?.(chunk) !== true) return false;
+    return true;
+  }
+
+  #finishSummary(
+    fixedBytes: number,
+    largest: number,
+    values: number,
+    rows: number,
+    colCount: number,
+    retained: boolean,
+    gzip: number,
+  ): MemoryReadSummary {
+    const perRow = fixedBytes + colCount * 4;
+    const rowBytes = largest + perRow;
+    const totalBytes = values + rows * perRow;
+    if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(totalBytes))
+      throw new RangeError("Memory read size exceeds safe accounting units");
+    return Object.freeze({
+      rowBytes,
+      totalBytes,
+      residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES + gzip,
+      scratchBytes: 1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + 8 + 256 + colCount * 256,
+      ioBytes: retained ? 0 : MAX_READ_BYTES,
+    });
+  }
+
   /**
    * Synchronous resident fast path for `summary`: avoids allocating a per-call `AbortController`,
    * snapshot watch, `SpaceReader` wrapper, and generator when every requested column is currently
@@ -779,13 +814,7 @@ export class MemoryReads {
     if (taskClock.due()) return null;
     const firstChunk = input.chunk;
     const endChunk = firstChunk + Math.ceil(input.rows / MEMORY_CHUNK_ROWS);
-    let retained = true;
-    for (let chunk = firstChunk; chunk < endChunk; chunk++) {
-      if (this.source.retained?.(chunk) !== true) {
-        retained = false;
-        break;
-      }
-    }
+    const retained = this.#allRetained(firstChunk, endChunk);
     const colCount = input.columns.length;
     const charge = (retained ? 4096 : WORK) + 8 + 256 + colCount * 256;
     if (!context.budget.allocate(charge)) throw new PageBudgetError(charge);
@@ -796,18 +825,8 @@ export class MemoryReads {
       let largest = 0;
       let values = 0;
       for (let c = 0; c < colCount; c++) {
-        const id = cols[c];
-        if (id === undefined) throw new RangeError("Invalid memory read columns");
-        if (seenSet !== null) {
-          if (seenSet.has(id)) throw new RangeError("Invalid memory read columns");
-          seenSet.add(id);
-        } else {
-          for (let j = 0; j < c; j++) {
-            if (cols[j] === id) throw new RangeError("Invalid memory read columns");
-          }
-        }
-        const type = this.source.column(id)?.type;
-        if (type === undefined) throw new RangeError("Invalid memory read columns");
+        const type = this.#syncColumnType(cols, c, seenSet);
+        const id = cols[c] ?? 0;
         const layout = layoutOf(type);
         const isVarlen = layout === "varlen";
         fixedBytes += fixedRowBytesOf(type) + (isVarlen ? 4 : 0);
@@ -830,20 +849,9 @@ export class MemoryReads {
         }
         largest += max;
       }
-      const perRow = fixedBytes + colCount * 4;
-      const rowBytes = largest + perRow;
-      const totalBytes = values + input.rows * perRow;
-      if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(totalBytes))
-        throw new RangeError("Memory read size exceeds safe accounting units");
       context.signal.throwIfAborted();
       this.source.check();
-      return Object.freeze({
-        rowBytes,
-        totalBytes,
-        residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES,
-        scratchBytes: 1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + 8 + 256 + colCount * 256,
-        ioBytes: retained ? 0 : MAX_READ_BYTES,
-      });
+      return this.#finishSummary(fixedBytes, largest, values, input.rows, colCount, retained, 0);
     } finally {
       context.budget.free(charge);
     }
@@ -1514,9 +1522,7 @@ export class MemoryReads {
   ): Generator<Promise<unknown>, MemoryReadSummary | null, unknown> {
     const firstChunk = input.chunk,
       endChunk = firstChunk + Math.ceil(input.rows / MEMORY_CHUNK_ROWS);
-    let retained = true;
-    for (let chunk = firstChunk; chunk < endChunk; chunk++)
-      if (this.source.retained?.(chunk) !== true) retained = false;
+    const retained = this.#allRetained(firstChunk, endChunk);
     // The same charge as one one-row hint.
     const charge = (retained ? 4096 : WORK) + 8 + 256 + input.columns.length * 256;
     if (!context.budget.allocate(charge)) throw new PageBudgetError(charge);
@@ -1575,19 +1581,15 @@ export class MemoryReads {
         values += envelope.bytes * input.rows;
       }
       // One row: value bytes, then per column its fixed lanes, offsets and one validity word.
-      const perRow = fixedBytes + columns.length * 4;
-      const rowBytes = largest + perRow,
-        totalBytes = values + input.rows * perRow;
-      if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(totalBytes))
-        throw new RangeError("Memory read size exceeds safe accounting units");
-      return Object.freeze({
-        rowBytes,
-        totalBytes,
-        residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES + gzip,
-        scratchBytes:
-          1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + 8 + 256 + columns.length * 256,
-        ioBytes: retained ? 0 : MAX_READ_BYTES,
-      });
+      return this.#finishSummary(
+        fixedBytes,
+        largest,
+        values,
+        input.rows,
+        columns.length,
+        retained,
+        gzip,
+      );
     } finally {
       context.budget.free(charge);
     }
