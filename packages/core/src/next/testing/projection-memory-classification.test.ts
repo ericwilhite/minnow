@@ -301,6 +301,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       "u4",
       {
         id: column.integer(),
+        n: column.integer().nullable(),
         a: column.text().nullable(),
         b: column.text().nullable(),
         c: column.text().nullable(),
@@ -312,6 +313,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       "u2",
       {
         id: column.integer(),
+        n: column.integer().nullable(),
         body: column.text().nullable(),
         extra: column.text().nullable(),
       },
@@ -332,6 +334,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         await db.insert("u4", [
           {
             id: 1,
+            n: 0,
             a: "a".repeat(24 * MiB),
             b: "b".repeat(24 * MiB),
             c: "c".repeat(24 * MiB),
@@ -353,7 +356,8 @@ describe("projection expression memory classification and warm-cache eviction", 
         let error: unknown = null;
         const allocBytes = await trackLargeAllocs(async () => {
           try {
-            await db.execute("UPDATE u4 SET a = NULL, b = NULL, c = NULL, d = NULL");
+            // Assigning `n` leaves a..d unassigned so TableWriter.#update reads all 4 via readRowColumns.
+            await db.execute("UPDATE u4 SET n = 1");
           } catch (e) {
             error = e;
           }
@@ -368,7 +372,9 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // 1 row x two 24 MiB @ 64 MiB -> succeeds with exactly 48 MiB (never 112 MiB).
+    // 1 row x (16 MiB + 8 MiB) @ 64 MiB -> UPDATE SET n = 1 reads both columns once in pre-charged
+    // single-copy readRowColumns (24 MiB) and writes one staged memtable copy (16 + 8 = 24 MiB) =
+    // 48 MiB total (a double-copy readRows would exceed the 64 MiB cap).
     {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
@@ -379,7 +385,9 @@ describe("projection expression memory classification and warm-cache eviction", 
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([multi2]));
-        await db.insert("u2", [{ id: 1, body: "a".repeat(24 * MiB), extra: "b".repeat(24 * MiB) }]);
+        await db.insert("u2", [
+          { id: 1, n: 0, body: "a".repeat(16 * MiB), extra: "b".repeat(8 * MiB) },
+        ]);
         proto.close();
         ch.port1.close();
         ch.port2.close();
@@ -393,11 +401,12 @@ describe("projection expression memory classification and warm-cache eviction", 
       const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
       try {
         const allocBytes = await trackLargeAllocs(async () => {
-          await db.execute("UPDATE u2 SET body = NULL, extra = NULL");
+          await db.execute("UPDATE u2 SET n = 1");
         });
-        expect(allocBytes, "single-copy pre-charged readRows allocates exactly 48 MiB").toBe(
-          48 * MiB,
-        );
+        expect(
+          allocBytes,
+          "single-copy pre-charged readRowColumns (24 MiB) + staged write (24 MiB) allocates exactly 48 MiB",
+        ).toBe(48 * MiB);
       } finally {
         proto.close();
         ch.port1.close();
@@ -406,10 +415,10 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Multi-column order independence (44, 12) vs (12, 44) @ 64 MiB beside 5 MiB live.
+    // Multi-column order independence (22, 6) vs (6, 22) MiB (56 MiB working set) @ 64 MiB beside 5 MiB live.
     for (const [s1, s2] of [
-      [44 * MiB, 12 * MiB],
-      [12 * MiB, 44 * MiB],
+      [22 * MiB, 6 * MiB],
+      [6 * MiB, 22 * MiB],
     ] as const) {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
@@ -420,7 +429,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([multi2]));
-        await db.insert("u2", [{ id: 1, body: "a".repeat(s1), extra: "b".repeat(s2) }]);
+        await db.insert("u2", [{ id: 1, n: 0, body: "a".repeat(s1), extra: "b".repeat(s2) }]);
         proto.close();
         ch.port1.close();
         ch.port2.close();
@@ -448,7 +457,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         let error: unknown = null;
         const allocBytes = await trackLargeAllocs(async () => {
           try {
-            await db.execute("UPDATE u2 SET body = NULL, extra = NULL");
+            await db.execute("UPDATE u2 SET n = 1");
           } catch (e) {
             error = e;
           }
@@ -467,9 +476,10 @@ describe("projection expression memory classification and warm-cache eviction", 
       }
     }
 
-    // Cold and warm cache match at 128 MiB — feasible 21 x 5 MiB (105 MiB) succeeds
-    // both ways after idle writer forecast reclaim, and over-cap 22 x 5 MiB (110 MiB) refuses
-    // overCap: true both ways.
+    // Cold and warm cache match at 128 MiB — UPDATE SET n = n + 1 leaves `body` unassigned so
+    // readRows holds both the read vector and the staged new copy (2 x 2.5 MiB = 5 MiB/row):
+    // feasible 21 rows (105 MiB) succeeds both ways after idle writer forecast reclaim, and
+    // over-cap 22 rows (110 MiB) refuses overCap: true both ways.
     const run128 = async (rows: number, warm: boolean): Promise<unknown> => {
       const backend = new MemoryBackend();
       const writer = await openOwner({ backend, memoryLimitBytes: 512 * MiB });
@@ -481,7 +491,7 @@ describe("projection expression memory classification and warm-cache eviction", 
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([t]));
         for (let id = 1; id <= rows; id++)
-          await db.insert("t", [{ id, n: 0, body: "x".repeat(5 * MiB) }]);
+          await db.insert("t", [{ id, n: 0, body: "x".repeat(Math.round(2.5 * MiB)) }]);
         proto.close();
         ch.port1.close();
         ch.port2.close();
@@ -496,7 +506,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       try {
         if (warm) await db.query("SELECT count(length(body)) FROM t");
         try {
-          await db.execute("UPDATE t SET body = NULL");
+          await db.execute("UPDATE t SET n = n + 1");
           return null;
         } catch (e) {
           return e;
