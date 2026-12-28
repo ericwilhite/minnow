@@ -198,14 +198,6 @@ export class KeyModel {
     this.#retiring = [];
     this.#statements++;
     const affected = work();
-    // Only the rows it leaves count: one row may take a value that another gives up.
-    for (const { name, unique } of this.tables)
-      for (const column of unique) {
-        const values = this.all(name)
-          .map((row) => row[column] ?? null)
-          .filter((value) => value !== null);
-        if (new Set(values).size < values.length) this.#refused.add("23505");
-      }
     for (const { name, references, key, checked } of this.tables)
       for (const row of this.all(name)) {
         if (checked && row[sure(key[0])] === FORBIDDEN) this.#refused.add("23514");
@@ -299,6 +291,7 @@ export class KeyModel {
     return this.has(name, key) || this.retired(name, key) !== null;
   }
   #insertRow(table: Table, row: Row): void {
+    if (this.#repeats(table, row)) this.#refused.add("23505");
     const key = sure(keyOf(row, table.key));
     this.#rowsOf(table.name).set(token(key), row);
     this.#logs(table, "insert", null, row);
@@ -358,7 +351,7 @@ export class KeyModel {
         this.#refused.add("23502");
         continue;
       }
-      if (rows.has(token(to))) this.#refused.add("23505");
+      if (rows.has(token(to)) || this.#repeats(table, next)) this.#refused.add("23505");
       rows.set(token(to), next);
       if (!silent) this.#logs(table, "update", old, next);
       if (token(from) === token(to)) continue;
