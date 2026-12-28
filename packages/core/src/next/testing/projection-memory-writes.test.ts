@@ -395,10 +395,10 @@ describe("projection expression memory classification and warm-cache eviction", 
             run: () => db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]),
           },
           {
-            name: "UPDATE..RETURNING 4+6+8",
+            name: "UPDATE..RETURNING 6+8+10",
             run: () =>
               db.execute(
-                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 4)) + length(repeat(body, 6)) + length(repeat(body, 8)) AS big",
+                "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 6)) + length(repeat(body, 8)) + length(repeat(body, 10)) AS big",
               ),
           },
           {
@@ -451,7 +451,7 @@ describe("projection expression memory classification and warm-cache eviction", 
       // Every refused operation succeeds once cursors close.
       await db.insert("u", [{ id: 10, txt: null, arr: bigintLit, tarr: null }]);
       await db.execute(
-        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 4)) + length(repeat(body, 6)) + length(repeat(body, 8)) AS big",
+        "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 6)) + length(repeat(body, 8)) + length(repeat(body, 10)) AS big",
       );
       await db.execute(
         "UPDATE t SET n = n + 1 WHERE id = 1 RETURNING id, length(repeat(body, 1)) + length(repeat(body, 18)) AS big",
