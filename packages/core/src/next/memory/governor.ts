@@ -297,7 +297,7 @@ export interface Grant {
   /**
    * Returns held bytes to the governor: only holdings beyond what is allocated and beyond the
    * outstanding loan. Loan-backed bytes leave only through `repay` (else `LoanBackedReleaseError`,
-   * and nothing changes).
+   * and nothing changes). Zero bytes can always be returned: that wakes who waits.
    */
   release(bytes: number): void;
   /** Rule 5. */
@@ -1567,7 +1567,8 @@ class GrantImpl implements Grant {
   release(bytes: number): void {
     this.governor.assertMutable();
     if (this.closed) return;
-    const releasable = this.held - this.allocated - this.loan;
+    // Less than nothing while the loan's bytes are in use: `release(0)`, a wake, still succeeds.
+    const releasable = Math.max(0, this.held - this.allocated - this.loan);
     if (bytes > releasable) throw new LoanBackedReleaseError(this.label, bytes, releasable);
     this.held -= bytes;
     this.#giveBack(bytes);
