@@ -57,6 +57,10 @@ When a commit only touches rows your query filters out or columns it does not re
 - **`LIMIT` without a unique `ORDER BY`:** A `LIMIT` query without a deterministic `ORDER BY` keeps its previously chosen rows across skipped commits rather than picking a different valid subset.
 - **Floating-point sums:** `SUM()` over `DOUBLE PRECISION` or `REAL` keeps its previous rounded value across skipped commits, whereas a fresh run over a different physical row layout can differ in the last bit. Use `NUMERIC` when you need exact sums.
 
+### Queries that always run again
+
+Minnow cannot skip a query whose result can change without a change to its rows. These run after every commit to one of their tables: queries that use the current time or date (`NOW()`, `CURRENT_DATE`), random values, sequences, or full-text search. If such a query is slow and its tables change often, pass the time or date as a parameter, for example `WHERE placed_at >= $1` with the start of today, and open a new live query when the day changes.
+
 ## Results of one commit appear together
 
 One commit can change many of your live queries. Their new results reach the page together, in one turn. So a component that reads several live queries renders once for the commit, and does not show some of them before the commit and others after it.

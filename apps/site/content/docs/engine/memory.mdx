@@ -55,6 +55,8 @@ Building an index works the same way: `CREATE INDEX`, `db.reindex()` and migrati
 
 Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (a chain of plain joins over a small table runs up to about 640 hash joins under a 512 MiB cap, and about 380 under a 256 MiB cap; wider rows and computed values allow fewer) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
+Each `EXISTS`, `IN` subquery, and join needs about 0.6 to 0.8 MiB of such buffers, also when its tables are small. So a query that a program writes with 200 or more of them needs more than the 128 MiB default of a phone with 2 GB of memory. Join the table once and test its values with `CASE` or `bool_or()`, or split the query.
+
 ## Large values and the cap
 
 One stored value can be up to 64 MiB ([single-value limit](/docs/sql/ddl#data-types--javascript-mapping)), but writing or reading it needs working memory under `memoryLimitBytes` too. Each statement keeps copies of the value it is working on, so the largest value it can handle depends on how it writes. The largest value at the default 512 MiB cap, and at the 256 MiB default of a phone with 4 GB:
