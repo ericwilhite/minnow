@@ -18,11 +18,12 @@ import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { LiveStore } from "../owner/live-store.js";
 import { column, INT, tableInput } from "../write/test-support.js";
 import { until } from "./live-runtime.test-support.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
-vi.setConfig({ testTimeout: 120_000 });
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
 /** A column type, and SQL that gives a different value for each row `i` and patch `$1`. */
 const VALUES = {
