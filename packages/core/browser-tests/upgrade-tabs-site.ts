@@ -133,24 +133,49 @@ function bundler(id: string, plugins: Plugin[]) {
 
 /** One slow answer: when it was asked for, and when it was sent in full or the browser hung up. */
 export interface Download {
+  /** `worker`, or `empty` for a page that fetches the file itself. */
+  readonly by: string;
   readonly from: number;
   to?: number;
   whole?: boolean;
 }
 
-/** Sends `body` in twenty pieces over `ms`, unless the browser hangs up. */
-function trickle(response: ServerResponse, body: Buffer, ms: number): Download {
-  const download: Download = { from: Date.now() };
-  const size = Math.ceil(body.length / 20);
-  let sent = 0;
-  const timer = setInterval(() => {
-    response.write(body.subarray(sent, (sent += size)));
-    if (sent < body.length) return;
-    clearInterval(timer);
-    response.end();
-  }, ms / 20);
+/**
+ * How a file arrives over `ms`: evenly in twenty pieces, or the same in four bursts with nothing
+ * between them. `stallsOnce`: the first answer sends half the file and then nothing any more.
+ */
+export interface Slow {
+  readonly ms: number;
+  readonly how?: "evenly" | "in bursts" | "stallsOnce";
+}
+
+const PIECES = 20;
+const BURSTS = 4;
+
+/** Sends `body` as `slow` says, unless the browser hangs up. */
+function trickle(
+  response: ServerResponse,
+  by: string,
+  body: Buffer,
+  slow: Slow,
+  first: boolean,
+): Download {
+  const download: Download = { by, from: Date.now() };
+  const size = Math.ceil(body.length / PIECES);
+  const { ms, how = "evenly" } = slow;
+  const last = how === "stallsOnce" && first ? PIECES / 2 : PIECES;
+  const timers = Array.from({ length: last }, (_, i) => {
+    const part = (i + 1) / PIECES;
+    return setTimeout(
+      () => {
+        response.write(body.subarray(i * size, (i + 1) * size));
+        if (i === PIECES - 1) response.end();
+      },
+      ms * (how === "in bursts" ? Math.ceil(part * BURSTS) / BURSTS : part),
+    );
+  });
   response.on("close", () => {
-    clearInterval(timer);
+    for (const timer of timers) clearTimeout(timer);
     download.to = Date.now();
     download.whole = response.writableFinished;
   });
@@ -171,15 +196,15 @@ export class Site {
   policy: string | null = null;
   /** The network is gone: pages and files get no answer. The test's own reports still arrive. */
   away = false;
-  /** Files whose text arrives piece by piece, over so many milliseconds, by URL. */
-  readonly slow = new Map<string, number>();
+  /** Files that arrive slowly, by URL. */
+  readonly slow = new Map<string, Slow>();
   readonly downloads: Download[] = [];
   /** Files that answer 404. */
   readonly missing = new Set<string>();
   /** Files that a cache still holds as the first build with that URL had them. */
   readonly cached = new Set<string>();
-  /** Every request for a worker file, answered or not: how often a page tried to start one. */
-  readonly starts: string[] = [];
+  /** Files that a browser may keep, as the hashed files of a bundler usually are. */
+  readonly cacheable = new Set<string>();
   /** Builds whose files a deploy removed. */
   readonly removed = new Set<Build>();
   /** The builds whose worker file was served, in order. */
@@ -225,7 +250,6 @@ export class Site {
       }
       // Where builds share a URL, the server has the file of the newest one.
       const builds = [...this.#builds];
-      if (builds.some(({ worker }) => worker === url.pathname)) this.starts.push(url.pathname);
       if (!this.cached.has(url.pathname)) builds.reverse();
       for (const candidate of builds) {
         const file =
@@ -235,10 +259,24 @@ export class Site {
         if (file === undefined) continue;
         const text = this.replaced.get(url.pathname);
         if (url.pathname === candidate.worker) this.workers.push(candidate);
-        response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
+        response.writeHead(200, {
+          "content-type": "text/javascript",
+          "cache-control": this.cacheable.has(url.pathname)
+            ? "public, max-age=31536000, immutable"
+            : "no-store",
+        });
         const slow = this.slow.get(url.pathname);
         if (slow === undefined) response.end(text ?? file);
-        else this.downloads.push(trickle(response, Buffer.from(text ?? file), slow));
+        else
+          this.downloads.push(
+            trickle(
+              response,
+              String(request.headers["sec-fetch-dest"]),
+              Buffer.from(text ?? file),
+              slow,
+              this.downloads.length === 0,
+            ),
+          );
         return;
       }
       response.writeHead(404, { "cache-control": "no-store" }).end();

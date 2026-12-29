@@ -105,6 +105,11 @@ export class App {
     return found;
   }
 
+  /** How often a page started the worker file of `build`. */
+  starts({ worker }: Build): number {
+    return this.site.reports.filter(({ kind, url }) => kind === "start" && url === worker).length;
+  }
+
   /** Builds whose owner worker was fetched, in order: who hosted the database. */
   hosts(): string[] {
     return this.site.workers.map(({ id }) => id);

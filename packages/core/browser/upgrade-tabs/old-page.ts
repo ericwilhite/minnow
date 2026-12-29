@@ -10,12 +10,18 @@ const text = (value: string) => `'${value}'`;
 runTab({
   build: BUILD,
   async open(config, emit) {
-    db = new MinnowDatabaseClient(() => new Worker(WORKER_URL, { type: "module" }), {
-      store: { kind: config.store, name: config.db },
-      whenSuperseded: config.whenSuperseded ?? "reload",
-      onSuperseded: ({ reloading }) => emit("superseded", { reloading }),
-      onWorkerError: ({ context, error }) => emit("error", failure(`worker: ${context}`, error)),
-    });
+    db = new MinnowDatabaseClient(
+      () => {
+        emit("start", { url: WORKER_URL });
+        return new Worker(WORKER_URL, { type: "module" });
+      },
+      {
+        store: { kind: config.store, name: config.db },
+        whenSuperseded: config.whenSuperseded ?? "reload",
+        onSuperseded: ({ reloading }) => emit("superseded", { reloading }),
+        onWorkerError: ({ context, error }) => emit("error", failure(`worker: ${context}`, error)),
+      },
+    );
     await db.ready();
     await db.execute("CREATE TABLE IF NOT EXISTS log (id TEXT NOT NULL)");
   },

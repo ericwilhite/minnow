@@ -24,7 +24,10 @@ export interface Report {
   readonly tab: string;
   readonly load: string;
   readonly build: string;
-  readonly kind: "load" | "open" | "answer" | "sent" | "ack" | "superseded" | "deleted" | "error";
+  readonly kind:
+    "load" | "start" | "open" | "answer" | "sent" | "ack" | "superseded" | "deleted" | "error";
+  /** `start`: the file of the worker that the page starts now. */
+  readonly url?: string;
   readonly ids?: readonly string[];
   readonly reloading?: boolean;
   readonly where?: string;

@@ -30,7 +30,10 @@ runTab({
         ...APP_VERSION,
         locks: navigator.locks,
         platform: { mobile: false },
-        createOwnerWorker: () => new Worker(WORKER_URL, { type: "module", name: config.store }),
+        createOwnerWorker: () => {
+          emit("start", { url: WORKER_URL });
+          return new Worker(WORKER_URL, { type: "module", name: config.store });
+        },
         openBroker: () => new SharedWorker(BROKER_URL, { type: "module" }).port,
         context: () => ({
           kind: "page",

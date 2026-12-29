@@ -54,9 +54,6 @@ test.beforeAll(async () => {
   ]);
 });
 
-const startsOf = (app: App, { worker }: Build): number =>
-  app.site.starts.filter((url) => url === worker).length;
-
 /** The longest time between two acknowledged writes of `tab` from `since` on. */
 function longestStall(app: App, tab: string, since: number): number {
   const times = [since, ...app.site.of(tab, "ack").map(({ t }) => t), Date.now()];
@@ -78,12 +75,12 @@ for (const store of ["opfs", "indexeddb"] as const) {
         await app.open("new", { work: "write" });
         await app.answers("new", newer);
         await app.answersAfter(["old"], Date.now());
-        const before = startsOf(app, current);
+        const before = app.starts(current);
         const closed = Date.now();
         await app.close("new");
         await page.waitForTimeout(5_000);
         expect
-          .soft(startsOf(app, current) - before, "tries to start the missing worker")
+          .soft(app.starts(current) - before, "tries to start the missing worker")
           .toBeLessThan(MOST_STARTS);
         if (whenSuperseded === "reload") {
           await app.answers("old", newer, FILE_GONE_MS);
@@ -107,7 +104,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
     context,
   }) => {
     await withApp(context, store, current, async (app) => {
-      app.site.slow.set(current.worker, SLOW_FILE_MS);
+      app.site.slow.set(current.worker, { ms: SLOW_FILE_MS });
       const opened = Date.now();
       const tabs = ["a", "b", "c"];
       await Promise.all(tabs.map((tab) => app.open(tab, { work: "write" })));
@@ -117,7 +114,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         type: "first answers of the tabs",
         description: times.map((ms) => `${String(Math.round(ms))} ms`).join(", "),
       });
-      expect(startsOf(app, current), "starts of the worker").toBe(1);
+      expect(app.starts(current), "starts of the worker").toBe(1);
       expect(Math.max(...times)).toBeLessThan(SLOW_FILE_MS + 3_000);
       await app.audit("a", [current]);
     });
@@ -136,11 +133,11 @@ for (const store of ["opfs", "indexeddb"] as const) {
       app.site.missing.add(current.worker);
       await app.open("new", { work: "write" });
       await app.answers("new", newer);
-      const before = startsOf(app, current);
+      const before = app.starts(current);
       const closed = Date.now();
       await app.close("new");
       await app.answersAfter(["old", "other"], closed + 1_000);
-      expect(startsOf(app, current) - before, "tries to start the missing worker").toBeLessThan(
+      expect(app.starts(current) - before, "tries to start the missing worker").toBeLessThan(
         MOST_STARTS,
       );
       expect(app.hosts().at(-1)).toBe(redeployed.id);
@@ -164,7 +161,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         longestStall(app, "old", opened),
         "longest pause of the old tab's writes",
       ).toBeLessThan(LONGEST_STALL_MS);
-      expect(startsOf(app, newer), "tries to start the missing worker").toBeLessThan(MOST_STARTS);
+      expect(app.starts(newer), "tries to start the missing worker").toBeLessThan(MOST_STARTS);
       await app.answers("new", newer);
       expect(app.reloads("old")).toBe(0);
       await app.audit("old", [current, newer]);
@@ -181,7 +178,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await page.waitForTimeout(8_000);
       expect(app.reloads("new")).toBeLessThanOrEqual(1);
       expect
-        .soft(startsOf(app, current), "starts of the wrong worker")
+        .soft(app.starts(current), "starts of the wrong worker")
         .toBeLessThan(MOST_STARTS * (1 + app.reloads("new")));
       await expect
         .poll(() => app.site.of("new", "error").at(-1)?.name, { timeout: 12_000 })

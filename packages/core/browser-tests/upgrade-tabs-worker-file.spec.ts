@@ -25,9 +25,6 @@ test.beforeAll(async () => {
   ]);
 });
 
-const startsOf = (app: App, { worker }: Build): number =>
-  app.site.starts.filter((url) => url === worker).length;
-
 const firstAnswer = (app: App, tab: string, since: number, build?: string): number =>
   Math.round((app.site.of(tab, "answer", build).find(({ t }) => t > since)?.t ?? NaN) - since);
 
@@ -56,46 +53,59 @@ const note = (type: string, value: unknown): void => {
   test.info().annotations.push({ type, description: JSON.stringify(value) });
 };
 
-// The store plays no part before the worker runs, so each time is tried over one of them.
-for (const [store, seconds] of [
-  ["opfs", 25],
-  ["indexeddb", 40],
+/** When each request for the slow file arrived and ended, in seconds since `since`. */
+const downloads = (app: App, since: number): string[] =>
+  app.site.downloads.map(({ by, from, to = Date.now(), whole }) => {
+    const [asked, over] = [from, to].map((t) => ((t - since) / 1_000).toFixed(1));
+    return `${by === "worker" ? "worker" : "page"} ${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
+  });
+
+// The store plays no part before the worker runs, so each file is tried over one of them.
+const [CACHEABLE, NOT_FETCHED] = [", and may be cached", ", and the page may not fetch"];
+for (const [store, count, file, slow, extra = ""] of [
+  ["opfs", 1, "needs 25 s", { ms: 25_000 }],
+  ["opfs", 2, "needs 25 s", { ms: 25_000 }],
+  ["indexeddb", 2, "needs 25 s", { ms: 25_000 }, NOT_FETCHED],
+  ["indexeddb", 1, "needs 40 s", { ms: 40_000 }],
+  ["indexeddb", 2, "needs 40 s", { ms: 40_000 }],
+  ["opfs", 2, "needs 40 s", { ms: 40_000 }, CACHEABLE],
+  ["opfs", 1, "needs 120 s", { ms: 120_000 }, CACHEABLE],
+  ["indexeddb", 2, "needs 120 s", { ms: 120_000 }],
+  ["opfs", 2, "arrives in four bursts, 10 s apart", { ms: 40_000, how: "in bursts" }],
+  ["indexeddb", 2, "stops halfway once", { ms: 10_000, how: "stallsOnce" }],
+  ["opfs", 1, "stops halfway once", { ms: 10_000, how: "stallsOnce" }, CACHEABLE],
 ] as const)
-  for (const count of [1, 2])
-    test(`${store}: ${String(count)} new tab(s) work though the worker file needs ${String(seconds)} s`, async ({
-      context,
-    }) => {
-      test.setTimeout(240_000);
-      await withApp(context, store, current, async (app) => {
-        app.site.slow.set(current.worker, seconds * 1_000);
-        const opened = Date.now();
-        const tabs = ["a", "b"].slice(0, count);
-        for (const tab of tabs) {
-          const page = await app.open(tab, { work: "write" });
-          if (count > 1) await page.waitForTimeout(2_000);
-        }
-        const end = opened + 180_000;
-        const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
-        while (!answered() && Date.now() < end) await new Promise((next) => setTimeout(next, 200));
-        note(
-          "first answers, ms",
-          tabs.map((tab) => firstAnswer(app, tab, opened)),
-        );
-        note("starts of the worker", startsOf(app, current));
-        note(
-          "requests for its file, s",
-          app.site.downloads.map(({ from, to = Date.now(), whole }) => {
-            const [asked, over] = [from, to].map((t) => ((t - opened) / 1_000).toFixed(1));
-            return `${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
-          }),
-        );
-        for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
-        expect(answered(), "every tab works in the end").toBe(true);
-        // The guide: tries of 15, 30, 60 and 120 s.
-        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
-        await app.audit("a", [current]);
-      });
+  test(`${store}: ${String(count)} new tab(s) work though the worker file ${file}${extra}`, async ({
+    context,
+  }) => {
+    test.setTimeout(300_000);
+    await withApp(context, store, current, async (app) => {
+      app.site.slow.set(current.worker, slow);
+      if (extra === CACHEABLE) app.site.cacheable.add(current.worker);
+      // The page may send its reports to this test, and nothing else.
+      if (extra === NOT_FETCHED) app.site.policy = `connect-src ${app.site.origin}/report`;
+      const opened = Date.now();
+      const tabs = ["a", "b"].slice(0, count);
+      for (const tab of tabs) {
+        const page = await app.open(tab, { work: "write" });
+        if (count > 1) await page.waitForTimeout(2_000);
+      }
+      const end = opened + 260_000;
+      const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
+      while (!answered() && Date.now() < end) await new Promise((next) => setTimeout(next, 200));
+      note(
+        "first answers, ms",
+        tabs.map((tab) => firstAnswer(app, tab, opened)),
+      );
+      note("starts of the worker", app.starts(current));
+      note("requests for its file, s", downloads(app, opened));
+      for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
+      expect(answered(), "every tab works in the end").toBe(true);
+      // The guide: tries of 15, 30, 60 and 120 s.
+      expect(app.starts(current), "starts of the worker").toBeLessThanOrEqual(4);
+      await app.audit("a", [current]);
     });
+  });
 
 // Just less than the 15 s of the first try, so the second tab waits for as long as a tab can.
 for (const store of ["opfs", "indexeddb"] as const)
@@ -104,7 +114,7 @@ for (const store of ["opfs", "indexeddb"] as const)
   }) => {
     test.setTimeout(60_000);
     await withApp(context, store, current, async (app) => {
-      app.site.slow.set(current.worker, 14_500);
+      app.site.slow.set(current.worker, { ms: 14_500 });
       const opened = Date.now();
       for (const tab of ["a", "b"]) await app.open(tab, { work: "write" });
       for (const tab of ["a", "b"]) await app.answers(tab, current, 40_000);
@@ -112,7 +122,7 @@ for (const store of ["opfs", "indexeddb"] as const)
         "first answers, ms",
         ["a", "b"].map((tab) => firstAnswer(app, tab, opened)),
       );
-      note("starts of the worker", startsOf(app, current));
+      note("starts of the worker", app.starts(current));
       for (const tab of ["a", "b"])
         expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
       await app.audit("a", [current]);
@@ -142,7 +152,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
           note("longest pause of the older tab, ms", longestPause(app, "old", opened));
           note("told to the older tab", told(app, "old", opened));
           note("told to the new tab", told(app, "new", opened));
-          note("starts of its worker", startsOf(app, next));
+          note("starts of its worker", app.starts(next));
           expect
             .soft(longestPause(app, "old", opened), "pause of the older tab")
             .toBeLessThan(5_000);
@@ -150,7 +160,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
           expect
             .soft(app.site.of("new", "error").at(-1), "the new tab says why it does not work")
             .toMatchObject({ name: "SupersededError", reason: "workerUnavailable" });
-          expect(startsOf(app, next), "starts of its worker").toBeLessThan(10);
+          expect(app.starts(next), "starts of its worker").toBeLessThan(10);
           await app.answersAfter(["old"], Date.now());
 
           app.site.missing.delete(next.worker);
@@ -272,7 +282,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         Object.assign(window, { setTimeout: slow });
       }, seconds * 1_000);
       await withApp(context, store, current, async (app) => {
-        app.site.slow.set(current.worker, 25_000);
+        app.site.slow.set(current.worker, { ms: 25_000 });
         const opened = Date.now();
         const page = await app.open("hidden", { background: true, work: "write" });
         await page.waitForTimeout(2_000);
@@ -285,18 +295,12 @@ for (const store of ["opfs", "indexeddb"] as const) {
           "first answers, ms",
           tabs.map((tab) => firstAnswer(app, tab, opened)),
         );
-        note("starts of the worker", startsOf(app, current));
-        note(
-          "requests for its file, s",
-          app.site.downloads.map(({ from, to = Date.now(), whole }) => {
-            const [asked, over] = [from, to].map((t) => ((t - opened) / 1_000).toFixed(1));
-            return `${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
-          }),
-        );
+        note("starts of the worker", app.starts(current));
+        note("requests for its file, s", downloads(app, opened));
         for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
         expect(answered(), "both tabs work in the end").toBe(true);
         for (const tab of tabs) expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
-        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
+        expect(app.starts(current), "starts of the worker").toBeLessThanOrEqual(4);
         await app.audit("seen", [current]);
       });
     });
