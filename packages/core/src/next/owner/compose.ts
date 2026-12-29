@@ -113,6 +113,7 @@ import { PlanningError } from "../lower/errors.js";
 import { nullLiteral } from "../lower/literals.js";
 import { resultColumn } from "../lower/result.js";
 import { createExecutor } from "../exec/create.js";
+import { compileFastPoint } from "../exec/fast-point.js";
 import { bindParameter } from "../exec/parameters.js";
 import { compileTableRules } from "../exec/rules.js";
 import { ResultChannel, type ResultFrame, type ResultStream } from "../exec/result.js";
@@ -706,7 +707,12 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   #context(catalog: CatalogView): PlannerContext {
-    return { catalog, statistics: this.#statistics, costs: this.#options.costs ?? EXECUTOR_COSTS };
+    return {
+      catalog,
+      statistics: this.#statistics,
+      costs: this.#options.costs ?? EXECUTOR_COSTS,
+      capBytes: this.#options.governor.capBytes,
+    };
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
@@ -739,35 +745,38 @@ class ComposedEngine implements CatalogOwnerEngine {
       !this.#drifted(exact.lowered)
     )
       return exact;
-    const parameterized = this.#options.planner.parameterize(text);
-    if (parameterized !== null) {
-      const key = `${prefix}normalized\u0000${parameterized.key}`;
-      let cached = this.#plans.get(key);
-      if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
-        this.#plans.delete(key);
-        cached = undefined;
+    for (let dml = true; ; dml = false) {
+      const parameterized = this.#options.planner.parameterize(text, dml);
+      if (parameterized !== null) {
+        const key = `${prefix}normalized\u0000${parameterized.key}`;
+        let cached = this.#plans.get(key);
+        if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
+          this.#plans.delete(key);
+          cached = undefined;
+        }
+        if (
+          cached === undefined ||
+          (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
+        ) {
+          const result = this.#options.planner.lowerParameterized(parameterized, context);
+          cached =
+            result.kind === "notParameterizable"
+              ? result
+              : {
+                  kind: "parameterized",
+                  template: result,
+                  planned: toPlanned(result.statement),
+                };
+          this.#plans.set(key, cached);
+        }
+        if (cached.kind === "parameterized")
+          return {
+            ...cached.planned,
+            text,
+            parameterization: { template: cached.template, text: parameterized },
+          };
       }
-      if (
-        cached === undefined ||
-        (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
-      ) {
-        const result = this.#options.planner.lowerParameterized(parameterized, context);
-        cached =
-          result.kind === "notParameterizable"
-            ? result
-            : {
-                kind: "parameterized",
-                template: result,
-                planned: toPlanned(result.statement),
-              };
-        this.#plans.set(key, cached);
-      }
-      if (cached.kind === "parameterized")
-        return {
-          ...cached.planned,
-          text,
-          parameterization: { template: cached.template, text: parameterized },
-        };
+      if (!dml || parameterized?.dmlSlots === undefined) break;
     }
     if (exact !== undefined) this.#plans.delete(textKey);
     const planned = toPlanned(this.#options.planner.lower(text, context));
@@ -1102,15 +1111,15 @@ function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
 function isSyncEligibleQuery(lowered: LoweredStatement): boolean {
   if (lowered.kind !== "query") return false;
   if (lowered.pointRead) return true;
+  if (lowered.plan.volatile || lowered.plan.hasRowLocking === true) return false;
   if (
-    lowered.plan.volatile ||
-    lowered.reads.length !== 0 ||
-    lowered.plan.initPlans.length !== 0 ||
-    lowered.plan.hasRowLocking === true
+    lowered.reads.length === 0 &&
+    lowered.plan.initPlans.length === 0 &&
+    (lowered.plan.root.op === "values" ||
+      (lowered.plan.root.op === "project" && lowered.plan.root.input.op === "values"))
   )
-    return false;
-  const root = lowered.plan.root;
-  return root.op === "values" || (root.op === "project" && root.input.op === "values");
+    return true;
+  return compileFastPoint(lowered.plan) !== null;
 }
 
 function toPlanned(lowered: LoweredStatement): PlannedStatement {

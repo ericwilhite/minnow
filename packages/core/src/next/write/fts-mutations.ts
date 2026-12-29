@@ -20,6 +20,8 @@ interface Entry {
   readonly tableId: number;
   schemaVersion: number;
   commit: FtsMutationCommit | null;
+  /** True once a checkpoint `pending()` walk has yielded this entry and may soon cover it. */
+  read: boolean;
   previous: Entry | null;
   next: Entry | null;
 }
@@ -56,7 +58,7 @@ export class FtsMutations {
     if (this.#active || this.#closed || this.#readers > 0) return extra;
     let reclaimable = 0;
     const freedRefs = new Map<FtsMutationCommit, number>();
-    for (const e of this.#entries.values()) {
+    for (let e = this.#first; e !== null; e = e.next) {
       const c = e.commit;
       if (c && (c.state === "preparing" || (c.state === "committed" && c.lsn > this.#covered)))
         continue;
@@ -69,6 +71,29 @@ export class FtsMutations {
   }
   get appliedLsn(): number {
     return this.#applied;
+  }
+  /** True when `tableId` already holds an unread, uncovered committed invalidation at `schemaVersion`. */
+  hasActive(tableId: number, schemaVersion?: number): boolean {
+    if (this.#closed || this.#active !== null || this.#readers > 0) return false;
+    const entry = this.#entries.get(tableId);
+    if (entry === undefined || entry.read) return false;
+    if (schemaVersion !== undefined && entry.schemaVersion !== schemaVersion) return false;
+    const commit = entry.commit;
+    return commit?.state === "committed" && commit.lsn > this.#covered;
+  }
+  #needsNewEntry(
+    existing: Entry | undefined,
+    schemaVersion: number,
+    readerActive: boolean,
+  ): boolean {
+    if (existing === undefined) return true;
+    const commit = existing.commit;
+    if (commit?.state === "cancelled") return false;
+    return (
+      existing.read ||
+      existing.schemaVersion !== schemaVersion ||
+      (commit?.state === "committed" && (commit.lsn <= this.#covered || readerActive))
+    );
   }
   #charge(n: number): void {
     if (!this.budget.allocate(n)) throw new ParseBudgetError(n);
@@ -97,16 +122,21 @@ export class FtsMutations {
     this.#active = commit;
     let unused = 0;
     try {
+      let readerActive = this.#readers > 0;
       let count = 0;
       for (const e of source()) {
-        if (e === null) await pauseIfDue(signal ? { signal } : undefined);
-        else if (!this.#entries.has(e.tableId)) count++;
+        if (e === null) {
+          await pauseIfDue(signal ? { signal } : undefined);
+          if (this.#readers > 0) readerActive = true;
+        } else if (this.#needsNewEntry(this.#entries.get(e.tableId), e.schemaVersion, readerActive))
+          count++;
       }
       this.#charge(count * FTS_MUTATION_ENTRY_BYTES);
       unused = count * FTS_MUTATION_ENTRY_BYTES;
       for (const e of source()) {
         if (e === null) {
           await pauseIfDue(signal ? { signal } : undefined);
+          if (this.#readers > 0) readerActive = true;
           continue;
         }
         const existing = this.#entries.get(e.tableId);
@@ -115,14 +145,20 @@ export class FtsMutations {
             this.#dropCommit(existing);
             existing.schemaVersion = e.schemaVersion;
             existing.commit = commit;
+            existing.read = false;
             commit.refs++;
+            continue;
           }
-          continue;
+          if (!this.#needsNewEntry(existing, e.schemaVersion, readerActive || this.#readers > 0))
+            continue;
         }
+        if (unused >= FTS_MUTATION_ENTRY_BYTES) unused -= FTS_MUTATION_ENTRY_BYTES;
+        else this.#charge(FTS_MUTATION_ENTRY_BYTES);
         const entry: Entry = {
           tableId: e.tableId,
           schemaVersion: e.schemaVersion,
           commit,
+          read: false,
           previous: this.#last,
           next: null,
         };
@@ -131,7 +167,6 @@ export class FtsMutations {
         this.#last = entry;
         this.#entries.set(e.tableId, entry);
         commit.refs++;
-        unused -= FTS_MUTATION_ENTRY_BYTES;
       }
       if (unused !== 0) throw new Error("FTS mutation source changed during preparation");
       return commit;
@@ -170,8 +205,10 @@ export class FtsMutations {
       while (entry !== null) {
         await pauseIfDue(signal ? { signal } : undefined);
         const c = entry.commit;
-        if (c?.state === "committed" && c.lsn > after && c.lsn <= bound)
+        if (c?.state === "committed" && c.lsn > after && c.lsn <= bound) {
+          entry.read = true;
           yield { tableId: entry.tableId, schemaVersion: entry.schemaVersion, lsn: c.lsn };
+        }
         // A checkpoint visits the prefix it borrowed, never an indefinitely growing tail.
         if (entry === end) break;
         entry = entry.next;
@@ -200,13 +237,17 @@ export class FtsMutations {
     });
   }
   async #reclaim(): Promise<void> {
-    for (const e of this.#entries.values()) {
+    let e = this.#first;
+    while (e !== null) {
       await pauseIfDue();
       if (this.#active || this.#closed || this.#readers > 0) return;
+      const next = e.next;
       const c = e.commit;
-      if (!c || c.state === "preparing" || (c.state === "committed" && c.lsn > this.#covered))
+      if (!c || c.state === "preparing" || (c.state === "committed" && c.lsn > this.#covered)) {
+        e = next;
         continue;
-      this.#entries.delete(e.tableId);
+      }
+      if (this.#entries.get(e.tableId) === e) this.#entries.delete(e.tableId);
       if (e.previous) e.previous.next = e.next;
       else this.#first = e.next;
       if (e.next) e.next.previous = e.previous;
@@ -215,6 +256,7 @@ export class FtsMutations {
       e.next = null;
       this.#dropCommit(e);
       this.#free(FTS_MUTATION_ENTRY_BYTES);
+      e = next;
     }
   }
   async close(): Promise<void> {

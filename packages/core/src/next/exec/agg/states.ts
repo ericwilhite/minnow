@@ -592,8 +592,8 @@ const SLOT_BYTES = 8;
 
 /**
  * Per-group exact sum: an f64 part within ±LIMIT, plus a 128-bit limb carry, plus an exact BigInt
- * offset for whatever does not fit 128 bits (created at the first such group, charged at
- * `HUGE_BYTES` per group). A carry addition that overflows leaves the wrapped value in the carry
+ * offset for whatever does not fit 128 bits (its array is made for the first such group, and each
+ * offset charges its own size). A carry addition that overflows leaves the wrapped value in the carry
  * and moves ±2^128 into the offset (both operands had that sign), so the offset is touched once per
  * overflow, never per row; only inputs already past 128 bits add to it directly.
  */
@@ -615,6 +615,7 @@ class ExactSums {
       if (word !== 0) carried = true;
     }
     if (carried) this.carried++;
+    this.#seeCarry(group);
     this.bound = Math.max(this.bound, Math.abs(this.sums[group] ?? 0));
     const wide = row.integer();
     if (wide !== 0n) this.#setOffset(group, wide);
@@ -636,6 +637,8 @@ class ExactSums {
   bound = 0;
   /** Groups whose carry is nonzero (so emit can pick the safe tier quickly). */
   carried = 0;
+  /** The top word of the largest |carry| so far, as `magnitude` reads it. */
+  #top = 0;
   /** The offsets past 128 bits, or null while every total fits the carry. */
   wide: bigint[] | null = null;
   /** Per group: the `bigintBytes` charged for its offset (0 while it is 0n). */
@@ -706,6 +709,22 @@ class ExactSums {
       this.#setOffset(g, offset + ((t[at * 4 + 3] ?? 0) >>> 31 === 1 ? -TWO128 : TWO128));
     }
     this.carried += 1;
+    this.#seeCarry(g);
+  }
+  #seeCarry(g: number): void {
+    const word = (this.carry[4 * g + 3] ?? 0) | 0,
+      size = word < 0 ? ~word : word;
+    if (size > this.#top) this.#top = size;
+  }
+  /** No |total| of a group is past this while no offset exists. */
+  get magnitude(): number {
+    return LIMIT + (this.carried === 0 ? 0 : (this.#top + 1) * 2 ** 96);
+  }
+  /** What the offset arrays take when the first offset is made, for `groups` groups. */
+  offsetArrayBytes(groups: number): number {
+    if (this.wide !== null) return 0;
+    const { length } = this.sums;
+    return (8 + SLOT_BYTES) * (groups <= length ? length : grownCapacity(length, groups));
   }
   /** Adds an exact value of any size (an input past 128 bits) to group g. */
   addBig(g: number, value: bigint): void {
@@ -769,6 +788,13 @@ class ExactSums {
       (this.wide?.[g] ?? 0n)
     );
   }
+  /** Replaces group g's sum, which has no offset, with limb slot `at` of `t`. */
+  setLimbs(g: number, t: Uint32Array, at: number): void {
+    this.sums[g] = 0;
+    this.carry.set(t.subarray(4 * at, 4 * at + 4), 4 * g);
+    this.carried += 1;
+    this.#seeCarry(g);
+  }
   /** Replaces group g's sum with `value` (exact, any size). */
   set(g: number, value: bigint): void {
     this.sums[g] = 0;
@@ -781,6 +807,7 @@ class ExactSums {
       this.#setOffset(g, value - low);
     }
     this.carried += 1;
+    this.#seeCarry(g);
   }
   close(): void {
     this.#memory.close();
@@ -2511,6 +2538,13 @@ const SCALE_MIXED = -1;
 const FIXED_GROUPS = 1024;
 const FIXED_COEFFICIENT = 1e12;
 
+/** Coefficients under it, added up as numbers with their rounding, fit 128 bits with their sign. */
+const CARRY_LIMIT = 2 ** 126;
+/** PostgreSQL's largest NUMERIC has 147,455 digits: 61,229 bytes, and the count's bits. */
+const LARGEST_SUM_BYTES = 64 * 1024;
+/** What a coefficient grows by, at most, when its scale is raised by `digits`. */
+const scaleBytes = (digits: number): number => 8 + Math.ceil(0.4153 * digits);
+
 class DecimalSumAccumulator implements Accumulator {
   static readonly #checkPage: EncodedPageCheck = (view) =>
     view.allNull ||
@@ -2610,11 +2644,11 @@ class DecimalSumAccumulator implements Accumulator {
     }
     if (this.#scale === scale) return 0;
     if (this.#scale >= 0) {
-      this.#scales[0] = this.#scale;
+      this.#setScale(0, this.#scale);
       this.#scale = SCALE_MIXED;
     }
     if ((this.#sums.has[0] ?? 0) === 0) {
-      this.#scales[0] = scale;
+      this.#setScale(0, scale);
       return 0;
     }
     const current = this.#scales[0] ?? 0;
@@ -2653,25 +2687,104 @@ class DecimalSumAccumulator implements Accumulator {
   restore(group: number, row: StateReader): void {
     this.grow(group + 1);
     this.#sums.restore(group, row);
-    this.#scales[group] = row.number();
+    this.#setScale(group, row.number());
     this.#flags[group] = row.number();
     this.#counts[group] = row.number();
     this.#scale = SCALE_MIXED;
   }
 
-  growthBytes(groups: number): number {
-    // PG's maximum coefficient plus count bits fits 62KiB. A pending scale alignment
-    // can first promote each group to the wide tier; include its fields and coefficient.
-    // The fixed scratch is precharged separately before arithmetic/size inspection.
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+  ): number {
     return (
       this.#sums.growthBytes(groups) +
       arrayGrowth(this.#flags.length, groups, 11) +
       (grownCapacity(this.#flags.length, groups) <= FIXED_GROUPS && groups > this.#flags.length
         ? arrayGrowth(this.#partials.length, groups, 18)
         : 0) +
-      16 * Math.max(groups, this.#sums.sums.length) +
-      64 * 1024 * groups
+      this.#offsetGrowth(groups, vector, rows, selection)
     );
+  }
+  /**
+   * What the sums past 128 bits may take after a batch. None are made while the batch's values,
+   * aligned and added to the largest sum so far, stay within them. Past that a group takes at most
+   * what its values take aligned, and what its sum gains when its own scale is raised.
+   */
+  #offsetGrowth(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+  ): number {
+    const reader = vector === null ? null : readerOf(vector);
+    if (reader?.empty === true || rows <= 0) return 0;
+    const sums = this.#sums,
+      touched = Math.min(rows, groups),
+      most = touched * LARGEST_SUM_BYTES + sums.offsetArrayBytes(groups),
+      declared = this.#precision === null ? Infinity : 10 ** this.#precision;
+    // An argument that is computed later has only its type, and its values can be of any form.
+    if (reader === null) return most;
+    const data = reader.flat.data as DecimalData,
+      coefficients = data.coefficients,
+      active = selection?.rows ?? null;
+    let least = data.scale ?? Infinity,
+      scale = data.scale ?? 0;
+    if (data.scale === null)
+      for (let k = 0; k < rows; k++) {
+        const i = active === null ? k : (active[k] ?? 0);
+        if (!validAt(reader.validity, i)) continue;
+        const slot = slotAt(reader, i);
+        if (specialAt(data, slot) !== 0) continue;
+        const s = scaleAt(data, slot);
+        if (s < least) least = s;
+        if (s > scale) scale = s;
+      }
+    if (least === Infinity) return 0;
+    const to = Math.max(scale, this.#mostScale);
+    if (coefficients.repr !== "wide" && sums.wide === null) {
+      const largest = Math.min(
+        coefficients.repr === "safe" ? 2 ** 53 : 2 ** (coefficients.repr === "int64" ? 63 : 127),
+        declared,
+      );
+      if (this.#aligned(to) + rows * largest * 10 ** (to - least) < CARRY_LIMIT) return 0;
+    }
+    let bytes = 0;
+    if (coefficients.repr !== "wide") bytes = rows * (16 + scaleBytes(to - least));
+    else
+      for (let k = 0; k < rows; k++) {
+        const i = active === null ? k : (active[k] ?? 0);
+        if (!validAt(reader.validity, i)) continue;
+        const slot = slotAt(reader, i);
+        bytes +=
+          bigintBytes(coefficients.values[slot] ?? 0n) + scaleBytes(to - scaleAt(data, slot));
+      }
+    // A carry that overflows makes the least offset, and a sum of many values has two bytes more.
+    const raised = scaleBytes(Math.max(0, to - this.#leastScale));
+    return Math.min(
+      most,
+      bytes + touched * (bigintBytes(TWO128) + 16 + raised) + sums.offsetArrayBytes(groups),
+    );
+  }
+  /** No |sum| is past this once every group has the scale `to`, while no offset exists. */
+  #aligned(to: number): number {
+    return this.#scale === SCALE_NONE
+      ? 0
+      : this.#sums.magnitude * 10 ** Math.max(0, to - this.#leastScale);
+  }
+  /** The scales of the groups so far, which one that all share is not in `#scales` for. */
+  get #leastScale(): number {
+    return this.#scale >= 0 ? this.#scale : this.#least;
+  }
+  get #mostScale(): number {
+    return this.#scale >= 0 ? this.#scale : this.#most;
+  }
+  #setScale(g: number, scale: number): void {
+    this.#scales[g] = scale;
+    if (scale < this.#least) this.#least = scale;
+    if (scale > this.#most) this.#most = scale;
   }
 
   readonly #memory: Charged;
@@ -2685,6 +2798,8 @@ class DecimalSumAccumulator implements Accumulator {
   #batchCounts: Uint16Array = new Uint16Array(0);
   /** The scale every group with a value has, or SCALE_NONE / SCALE_MIXED. */
   #scale = SCALE_NONE;
+  #least = Infinity;
+  #most = 0;
   /** |coefficient| < 10^precision, accounting for a negative declared scale stored at scale 0. */
   readonly #precision: number | null;
   constructor(
@@ -2953,7 +3068,7 @@ class DecimalSumAccumulator implements Accumulator {
     const validity = reader.validity;
     if (this.#scale >= 0) {
       // Groups so far share one scale; per-group scales start from it.
-      for (let g = 0; g < this.#flags.length; g++) scales[g] = this.#scale;
+      for (let g = 0; g < this.#flags.length; g++) this.#setScale(g, this.#scale);
     }
     this.#scale = SCALE_MIXED;
     for (let k = 0; k < count; k++) {
@@ -2969,7 +3084,7 @@ class DecimalSumAccumulator implements Accumulator {
       }
       const s = scaleAt(data, slot);
       if ((sums.has[g] ?? 0) === 0) {
-        scales[g] = s;
+        this.#setScale(g, s);
         sums.has[g] = 1;
       } else if (s > (scales[g] ?? 0)) this.#rescale(g, s);
       flags[g] = (flags[g] ?? 0) | HAS;
@@ -2998,13 +3113,9 @@ class DecimalSumAccumulator implements Accumulator {
   #rescale(g: number, scale: number): void {
     const sums = this.#sums;
     const d = scale - (this.#scales[g] ?? 0);
-    if (sums.total(g, SCRATCH, 2) && scaleUp(SCRATCH, 2, d)) {
-      sums.sums[g] = 0;
-      sums.carry.set(SCRATCH.subarray(8, 12), g * 4);
-      sums.carried += 1;
-      if (sums.wide !== null) sums.wide[g] = 0n;
-    } else sums.set(g, sums.big(g) * 10n ** BigInt(d));
-    this.#scales[g] = scale;
+    if (sums.total(g, SCRATCH, 2) && scaleUp(SCRATCH, 2, d)) sums.setLimbs(g, SCRATCH, 2);
+    else sums.set(g, sums.big(g) * 10n ** BigInt(d));
+    this.#setScale(g, scale);
   }
   outputBytes(from: number, count: number): number {
     // Scales, specials, presence and limbs per group; then the BigInts the output holds: every

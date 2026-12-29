@@ -116,7 +116,7 @@ export async function prepareStreamPlan(
     >();
     let end = start;
     for (; end < undo.length; end++) {
-      if ((end & 255) === 0) {
+      if (end > 0 && (end & 255) === 0) {
         check();
         if (taskClock.due()) {
           await yieldTask();
@@ -367,7 +367,7 @@ async function json(
   } else if (value instanceof Uint8Array) {
     writer.utf8('{"$bytes":[');
     for (let k = 0; k < value.length; k++) {
-      if ((k & 1023) === 0) {
+      if (k > 0 && (k & 1023) === 0) {
         check();
         if (taskClock.due()) {
           await yieldTask();

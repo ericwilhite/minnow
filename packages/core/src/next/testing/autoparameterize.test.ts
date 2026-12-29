@@ -545,6 +545,90 @@ describe("a lifted slot has exactly the type the original literal gets", () => {
   });
 });
 
+describe("DML value parameterization (owner plan cache)", () => {
+  it("lifts exact-type INSERT VALUES and UPDATE SET literals while refusing narrowing casts", () => {
+    const next = database();
+    next.execute("CREATE TABLE dml (id integer PRIMARY KEY, val integer, note text)");
+
+    const ins = parameterize("INSERT INTO dml (id, val, note) VALUES (1, 2, 'hi')", true);
+    expect(ins).toMatchObject({
+      text: "INSERT INTO dml (id, val, note) VALUES ($1, $2, $3)",
+      values: [1, 2, "hi"],
+      dmlSlots: [0, 1, 2],
+    });
+    if (ins === null) throw new Error("expected insert parameterization");
+    expect(next.lowerer.lowerParameterized(ins, next.context()).kind).toBe("parameterized");
+
+    const upd = parameterize("UPDATE dml SET val = 105, note = 'ok' WHERE id = 5", true);
+    expect(upd).toMatchObject({
+      text: "UPDATE dml SET val = $1, note = $2 WHERE id = $3",
+      values: [105, "ok", 5],
+      dmlSlots: [0, 1],
+    });
+    if (upd === null) throw new Error("expected update parameterization");
+    expect(next.lowerer.lowerParameterized(upd, next.context()).kind).toBe("parameterized");
+
+    // Widening int4 -> bigint in INSERT VALUES is safe for every int4 value.
+    const bigIns = parameterize("INSERT INTO big (id, label) VALUES (1, 'one')", true);
+    if (bigIns === null) throw new Error("expected big insert parameterization");
+    expect(next.lowerer.lowerParameterized(bigIns, next.context()).kind).toBe("parameterized");
+
+    // Narrowing casts (smallint tier, varchar(40) name) and ON CONFLICT must be refused.
+    for (const sql of [
+      "UPDATE customers SET tier = 2 WHERE id = 3",
+      "UPDATE customers SET name = 'Ada' WHERE id = 1",
+      "INSERT INTO customers (id, name, region, tier) VALUES (9, 'Ada', 'west', 2)",
+      "INSERT INTO dml (id, val, note) VALUES (1, 2, 'x') ON CONFLICT (id) DO NOTHING",
+      "INSERT INTO dml (id, val, note) VALUES (1, 2, 'x') ON CONFLICT (id) DO UPDATE SET val = 3",
+    ]) {
+      const p = parameterize(sql, true);
+      expect(p, sql).not.toBeNull();
+      if (p !== null) {
+        expect(next.lowerer.lowerParameterized(p, next.context()).kind, sql).toBe(
+          "notParameterizable",
+        );
+      }
+    }
+
+    // ON CONFLICT DO UPDATE SET literals are not lifted into `dmlSlots`, and `liftedSlotsAreEquivalent`
+    // rejects any `modify` root carrying `onConflict !== null` even when `kind === "insert"`.
+    const conflictText = parameterize(
+      "INSERT INTO dml (id, val, note) VALUES (1, 2, 'x') ON CONFLICT (id) DO UPDATE SET val = 3",
+      true,
+    );
+    expect(conflictText?.text).toBe(
+      "INSERT INTO dml (id, val, note) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET val = 3",
+    );
+    const baseInsert = next.lowerer.lowerParameterized(ins, next.context());
+    expect(baseInsert.kind).toBe("parameterized");
+    if (baseInsert.kind === "parameterized" && baseInsert.statement.kind === "modify") {
+      const basePlan = baseInsert.statement.plan;
+      expect(basePlan.root.op).toBe("modify");
+      if (basePlan.root.op === "modify") {
+        const withConflict = {
+          ...basePlan,
+          root: {
+            ...basePlan.root,
+            onConflict: {
+              arbiters: [1],
+              indexId: 1,
+              action: "nothing" as const,
+              assignments: [],
+              where: null,
+            },
+          },
+        };
+        const slots = new Set([0, 1, 2]);
+        expect(liftedSlotsAreEquivalent(basePlan, slots, slots)).toBe(true);
+        expect(liftedSlotsAreEquivalent(withConflict, slots, slots)).toBe(false);
+      }
+    }
+
+    // Expressions and casts inside VALUES / SET are not lifted as standalone values.
+    expect(parameterize("INSERT INTO dml (id, val) VALUES (1 + 2, 3::integer)", true)).toBeNull();
+  });
+});
+
 function bigints(_key: string, value: unknown): unknown {
   return typeof value === "bigint" ? `${String(value)}n` : value;
 }

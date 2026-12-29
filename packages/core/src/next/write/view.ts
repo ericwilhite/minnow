@@ -619,6 +619,30 @@ class MemorySegmentImpl implements MemorySegment {
     return this.#bounded().summary(request, context);
   }
 
+  sizingIdentity(): {
+    readonly id: number;
+    readonly epoch: number;
+    readonly schema: number;
+    readonly retained: boolean;
+  } | null {
+    if (this.memtable.published !== null) return null;
+    const chunks = Math.ceil(this.rowCount / MEMORY_CHUNK_ROWS);
+    let retained = false;
+    if (this.#retainedAll !== null) {
+      if (this.#retainedAll.length < chunks) return null;
+      retained = true;
+    } else if (this.#retained !== null) {
+      if (chunks > 1 || this.#retainedChunk !== 0) return null;
+      retained = true;
+    }
+    return {
+      id: this.memtable.id,
+      epoch: this.memtable.sizingEpoch,
+      schema: tableDefId(this.view.def),
+      retained,
+    };
+  }
+
   readRow(
     request: MemoryReadRequest,
     context: MemoryReadContext,
@@ -919,6 +943,17 @@ function copyFlat(source: FlatVector, target: FlatVector, count: number): void {
 
 /** Column id → position, per table definition (definitions are immutable), computed once. */
 const columnIndexOf = new WeakMap<TableDef, ReadonlyMap<number, number>>();
+const tableDefIds = new WeakMap<TableDef, number>();
+let nextTableDefId = 1;
+
+function tableDefId(def: TableDef): number {
+  let id = tableDefIds.get(def);
+  if (id === undefined) {
+    id = nextTableDefId++;
+    tableDefIds.set(def, id);
+  }
+  return id;
+}
 
 function columnIndex(def: TableDef): ReadonlyMap<number, number> {
   let index = columnIndexOf.get(def);

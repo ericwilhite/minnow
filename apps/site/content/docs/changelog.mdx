@@ -430,6 +430,10 @@ written by 0.x or a beta are refused and left unchanged.
   table of a million rows, from 50 to 70 ms before. Without an index, `ORDER BY ... LIMIT` skips stored
   blocks that cannot hold a result row, and reads the other columns only for rows that can. It reads
   every row when an expression in the query could fail, such as a division.
+- **Pages with subqueries under a small memory cap (`@minnowdb/core`).** A page with subqueries in its
+  `WHERE` and its columns computes them for the rows of the page even when the query fills the cap.
+  Before, it could compute them for the whole table: a page of 20,000 rows with four such conditions
+  took seconds at 64 MiB, and now takes a quarter of that or less.
 - **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
   stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
@@ -443,7 +447,11 @@ written by 0.x or a beta are refused and left unchanged.
   tables have more than about 500 rows.
 - **Filters and subqueries (`@minnowdb/core`).** A filter on a `GROUP BY` or `PARTITION BY` column reaches
   the table inside a subquery. A CTE, view, or subquery used several times is computed once. Planning
-  nested `EXISTS` no longer doubles with each level.
+  nested `EXISTS` no longer doubles with each level, and CTEs that read each other several times no
+  longer take seconds to plan: they are [computed once](/docs/sql/select#common-table-expressions-ctes--series) when
+  their copies would make a very large plan. Subqueries beside each other in a `WHERE` that compare
+  with columns of two joined tables are computed once each. Twenty of them now run in 256 MiB, where
+  the third to fifth already failed with `53200`, and more with `54001`.
 - **Large writes (`@minnowdb/core`).** `UPDATE`, `DELETE`, and `MERGE` of many rows are two to three times
   faster. Row triggers and foreign-key actions run for many rows at once, at about 0.01 ms a row.
   Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several
@@ -488,6 +496,18 @@ written by 0.x or a beta are refused and left unchanged.
     `WHERE (SELECT COUNT(*) FROM ...) > 1`, or over an inner join with more than one condition, such as
     `ON u.id = t.id AND u.k = t.k` or `USING (id, k)`. Only the first set of groups left out the rows
     that the condition leaves out, so the totals counted too many rows.
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` over rows with `random()` or `nextval()`. Each set of groups
+    computed its own rows, so the total was not the sum of the groups, and a sequence advanced once for
+    each set. The rows are now computed once.
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` with a repeated column name, such as
+    `SELECT region, COUNT(a), COUNT(b)`. The name of the later column ended in hidden characters.
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` that have the primary key of a table in every set and select
+    another column of it, after `JOIN ... USING` or in an expression with a key that a set leaves out.
+    The query was refused with `42803`.
+  - A `WITH` query with a correlated subquery over a view that has a `random()` column. Such a column
+    no longer matters where the subquery does not read it. With `ROLLUP`, `CUBE`, or `GROUPING SETS`,
+    a subquery that reads one, or a view whose `WHERE` calls `random()`, now fails with `0A000`: the
+    total was not the sum of the groups.
   - `SELECT DISTINCT` of an `EXISTS (SELECT * ...)` with more `EXISTS` inside it.
   - Names that differ only in case, and an alias that is used again inside a subquery or a join.
   - Conditions with a subquery on renamed columns, or on a column with a dot in its name.
@@ -522,6 +542,12 @@ written by 0.x or a beta are refused and left unchanged.
   works when an order without a customer has the quantity 0. The same holds for scalar subqueries,
   `LATERAL`, and `SUM`, `AVG`, `STDDEV`, and `VARIANCE` over a join. An error in a column of a view or
   subquery that the query does not use no longer counts either.
+- **Errors of rows that a `WHERE` leaves out (`@minnowdb/core`).** A subquery in the `SELECT` list that
+  compares with `<`, `>=` or another range failed with more than one row (`21000`) or a division by
+  zero (`22012`) for a row that an `EXISTS` or `IN` in the `WHERE` leaves out. This happened when the
+  `EXISTS` or `IN` compares equal keys, or calls `NOW()`. Only the rows that the `WHERE` keeps count.
+  The same holds for a column that a view or a subquery in `FROM` computes, such as `12 / n AS q` or a
+  cast, where the subquery in the `SELECT` list reads it.
 - **Error code of a repeated key (`@minnowdb/core`).** `jsonb_object_agg_unique()` over rows with both a
   repeated key and a `NULL` key now fails with `22023`, as in PostgreSQL, not `22030`.
 - **SQL that was refused (`@minnowdb/core`).** `INSERT INTO t SELECT ..., NULL` works for a column of any
@@ -565,6 +591,10 @@ written by 0.x or a beta are refused and left unchanged.
   others keep their names. `WITH RECURSIVE r ... FROM r q(x)` works, and too many names fail with
   `42P10`. `to_jsonb(q)` and the other JSON functions over `FROM t q(x)` returned only the columns in
   the list. They return the whole row now, with the names of the table.
+- **Repeated column names of a CTE (`@minnowdb/core`).** When a CTE with `RANDOM()` or `NEXTVAL()` had
+  two columns of one name, `SELECT *` and `row_to_json()` gave the second one a name with extra
+  characters, and `to_jsonb()` failed with `22P05`. Too long a column list for such a CTE fails with
+  `42P10`, where the error was `42P01`.
 - **Savepoints (`@minnowdb/core`).** `SET TRANSACTION READ ONLY` after a `SAVEPOINT` ends with
   `RELEASE SAVEPOINT`, as in PostgreSQL. The rest of the transaction stayed read-only (`25006`).
 - **`NATURAL JOIN` (`@minnowdb/core`).** A subquery without `FROM` and a `LATERAL` query may use the shared

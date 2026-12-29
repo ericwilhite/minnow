@@ -52,6 +52,8 @@ export interface ParameterizedText {
   readonly types: readonly PhysicalType[];
   /** The lifted literals as written (with a unary minus), to type them as lowering does. */
   readonly literals: readonly string[];
+  /** Indices within `values` lifted from DML assignment/VALUES positions (verified against IR). */
+  readonly dmlSlots?: readonly number[];
 }
 
 /**
@@ -278,12 +280,14 @@ function scan(text: string): Token[] | null {
  * `text` with its liftable literals as trailing placeholders (see the module comment), or null
  * when nothing is liftable.
  */
-export function parameterize(text: string): ParameterizedText | null {
-  // Only a literal after an `=` operator is lifted, so text without `=` lifts nothing (a
-  // multi-row INSERT … VALUES of placeholders, the SQL load route's statement).
-  if (!text.includes("=")) return null;
-  // Text holding NUL is the tokenizer's to refuse (0A000), never a lifted literal's to bind.
+export function parameterize(text: string, dmlValues = false): ParameterizedText | null {
   if (text.includes(NUL)) return null;
+  if (!text.includes("=")) {
+    if (!dmlValues) return null;
+    let i = 0;
+    while (i < text.length && text.charCodeAt(i) <= 32) i += 1;
+    if ((text.charCodeAt(i) | 32) !== 105) return null;
+  }
   const tokens = scan(text);
   if (tokens === null) return null;
   const [first] = tokens;
@@ -306,9 +310,10 @@ export function parameterize(text: string): ParameterizedText | null {
     spelling: string;
     family: string;
   }> = [];
-  // Inside SET (UPDATE, ON CONFLICT DO UPDATE) `=` assigns: a cast of the literal, not a
-  // comparison, so its literals stay (lowerParameterized would refuse the whole statement).
+  const dmlSlots: number[] = [];
   let assigning = false;
+  let inValues = false;
+  let valuesDepth = 0;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) break;
@@ -316,9 +321,20 @@ export function parameterize(text: string): ParameterizedText | null {
       if (token.text === "SET") assigning = true;
       else if (token.text === "WHERE" || token.text === "FROM" || token.text === "RETURNING")
         assigning = false;
+      if (dmlValues && first.text === "INSERT") {
+        if (token.text === "VALUES") {
+          inValues = true;
+          valuesDepth = 0;
+        } else if (inValues && valuesDepth === 0) {
+          inValues = false;
+        }
+      }
+    } else if (inValues && token.kind === "other") {
+      if (token.text === "(") valuesDepth += 1;
+      else if (token.text === ")") valuesDepth -= 1;
     }
-    if (assigning || (token.kind !== "integer" && token.kind !== "string")) continue;
-    // `= <literal>` or `= -<integer>`.
+    if (token.kind !== "integer" && token.kind !== "string") continue;
+    if (assigning && (!dmlValues || first.text !== "UPDATE")) continue;
     let operator = tokens[index - 1];
     let negative = false;
     if (
@@ -330,45 +346,55 @@ export function parameterize(text: string): ParameterizedText | null {
       negative = true;
       operator = tokens[index - 2];
     }
-    if (operator?.kind !== "other" || operator.text !== "=") continue;
-    // The literal must be the whole operand: what follows ends it.
-    const after = tokens[index + 1];
-    const ends =
-      after === undefined ||
-      (after.kind === "other" &&
-        (after.text === ")" || after.text === ";" || after.text === ",")) ||
-      (after.kind === "word" && AFTER.has(after.text));
-    if (!ends) continue;
-    const start = negative ? (tokens[index - 1]?.start ?? token.start) : token.start;
-    if (token.kind === "integer") {
-      // PostgreSQL classifies the signed value, including -2^31 and -2^63. Keep safe
-      // and wide int8 families separate; lowering still checks every candidate's exact type.
-      // Past int8 the literal is numeric, never lifted.
-      const digits = BigInt(text.slice(token.start, token.end));
-      const value = negative ? -digits : digits;
-      const spelling = text.slice(start, token.end);
-      if (value >= INT4_MIN && value <= INT4_MAX)
-        lifted.push({
-          start,
-          end: token.end,
-          value: Number(value),
-          type: INT4,
-          spelling,
-          family: "i",
-        });
-      else if (digits <= SAFE_MAX)
-        lifted.push({ start, end: token.end, value, type: INT8, spelling, family: "l" });
-      else if (value >= INT8_MIN && value <= INT8_MAX)
-        lifted.push({ start, end: token.end, value, type: INT8, spelling, family: "L" });
+    const inValTuple = inValues && valuesDepth === 1;
+    if (inValTuple) {
+      if (operator?.kind !== "other" || (operator.text !== "(" && operator.text !== ",")) continue;
+    } else if (operator?.kind !== "other" || operator.text !== "=") {
       continue;
     }
+    const after = tokens[index + 1];
+    const ends = inValTuple
+      ? after?.kind === "other" && (after.text === "," || after.text === ")")
+      : after === undefined ||
+        (after.kind === "other" &&
+          (after.text === ")" || after.text === ";" || after.text === ",")) ||
+        (after.kind === "word" && AFTER.has(after.text));
+    if (!ends) continue;
+    const start = negative ? (tokens[index - 1]?.start ?? token.start) : token.start;
+    let value: number | bigint | string;
+    let type: PhysicalType;
+    let family: string;
+    if (token.kind === "integer") {
+      const digits = BigInt(text.slice(token.start, token.end));
+      const signed = negative ? -digits : digits;
+      if (signed >= INT4_MIN && signed <= INT4_MAX) {
+        value = Number(signed);
+        type = INT4;
+        family = "i";
+      } else if (digits <= SAFE_MAX) {
+        value = signed;
+        type = INT8;
+        family = "l";
+      } else if (signed >= INT8_MIN && signed <= INT8_MAX) {
+        value = signed;
+        type = INT8;
+        family = "L";
+      } else {
+        continue;
+      }
+    } else {
+      value = text.slice(token.start + 1, token.end - 1).replaceAll("''", "'");
+      type = TEXT;
+      family = "s";
+    }
+    if (assigning || inValTuple) dmlSlots.push(lifted.length);
     lifted.push({
       start,
       end: token.end,
-      value: text.slice(token.start + 1, token.end - 1).replaceAll("''", "'"),
-      type: TEXT,
-      spelling: text.slice(token.start, token.end),
-      family: "s",
+      value,
+      type,
+      spelling: text.slice(start, token.end),
+      family,
     });
   }
   if (lifted.length === 0) return null;
@@ -382,12 +408,13 @@ export function parameterize(text: string): ParameterizedText | null {
   }
   rewritten += text.slice(cursor);
   return {
-    key: `${rewritten}\u0000${classes}`,
+    key: `${dmlSlots.length > 0 ? "d\u0000" : ""}${rewritten}\u0000${classes}`,
     text: rewritten,
     placeholders,
     values: lifted.map((literal) => literal.value),
     types: lifted.map((literal) => literal.type),
     literals: lifted.map((literal) => literal.spelling),
+    ...(dmlSlots.length === 0 ? {} : { dmlSlots }),
   };
 }
 
@@ -404,6 +431,7 @@ export function liftedSlotsAreEquivalent(
     readonly ftsParameters?: ReadonlyArray<{ readonly source: number; readonly slot: number }>;
   },
   lifted: ReadonlySet<number>,
+  dmlSlots?: ReadonlySet<number>,
 ): boolean {
   // Literal FTS queries validate during lowering; lifting one would postpone that error.
   // Private text copies are real parameter dependencies even though only their destination
@@ -414,10 +442,13 @@ export function liftedSlotsAreEquivalent(
     expr.input.type.kind === "int32" &&
     (expr.type.kind === "int64" ||
       (expr.type.kind === "int32" && expr.type.bits >= expr.input.type.bits));
-  const isLifted = (expr: ScalarExpr) => expr.op === "param" && lifted.has(expr.slot);
+  const matches = (expr: ScalarExpr, wantDml: boolean): boolean =>
+    (expr.op === "param" &&
+      lifted.has(expr.slot) &&
+      (dmlSlots?.has(expr.slot) === true) === wantDml) ||
+    (widening(expr) && expr.op === "cast" && matches(expr.input, wantDml));
   /** `expr` is a lifted slot, possibly under widening casts. */
-  const liftedOperand = (expr: ScalarExpr): boolean =>
-    isLifted(expr) || (widening(expr) && expr.op === "cast" && liftedOperand(expr.input));
+  const liftedOperand = (expr: ScalarExpr): boolean => matches(expr, false);
   /** Whether `expr` reads a row column or a client (non-lifted) parameter, so it cannot fold to a
    * plan-time constant. */
   const exprHasRuntimeInput = (expr: ScalarExpr): boolean => {
@@ -462,6 +493,22 @@ export function liftedSlotsAreEquivalent(
     allowed.add(expr);
     if (expr.op === "cast") permit(expr.input);
   };
+  if (dmlSlots !== undefined && dmlSlots.size > 0) {
+    const root = plan.root;
+    if (root.op !== "modify" || root.onConflict !== null) return false;
+    const inp = root.input;
+    const src =
+      root.kind === "insert" && inp.op === "project" && inp.exprs.every((e) => e.op === "column")
+        ? inp.input
+        : inp;
+    const lists =
+      root.kind === "insert" && src.op === "values"
+        ? src.rows
+        : root.kind === "update" && inp.op === "project"
+          ? [inp.exprs]
+          : [];
+    for (const list of lists) for (const expr of list) if (matches(expr, true)) permit(expr);
+  }
   const visit = (value: unknown, inCondition = true): void => {
     if (!safe || value === null || typeof value !== "object") return;
     if (Array.isArray(value)) {

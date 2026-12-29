@@ -1,7 +1,8 @@
 /**
- * CTEs that call a volatile function (plan/model.ts `SharedCte`). PostgreSQL never inlines one: it
- * runs the query once, and every reference reads those rows. So the query is lowered once for a
- * statement, on its own, and each reference is a `cteScan` leaf of its slot.
+ * CTEs that are computed once (plan/model.ts `SharedCte`). PostgreSQL never inlines one that calls
+ * a volatile function: it runs the query once, and every reference reads those rows. The same is
+ * done for a CTE whose copies would make the plan too large (`copyLimits.cte`). So the query is
+ * lowered once for a statement, on its own, and each reference is a `cteScan` leaf of its slot.
  *
  * - **Not used, not run.** Only the CTEs that the finished plan reads are part of it.
  * - **One reader.** Where a single operator reads the CTE, and reads it once, the query takes the
@@ -12,11 +13,16 @@
  * A CTE that reads a row of the query around it has other rows for each of those. That is refused.
  */
 import type { SharedCte } from "../../plan/model.js";
-import { clonePlanRoot } from "../../engine/query.js";
+import {
+  clonePlanRoot,
+  forgetJoinScopes,
+  LARGE_CTE_OF_OUTER_ROW,
+  markUnclearCte,
+} from "../../engine/query.js";
 import { isMinted } from "../../engine/minted-names.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { unsupported } from "./errors.js";
+import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import { outerNames, type BlockLowerer, type OuterResolver } from "./from.js";
 import { prepareNestedQuery, prepareQuery } from "./frontend.js";
 import { outputColumns, type LoweredRel, type PlanBuilder } from "./plan.js";
@@ -31,7 +37,13 @@ interface Entry {
 }
 
 /** The front end binds a query in place. */
-const copyOf = (cte: SharedCte) => clonePlanRoot(cte.body);
+const copyOf = (cte: SharedCte) => {
+  const body = clonePlanRoot(cte.body);
+  // The conditions of a subquery as they were written name the rows around it. They were checked
+  // there, before the subquery became a join, and its rows alone do not have those names.
+  if (cte.ofJoin === true) forgetJoinScopes(body);
+  return body;
+};
 
 /** The shared CTEs of one statement. */
 export class SharedCtes {
@@ -40,8 +52,8 @@ export class SharedCtes {
   /** Whether a query that was lowered here calls a volatile function, or a sequence's. */
   volatile = false;
   sequences = false;
-  /** Whether a CTE's query is being lowered: the recursions around it are out of its reach. */
-  lowering = false;
+  /** The CTE whose query is being lowered: the recursions around it are out of its reach. */
+  lowering: SharedCte | undefined;
 
   constructor(
     readonly builder: PlanBuilder,
@@ -57,10 +69,17 @@ export class SharedCtes {
     const entry = this.#entries.get(name);
     if (entry === undefined) return undefined;
     try {
-      return this.#lower(entry).rel.columns.filter((column) => !isMinted(column.name));
-    } catch {
+      const { columns } = this.#lower(entry).rel;
+      return entry.cte.ofJoin === true || entry.cte.ofGroups === true
+        ? columns
+        : columns.filter((column) => !isMinted(column.name));
+    } catch (error) {
       // `scan` meets the same error, where it can be told what the query is inside of.
-      return undefined;
+      if (mayReadOuterRow(entry.cte, nameErrorOf(error))) {
+        if (entry.cte.large === true) markUnclearCte();
+        return undefined;
+      }
+      throw error;
     }
   }
 
@@ -72,8 +91,10 @@ export class SharedCtes {
     try {
       lowered = this.#lower(entry);
     } catch (error) {
-      if (outer !== undefined) this.#refuseOuterRows(cte, outer);
-      throw error;
+      if (outer === undefined) throw error;
+      this.#refuseOuterRows(cte, outer);
+      // The query around it has not got the name either.
+      throw nameErrorOf(error);
     }
     const { slot, rel } = lowered;
     return {
@@ -93,27 +114,32 @@ export class SharedCtes {
     if (entry.failed !== undefined) throw entry.failed.error;
     const { builder } = this;
     try {
-      const rel = this.#apart(() =>
+      const rel = this.#apart(entry.cte, () =>
         this.lowerBlock(
           prepareQuery(copyOf(entry.cte), builder.catalog, { nested: true, ctes: this }),
           builder,
         ),
       );
       return (entry.lowered = { slot: --this.#lastSlot, rel });
-    } catch (error) {
+    } catch (failure) {
+      const large = entry.cte.large === true && mayReadOuterRow(entry.cte, nameErrorOf(failure));
+      const error = large ? outerRowsRefusal(entry.cte) : failure;
+      // Of several queries around it, one that became a join no longer shows the rows around it, so
+      // the name may be there.
+      if (large && entry.cte.deep !== true) nameErrors.set(error as object, nameErrorOf(failure));
       entry.failed = { error };
       throw error;
     }
   }
 
   /** Runs `work` as if its query were a statement of its own. */
-  #apart(work: () => LoweredRel): LoweredRel {
+  #apart(cte: SharedCte, work: () => LoweredRel): LoweredRel {
     const { state, workTables } = this.builder;
     const { volatile, sequences, sawDecorrelated } = state;
     const tables = [...workTables],
       outer = this.lowering;
     workTables.clear();
-    this.lowering = true;
+    this.lowering = cte;
     state.volatile = false;
     state.sequences = false;
     try {
@@ -133,7 +159,7 @@ export class SharedCtes {
   /** Raises the refusal if the query reads a column that `outer` has. */
   #refuseOuterRows(cte: SharedCte, outer: OuterResolver): void {
     const refuse = (found: unknown): undefined => {
-      if (found !== undefined) throw outerRowsRefusal();
+      if (found !== undefined) throw outerRowsRefusal(cte);
       return undefined;
     };
     const { columnParts } = outer;
@@ -145,7 +171,7 @@ export class SharedCtes {
         ...(outer.knowsQualifier === undefined ? {} : { knowsQualifier: outer.knowsQualifier }),
       },
     );
-    this.#apart(() =>
+    this.#apart(cte, () =>
       this.lowerBlock(
         prepareNestedQuery(copyOf(cte), this.builder.catalog, this, outerNames(outer)),
         this.builder,
@@ -161,10 +187,38 @@ export class SharedCtes {
       if (lowered !== null) plans.set(lowered.slot, lowered.rel.rel);
     return plans;
   }
+
+  /** The slots of `plans` that hold the rows of a subquery that became a join. */
+  joinSlots(): readonly number[] {
+    return [...this.#entries.values()].flatMap(({ cte, lowered }) =>
+      cte.ofJoin === true && lowered !== null ? [lowered.slot] : [],
+    );
+  }
 }
 
-export const outerRowsRefusal = () =>
-  unsupported("correlatedSubquery", "a CTE with a volatile function that reads an outer row");
+/** A name that is not in the query of a CTE, or not clear there. */
+const NAME_ERRORS: ReadonlySet<string> = new Set(["42P01", "42703", "42702"]);
+
+/** The refusals of large CTEs, with the name error of each: it stands if no outer row has the name. */
+const nameErrors = new WeakMap<object, unknown>();
+const nameErrorOf = (error: unknown): unknown => nameErrors.get(error as object) ?? error;
+
+/** Whether the query of a CTE failed, on its own, for a name that queries around it may have. */
+function mayReadOuterRow(cte: SharedCte, failure: unknown): boolean {
+  if (cte.alone === true) return false;
+  const error = frontEndError(failure);
+  return error instanceof PlanningError && NAME_ERRORS.has(error.sqlState);
+}
+
+export const outerRowsRefusal = (cte: SharedCte) =>
+  cte.large === true
+    ? new PlanningError(LARGE_CTE_OF_OUTER_ROW, "54001")
+    : unsupported(
+        "correlatedSubquery",
+        cte.ofGroups === true
+          ? "grouping sets over rows of a volatile function that read an outer row"
+          : "a CTE with a volatile function that reads an outer row",
+      );
 
 /**
  * Puts the CTE queries of a statement in its plan: in the place of the leaf, where one operator

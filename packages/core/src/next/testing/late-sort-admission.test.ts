@@ -288,7 +288,7 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
           },
         );
         // Find a transient caller-waited hold right inside the window where the late plan's
-        // Find a caller-waited hold where the late plan's minimum exceeds servableCap while its
+        // Find a caller-waited hold where the late plan's minimum exceeds servableBytes while its
         // ordinary twin fits (`smallerProgram` switches cleanly with zero leaked grants).
         const maxHold = Math.max(0, governor.capBytes - governor.usedBytes - 4 * MiB);
         let sawFallback = false;
