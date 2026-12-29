@@ -19,20 +19,26 @@ import {
   texts,
 } from "./test-support.js";
 
-/** A stalled begin makes no read/write progress. Real encoding and merges may check
- * cancellation many times, so only 1,000 failure reads without storage/publication progress
- * stop it. A task yield alone does not reset the guard. */
+/**
+ * Failure checks without storage or publication progress that count as a stall. A flush of 1,500
+ * memtables checks once or more in each time slice, so the count grows as the machine gets slower
+ * (about 100 on a fast one, over 1,100 on a loaded one): the bound is far above any of them, and a
+ * wait that never ends still reaches it within seconds.
+ */
+const STALLED_CHECKS = 20_000;
+/** A stalled begin makes no read/write progress. Real encoding and merges may check cancellation
+ * many times. A task yield alone does not reset the guard. */
 async function guardedBegin(path: WritePathImpl, space: Harness["space"]): Promise<unknown> {
   let checks = 0;
   let previous = "";
-  const stop = new Error("guard: 1,000 failure checks without the slot");
+  const stop = new Error("guard: failure checks went on without the slot");
   Object.defineProperty(path, "failure", {
     configurable: true,
     get: () => {
       // The admitted-minimum walk checks cancellation once per finite metadata item without
       // storage I/O. Those checks are work, not rounds of the writer's backpressure loop;
       // minimum-clock.test.ts separately proves that walk yields and cancels. Keep the
-      // original 1,000-check guard for the writer/flush wait this probe owns.
+      // guard for the writer/flush wait this probe owns.
       if ((new Error().stack ?? "").includes("/write/minimum.")) return null;
       const stats = space.stats;
       const progress = `${String(stats.dataBytes)}/${String(stats.writerBytes)}/${String(stats.cache.hits)}/${String(path.publications)}`;
@@ -40,7 +46,7 @@ async function guardedBegin(path: WritePathImpl, space: Harness["space"]): Promi
         previous = progress;
         checks = 0;
       }
-      return ++checks >= 1000 ? stop : null;
+      return ++checks >= STALLED_CHECKS ? stop : null;
     },
   });
   try {
