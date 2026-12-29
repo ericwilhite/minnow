@@ -37,11 +37,11 @@ Minnow does not cache query results: `db.query()` runs the query each time you c
 
 `store.getSnapshot()` always returns a stable object with one of three statuses:
 
-| Status      | Fields                                   | Meaning                                                                                     |
-| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                 |
-| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes`, `patch`, `keyChanges` when keyed).  |
-| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database). |
+| Status      | Fields                                   | Meaning                                                                                           |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                       |
+| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes` and `patch` when keyed, and `keyChanges`). |
+| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database).       |
 
 ## When a result does not change
 
@@ -73,7 +73,7 @@ const ordersLive = db.liveQuery<{ order_id: number; status: string; total: strin
 
 Treat the rows as read-only, and the JSON values inside them too. A row whose data did not change keeps its object, so a change you make to it would still be there in later results. Copy a row before you change it.
 
-If your app also changes primary keys ([rekeying](/docs/sql/dml#rekeying-offline-records)), add `table: "orders"`. A snapshot then lists the changed keys in `keyChanges`, each with its `from` and `to`. You hear of them even when the result itself stays the same. When a transaction changes many keys, the snapshot has `reset: true` and no list: look up your rows again.
+A row can also change its primary key, for example when an offline row gets its server key. Add `table: "orders"`, the table that the key belongs to, and the row is reported as one `"rekey"` change. Every snapshot also lists the changed keys in `keyChanges`. See [Changing primary keys](/docs/sql/changing-keys#live-queries).
 
 When the page's memory for live queries is almost full, a result may also come as `reset: true`, with a new object for every row and no `changes`. That needs less memory than keeping the old rows beside the new ones.
 
@@ -99,4 +99,4 @@ for await (const snap of pending) {
 - **Tabs in the background:** Browsers stop tabs that nobody looks at. A stopped tab does not hold up the others: if it does not take a new result within about two seconds, the worker no longer keeps memory for that result, and the tab gets no more results until it answers, except for one every few seconds as a check. When the tab goes on, it catches up by itself. You do not need to close live queries when a tab is hidden.
 - **Manual refresh:** Call `await store.refresh()` to run the query again now. A `ready` live query stays `ready` with its rows meanwhile; the promise resolves when the new result is in place.
 - **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
-- **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly.
+- **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly. A live query that is opened later on such a client gets the same error in its snapshot: `subscribe()` and `useLiveQuery` do not throw it.

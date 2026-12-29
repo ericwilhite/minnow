@@ -161,7 +161,12 @@ export function ledgerScope(request: ArrivingRequest): "transaction" | "standalo
   if (ends) return "standalone";
   if (request.kind === "begin" || request.control === "begin") return "transaction";
   if (request.retry && !request.resendable) return "transaction";
-  if (request.kind === "prepare" || request.kind === "subscribe" || request.kind === "admin")
+  if (
+    request.kind === "prepare" ||
+    request.kind === "subscribe" ||
+    request.kind === "keyChangesOpen" ||
+    request.kind === "admin"
+  )
     return "standalone";
   return request.before === "idle" ? "standalone" : "transaction";
 }

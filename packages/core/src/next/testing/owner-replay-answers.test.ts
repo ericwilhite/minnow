@@ -520,6 +520,47 @@ it.each([
 });
 
 /**
+ * Law: owner/protocol.ts "Exactly-once": a request is known by its client id and its seq, whatever
+ * `retry` says. A client sends a write that an owner held to the next owner as new (`Held`); had
+ * the first one run it all the same, the next one answers from its record.
+ */
+it.each(["wal", "checkpoint"] as const)(
+  "a write sent again as new to the next owner runs once: %s",
+  async (via) => {
+    const h = new Harness("strict", "sim", via === "checkpoint" ? 1 : undefined);
+    await h.open();
+    let s = serve(h);
+    try {
+      const peer = raw(s.server, clientId);
+      await done(peer, 1, "CREATE TABLE m (k int)");
+      const insert = peer.statement(2, "INSERT INTO m VALUES (1)");
+      peer.deliver(insert);
+      const first = summaryOf(await peer.reply(2));
+      if (via === "checkpoint") {
+        await done(raw(s.server, otherId), 1, "INSERT INTO m VALUES (7)");
+        await h.path.quiesce();
+      }
+      await s.close();
+      await h.reopen();
+      s = serve(h);
+      const again = raw(s.server, clientId, 2);
+      expect(insert.retry).toBe(false);
+      again.deliver(insert);
+      expect(summaryOf(await again.reply(2))).toMatchObject({
+        replayed: true,
+        rowCount: 1,
+        lsn: first.lsn,
+      });
+      again.deliver(again.statement(3, "SELECT k FROM m WHERE k = 1"));
+      expect(summaryOf(await again.reply(3)).rowCount).toBe(1);
+    } finally {
+      await s.close();
+      await h.close();
+    }
+  },
+);
+
+/**
  * A duplicate of a statement inside a transaction (a session-scoped `statement` outcome) answers
  * with the tag and count its first answer had: an UPDATE of 2 rows is `UPDATE 2`, distinct from
  * the request kind and from an INSERT's tag, so a wrong tag on this outcome kind shows. The

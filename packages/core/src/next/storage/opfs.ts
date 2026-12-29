@@ -621,7 +621,11 @@ async function snapshotFile(
  * in the order a sequential read would have failed them. Payload roots stay opaque to storage;
  * taking the owner fence still precedes semantic replay.
  */
-async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIdentity> {
+async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<{
+  readonly identity: OwnerIdentity;
+  /** Whether a root was published: from then on the files are a database. */
+  readonly published: boolean;
+}> {
   const settled = await Promise.allSettled(
     SNAPSHOT_FILES.map((name) => snapshotFile(directory, name)),
   );
@@ -681,8 +685,9 @@ async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIden
   // A missing log under a valid root is refused only by the in-lock checks (`checkOpenedFormats`),
   // still before any file is created or the epoch advances: this snapshot may be stale, and the
   // handles may then show a newer root, which must refuse as `DurableFormatError` instead.
+  const published = seen.validRoots > 0;
   const epoch = snapshots.get("epoch") ?? null;
-  if (epoch === null) return EMPTY_IDENTITY;
+  if (epoch === null) return { identity: EMPTY_IDENTITY, published };
   const dataResult = settled[SNAPSHOT_FILES.indexOf("data")];
   if (dataResult?.status === "rejected") throw dataResult.reason;
   const used = ["log", "data", "root-0", "root-1"].map((name) =>
@@ -696,18 +701,37 @@ async function inspectSnapshots(directory: OpfsDirectoryLike): Promise<OwnerIden
     ? await existingUnused(directory)
     : used.every((snapshot) => snapshot === null || (snapshot !== "raw" && snapshot.size === 0));
   if (epoch !== "raw") {
-    return chooseIdentity(
+    const { identity } = chooseIdentity(
       epoch.slots.map((bytes) => decodeOwnerIdentity(bytes)),
       unused,
-    ).identity;
+    );
+    return { identity, published };
   }
   const file = await (
     await directory.getFileHandle("epoch", { create: false })
   ).createSyncAccessHandle();
   try {
-    return readIdentity(file, unused).identity;
+    return { identity: readIdentity(file, unused).identity, published };
   } finally {
     closeAll([file]);
+  }
+}
+
+/**
+ * Whether the directory holds a database, read-only: also one that is damaged, of another build or
+ * open elsewhere, which opening it then reports. A creation that ended before its first root is none.
+ */
+export async function opfsStoreExists(directory: OpfsDirectoryLike): Promise<boolean> {
+  try {
+    return (await inspectSnapshots(directory)).published;
+  } catch (error) {
+    if (
+      error instanceof StoreCorruptionError ||
+      error instanceof DurableFormatError ||
+      isBusyError(error)
+    )
+      return true;
+    throw error;
   }
 }
 
@@ -1169,11 +1193,11 @@ export function createOpfsBackend(options: OpfsBackendOptions): StorageBackend {
       const acquireDeadline = Date.now() + timeoutMs;
       const readInspect = async (): Promise<OwnerIdentity> => {
         // Both only read. 0.x data first, then another version's format, then unknown entries.
-        const [entries, identity] = await Promise.allSettled([
+        const [entries, inspected] = await Promise.allSettled([
           scanOpfsEntries(options.directory, options.name, OPFS_FILE_NAMES),
           inspectSnapshots(options.directory),
         ]);
-        return orderRefusals(entries, identity);
+        return orderRefusals(entries, inspected).identity;
       };
       let lastBusyError: unknown = null;
       /** Waits out one transient `UnknownError`, or returns false when the budget is spent. */

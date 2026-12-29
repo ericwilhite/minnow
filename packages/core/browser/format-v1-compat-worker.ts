@@ -31,6 +31,8 @@ export interface CompatResult {
   readonly bulk: unknown[];
   readonly lookup: unknown[];
   readonly docsMatch: unknown[];
+  /** What the primary keys that were changed lead to. */
+  readonly keys: unknown[];
   readonly integrity: { ok: boolean; checkedTables: number; checkedIndexes: number };
   readonly afterWrite: {
     readonly totalRows: number;
@@ -49,6 +51,9 @@ const TABLES = [
   "blobs",
   "tickets",
   "bulk",
+  "accounts",
+  "account_lines",
+  "files",
 ] as const;
 
 function base64Bytes(text: string): Uint8Array<ArrayBuffer> {
@@ -186,6 +191,7 @@ async function run({ kind, images }: CompatRequest): Promise<CompatResult> {
         first.db,
         "SELECT id FROM docs WHERE MATCH(body) AGAINST 'grinder' ORDER BY id",
       ),
+      keys: await first.db.resolveKeys("accounts", [-4, 40, 3, 5, 7]),
       integrity: await integrity(first.db),
     };
     // New writes on the upgraded-in-place store: a flushed table and the log-tail table.

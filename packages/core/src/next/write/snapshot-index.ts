@@ -463,10 +463,10 @@ export class SnapshotIndexes {
   readonly #ready: Map<number, IndexRoot>;
   readonly #space: ExtentReader;
   constructor(
-    catalog: CatalogView,
+    readonly catalog: CatalogView,
     space: ExtentReader,
-    writer: ExtentWriter,
-    scratch: ExtentWriter,
+    readonly writer: ExtentWriter,
+    readonly scratch: ExtentWriter,
     readonly budget: ByteBudget,
     readonly work: SnapshotWork,
     /** What one table's open deltas may hold together, at most `SNAPSHOT_DELTA_BYTES`. */
@@ -484,50 +484,49 @@ export class SnapshotIndexes {
       read: (refs, options) => space.read(refs, { ...options, retain: false }),
     };
     try {
-      for (const table of catalog.tables) {
-        const entry: TableIndexes = { table, indexes: [], foreign: [] };
-        this.#tables.set(table.id, entry);
-        for (const def of table.indexes)
-          entry.indexes.push(
-            new NativeIndex(def, table, this.#space, writer, budget, work, deltaBytes),
-          );
-        for (const def of table.foreignKeys)
-          if (def.enforced) {
-            const parent = catalog
-              .table(def.parentTableId)
-              ?.indexes.find((index) => index.id === def.parentIndexId);
-            snapshotCheck(
-              parent !== undefined && parent.unique && parent.invalid !== true,
-              "Unusable imported foreign-key parent",
-            );
-            // The FK key must obey its parent's policy, NOT an invalidated support index's
-            // smaller tuple limit. NULL references still skip (synthetic index is nonunique).
-            const policy: IndexDef = {
-              ...parent,
-              id: def.id,
-              name: def.name,
-              tableId: table.id,
-              columnIds: def.columnIds,
-              unique: false,
-            };
-            entry.foreign.push({
-              def,
-              builder: new NativeIndex(
-                policy,
-                table,
-                this.#space,
-                scratch,
-                budget,
-                work,
-                deltaBytes,
-              ),
-            });
-          }
-      }
+      for (const table of catalog.tables) this.#build(table);
     } catch (error) {
       this.close();
       throw error;
     }
+  }
+  /** Builds the indexes of a table outside the catalog too. */
+  open(table: TableDef): void {
+    this.#account.take(512 + table.indexes.length * 1024);
+    this.#build(table);
+  }
+  #build(table: TableDef): void {
+    const { catalog, writer, scratch, budget, work, deltaBytes } = this;
+    const entry: TableIndexes = { table, indexes: [], foreign: [] };
+    this.#tables.set(table.id, entry);
+    for (const def of table.indexes)
+      entry.indexes.push(
+        new NativeIndex(def, table, this.#space, writer, budget, work, deltaBytes),
+      );
+    for (const def of table.foreignKeys)
+      if (def.enforced) {
+        const parent = catalog
+          .table(def.parentTableId)
+          ?.indexes.find((index) => index.id === def.parentIndexId);
+        snapshotCheck(
+          parent !== undefined && parent.unique && parent.invalid !== true,
+          "Unusable imported foreign-key parent",
+        );
+        // The FK key must obey its parent's policy, NOT an invalidated support index's
+        // smaller tuple limit. NULL references still skip (synthetic index is nonunique).
+        const policy: IndexDef = {
+          ...parent,
+          id: def.id,
+          name: def.name,
+          tableId: table.id,
+          columnIds: def.columnIds,
+          unique: false,
+        };
+        entry.foreign.push({
+          def,
+          builder: new NativeIndex(policy, table, this.#space, scratch, budget, work, deltaBytes),
+        });
+      }
   }
   async append(
     tableId: number,

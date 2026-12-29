@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, CATALOG_GRAPH_REACH, CATALOG_LOG_SHAPE_REACH } from "../../testing/reach.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
 import { Catalog, decodeLogged, type LoggedChange, type CatalogOperation } from "./catalog.js";
 import { tableInput, column, INT } from "./test-support.js";
 import {
@@ -144,6 +145,19 @@ for (const seed of seedsFor("next-catalog-graph", [0xb75e, 0xb75f]))
     );
     reach.assertReached();
   });
+
+it("refuses a catalog whose next table or index could be a built-in one", () => {
+  const data = decodeCatalogStream(Catalog.empty().encode());
+  const decode = (counters: Partial<CatalogStreamData["counters"]>) => () =>
+    Catalog.decode(encodeCatalogStream({ ...data, counters: { ...data.counters, ...counters } }));
+  expect(
+    decode({ nextTableId: RESERVED_TABLE_IDS, nextIndexId: RESERVED_TABLE_IDS }),
+  ).not.toThrow();
+  for (const counter of ["nextTableId", "nextIndexId"])
+    expect(decode({ [counter]: RESERVED_TABLE_IDS + 1 })).toThrow(
+      expect.objectContaining({ code: "MINNOW_STORE_CORRUPT" }),
+    );
+});
 
 // Conditional WAL fields are semantic: dropping an absent id must never become a no-op.
 it.each(seedsFor("next-catalog-log-shape", [0xb760, 0xb761]))(

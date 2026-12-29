@@ -56,7 +56,7 @@ import { currentRootWriterVersion } from "./root-slot.js";
  * Until 1.0 ships it tracks the development format, and the frozen fixtures in
  * `format-fixtures/next-v1/` are regenerated with it (`scripts/write-next-format-fixture.mts`).
  */
-export const FIRST_SUPPORTED_FORMAT_VERSION = 16;
+export const FIRST_SUPPORTED_FORMAT_VERSION = 17;
 
 /** The version this build writes: the target of every automatic upgrade. */
 export const CURRENT_FORMAT_VERSION = DURABLE_WRITER_VERSION;
@@ -191,6 +191,7 @@ export function planFormatUpgradePath<Host, Staged>(
   if (from < registry.baseline)
     throw new DurableFormatError(
       `Stored format ${String(from)} predates the first supported 1.0 format ${String(registry.baseline)}`,
+      "older",
     );
   if (to > registry.latest)
     throw new DurableFormatError(
@@ -230,6 +231,7 @@ function checkState<Host, Staged>(
   if (root < registry.baseline)
     throw new DurableFormatError(
       `Stored format ${String(root)} predates the first supported 1.0 format ${String(registry.baseline)}`,
+      "older",
     );
   if (barrier < root)
     throw new StoreCorruptionError(

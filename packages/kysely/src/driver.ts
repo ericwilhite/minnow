@@ -20,6 +20,11 @@ export interface MinnowResultDecoding {
   readonly numeric?: "number";
   /** Parse JSON and JSONB text into JavaScript arrays, objects, and scalar values. */
   readonly json?: "parse";
+  /**
+   * Convert TIMESTAMP and TIMESTAMPTZ to a `Date`. It has milliseconds, not microseconds. A
+   * TIMESTAMP, which has no zone, is read as UTC, as when a `Date` is written to it.
+   */
+  readonly timestamp?: "Date";
 }
 
 function buildDecoders(
@@ -47,6 +52,16 @@ function buildDecoders(
         return parseJson(value);
       };
     }
+    if (column.type.kind === "timestamp" && decoding.timestamp === "Date") {
+      return (value: Value | undefined): unknown => {
+        if (typeof value !== "string") return value;
+        // The engine's text always has six fraction digits; a TIMESTAMP has no `Z`.
+        const decoded = new Date(`${value.slice(0, value.indexOf(".") + 4)}Z`);
+        if (Number.isNaN(decoded.getTime()))
+          throw new RangeError(`TIMESTAMP result cannot be represented as a Date: ${value}`);
+        return decoded;
+      };
+    }
     return undefined;
   });
 }
@@ -67,9 +82,6 @@ function setField(row: Record<string, unknown>, name: string, value: unknown): v
 }
 
 export function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) {
-    return result.rows() as unknown as R[];
-  }
   const decoders = buildDecoders(result.columns, decoding);
   if (decoders.every((decoder) => decoder === undefined)) {
     return result.rows() as unknown as R[];

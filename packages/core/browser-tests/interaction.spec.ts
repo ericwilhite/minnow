@@ -109,10 +109,12 @@ async function openTab(
   kind: StoreKind,
   name: string,
   collect: (errors: TabError[]) => void,
+  crashedPages: Set<Page>,
 ): Promise<SimulatedConnection> {
   const load = async (): Promise<void> => {
     await page.goto("/packages/core/browser/interaction/");
     await expect(page.locator("#ready")).toHaveText("Interaction simulator tab ready");
+    crashedPages.delete(page);
     await page
       .evaluate(
         async ({ kind, name }) => {
@@ -153,6 +155,7 @@ async function openTab(
     },
     crash: async () => {
       crashed = true;
+      crashedPages.add(page);
       // Terminate the active owner worker wherever it is currently hosted, then crash this tab.
       for (const peer of pages) {
         if (peer === page) continue;
@@ -176,6 +179,13 @@ async function openTab(
 const PLAYWRIGHT_WORKER_ERROR =
   '[JavaScript Error: "NS_BINDING_ABORTED: " {file: "chrome://juggler/';
 
+/**
+ * So does WebKit: a new page that takes the place of a crashed one cuts short the scripts of a worker
+ * that the old one was starting.
+ */
+const WEBKIT_LOAD_CUT_SHORT =
+  /^(?:Cannot load \S+ due to access control checks\.|Importing a module script failed\.)$/;
+
 for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[]) {
   for (const campaign of ["complete", "crash"] as const) {
     test(`${store}: the ${campaign} seeded interaction plan holds across real tabs`, async ({
@@ -188,25 +198,39 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       const pageDiagnostics: PageDiagnostic[] = [];
       // A reload wipes the errors a page recorded, so they are collected before each reload.
       const tabErrors: TabError[] = [];
+      /** Until their next page is ready. */
+      const crashedPages = new Set<Page>();
       const driver: SimulationDriver = {
-        keyForwarding: false,
         dropColumnTakesOwnObjects: true,
         open: async () => {
           const page = await storageContext.newPage();
+          const isCutShort = (message: string): boolean =>
+            browserName === "webkit" &&
+            crashedPages.has(page) &&
+            WEBKIT_LOAD_CUT_SHORT.test(message);
           page.on("console", (message) => {
-            if (message.type() === "error" && !message.text().startsWith(PLAYWRIGHT_WORKER_ERROR)) {
-              pageDiagnostics.push({ source: "console", message: message.text() });
-            }
+            const text = message.text();
+            if (message.type() !== "error" || isCutShort(text)) return;
+            if (!text.startsWith(PLAYWRIGHT_WORKER_ERROR))
+              pageDiagnostics.push({ source: "console", message: text });
           });
-          page.on("pageerror", (error) =>
-            pageDiagnostics.push({ source: "pageerror", error: toWireError(error) }),
-          );
+          page.on("pageerror", (error) => {
+            if (!isCutShort(error.message))
+              pageDiagnostics.push({ source: "pageerror", error: toWireError(error) });
+          });
           pages.push(page);
           if (store === "opfs" && pages.length === 1) {
             await page.goto("/packages/core/browser/interaction/");
             await requireWorkerOpfs(page);
           }
-          return openTab(page, pages, store, name, (errors) => tabErrors.push(...errors));
+          return openTab(
+            page,
+            pages,
+            store,
+            name,
+            (errors) => tabErrors.push(...errors),
+            crashedPages,
+          );
         },
       };
       // Without faults a plan must run to its end with no lost commit race. Crashes are a campaign

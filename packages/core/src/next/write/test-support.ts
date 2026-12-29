@@ -209,6 +209,8 @@ export class Harness {
   ownerHoldings: (() => number) | null = null;
   /** Called with the extent space before the write path opens over it (tests instrument reads). */
   onSpace: ((space: ExtentSpace) => void) | null = null;
+  /** The next opens' clock and `keyForwardRetentionMs`; by default the engine's. */
+  keyForwarding: { readonly now: () => number; readonly retentionMs: number } | null = null;
   /** The next open's signal (`EngineInput.options.signal`): cancels an open that waits. */
   signal: AbortSignal | undefined = undefined;
   /** Wall time of the last open's two phases: the extent space (its walk), then the write path. */
@@ -287,7 +289,16 @@ export class Harness {
         session,
         space: this.space,
         governor: this.governor,
-        options: { durability: this.durability, signal: linked?.signal ?? stop.signal },
+        options: {
+          durability: this.durability,
+          signal: linked?.signal ?? stop.signal,
+          ...(this.keyForwarding === null
+            ? {}
+            : {
+                now: this.keyForwarding.now,
+                keyForwardRetentionMs: this.keyForwarding.retentionMs,
+              }),
+        },
         ...(this.extentDeltas === null ? {} : { extentDeltas: this.extentDeltas }),
         ...(this.ownerHoldings === null ? {} : { ownerHoldings: this.ownerHoldings }),
         tuning: {

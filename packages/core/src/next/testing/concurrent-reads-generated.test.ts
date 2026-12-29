@@ -2,12 +2,15 @@
  * Statements that read a cold table at the same time each return their own rows.
  *
  * Law: a statement's result depends on its snapshot, text and parameters (docs, "Concurrency"), not
- * on what else runs. A buffer that two statements share across a wait for storage breaks that.
+ * on what else runs. A buffer that two statements share across a wait for storage breaks that. An old key
+ * names the row that had it (docs, sql/changing-keys.mdx), which reads one more table first.
  */
 import { afterAll, expect, it } from "vitest";
 import { CONCURRENT_READS_REACH, createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -31,7 +34,12 @@ const GROUP_ROWS = 256;
 const COLUMNS: readonly Column[] = ["id", "k", "n", "s", "tag"];
 const reach = createReach("statements that read at the same time", CONCURRENT_READS_REACH);
 
-function generate(random: () => number, rows: readonly Row[]): Case {
+/** `moved`: the old keys of the rows that have another one now. */
+function generate(
+  random: () => number,
+  rows: readonly Row[],
+  moved: ReadonlyMap<number, Row> = new Map(),
+): Case {
   const int = (below: number) => Math.floor(random() * below);
   const start = int(COLUMNS.length);
   const picked = COLUMNS.map((_, i) => COLUMNS[(start + i) % COLUMNS.length] ?? "id").slice(
@@ -41,7 +49,25 @@ function generate(random: () => number, rows: readonly Row[]): Case {
   const list = picked.join(", ");
   const project = (found: readonly Row[]) =>
     found.map((row) => Object.fromEntries(picked.map((name) => [name, row[name]])));
-  const id = 1 + int(rows.length);
+  if (moved.size > 0 && random() < 0.6) {
+    const [old, row] = [...moved][int(moved.size)] ?? [];
+    if (old === undefined || row === undefined) throw new Error("Expected a moved row");
+    if (random() < 0.5)
+      return {
+        form: "an old key",
+        sql: `SELECT ${list} FROM t WHERE id = ${String(old)}`,
+        want: project([row]),
+      };
+    const others = [int(rows.length), int(rows.length)].flatMap((at) => rows.slice(at, at + 1));
+    const ids = [old, ...others.map((other) => other.id)];
+    return {
+      form: "an old key among others",
+      sql: `SELECT ${list} FROM t WHERE id IN (${ids.join(", ")}) ORDER BY k, id`,
+      want: project([...new Set([row, ...others])].sort((a, b) => a.k - b.k || a.id - b.id)),
+    };
+  }
+  const some = () => rows[int(rows.length)]?.id ?? 0;
+  const id = some();
   const roll = random();
   if (roll < 0.35)
     return {
@@ -50,7 +76,7 @@ function generate(random: () => number, rows: readonly Row[]): Case {
       want: project(rows.filter((row) => row.id === id)),
     };
   if (roll < 0.55) {
-    const ids = [id, 1 + int(rows.length), 1 + int(rows.length)];
+    const ids = [id, some(), some()];
     return {
       form: "several keys",
       sql: `SELECT ${list} FROM t WHERE id IN (${ids.join(", ")}) ORDER BY id DESC`,
@@ -92,22 +118,26 @@ function generate(random: () => number, rows: readonly Row[]): Case {
   };
 }
 
-for (const seed of seedsFor("next-concurrent-reads", [7301, 7302, 7303, 7304]))
+const TABLE =
+  "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, n INTEGER, s TEXT NOT NULL, tag TEXT NOT NULL)";
+const generateRows = (random: () => number): Row[] =>
+  Array.from({ length: GROUPS * GROUP_ROWS }, (_, i) => ({
+    id: i + 1,
+    k: Math.floor(random() * 97),
+    n: random() < 0.3 ? null : Math.floor(random() * 1e6),
+    s: `${String(Math.floor(random() * 1e9))}-${"s".repeat(1 + (i % 60))}`,
+    tag: `tag-${String(Math.floor(random() * 5))}`,
+  }));
+
+const seeds = seedsFor("next-concurrent-reads", [7301, 7302, 7303, 7304]);
+for (const seed of seeds) {
   it(`each statement returns its own rows (seed ${String(seed)})`, async () => {
     reach.beginHistory();
     const random = mulberry32(seed);
-    const rows: Row[] = Array.from({ length: GROUPS * GROUP_ROWS }, (_, i) => ({
-      id: i + 1,
-      k: Math.floor(random() * 97),
-      n: random() < 0.3 ? null : Math.floor(random() * 1e6),
-      s: `${String(Math.floor(random() * 1e9))}-${"s".repeat(1 + (i % 60))}`,
-      tag: `tag-${String(Math.floor(random() * 5))}`,
-    }));
+    const rows = generateRows(random);
     const core = await new StorageCore(GROUP_ROWS, { merges: { mode: "off" } }).open();
     try {
-      await core.execute(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, n INTEGER, s TEXT NOT NULL, tag TEXT NOT NULL)",
-      );
+      await core.execute(TABLE);
       await core.execute("CREATE INDEX t_k ON t (k)");
       for (let g = 0; g < GROUPS; g++)
         await core.writeBatch(
@@ -144,6 +174,48 @@ for (const seed of seedsFor("next-concurrent-reads", [7301, 7302, 7303, 7304]))
       await core.close();
     }
   });
+
+  it(`a read by an old key returns its own row beside others (seed ${String(seed)})`, async () => {
+    reach.beginHistory();
+    const random = mulberry32(seed ^ 0x6f1d);
+    const rows = generateRows(random);
+    const backend = new MemoryBackend();
+    let db = await MinnowDatabase.open({ backend });
+    try {
+      await db.execute(TABLE);
+      await db.execute("CREATE INDEX t_k ON t (k)");
+      await db.insert(
+        "t",
+        rows.map((row) => ({ ...row })),
+      );
+      const moved = new Map<number, Row>();
+      for (const [at, row] of rows.entries())
+        if (random() < 0.2) moved.set(row.id, (rows[at] = { ...row, id: row.id + 100_000 }));
+      await db.execute(
+        `UPDATE t SET id = id + 100000 WHERE id IN (${[...moved.keys()].join(", ")})`,
+      );
+      rows.sort((a, b) => a.id - b.id);
+      await db.compact();
+      for (let round = 0; round < 12; round++) {
+        // Nothing is cached after this, so the statements below wait for storage in between.
+        await db.close();
+        db = await MinnowDatabase.open({ backend });
+        const cases = Array.from({ length: 4 + Math.floor(random() * 20) }, () =>
+          generate(random, rows, moved),
+        );
+        const results = await Promise.all(
+          cases.map(async ({ sql }) => (await db.query(sql)).rows()),
+        );
+        for (const [at, { form, sql, want }] of cases.entries()) {
+          expect(results[at], `round ${String(round)}: ${sql}`).toEqual(want);
+          if (want.length > 0) reach.reach(form);
+        }
+      }
+    } finally {
+      await db.close();
+    }
+  });
+}
 
 afterAll(() => {
   reach.assertReached();

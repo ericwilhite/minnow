@@ -280,7 +280,6 @@ export async function createNextInteractionDriver(
   };
 
   return {
-    keyForwarding: false,
     dropColumnTakesOwnObjects: true,
     ...(faulty === null ? {} : { faults: faulty.faults }),
     open: async (id: number): Promise<SimulatedConnection> => {

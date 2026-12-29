@@ -3,7 +3,7 @@
  * Internal owner dispatch only; the public package/default engine is unchanged. */
 import { retryGuard } from "../memory/retry-guard.js";
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { TableRules } from "../access/modify.js";
+import type { StatementForwarding, TableRules } from "../access/modify.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { ParameterValue } from "../exec/executor.js";
@@ -53,8 +53,10 @@ import { MemoryAdmissionError } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
+import { followedBody, type FollowedBodies } from "../lower/key-uses.js";
 
 export interface NativeCommandRequest {
+  readonly forwarding?: StatementForwarding;
   readonly transaction: WriteTransaction;
   readonly rootId: number;
   readonly plan: PhysicalPlan;
@@ -66,6 +68,8 @@ export interface NativeCommandRequest {
   readonly signal: AbortSignal;
   /** Set where only a want of memory brings the statement here. */
   readonly rowLimit?: RowLimit | null;
+  /** Trigger bodies that name an old key, with the current one. */
+  readonly bodies?: FollowedBodies | null;
 }
 export interface NativeCommandResult {
   readonly rowCount: number;
@@ -172,16 +176,17 @@ const PREPARATION_SHORT = new Error("Native preparation reservation exceeded");
 /** Lowers one stored trigger body with its base share and every copy metered (shared with the
  * calibration tests, so they check the same path). */
 export function lowerBodyMetered(
-  request: Pick<NativeCommandRequest, "planner" | "context">,
+  request: Pick<NativeCommandRequest, "planner" | "context" | "bodies">,
   catalog: NativeCommandRequest["context"]["catalog"],
   body: TriggerBody,
   meter: CopyMeter,
 ): ReturnType<StatementPlanner["lower"]> {
-  meter.charge(bodyPreparationBound(body, catalog));
+  const { sql, ...followed } = followedBody(request.bodies, body, catalog);
+  meter.charge(bodyPreparationBound({ ...body, sql }, followed.catalog));
   const lowered = withCopyMeter(meter, () =>
-    request.planner.lower(body.sql, {
+    request.planner.lower(sql, {
       ...request.context,
-      catalog,
+      ...followed,
       parameterTypes: body.bindings.map((binding) => binding.type),
     }),
   );
@@ -272,6 +277,7 @@ async function executeNativeCommandAttempt(
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,
+    ...(request.forwarding === undefined ? {} : { forwarding: request.forwarding }),
     rules: (id) => {
       const binding = bindings.find((binding) => binding.table.id === id);
       if (!binding?.rules) throw new TypeError("Unbound native command rules");

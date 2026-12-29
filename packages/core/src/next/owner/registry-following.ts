@@ -2,7 +2,7 @@
  * range shares the root directory. Source capture is a checkpoint, not an AFTER drain. */
 import { ownedController, withLinkedSignal } from "../signals.js";
 import {
-  followsOnly,
+  updateAction,
   updateActionOf,
   type CatalogView,
   type ForeignKeyDef,
@@ -18,7 +18,7 @@ import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import { crossedKeys, crossedKeysRefusal, doKeysShare } from "../write/crossed-keys.js";
-import { reusedKeyRefusal } from "../write/referential-order.js";
+import { earlyKeyRefusal, reusedKeyRefusal } from "../write/referential-order.js";
 import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryTargets } from "./registry-targets.js";
@@ -30,7 +30,7 @@ export function registryFollowingBytes(catalog: CatalogView, frames = 3): number
   if (!Number.isInteger(frames) || frames < 1 || frames > 3) invalid();
   let keys = 0;
   for (const table of catalog.tables)
-    for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") keys++;
+    for (const fk of table.foreignKeys) if (updateAction(fk) === "follow") keys++;
   const bytes = REGISTRY_FOLLOWING_BYTES + 256 + 8 * keys + frames * (256 + 8 * keys);
   if (!Number.isSafeInteger(bytes)) invalid();
   return bytes;
@@ -57,6 +57,8 @@ export interface RegistryFollowingScope {
   readonly catalog: CatalogView;
   /** Whether the statement, with its triggers and foreign-key actions, may write the table. */
   readonly writes?: (tableId: number) => boolean;
+  /** Whether a trigger body can meet a reference that moves (moving-references.ts). */
+  readonly meetsMoves?: () => boolean;
   readonly commands: Pick<
     RegistryCommands,
     "verify" | "rowReferentialEntries" | "resolveReferential" | "active"
@@ -161,6 +163,8 @@ export class RegistryFollowing {
   readonly #bytes: number;
   #keys: Float64Array | null = null;
   #groups: Array<{ command: CommandToken | null; heads: Float64Array }> = [];
+  #meetsMoves: boolean | null = null;
+  readonly #movedInParts = new Map<number, boolean>();
   constructor(scope: RegistryFollowingScope) {
     scope.signal.throwIfAborted();
     if (!Number.isSafeInteger(scope.rootId) || scope.rootId < 1) invalid();
@@ -172,11 +176,12 @@ export class RegistryFollowing {
       this.#record = new Uint8Array(128);
       let keys = 0;
       for (const table of scope.catalog.tables)
-        for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") keys++;
+        for (const fk of table.foreignKeys) if (updateAction(fk) === "follow") keys++;
       this.#keys = new Float64Array(keys);
       let at = 0;
       for (const table of scope.catalog.tables)
-        for (const fk of table.foreignKeys) if (fk.onUpdate === "follow") this.#keys[at++] = fk.id;
+        for (const fk of table.foreignKeys)
+          if (updateAction(fk) === "follow") this.#keys[at++] = fk.id;
       this.#keys.sort();
       for (let n = 0; n < (scope.frames ?? 3); n++)
         this.#groups.push({ command: null, heads: new Float64Array(keys) });
@@ -188,6 +193,54 @@ export class RegistryFollowing {
   }
   private get scope(): RegistryFollowingScope {
     return this.#scope ?? invalid();
+  }
+  /** Whether the actions of a parent row must run before the triggers of that row and of later ones. */
+  get #isInTurn(): boolean {
+    return (this.#meetsMoves ??= this.scope.meetsMoves?.() ?? false);
+  }
+  /**
+   * What an UPDATE of a parent key does to the children of `fk`: a key that follows does so for all
+   * parent rows at once, or as CASCADE, row by row, where a trigger body can tell.
+   */
+  updateActionOf(child: TableDef, fk: ForeignKeyDef): ForeignKeyDef["onUpdate"] {
+    const action = updateActionOf(child, fk);
+    return action === "follow" && (this.#isInTurn || this.#isMovedInParts(fk)) ? "cascade" : action;
+  }
+  #isMovedInParts(fk: ForeignKeyDef): boolean {
+    let known = this.#movedInParts.get(fk.id);
+    if (known === undefined) this.#movedInParts.set(fk.id, (known = this.#movesInParts(fk)));
+    return known;
+  }
+  /**
+   * Whether two foreign keys of the parent write the key that `fk` references, or one whose own key
+   * moves so. Its children then go along with each: found once for the whole statement, they would miss
+   * the key between the two.
+   */
+  #movesInParts(fk: ForeignKeyDef, below: ReadonlySet<number> = new Set()): boolean {
+    if (below.has(fk.id)) return false;
+    const parent = this.scope.catalog.table(fk.parentTableId) ?? invalid(),
+      { columnIds } = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid(),
+      writers = parent.foreignKeys.filter(
+        (key) => !asks(updateAction(key)) && key.columnIds.some((id) => columnIds.includes(id)),
+      ),
+      seen = new Set([...below, fk.id]);
+    return writers.length > 1 || writers.some((key) => this.#movesInParts(key, seen));
+  }
+  /**
+   * The keys of a table that a row must leave before another one takes them: those with actions that
+   * write children which a trigger body can meet. `deletes`: the statement may delete a row and give
+   * its key to another one, so the actions of the DELETE have an order too, whatever key they go by.
+   */
+  passedKeys(tableId: number, deletes: boolean): readonly number[] {
+    if (!this.#isInTurn) return [];
+    const keys = this.scope.catalog.tables.flatMap((child) =>
+      child.foreignKeys.flatMap((fk) =>
+        fk.parentTableId === tableId && (deletes || !asks(this.updateActionOf(child, fk)))
+          ? [fk.parentIndexId]
+          : [],
+      ),
+    );
+    return [...new Set(keys)];
   }
   #check(signal?: AbortSignal): void {
     if (this.#closed) invalid();
@@ -223,7 +276,7 @@ export class RegistryFollowing {
     for (const child of this.scope.catalog.tables)
       for (const fk of child.foreignKeys)
         if (fk.id === entry.fkId) {
-          if (fk.onUpdate !== "follow") invalid();
+          if (updateAction(fk) !== "follow") invalid();
           return { child, fk };
         }
     return invalid();
@@ -434,7 +487,7 @@ export class RegistryFollowing {
     this.#check(signal);
     if (range.count > 0 && entry.kind !== "restrict")
       throw reusedKeyRefusal(catalog.table(row.tableId) ?? invalid(), child);
-    if (fk.onUpdate === "cascade" || fk.onUpdate === "follow")
+    if (["cascade", "follow"].includes(updateAction(fk)))
       await this.#reserve(entry, row, range, signal);
   }
   /**
@@ -447,8 +500,9 @@ export class RegistryFollowing {
     return (
       this.#written.has(row.tableId) &&
       child.foreignKeys.some(
-        ({ onUpdate, columnIds }) =>
-          onUpdate === "setDefault" && columnIds.some((id) => fk.columnIds.includes(id)),
+        (key) =>
+          updateAction(key) === "setDefault" &&
+          key.columnIds.some((id) => fk.columnIds.includes(id)),
       )
     );
   }
@@ -461,10 +515,13 @@ export class RegistryFollowing {
       return (await this.#read(entry, stop)) ?? invalid();
     });
   }
-  /** One omitted-update follow group is a statement-end uniqueness unit. Packets and
-   * captured original targets spill in shared storage; no per-row resident list exists. */
-  async *group(id: number, signal: AbortSignal): AsyncIterable<ReferentialEntry> {
-    const start = await this.#work(signal, async (stop) => {
+  /** Whether this entry moves the children of its group: the first one to have its turn does. */
+  async startsGroup(id: number, signal: AbortSignal): Promise<boolean> {
+    return (await this.#groupOf(id, signal)) !== null;
+  }
+  /** Null once the group has moved. */
+  #groupOf(id: number, signal: AbortSignal) {
+    return this.#work(signal, async (stop) => {
       const entry = await this.scope.commands.resolveReferential(id);
       this.#foreignKey(entry);
       if (!(await this.#read(entry, stop))) invalid();
@@ -475,6 +532,11 @@ export class RegistryFollowing {
       if (head.getUint8(120) !== 0 || head.getFloat64(104, true) !== leader) corrupt();
       return { leader, tail: head.getFloat64(112, true), command: entry.commandId, fk: entry.fkId };
     });
+  }
+  /** One omitted-update follow group is a statement-end uniqueness unit. Packets and
+   * captured original targets spill in shared storage; no per-row resident list exists. */
+  async *group(id: number, signal: AbortSignal): AsyncIterable<ReferentialEntry> {
+    const start = await this.#groupOf(id, signal);
     if (!start) return;
     let cursor = start.leader;
     for (;;) {
@@ -617,7 +679,7 @@ export class RegistryFollowing {
     const above = new Set<number>(),
       keys = [...others, fk].map((key) => ({ table: child, key }));
     for (const { table, key } of keys) {
-      if (updateActionOf(table, key) === "follow") return true;
+      if (this.updateActionOf(table, key) === "follow") return true;
       if (above.has(key.parentTableId)) continue;
       above.add(key.parentTableId);
       const parent = this.scope.catalog.table(key.parentTableId) ?? invalid();
@@ -641,10 +703,16 @@ export class RegistryFollowing {
     const { child, fk } = this.#parentKey(entry),
       { checks, catalog } = this.scope,
       outOfOrder = entry.kind !== "follow" && this.#outOfOrder(child, fk),
-      others = this.#crossed(child, fk);
+      others = this.#crossed(child, fk),
+      parent = catalog.table(row.tableId) ?? invalid();
+    // (RESTRICT writes no child.)
+    if (!first && entry.kind !== "restrict" && this.#isInTurn) {
+      const holder = await checks.parentKeyHolder(row, fk.parentIndexId, signal);
+      this.#check(signal);
+      if (holder !== null && holder < (row.newRowId ?? invalid())) throw earlyKeyRefusal(parent);
+    }
     if (outOfOrder && others.length === 0) return true;
     if (!outOfOrder && first && !this.#leftLateOnce) return false;
-    const parent = catalog.table(row.tableId) ?? invalid();
     for (const key of this.#taken(parent, child, fk, entry.kind === "cascade")) {
       const holder = await checks.parentKeyHolder(row, key.id, signal);
       this.#check(signal);
@@ -686,14 +754,13 @@ export class RegistryFollowing {
   #crossed(child: TableDef, fk: ForeignKeyDef): readonly Crossing[] {
     const known = this.#crossings.get(fk.id);
     if (known) return known;
-    const moves = ({ onUpdate }: ForeignKeyDef): boolean =>
-      onUpdate === "follow" || onUpdate === "cascade";
+    const moves = (key: ForeignKeyDef): boolean =>
+      ["follow", "cascade"].includes(updateAction(key));
     const crossings = child.foreignKeys.flatMap((other): Crossing[] => {
       const shared = other.columnIds.filter((id) => fk.columnIds.includes(id));
       if (
         other.id === fk.id ||
         other.parentTableId !== fk.parentTableId ||
-        !(other.enforced || followsOnly(other)) ||
         shared.length === 0 ||
         (moves(fk) && moves(other))
       )
@@ -758,7 +825,9 @@ export class RegistryFollowing {
     // (The walk meets what it adds.)
     for (const parent of below)
       for (const child of tables)
-        if (child.foreignKeys.some((fk) => fk.parentTableId === parent.id && !asks(fk.onUpdate)))
+        if (
+          child.foreignKeys.some((fk) => fk.parentTableId === parent.id && !asks(updateAction(fk)))
+        )
           below.add(child);
     apart = [...below].every((each) => this.#isWrittenOnce(each));
     this.#apart.set(table.id, apart);
@@ -789,7 +858,7 @@ export class RegistryFollowing {
     const { catalog, writes } = this.scope,
       writers = table.foreignKeys.filter(
         (fk) =>
-          (!asks(fk.onDelete) || !asks(fk.onUpdate)) &&
+          (!asks(fk.onDelete) || !asks(updateAction(fk))) &&
           writes?.(fk.parentTableId) !== false &&
           fk.columnIds.some((id) => index.columnIds.includes(id)),
       ),

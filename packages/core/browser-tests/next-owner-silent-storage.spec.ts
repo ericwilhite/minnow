@@ -1,5 +1,5 @@
 import { expect, type Page } from "@playwright/test";
-import { test } from "./fixtures.js";
+import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**
  * IndexedDB that stops answering an open database in a real browser, over the real owner worker
@@ -8,7 +8,8 @@ import { test } from "./fixtures.js";
  * Law (docs, engine/errors, "Storage that stops answering"): what waits ends in bounded time with
  * `StorageUnresponsiveError`, whose effect is true; `close()` ends too; once storage answers again
  * the database works, for the same page and for a new open, and holds each acknowledged row once.
- * Storage that is only slow fails nothing. A `close()` that succeeds lost no acknowledged commit.
+ * Storage that is only slow fails nothing, and does not end an owner that closes: nobody is told to
+ * reload the page. A `close()` that succeeds lost no acknowledged commit.
  */
 type Run = typeof import("../browser/next-owner/resiliency-integrity-run.js");
 const RUN = "/packages/core/browser/next-owner/resiliency-integrity-run.ts";
@@ -177,3 +178,40 @@ test("close() with relaxed durability stores what it acknowledged, or says that 
   expect(await call(page, "checkIntegrity")).toMatchObject({ ok: true, report: { ok: true } });
   expect(await call(page, "close")).toMatchObject({ ok: true });
 });
+
+// A close is one flush on OPFS, in which the worker cannot say a word, and several transactions on
+// IndexedDB.
+for (const [store, delay] of [
+  ["opfs", 4_500],
+  ["indexeddb", 400],
+] as const)
+  test(`${store}: an owner that closes on slow storage may finish`, async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.goto("/packages/core/browser/next-owner/blank.html");
+    if (store === "opfs") await requireWorkerOpfs(page);
+    const said: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") said.push(message.text());
+    });
+    const name = `slow-${String(Date.now())}`;
+    const channel = `${name}-events`;
+    const open = () => call(page, "open", name, { store, broker: false, silence: { channel } });
+    expect(await open()).toMatchObject({ ok: true });
+    for (const sql of [
+      "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)",
+      "INSERT INTO t SELECT g, repeat(md5(g::text), 8) FROM generate_series(100001, 102000) s(g)",
+    ])
+      expect(await call(page, "execute", sql)).toMatchObject({ ok: true });
+    await call(page, "setSilence", channel, delay);
+    const closed = await call(page, "close");
+    expect(closed).toMatchObject({ ok: true });
+    expect(closed.ms).toBeGreaterThan(3_500);
+    expect(said).toEqual([]);
+    await call(page, "setSilence", channel, "none");
+    expect(await open()).toMatchObject({ ok: true });
+    expect(await call(page, "query", "SELECT count(*)::int AS n FROM t")).toMatchObject({
+      rows: [{ n: 2_000 }],
+    });
+    expect(await call(page, "checkIntegrity")).toMatchObject({ ok: true, report: { ok: true } });
+    expect(await call(page, "close")).toMatchObject({ ok: true });
+  });

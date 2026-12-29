@@ -146,6 +146,7 @@ async function fixture(frames = 3) {
       },
       wrote: () => undefined,
       movesPending: () => false,
+      startsGroup: () => Promise.resolve(false),
       close: async () => undefined,
     },
     runReferential: async (...args) => await action(...args),

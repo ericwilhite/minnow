@@ -15,6 +15,7 @@
     "next-export-run.ts",
     "next-export-worker.ts",
     "live-check.ts",
+    "mutable-keys-run.ts",
     "published-worker.ts",
     "published-broker.ts",
     "sqllogictest-run.ts",
@@ -35,9 +36,11 @@
     "next-owner/multitab-run.ts",
     "next-owner/multitab-worker.ts",
     "next-owner/multitab-broker-worker.ts",
+    "next-owner/newer-format-worker.ts",
     "next-owner/resiliency-integrity-run.ts",
     "next-owner/resiliency-integrity-worker.ts",
     "next-write-bench-worker.ts",
+    "upgrade-tabs/*.ts",
     "format-v1-compat-run.ts",
     "format-v1-compat-worker.ts"
   ]

@@ -12,7 +12,7 @@
  * reference: those of one child table do run in PostgreSQL's order (owner/registry-following.ts).
  */
 import {
-  followsOnly,
+  updateAction,
   type CatalogView,
   type ForeignKeyDef,
   type TableDef,
@@ -80,13 +80,11 @@ export const crossedKeysRefusal = (
   isTaken: boolean,
 ): UnsupportedPlanError =>
   new UnsupportedPlanError(
-    `a statement that ${isTaken ? `gives a row of table "${table.name}" the key of another one` : `changes the keys of several rows of table "${table.name}"`} while foreign keys "${keys[0]}" and "${keys[1]}" both write column "${column}" of table "${child}": change the rows one at a time`,
+    `a statement that ${isTaken ? `gives a row of table "${table.name}" the key of another one` : `changes the keys of several rows of table "${table.name}"`} while foreign keys "${keys[0]}" and "${keys[1]}" both write column "${column}" of table "${child}": ${isTaken ? "give the rows keys that no row had before" : "change the rows one at a time"}`,
   );
 
-const moves = ({ onUpdate }: ForeignKeyDef): boolean =>
-  onUpdate === "follow" || onUpdate === "cascade";
-const asks = ({ onUpdate }: ForeignKeyDef): boolean =>
-  onUpdate === "restrict" || onUpdate === "noAction";
+const moves = (fk: ForeignKeyDef): boolean => ["follow", "cascade"].includes(updateAction(fk));
+const asks = (fk: ForeignKeyDef): boolean => ["restrict", "noAction"].includes(updateAction(fk));
 
 function find(
   catalog: CatalogView,
@@ -166,7 +164,7 @@ function find(
     const child = byId.get(id);
     if (child === undefined) continue;
     const acting = child.foreignKeys.flatMap((fk) => {
-      const values = fk.enforced || followsOnly(fk) ? writes(fk) : null;
+      const values = writes(fk);
       return values === null ? [] : [{ fk, values, writers: writers(fk) }];
     });
     for (const [n, a] of acting.entries())

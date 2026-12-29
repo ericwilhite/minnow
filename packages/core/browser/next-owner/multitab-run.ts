@@ -4,6 +4,7 @@
  * without the port broker, and times what each call waits for.
  */
 import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
+import type { ProtocolClientOptions } from "../../dist/next/owner/client.js";
 import type { MinnowDatabaseClient } from "../../dist/next/owner/database-client.js";
 
 type Store = "opfs" | "indexeddb";
@@ -61,7 +62,7 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
       ok: false,
       ms: Math.round(performance.now() - start),
       error: error instanceof Error ? error.name : "Error",
-      message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      message: (error instanceof Error ? error.message : String(error)).slice(0, 600),
       ...(typeof error === "object" && error !== null && "sqlState" in error
         ? { sqlState: String(error.sqlState) }
         : {}),
@@ -72,9 +73,36 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
   }
 }
 
+/** The broker's script; a string names a build, whose script has a URL of its own. */
+function brokerUrl(build: string | boolean): URL {
+  const url = new URL("./multitab-broker-worker.ts", import.meta.url);
+  if (typeof build === "string") url.searchParams.set("build", build);
+  return url;
+}
+
+/** The median of `count` point reads, one after another (µs). */
+export async function pointReads(count: number): Promise<number> {
+  const taken: number[] = [];
+  const { db } = current();
+  for (let i = 0; i < count; i++) {
+    const start = performance.now();
+    await db.query("SELECT n FROM t WHERE id = 1");
+    taken.push(performance.now() - start);
+  }
+  return Math.round((taken.sort((a, b) => a - b)[count >> 1] ?? 0) * 1_000);
+}
+
 export async function open(
   name: string,
-  options: { store: Store; broker: boolean; settings?: Record<string, unknown> },
+  options: {
+    store: Store;
+    broker: boolean | string;
+    settings?: Record<string, unknown>;
+    /** The version of Minnow, page and worker (default: this build's). */
+    engine?: number;
+    /** The version of the app, which older ones may not share the database with. */
+    appVersion?: number;
+  },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = {
     db: null as unknown as MinnowDatabaseClient,
@@ -82,12 +110,14 @@ export async function open(
     stopped: [],
     scriptMs: null,
   };
+  const { engine, appVersion } = options;
+  const version: ProtocolClientOptions = engine === undefined ? {} : { engine };
   s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: options.broker
       ? () =>
-          new SharedWorker(new URL("./multitab-broker-worker.ts", import.meta.url), {
+          new SharedWorker(brokerUrl(options.broker), {
             type: "module",
             name: "minnow-next-multitab-broker",
           }).port
@@ -114,7 +144,9 @@ export async function open(
       });
       return worker;
     },
-    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...options.settings },
+    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...version, ...options.settings },
+    protocolOptions: version,
+    ...(appVersion === undefined ? {} : { appVersion, minAppVersion: appVersion }),
   });
   state = s;
   const outcome = await timed(async () => {
@@ -135,6 +167,21 @@ export function query(sql: string, params: unknown[] = []): Promise<Outcome> {
 
 export function execute(sql: string, params: unknown[] = []): Promise<Outcome> {
   return timed(() => current().db.execute(sql, params as never));
+}
+
+/** The database as a later build stores it; no tab may have it open. Returns the roots changed. */
+export async function storeNewerFormat(name: string, store: Store): Promise<number> {
+  const url = new URL("./newer-format-worker.ts", import.meta.url);
+  const worker = new Worker(url, { type: "module" });
+  const answer = new Promise<{ raised?: number; error?: string }>((resolve) => {
+    worker.onmessage = (event: MessageEvent<{ raised?: number; error?: string }>) =>
+      resolve(event.data);
+  });
+  worker.postMessage({ name, store });
+  const { raised, error } = await answer;
+  worker.terminate();
+  if (raised === undefined) throw new Error(error);
+  return raised;
 }
 
 /** Starts a statement without waiting; `settle(key)` reads its outcome. */
@@ -233,31 +280,38 @@ export async function wipe(name: string): Promise<void> {
 }
 
 /**
- * Records when this page's MessagePorts receive anything (owner replies, `alive`, the broker's
- * messages), so a test can read the longest silence a waiting client sees. Install before `open()`.
+ * Records when this page's ports receive anything (owner replies, `alive`, the broker's messages),
+ * so a test can read the longest silence a waiting client sees. A port is a MessagePort, or without
+ * a broker a BroadcastChannel whose frames carry the message. Install before `open()`.
  */
 const heard: Array<{ at: number; t: unknown }> = [];
 export function recordPortMessages(): void {
-  const descriptor = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
+  recordMessages(MessagePort.prototype, (data) => data);
+  recordMessages(BroadcastChannel.prototype, (data) => (data as { message?: unknown }).message);
+}
+
+type Receiver = MessagePort | BroadcastChannel;
+function recordMessages(prototype: Receiver, messageOf: (data: unknown) => unknown): void {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "onmessage");
   // Accessors taken off the prototype and called with an explicit receiver below.
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const get = descriptor?.get as ((this: MessagePort) => unknown) | undefined;
+  const get = descriptor?.get as ((this: Receiver) => unknown) | undefined;
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const set = descriptor?.set as ((this: MessagePort, value: unknown) => void) | undefined;
+  const set = descriptor?.set as ((this: Receiver, value: unknown) => void) | undefined;
   if (get === undefined || set === undefined) return;
-  Object.defineProperty(MessagePort.prototype, "onmessage", {
+  Object.defineProperty(prototype, "onmessage", {
     configurable: true,
-    get(this: MessagePort) {
+    get(this: Receiver) {
       return get.call(this);
     },
-    set(this: MessagePort, handler: ((event: MessageEvent) => void) | null) {
+    set(this: Receiver, handler: ((event: MessageEvent) => void) | null) {
       set.call(
         this,
         handler === null
           ? null
           : (event: MessageEvent) => {
-              const data = event.data as { t?: unknown } | null;
-              heard.push({ at: performance.now(), t: data?.t });
+              const message = messageOf(event.data) as { t?: unknown } | null | undefined;
+              if (message !== undefined) heard.push({ at: performance.now(), t: message?.t });
               handler.call(this, event);
             },
       );

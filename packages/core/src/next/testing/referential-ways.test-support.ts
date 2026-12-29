@@ -51,8 +51,9 @@ export async function postgresRuns(
   sql: string,
   tables: readonly string[],
 ) {
-  await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
-  for (const text of setup) await pg.exec(inPostgres(text));
+  await pg.exec(
+    ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public", ...setup.map(inPostgres)].join(";\n"),
+  );
   const state = await stateOf(pg.exec(sql));
   const rows: Rows[] = [];
   for (const table of tables)
