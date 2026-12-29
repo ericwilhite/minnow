@@ -36,7 +36,6 @@ import { ChunkReader } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteBudget, SpaceReader } from "../access/space.js";
-import { blobAddress } from "../storage/extents.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   F64,
@@ -248,6 +247,10 @@ function readsOver(space: MemoryExtentSpace): ChunkReads {
     open: (_pages, chunk, options) => ChunkReader.open(space.view({ cache: true }), chunk, options),
   };
 }
+
+/** Whether one read names a page twice. */
+const namesPageTwice = (refs: Parameters<SpaceReader["read"]>[0]): boolean =>
+  new Set(refs.map((ref) => ref.extent.offset + ref.offset)).size !== refs.length;
 
 /** Whether a budget's refusal is what failed the scan. */
 const outOfMemory = (error: unknown): boolean =>
@@ -636,7 +639,7 @@ describe("table scan: pushdown, gather and late materialization never change the
       peek: () => null,
       read(refs, options) {
         reads++;
-        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
+        if (namesPageTwice(refs)) duplicateRefs++;
         return stored.read(refs, options);
       },
     };
@@ -684,7 +687,7 @@ describe("table scan: pushdown, gather and late materialization never change the
       peek: () => null,
       read(refs, options) {
         reads++;
-        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
+        if (namesPageTwice(refs)) duplicateRefs++;
         return stored.read(refs, options);
       },
     };
