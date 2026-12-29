@@ -80,13 +80,23 @@ export async function createNextBackend(kind: StoreKind): Promise<StorageBackend
   return createOpfsBackend({ name, directory, locks });
 }
 
+/** How long a crash step waits for its write's log flush (ms). */
+const CRASH_FLUSH_WAIT_MS = 1_000;
+
 function wrapFaultyBackend(inner: StorageBackend): {
   backend: StorageBackend;
   faults: SimulatedFaults;
   lastError(): Error | undefined;
+  noteOwnerStopped(): void;
+  /** Resolves when a log flush starts, before it reaches the store. */
+  nextFlush(): Promise<void>;
 } {
   let armed: { point: InjectedFaultPoint; remaining: number } | null = null;
   let didFire = false;
+  let ownerStopped = false;
+  let fired: () => void = () => undefined;
+  let whenFired = new Promise<void>(() => undefined);
+  const flushWaiters: Array<() => void> = [];
   let lastInjected: Error | undefined;
   const trigger = (point: InjectedFaultPoint): void => {
     if (armed?.point !== point) return;
@@ -95,6 +105,7 @@ function wrapFaultyBackend(inner: StorageBackend): {
       const firedPoint = armed.point;
       armed = null;
       didFire = true;
+      fired();
       lastInjected = new Error(`injected ${firedPoint} #1`);
       throw lastInjected;
     }
@@ -123,6 +134,7 @@ function wrapFaultyBackend(inner: StorageBackend): {
         }
         if (prop === "flushLog") {
           return async () => {
+            for (const flushing of flushWaiters.splice(0)) flushing();
             trigger("beforeTransactionCommit");
             await target.flushLog();
             trigger("afterTransactionCommit");
@@ -151,6 +163,10 @@ function wrapFaultyBackend(inner: StorageBackend): {
     arm(point, occurrence) {
       armed = { point, remaining: occurrence };
       didFire = false;
+      ownerStopped = false;
+      whenFired = new Promise<void>((resolve) => {
+        fired = resolve;
+      });
       lastInjected = undefined;
     },
     disarm() {
@@ -159,8 +175,22 @@ function wrapFaultyBackend(inner: StorageBackend): {
     fired() {
       return didFire;
     },
+    whenFired() {
+      return whenFired;
+    },
+    ownerStopped() {
+      return ownerStopped;
+    },
   };
-  return { backend, faults, lastError: () => lastInjected };
+  return {
+    backend,
+    faults,
+    lastError: () => lastInjected,
+    noteOwnerStopped: () => {
+      ownerStopped = true;
+    },
+    nextFlush: () => new Promise((resolve) => flushWaiters.push(resolve)),
+  };
 }
 
 interface ClientSlot {
@@ -174,6 +204,12 @@ export interface NextInteractionDriverOptions {
   readonly transactionIdleTimeoutMs?: number;
   readonly memoryLimitBytes?: number;
   readonly faults?: boolean;
+  /**
+   * Whether crash steps close the owner while the write is under way: in turn before it reads the
+   * write, and while the write's log flush runs, so that it is stored and never answered. Default
+   * false: crash steps are skipped.
+   */
+  readonly crashes?: boolean;
 }
 
 /**
@@ -201,11 +237,13 @@ export async function createNextInteractionDriver(
   let owner: Owner = await openOwner(bootOptions);
   const slots = new Set<ClientSlot>();
   const connectionMap = new Map<number, ClientSlot>();
+  let crashes = 0;
 
   const attach = async (): Promise<ClientSlot> => {
     const channel = createLocalChannel();
     const protocol = new ProtocolClient();
     protocol.onStepDown = (reason) => {
+      faulty?.noteOwnerStopped();
       protocol.giveUp(`The local native owner stopped (${reason})`, faulty?.lastError());
     };
     owner.accept(channel.port2);
@@ -263,6 +301,19 @@ export async function createNextInteractionDriver(
         reopen: async () => {
           await restartOwner();
         },
+        ...(options.crashes !== true || faulty === null
+          ? {}
+          : {
+              crash: async () => {
+                // A write that changes nothing flushes nothing: the owner then closes after it.
+                if (crashes++ % 2 === 1)
+                  await Promise.race([
+                    faulty.nextFlush(),
+                    new Promise((resolve) => setTimeout(resolve, CRASH_FLUSH_WAIT_MS)),
+                  ]);
+                await owner.close();
+              },
+            }),
         maintain: async (table) => {
           const db = currentDb(id);
           await db.compact();
