@@ -5,8 +5,8 @@
  * governor leaks, and dramatic reduction in right-side rows read for selective probes.
  */
 import { describe, expect, it } from "vitest";
-import { oracleRows, type NextStatementResult } from "../testing/differential-adapter.js";
-import { StorageCore } from "../testing/storage-core.js";
+import { oracleRows, type NextStatementResult } from "./differential-adapter.js";
+import { StorageCore } from "./storage-core.js";
 
 function rowsOf(res: NextStatementResult): Array<Record<string, unknown>> {
   if (res.kind !== "rows" || !("batches" in res)) throw new Error("Expected rows");
