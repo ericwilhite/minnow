@@ -189,6 +189,8 @@ class Entry {
   resultBytes = FIRST_RESULT_BYTES;
   /** What its frames took when there was no memory to join them, or 0. */
   apartBytes = 0;
+  /** Extra scratch above `JOINING_BYTES` for one joined frame's wrappers and validity bitmaps. */
+  joiningOverhead = 0;
   /** What of it sending copies. */
   copiedBytes = 0;
   /** What its last run took in milliseconds of its own (`LiveRuntime.#share`); null before one. */
@@ -410,8 +412,9 @@ interface Place {
   /** Bytes of the live share set aside for its result, and those the result has taken so far. */
   room: number;
   bytes: number;
-  /** The memory asked for with its plan, that grant, and what was taken beside it. */
+  /** The memory asked for with its plan, its join scratch allowance, that grant, and what was taken beside it. */
   asked: number;
+  readonly joining: number;
   grant: Grant | null;
   charged: number;
   /** The first rows of its result came. */
@@ -1531,6 +1534,7 @@ export class LiveRuntime {
         entry.queued = false;
         if (entry.tab.quietUntil !== null) entry.tab.quietUntil = now + LIVE_PROBE_MS;
         this.#used += room;
+        const joining = JOINING_BYTES + entry.joiningOverhead;
         return {
           entry,
           estimate,
@@ -1546,8 +1550,8 @@ export class LiveRuntime {
           asked:
             entry.tries === 0 || entry.over
               ? room
-              : Math.min(most, Math.max(room + entry.copiedBytes, entry.apartBytes)) +
-                JOINING_BYTES,
+              : Math.min(most, Math.max(room + entry.copiedBytes, entry.apartBytes)) + joining,
+          joining,
           grant: null,
           charged: 0,
           seen: false,
@@ -2079,6 +2083,7 @@ export class LiveRuntime {
       entry.resultBytes = Math.ceil(bytes * 1.125);
       entry.copiedBytes = size.copied;
       entry.apartBytes = place.cramped ? size.apart : 0;
+      entry.joiningOverhead = size.joiningOverhead;
     };
     try {
       let nextGate: LiveQueryGate | null | undefined;
@@ -2118,23 +2123,26 @@ export class LiveRuntime {
       const joined = new KeptFrames();
       /** Until the small ones are gone both exist: that takes room over the live share if need be. */
       const join = (): boolean => {
-        const { joining } = joined,
-          { grant } = place;
-        place.cramped = false;
-        if (joining === 0) return false;
-        const charged = this.#cache.charge(joining, true);
-        if (!charged && grant?.allocate(joining) !== true) {
-          place.cramped = true;
-          return false;
+        const { grant } = place;
+        let freed = false;
+        while (joined.joining > 0) {
+          const { joining } = joined;
+          const charged = this.#cache.charge(joining, true);
+          if (!charged && grant?.allocate(joining) !== true) {
+            place.cramped = true;
+            return freed;
+          }
+          try {
+            const less = joined.join();
+            this.#less(place, less);
+            if (less > 0) freed = true;
+          } finally {
+            if (charged) this.#cache.release(joining);
+            else grant?.free(joining);
+          }
         }
-        try {
-          const less = joined.join();
-          this.#less(place, less);
-          return less > 0;
-        } finally {
-          if (charged) this.#cache.release(joining);
-          else grant?.free(joining);
-        }
+        place.cramped = joined.pending;
+        return freed;
       };
       const fingerprinter = new LiveFingerprinter(plan.columns);
       let left: Left | undefined = entry.over ? { share: 0, memory: 0 } : undefined;
@@ -2209,10 +2217,10 @@ export class LiveRuntime {
         // Small frames that were not joined say nothing, unless it is too large joined as well.
         cut &&=
           place.asked <=
-            Math.max(entry.resultBytes + entry.copiedBytes, entry.apartBytes) + 2 * JOINING_BYTES &&
+            Math.max(entry.resultBytes + entry.copiedBytes, entry.apartBytes) + 2 * place.joining &&
           (needs() > memory || (!place.cramped && place.grant !== null));
         // Its plan left it too little room, and leaves it more now that the size is known.
-        if (Math.min(bytes, this.#most()) > place.asked - JOINING_BYTES)
+        if (Math.min(bytes, this.#most()) > place.asked - place.joining)
           entry.alone = Math.min(entry.alone, TRIES_ALONE - 2);
         const refused = this.#refusal("live query result", bytes, entry.own, left, entry.over);
         const kept = bytes <= share && bytes - memory <= this.#keptBeside(entry);

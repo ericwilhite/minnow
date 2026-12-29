@@ -6,7 +6,7 @@
  * value stay as they were; only where one frame ends and the next begins changes.
  */
 import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
-import { JOINED_BYTES, valueBytes } from "./result-size.js";
+import { frameDataBytes, JOINED_BYTES, LIVE_FRAME_BYTES, valueBytes } from "./result-size.js";
 import type { Frame } from "./tight-frame.js";
 
 type Data = WireFlat["data"];
@@ -242,47 +242,148 @@ export function joinFrames(frames: readonly Frame[]): Frame | null {
   }
 }
 
-/** The frames of a result as they come, the last ones together while they are small. */
+interface PendingGroup {
+  from: number;
+  readonly count: number;
+  readonly counted: number;
+  readonly data: number;
+  readonly rows: number;
+  readonly cols: number;
+  readonly around: number;
+  readonly dictBytes: number;
+}
+
+/** About what the single joined frame takes while the input frames still exist. */
+function groupJoining(group: {
+  readonly data: number;
+  readonly rows: number;
+  readonly cols: number;
+  readonly around: number;
+  readonly dictBytes: number;
+}): number {
+  const validity = (Math.ceil(group.rows / 32) * 4 + 128) * group.cols;
+  return Math.ceil(group.data + group.around + group.dictBytes + validity);
+}
+
+/** The frames of a result as they come, small ones grouped into bounded frames to join. */
 export class KeptFrames {
   readonly #frames: Frame[] = [];
+  /** Closed groups awaiting scratch memory to join, oldest first. */
+  readonly #pending: PendingGroup[] = [];
   /** The small ones at the end: from here on, and what they take with and without their objects. */
   #from = 0;
   #counted = 0;
   #data = 0;
-  /** `counted`: what the frame takes (`valueBytes`). True when it is time to join the small ones. */
+  #rows = 0;
+  #cols = 0;
+  #around = 0;
+  #dictBytes = 0;
+  /** `counted`: what the frame takes (`valueBytes`). True when there is work for `join()`. */
   add(frame: Frame, counted: number): boolean {
-    let data = 0;
-    for (const { byteLength } of frame.transfer) data += byteLength;
+    const { data, rowData, sentinel } = frameDataBytes(frame);
+    // A single oversized row stays apart; close any preceding small frames so they still join.
+    if (data > LIVE_FRAME_BYTES) {
+      this.#closeOpen();
+      this.#frames.push(frame);
+      this.#resetOpen();
+      return this.#pending.length > 0;
+    }
     this.#frames.push(frame);
+    if (this.#frames.length - this.#from === 1 && data >= JOINED_BYTES) {
+      this.#resetOpen();
+      return this.#pending.length > 0;
+    }
     this.#counted += counted;
-    this.#data += data;
-    return this.#data >= JOINED_BYTES;
+    this.#data += rowData;
+    this.#rows += frame.payload.rowCount;
+    this.#cols = Math.max(this.#cols, frame.payload.columns.length);
+    this.#around = Math.max(this.#around, counted - data + sentinel);
+    if (frame.payload.dictionaries.length > 0)
+      this.#dictBytes += valueBytes(frame.payload.dictionaries);
+    if (this.#data >= JOINED_BYTES) {
+      this.#closeOpen();
+      return this.#pending.length > 0;
+    }
+    // Many tiny wide-column frames accumulate wrapper overhead long before reaching JOINED_BYTES:
+    // compact the open group in place once enough frames have accumulated and counted size is large.
+    return (
+      this.#pending.length > 0 ||
+      (this.#frames.length - this.#from >= 8 && this.#counted >= 4 * LIVE_FRAME_BYTES)
+    );
   }
-  /** What the joined copy of the small frames takes at most while they still exist. */
+  /** True while at least one closed group has not yet been joined. */
+  get pending(): boolean {
+    return this.#pending.length > 0;
+  }
+  /** What the next joined copy takes at most while the small frames still exist, or 0 if none. */
   get joining(): number {
-    return this.#frames.length - this.#from < 2 ? 0 : this.#counted;
+    const next = this.#pending[0];
+    if (next !== undefined) return groupJoining(next);
+    if (this.#frames.length - this.#from < 2) return 0;
+    return groupJoining({
+      data: this.#data,
+      rows: this.#rows,
+      cols: this.#cols,
+      around: this.#around,
+      dictBytes: this.#dictBytes,
+    });
   }
-  /** Joins the small frames and returns how much less they take now. */
+  /** Joins the oldest pending group (or the open tail) and returns how much less it takes now. */
   join(): number {
+    const group = this.#pending.shift();
+    if (group !== undefined) {
+      const small = this.#frames.slice(group.from, group.from + group.count),
+        joined = joinFrames(small),
+        counted = joined === null ? group.counted : valueBytes(joined.payload),
+        less = Math.max(0, group.counted - counted);
+      if (joined !== null && less > 0) {
+        this.#frames.splice(group.from, group.count, joined);
+        const removed = group.count - 1;
+        for (const later of this.#pending) later.from -= removed;
+        this.#from -= removed;
+      }
+      return less;
+    }
     const small = this.#frames.slice(this.#from),
       joined = small.length < 2 ? null : joinFrames(small),
       counted = joined === null ? this.#counted : valueBytes(joined.payload),
       less = Math.max(0, this.#counted - counted);
     if (joined !== null && less > 0) {
+      const { data, sentinel } = frameDataBytes(joined);
       this.#frames.splice(this.#from, small.length, joined);
       this.#counted = counted;
+      this.#around = Math.max(0, counted - data + sentinel);
+      this.#dictBytes =
+        joined.payload.dictionaries.length > 0 ? valueBytes(joined.payload.dictionaries) : 0;
     }
     // One that is still small goes on with those that follow.
-    if (this.#data >= JOINED_BYTES || (small.length > 1 && less === 0)) this.#next();
+    if (small.length > 1 && less === 0) this.#resetOpen();
     return less;
   }
-  #next(): void {
+  #closeOpen(): void {
+    const count = this.#frames.length - this.#from;
+    if (count >= 2) {
+      this.#pending.push({
+        from: this.#from,
+        count,
+        counted: this.#counted,
+        data: this.#data,
+        rows: this.#rows,
+        cols: this.#cols,
+        around: this.#around,
+        dictBytes: this.#dictBytes,
+      });
+    }
+    this.#resetOpen();
+  }
+  #resetOpen(): void {
     this.#from = this.#frames.length;
-    this.#counted = this.#data = 0;
+    this.#counted = this.#data = this.#rows = this.#cols = this.#around = this.#dictBytes = 0;
   }
   clear(): void {
     this.#frames.length = 0;
-    this.#next();
+    this.#pending.length = 0;
+    this.#resetOpen();
   }
   /** What is sent: the frames in order, and the buffers that move with them. */
   result(): { readonly frames: FramePayload[]; readonly transfer: ArrayBuffer[] } {

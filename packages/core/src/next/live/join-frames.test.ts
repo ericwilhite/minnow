@@ -8,7 +8,13 @@ import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
 import { joinFrames, KeptFrames } from "./join-frames.js";
-import { JOINED_BYTES, valueBytes } from "./result-size.js";
+import {
+  JOINED_BYTES,
+  LARGEST_FRAME_BYTES,
+  LIVE_FRAME_BYTES,
+  ResultSize,
+  valueBytes,
+} from "./result-size.js";
 import type { Frame } from "./tight-frame.js";
 
 const KINDS = [
@@ -36,6 +42,11 @@ const reach = createReach("joined live frames", [
   "dictionary entries in a later frame",
   "special decimals in some frames only",
   "frames of different forms",
+  "full frames stay apart",
+  "cramped join recovered",
+  "oversized frame keeps prior small frames joined",
+  "two-cut null bitmap and bool least bound",
+  "wide one-row compaction bounds joins",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -272,9 +283,232 @@ it("frames that hold much already stay as they are", () => {
   const kept = new KeptFrames(),
     frames = [big(0), big(1), big(2)];
   for (const each of frames) {
-    expect(kept.add(each, valueBytes(each.payload))).toBe(true);
+    expect(kept.add(each, valueBytes(each.payload))).toBe(false);
     expect(kept.joining).toBe(0);
-    expect(kept.join()).toBe(0);
+    // Skipping join() when joining === 0 (as LiveRuntime does) must still leave them unjoined.
   }
   expect(kept.result().transfer).toEqual(frames.flatMap(({ transfer }) => transfer));
+});
+
+for (const seed of seedsFor("next-live-join-frames-bounds", [0x11f1, 0x11f2, 0x11f3]))
+  it(`joined frames stay bounded, recover after cramped skips, and satisfy two-cut least bound (seed ${String(seed)})`, () => {
+    const makeFrame = (
+      sequence: number,
+      rows: number,
+      kind: "i32-text" | "bool-null" | "i32-null",
+      textBytes: number,
+      nullRate: number,
+    ): Frame => {
+      const makeValidity = (len: number): Uint32Array | null => {
+        if (nullRate === 0 || len === 0) return null;
+        const words = new Uint32Array(Math.ceil(len / 32));
+        for (let r = 0; r < len; r++) {
+          const valid = nullRate === 100 ? false : (sequence + r) % 10 !== 0;
+          if (valid) words[r >>> 5] = (words[r >>> 5] ?? 0) | (1 << (r & 31));
+        }
+        return words;
+      };
+      if (kind === "bool-null") {
+        const columns: WireVector[] = Array.from({ length: 8 }, () => ({
+          form: "flat",
+          length: rows,
+          validity: makeValidity(rows),
+          data: { layout: "bool", values: new Uint8Array(rows) },
+        }));
+        return frame({ sequence, rowCount: rows, columns, dictionaries: [] });
+      }
+      if (kind === "i32-null") {
+        const columns: WireVector[] = Array.from({ length: 8 }, () => ({
+          form: "flat",
+          length: rows,
+          validity: makeValidity(rows),
+          data: { layout: "i32", values: new Int32Array(rows) },
+        }));
+        return frame({ sequence, rowCount: rows, columns, dictionaries: [] });
+      }
+      const id = new Int32Array(rows);
+      for (let i = 0; i < rows; i++) id[i] = i;
+      const offsets = new Int32Array(rows + 1);
+      for (let i = 1; i <= rows; i++) offsets[i] = i * textBytes;
+      const bytes = new Uint8Array(rows * textBytes);
+      return frame({
+        sequence,
+        rowCount: rows,
+        columns: [
+          {
+            form: "flat",
+            length: rows,
+            validity: makeValidity(rows),
+            data: { layout: "i32", values: id },
+          },
+          {
+            form: "flat",
+            length: rows,
+            validity: makeValidity(rows),
+            data: { layout: "varlen", offsets, bytes },
+          },
+        ],
+        dictionaries: [],
+      });
+    };
+    const dataBytes = (f: Frame) => f.transfer.reduce((sum, buf) => sum + buf.byteLength, 0);
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            kind: fc.constantFrom(
+              "small" as const,
+              "nearFull" as const,
+              "exactFull" as const,
+              "oversized" as const,
+            ),
+            rows: fc.integer({ min: 1, max: 20 }),
+            cramped: fc.boolean(),
+          }),
+          { minLength: 2, maxLength: 16 },
+        ),
+        (specs) => {
+          reach.beginHistory();
+          const kept = new KeptFrames();
+          const uncramped = new KeptFrames();
+          const size = new ResultSize();
+          let taken = 0;
+          let hadCramped = false;
+          let hadSmallBeforeOversized = false;
+          let openSmall = 0;
+          const exactFullBuffers = new Set<ArrayBuffer>();
+          for (const [sequence, spec] of specs.entries()) {
+            const f =
+              spec.kind === "small"
+                ? makeFrame(sequence, spec.rows, "i32-text", 200, 0)
+                : spec.kind === "nearFull"
+                  ? makeFrame(sequence, 60, "i32-text", 1000, 0)
+                  : spec.kind === "exactFull"
+                    ? makeFrame(sequence, 4, "i32-text", 16_375, 0)
+                    : makeFrame(sequence, 1, "i32-text", LIVE_FRAME_BYTES + 4096, 0);
+            if (spec.kind === "exactFull") {
+              if (openSmall === 0) for (const b of f.transfer) exactFullBuffers.add(b);
+              openSmall = 0;
+            } else if (spec.kind === "oversized") {
+              if (openSmall >= 2) hadSmallBeforeOversized = true;
+              openSmall = 0;
+            } else {
+              openSmall++;
+            }
+            const counted = size.add({ ...f, unused: 0 });
+            taken += counted;
+            const ready = kept.add(f, counted);
+            if (uncramped.add(f, counted)) while (uncramped.joining > 0) uncramped.join();
+            if (ready && spec.cramped) {
+              hadCramped = true;
+              continue;
+            }
+            if (ready) while (kept.joining > 0) taken -= kept.join();
+          }
+          // Memory returns: draining joins every pending group and recovers the uncramped size.
+          while (kept.joining > 0) taken -= kept.join();
+          while (uncramped.joining > 0) uncramped.join();
+          expect(kept.pending).toBe(false);
+          const result = kept.result();
+          const actual = result.frames.reduce((sum, payload) => sum + valueBytes(payload), 0);
+          const ideal = uncramped
+            .result()
+            .frames.reduce((sum, payload) => sum + valueBytes(payload), 0);
+          expect(taken).toBe(actual);
+          expect(actual).toBe(ideal);
+          expect(size.least).toBeLessThanOrEqual(actual);
+          for (const payload of result.frames) {
+            const d = dataBytes(frame(payload));
+            if (payload.rowCount > 1) expect(d).toBeLessThanOrEqual(LARGEST_FRAME_BYTES);
+          }
+          if (exactFullBuffers.size > 0) {
+            const outBuffers = new Set(result.transfer);
+            for (const buf of exactFullBuffers) expect(outBuffers.has(buf)).toBe(true);
+            reach.reach("full frames stay apart");
+          }
+          if (hadCramped) reach.reach("cramped join recovered");
+          if (hadSmallBeforeOversized)
+            reach.reach("oversized frame keeps prior small frames joined");
+        },
+      ),
+      { seed, numRuns: 100 },
+    );
+
+    // Two-cut law: `least` measured on tiny pressure cuts never exceeds what full joined frames take.
+    fc.assert(
+      fc.property(
+        fc.constantFrom("i32-text" as const, "bool-null" as const, "i32-null" as const),
+        fc.constantFrom(0, 10, 100),
+        fc.constantFrom(1, 3, 8),
+        fc.integer({ min: 200, max: 1_200 }),
+        (shape, nullRate, smallRows, totalRows) => {
+          reach.beginHistory();
+          const textBytes = shape === "i32-text" ? 340 : 0;
+          const fullRows = shape === "i32-text" ? 60 : 512;
+          const fullKept = new KeptFrames();
+          for (let at = 0, seq = 0; at < totalRows; at += fullRows, seq++) {
+            const f = makeFrame(
+              seq,
+              Math.min(fullRows, totalRows - at),
+              shape,
+              textBytes,
+              nullRate,
+            );
+            if (fullKept.add(f, valueBytes(f.payload)))
+              while (fullKept.joining > 0) fullKept.join();
+          }
+          while (fullKept.joining > 0) fullKept.join();
+          const fullActual = fullKept
+            .result()
+            .frames.reduce((sum, payload) => sum + valueBytes(payload), 0);
+
+          const smallSize = new ResultSize();
+          for (let at = 0, seq = 0; at < totalRows; at += smallRows, seq++) {
+            const f = makeFrame(
+              seq,
+              Math.min(smallRows, totalRows - at),
+              shape,
+              textBytes,
+              nullRate,
+            );
+            smallSize.add({ ...f, unused: 0 });
+          }
+          expect(smallSize.least).toBeLessThanOrEqual(fullActual);
+          if (shape !== "i32-text" && nullRate > 0)
+            reach.reach("two-cut null bitmap and bool least bound");
+        },
+      ),
+      { seed: seed + 1, numRuns: 60 },
+    );
+  });
+
+it("wide one-row frames compact in bounded joins rather than re-joining every frame", () => {
+  reach.beginHistory();
+  const cols = 300;
+  const count = 200;
+  const kept = new KeptFrames();
+  let joins = 0;
+  for (let seq = 0; seq < count; seq++) {
+    const columns: WireVector[] = Array.from({ length: cols }, () => ({
+      form: "flat",
+      length: 1,
+      validity: new Uint32Array(1),
+      data: { layout: "bool", values: new Uint8Array(1) },
+    }));
+    const f = frame({ sequence: seq, rowCount: 1, columns, dictionaries: [] });
+    if (kept.add(f, valueBytes(f.payload))) {
+      while (kept.joining > 0) {
+        kept.join();
+        joins++;
+      }
+    }
+  }
+  while (kept.joining > 0) {
+    kept.join();
+    joins++;
+  }
+  // At 8 frames per in-place compaction (7 new frames + 1 kept), 200 frames take ~29 joins,
+  // not ~198 (one per frame).
+  expect(joins).toBeLessThanOrEqual(35);
+  reach.reach("wide one-row compaction bounds joins");
 });
