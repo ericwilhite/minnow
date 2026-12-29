@@ -7,7 +7,7 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
-## 1.0.0 — December 27, 2026
+## 1.0.0 — December 29, 2026
 
 Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/react@1.0.0`,
 `@minnowdb/devtools@1.0.0`, `@minnowdb/export@1.0.0`.
@@ -56,6 +56,9 @@ written by 0.x or a beta are refused and left unchanged.
   Pass `resultDecoding: { timestamp: "Date" }` to get a `Date` for every timestamp, in rows and in types.
   See [result decoding](/docs/adapters/kysely#result-decoding-numeric-json--timestamp).
 
+- **Bigger download.** The new engine is more code. The worker file is about 1.6 MB gzipped (0.x: about
+  0.5 MB), and the code your page loads is about 90 KB gzipped (0.x: about 32 KB). Let the browser cache
+  the worker file: see [worker files](/docs/engine/workers#keep-the-worker-files-of-older-builds).
 - **Mixed types in SQL.** Minnow now follows PostgreSQL's rules, and refuses some SQL that 0.x ran. If
   your app stores SQL that its users wrote, run it once against the new version before you ship.
 

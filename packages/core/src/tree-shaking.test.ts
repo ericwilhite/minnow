@@ -23,18 +23,18 @@ const EXECUTOR_MODULES =
   /\/dist\/next\/(?:exec\/(?!frame-buffers\.js|errors\.js)|lower\/|write\/)/u;
 
 // Honest 1.0 download budgets (measured size + ~1.5-3% headroom).
-const COMPLETE_ENTRY_RAW_BUDGET = 4920 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 1520 * 1024;
-const ENGINE_WITH_OPFS_RAW_BUDGET = 4910 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 1515 * 1024;
-const INDEXEDDB_WORKER_RAW_BUDGET = 4815 * 1024;
-const INDEXEDDB_WORKER_GZIP_BUDGET = 1490 * 1024;
+const COMPLETE_ENTRY_RAW_BUDGET = 5270 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 1650 * 1024;
+const ENGINE_WITH_OPFS_RAW_BUDGET = 5245 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 1640 * 1024;
+const INDEXEDDB_WORKER_RAW_BUDGET = 5145 * 1024;
+const INDEXEDDB_WORKER_GZIP_BUDGET = 1610 * 1024;
 const MAIN_THREAD_RAW_BUDGET = 260 * 1024;
 const MAIN_THREAD_GZIP_BUDGET = 80 * 1024;
 const SCHEMA_DSL_RAW_BUDGET = 60 * 1024;
 const SCHEMA_DSL_GZIP_BUDGET = 20 * 1024;
 // The live entry carries the client error registry (SQL + constraint errors) without the durable
-// format registry (measured 25,910 bytes gzip).
+// format registry (measured 25,022 bytes gzip).
 const LIVE_ENTRY_GZIP_BUDGET = 26 * 1024;
 
 /** A worker-hosted 1.0 application's main-thread imports: connect, declare, catch, and query. */

@@ -19,12 +19,12 @@
   },
   "files": {
     "opfs-v1.json.gz": {
-      "bytes": 61545,
-      "sha256": "3933581ade897a763c6b38efb349abfe9119270638cca2c3d7041e52aff90b9d"
+      "bytes": 62066,
+      "sha256": "294d629f75bea6966d3aa293ae1687647a2f6945e0bec9f79d7a87b417fb3946"
     },
     "indexeddb-v1.json.gz": {
-      "bytes": 54047,
-      "sha256": "98ac5af597b4b445034c4849f6e1b31f6522a8d7b2e50ee7953e03d6b37fdf52"
+      "bytes": 54050,
+      "sha256": "0623962a6ce62d24b9b1fa46825e6088142ed021bd8cec0cb2958a8b50c9757e"
     },
     "snapshot-v1.minnow.gz": {
       "bytes": 42808,

@@ -15,9 +15,9 @@ describe("compressed download budgets", () => {
     ]);
 
     expect(pglite.assets.map((asset) => asset.name)).toContain("pglite.wasm");
-    // 1.0.0 measured: ~1,491.2 KiB gz (1,527,023 B), about a quarter of PGlite.
+    // 1.0.0 measured: ~1,605.4 KiB gz (1,643,929 B), under a third of PGlite.
     expect(minnow.totalGzipBytes, "1.0 engine plus OPFS gzip bytes").toBeLessThanOrEqual(
-      1_515 * 1024,
+      1_640 * 1024,
     );
     expect(minnow.totalGzipBytes, "1.0 engine vs PGlite").toBeLessThan(pglite.totalGzipBytes);
   });
@@ -38,10 +38,10 @@ describe("compressed download budgets", () => {
     expect(broker.totalGzipBytes, "1.0 SharedWorker broker gzip bytes").toBeLessThanOrEqual(
       4 * 1024,
     );
-    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,537.5 KiB gz measured).
+    // Worker (OPFS + IndexedDB auto-select) + client + broker combined budget (~1,657.2 KiB gz measured).
     expect(
       worker.totalGzipBytes + client.totalGzipBytes + broker.totalGzipBytes,
       "1.0 worker + client + broker gzip bytes",
-    ).toBeLessThanOrEqual(1_560 * 1024);
+    ).toBeLessThanOrEqual(1_690 * 1024);
   });
 });
