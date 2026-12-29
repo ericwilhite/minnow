@@ -380,9 +380,9 @@ it("computes the SELECT list only for the rows that a condition with now() keeps
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   try {
     for (const sql of [
-      "CREATE TABLE o (id INTEGER PRIMARY KEY, day INTEGER)",
+      "CREATE TABLE o (id INTEGER PRIMARY KEY, day INTEGER, at TIMESTAMP)",
       "CREATE TABLE r (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, rate INTEGER, ts TIMESTAMP)",
-      "INSERT INTO o VALUES (1, 5), (2, 15), (3, 25)",
+      "INSERT INTO o VALUES (1, 5, '2020-01-01'), (2, 15, '2090-01-01'), (3, 25, '2020-01-01')",
       // The day 15 has a rate of 0, and two of them.
       "INSERT INTO r VALUES (1, 0, 10, 5, '2020-01-01'), (2, 10, 20, 0, '2020-01-01'), (3, 12, 20, 0, '2020-01-01'), (4, 20, 30, 4, '2020-01-01')",
     ]) {
@@ -393,6 +393,7 @@ it("computes the SELECT list only for the rows that a condition with now() keeps
     for (const condition of [
       `NOT EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND z.rate = 0 AND z.ts <= now())`,
       `EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND z.rate > 0 AND z.ts <= now())`,
+      `EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND now() > o.at)`,
     ])
       for (const value of [
         `100 / r.rate FROM r WHERE ${of("r")}`,
