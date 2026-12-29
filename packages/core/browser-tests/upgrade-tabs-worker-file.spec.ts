@@ -9,7 +9,13 @@
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.js";
 import { withApp, type App, type TabWindow } from "./upgrade-tabs-app.js";
-import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs-site.js";
+import {
+  bundle,
+  LATER_ENGINE,
+  OTHER_PROTOCOL,
+  type Build,
+  type Slow,
+} from "./upgrade-tabs-site.js";
 
 let current: Build;
 let otherProtocol: Build;
@@ -60,30 +66,33 @@ const downloads = (app: App, since: number): string[] =>
     return `${by === "worker" ? "worker" : "page"} ${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
   });
 
-// The store plays no part before the worker runs, so each file is tried over one of them.
-const [CACHEABLE, NOT_FETCHED] = [", and may be cached", ", and the page may not fetch"];
-for (const [store, count, file, slow, extra = ""] of [
-  ["opfs", 1, "needs 25 s", { ms: 25_000 }],
-  ["opfs", 2, "needs 25 s", { ms: 25_000 }],
-  ["indexeddb", 2, "needs 25 s", { ms: 25_000 }, NOT_FETCHED],
-  ["indexeddb", 1, "needs 40 s", { ms: 40_000 }],
-  ["indexeddb", 2, "needs 40 s", { ms: 40_000 }],
-  ["opfs", 2, "needs 40 s", { ms: 40_000 }, CACHEABLE],
-  ["opfs", 1, "needs 120 s", { ms: 120_000 }, CACHEABLE],
-  ["indexeddb", 2, "needs 120 s", { ms: 120_000 }],
-  ["opfs", 2, "arrives in four bursts, 10 s apart", { ms: 40_000, how: "in bursts" }],
-  ["indexeddb", 2, "stops halfway once", { ms: 10_000, how: "stallsOnce" }],
-  ["opfs", 1, "stops halfway once", { ms: 10_000, how: "stallsOnce" }, CACHEABLE],
+/** Any file twice: one that the browser may cache, and one that it may not. */
+const FILES: ReadonlyArray<readonly [file: string, slow: Slow, starts: number, within: number]> = [
+  ["needs 25 s", { ms: 25_000 }, 1, 30],
+  ["needs 40 s", { ms: 40_000 }, 1, 45],
+  ["needs 120 s", { ms: 120_000 }, 1, 125],
+  ["arrives in four bursts, 10 s apart", { ms: 40_000, how: "in bursts" }, 1, 45],
+  ["stops halfway once", { ms: 10_000, how: "stallsOnce" }, 2, 200],
+];
+// The guide, "Slow networks": a worker whose file still arrives is waited for, however long that
+// takes; without data for 15 s, or none at all for 2 minutes, it is started again. Without the
+// page's own request there are tries of 15, 30, 60 and 120 s. The store plays no part before the
+// worker runs, so each file is tried over one of them.
+for (const [store, count, cache, [file, slow, starts, within]] of [
+  ...FILES.map((file) => ["opfs", 1, "may be cached", file] as const),
+  ...FILES.map((file) => ["indexeddb", 2, "may not be cached", file] as const),
+  ["opfs", 2, "may not be fetched by the page", ["needs 25 s", { ms: 25_000 }, 2, 45]],
 ] as const)
-  test(`${store}: ${String(count)} new tab(s) work though the worker file ${file}${extra}`, async ({
+  test(`${store}: ${String(count)} new tab(s) work though the worker file ${file}, and ${cache}`, async ({
     context,
   }) => {
     test.setTimeout(300_000);
     await withApp(context, store, current, async (app) => {
       app.site.slow.set(current.worker, slow);
-      if (extra === CACHEABLE) app.site.cacheable.add(current.worker);
+      if (cache === "may be cached") app.site.cacheable.add(current.worker);
       // The page may send its reports to this test, and nothing else.
-      if (extra === NOT_FETCHED) app.site.policy = `connect-src ${app.site.origin}/report`;
+      if (cache === "may not be fetched by the page")
+        app.site.policy = `connect-src ${app.site.origin}/report`;
       const opened = Date.now();
       const tabs = ["a", "b"].slice(0, count);
       for (const tab of tabs) {
@@ -93,16 +102,15 @@ for (const [store, count, file, slow, extra = ""] of [
       const end = opened + 260_000;
       const answered = () => tabs.every((tab) => app.site.of(tab, "answer").length > 0);
       while (!answered() && Date.now() < end) await new Promise((next) => setTimeout(next, 200));
-      note(
-        "first answers, ms",
-        tabs.map((tab) => firstAnswer(app, tab, opened)),
-      );
+      const first = tabs.map((tab) => firstAnswer(app, tab, opened));
+      note("first answers, ms", first);
       note("starts of the worker", app.starts(current));
       note("requests for its file, s", downloads(app, opened));
       for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
       expect(answered(), "every tab works in the end").toBe(true);
-      // The guide: tries of 15, 30, 60 and 120 s.
-      expect(app.starts(current), "starts of the worker").toBeLessThanOrEqual(4);
+      expect.soft(app.starts(current), "starts of the worker").toBe(starts);
+      expect.soft(Math.max(...first), "first answer of the last tab").toBeLessThan(within * 1_000);
+      for (const tab of tabs) expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
       await app.audit("a", [current]);
     });
   });
