@@ -49,6 +49,8 @@ export interface Driver {
   /** Two rows in one transaction, with `pause` between them. */
   transaction(ids: readonly [string, string], pause: () => Promise<void>): Promise<unknown>;
   ids(): Promise<string[]>;
+  /** A call that needs the owner, and no table. */
+  ready?(): Promise<unknown>;
   /** Opens a live query, as a component that appears now does; what it throws or shows. */
   openLive?(): Promise<string>;
   /**
@@ -62,6 +64,7 @@ export interface Driver {
 export interface TabHandle {
   stop(): void;
   ids(): Promise<string[]>;
+  ready(): Promise<void>;
   openLive(): Promise<string>;
   replace(reopen?: boolean): Promise<void>;
   /** Closes the client; the page stays open. */
@@ -141,6 +144,9 @@ export function runTab(driver: Driver): void {
       stopped = true;
     },
     ids: () => driver.ids(),
+    ready: async () => {
+      await driver.ready?.();
+    },
     openLive: async () => (await driver.openLive?.()) ?? "not supported",
     replace: async (reopen = false) => {
       await driver.replace?.(reopen);

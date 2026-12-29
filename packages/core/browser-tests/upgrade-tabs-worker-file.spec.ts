@@ -143,6 +143,50 @@ for (const store of ["opfs", "indexeddb"] as const)
     });
   });
 
+// The page is away for longer than a call waits for an owner: that must not count against the calls
+// after the return. The events are the test's own, and the page asks for nothing while it is away.
+for (const older of [false, true])
+  test(`opfs: a page that comes back${older ? " beside an older tab" : ""} while its worker file is slow waits for it without an error`, async ({
+    context,
+  }) => {
+    test.setTimeout(180_000);
+    await withApp(context, "opfs", current, async (app) => {
+      if (older) {
+        await app.open("old", { work: "write", whenSuperseded: "prompt" });
+        await app.answers("old", current);
+      }
+      app.site.deploy(otherProtocol);
+      app.site.slow.set(otherProtocol.worker, { ms: 20_000 });
+      const page = await app.open("new");
+      await page.waitForTimeout(5_000);
+      await page.evaluate(() => {
+        (window as TabWindow).minnowTab?.stop();
+        dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      });
+      await page.waitForTimeout(12_000);
+      const { ms, errors } = await page.evaluate(async () => {
+        dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        const returned = performance.now();
+        const errors: string[] = [];
+        while (performance.now() - returned < 90_000)
+          try {
+            await (window as TabWindow).minnowTab?.ready();
+            break;
+          } catch (error) {
+            const at = ((performance.now() - returned) / 1_000).toFixed(1);
+            errors.push(`${at} s ${(error as Error).name}: ${(error as Error).message}`);
+            await new Promise((next) => setTimeout(next, 250));
+          }
+        return { ms: Math.round(performance.now() - returned), errors };
+      });
+      note("ready after the return, ms", ms);
+      note("failed calls", [errors.length, errors[0], errors.at(-1)]);
+      note("starts of the worker", app.starts(otherProtocol));
+      expect(errors, "failed calls after the return").toEqual([]);
+      expect(ms, "ready after the return").toBeLessThan(60_000);
+    });
+  });
+
 for (const store of ["opfs", "indexeddb"] as const) {
   for (const [what, builds] of [
     ["speaks another protocol", () => [current, otherProtocol]],
