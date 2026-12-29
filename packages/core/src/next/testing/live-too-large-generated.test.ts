@@ -17,6 +17,7 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -39,6 +40,7 @@ const reach = createReach("live queries that are too large", [
   "rested while its table changed",
   "went on after a rest",
   "went on when rows were deleted",
+  "rows were deleted while it ran",
   "long before its rest was over",
   "stopped before the sort",
   "went on by refresh()",
@@ -100,7 +102,10 @@ for (const seed of seedsFor(
     const sql = SHAPES[shape];
     // Every run of the large one: how long it took, and the rows it made.
     const attempts: Attempt[] = [];
-    let beside: (() => Promise<void>) | null = null;
+    const refusals: string[] = [];
+    let beside: (() => Promise<void>) | null = null,
+      besides = Promise.resolve(),
+      meanwhile: (() => Promise<unknown>) | null = null;
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
       const session = openSession(...args);
@@ -118,18 +123,24 @@ for (const seed of seedsFor(
         const execution = run(...input),
           mine = attempt;
         if (mine === null) return execution;
+        execution.done.catch((error: unknown) => {
+          if (error instanceof MemoryAdmissionError) refusals.push(error.message);
+        });
         const next = execution.results.next.bind(execution.results);
         vi.spyOn(execution.results, "next").mockImplementation(async () => {
+          const change = meanwhile;
+          meanwhile = null;
+          await change?.();
           const frame = await next();
           if (mine.rows === 0) {
             ahead += COSTS[cost];
-            // Stopped here, a sort cannot give the memory back that it took while nobody asked.
-            const { capBytes: cap, usedBytes, evictableCacheBytes } = owner.core.harness.governor;
-            if (beside !== null && usedBytes - evictableCacheBytes < cap / 2) {
-              const others = beside;
+            if (beside !== null) {
+              // Where they have no room beside it, they wait until it goes on.
+              besides = beside();
               beside = null;
-              await others();
-              reach.reach("ran beside the others");
+              const held = new Promise<false>((resolve) => setTimeout(resolve, 1_000, false));
+              if (await Promise.race([besides.then(() => true), held]))
+                reach.reach("ran beside the others");
             }
           }
           mine.rows += frame?.payload.rowCount ?? 0;
@@ -201,6 +212,7 @@ for (const seed of seedsFor(
         },
       });
       expect(store.getSnapshot().rows.length > 0).toBe(grew);
+      refusals.push(String((store.getSnapshot() as { error?: unknown }).error));
 
       const before = attempts.length;
       const small = open("SELECT id FROM t WHERE id <= $1", [3]);
@@ -212,6 +224,7 @@ for (const seed of seedsFor(
       for (let turn = 3 + int(6); turn > 0; turn--) {
         beside = write;
         await write();
+        await besides;
         await pass(int(8));
         await until(idle);
       }
@@ -220,9 +233,12 @@ for (const seed of seedsFor(
       if (attempts.length === known) {
         reach.reach("rested while its table changed");
         await pass(Math.max(0, due()));
-        await until(() => attempts.length > known);
+        // The runtime counts a little more as the run, and rests ten times as long.
+        for (let turn = 0; turn < 60 && attempts.length === known; turn++) await pass(1);
+        expect(attempts.length).toBeGreaterThan(known);
       }
       await until(idle);
+      await besides;
       beside = null;
       for (const [at, attempt] of attempts.entries()) {
         if (at < known) continue;
@@ -254,10 +270,14 @@ for (const seed of seedsFor(
       expect(attempts.length).toBe(now2);
 
       // It starts at once now, and is too large: from here on it rests.
+      const lessRows = () => db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      const ranThen = way === 1 && seed % 2 === 0;
+      if (ranThen) meanwhile = lessRows;
       await write();
       await until(() => attempts.length === now2 + 1);
       await until(idle);
-      if (way < 2) await db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      if (ranThen) reach.reach("rows were deleted while it ran");
+      else if (way < 2) await lessRows();
       else await db.execute("UPDATE t SET v = '' WHERE id > $1", [fitting]);
       await until(idle);
       expect(attempts.length).toBe(now2 + 1);
@@ -282,6 +302,8 @@ for (const seed of seedsFor(
       expect(ready()).toBe(true);
       expect(store.getSnapshot().rows).toHaveLength(way < 2 ? expected : total);
       expect(attempts.length).toBeLessThanOrEqual(now2 + (way < 2 ? 3 : 6));
+      // Whole bytes, whether they were counted or estimated.
+      for (const text of refusals) expect(text).toMatch(/\((-?\d+) bytes, (-?\d+) available\)/);
       for (const each of stores) await each.close();
     } finally {
       vi.useRealTimers();

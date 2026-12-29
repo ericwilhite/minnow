@@ -88,8 +88,9 @@ it.each(
     await load.close();
 
     const sorted = [...live].sort((a, b) => a.k - b.k || a.id - b.id);
+    const top20 = sorted.slice(0, 20);
     const queries = [
-      ["SELECT id, k, pad FROM w ORDER BY k, id LIMIT 20", sorted.slice(0, 20)],
+      ["SELECT id, k, pad FROM w ORDER BY k, id LIMIT 20", top20],
       ["SELECT id, k, pad FROM w WHERE k < 1000 ORDER BY id", live.filter(({ k }) => k < 1000)],
       [
         "SELECT id FROM w WHERE pad LIKE '%7%'",
@@ -97,6 +98,7 @@ it.each(
       ],
       ["SELECT id, k, pad FROM w ORDER BY k, id", sorted],
     ] as const;
+    const top20Limit: Readonly<Record<number, number>> = { 48: 20, 32: 45, 28: 50 };
     for (const cap of [256, 64, 48, 32, 28])
       for (const [sql, expected] of queries) {
         const db = await store.open(cap * MiB);
@@ -105,8 +107,10 @@ it.each(
           expect(cold.value, `${String(cap)} MiB: ${sql}`).toEqual(expected);
           // A full sort of 10 MB under a small cap spills; its runs are not this law's subject.
           const spills = expected === sorted && cap < 256;
-          if (!spills)
-            expect(cold.transactions, `${String(cap)} MiB: ${sql}`).toBeLessThanOrEqual(60);
+          if (!spills) {
+            const limit = expected === top20 ? (top20Limit[cap] ?? 60) : 60;
+            expect(cold.transactions, `${String(cap)} MiB: ${sql}`).toBeLessThanOrEqual(limit);
+          }
           if (cap !== 256) continue;
           // What the first run read, sizing included, is served from the cache.
           const warm = await store.count(async () => (await db.query(sql)).rows());

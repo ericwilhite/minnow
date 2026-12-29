@@ -430,6 +430,8 @@ class OpenGroup {
   pendingAll: boolean;
   /** True when pending positions already passed `#residual` (late-mat fallback to gather). */
   pendingFiltered: boolean;
+  /** How often a batch took pending positions, which cannot be tried again. */
+  taken = 0;
   /** The pending positions are the whole selection of their range (nothing emitted yet). */
   fresh: boolean;
   /**
@@ -1801,7 +1803,7 @@ export class TableScan implements BatchSource {
     all: boolean,
     loads: readonly PageLoad[],
     k: number,
-  ): Step<void> {
+  ): Step<boolean> {
     const chunkOf = (c: number): ColumnChunkRef | null => group.segment.chunk(at(this.#defs, c).id);
     const blobs = function* ({ column, reader, pages }: PageLoad): Generator<BlobRef> {
       const chunk = chunkOf(column);
@@ -1819,7 +1821,7 @@ export class TableScan implements BatchSource {
     const ahead = this.#readAhead();
     let missing = false;
     for (const ref of blobs(at(loads, k))) if ((missing ||= ahead.misses(ref))) break;
-    if (!missing) return;
+    if (!missing) return false;
     const sure = all && this.#options.filter === null && group.deletions === null;
     const demand = (this.#options.rowsAhead ?? this.#options.rowsNeeded)?.() ?? Infinity;
     const later = sure && "from" in spec ? spec.to : Infinity;
@@ -1860,6 +1862,7 @@ export class TableScan implements BatchSource {
         ahead.drop();
       },
     );
+    return true;
   }
 
   /**
@@ -2265,6 +2268,14 @@ export class TableScan implements BatchSource {
     group.oneInterval = true;
   }
 
+  /** A batch has every pending position. */
+  #takeAll(group: OpenGroup): void {
+    group.taken += 1;
+    group.pendingCount = 0;
+    group.pendingAll = false;
+    group.pendingFiltered = false;
+  }
+
   /** How many of the first `count` pending positions lie in the read interval of the first. */
   #inFirstInterval(count: number): number {
     const positions = this.#pending;
@@ -2281,18 +2292,20 @@ export class TableScan implements BatchSource {
    * progress lane), the pages go back and the positions leave one interval at a time.
    */
   *#emitPending(group: OpenGroup): Step<SourceItem | null> {
-    const count = group.pendingCount;
+    const { taken, from } = group;
     this.#releaseBefore(group, group.pendingAll ? group.pendingFrom : (this.#pending[0] ?? 0));
     try {
       return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
     } catch (error) {
-      // Positions taken already cannot be taken again; one interval's have no smaller step.
+      // Positions taken already cannot be taken again, nor intervals the scan has gone past; one
+      // interval's have no smaller step.
       if (
         !stepRefused(error) ||
         group.oneInterval ||
         group.pendingAll ||
-        group.pendingCount !== count ||
-        this.#inFirstInterval(count) === count
+        group.taken !== taken ||
+        group.from !== from ||
+        this.#inFirstInterval(group.pendingCount) === group.pendingCount
       )
         throw error;
     }
@@ -2400,7 +2413,13 @@ export class TableScan implements BatchSource {
   }
 
   /** Loads the pages of `cols` that `spec` touches, coalescing gathers via `loadTogether` when available. */
-  *#loadPagesFor(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): Step<void> {
+  *#loadPagesFor(
+    group: OpenGroup,
+    spec: DecodeSpec,
+    cols: readonly number[],
+    aheadAll = cols === this.#all,
+    keepAhead = false,
+  ): Step<void> {
     if (group.windowRows > 0 && "from" in spec && spec.to <= group.windowEnd) return;
     const loads: PageLoad[] = [];
     for (const c of cols) {
@@ -2428,13 +2447,19 @@ export class TableScan implements BatchSource {
       yield* this.#wait(reads.loadTogether(loads), retired);
       return;
     }
-    const all = cols === this.#all;
+    const all = aheadAll;
+    let refilled = false;
     for (const [k, { reader, pages }] of loads.entries()) {
-      if (this.#transactional) yield* this.#pagesAhead(group, spec, all, loads, k);
+      if (this.#transactional)
+        refilled = (yield* this.#pagesAhead(group, spec, all, loads, k)) || refilled;
       yield* this.#wait(loadProfiled(reader, pages, this.stats), retired);
     }
     // Only the rows that surely follow are worth holding on to.
-    if (!all || !("from" in spec || this.#selectedLater(group))) this.#ahead?.drop();
+    if (
+      (!all && (!keepAhead || refilled)) ||
+      (all && !("from" in spec || this.#selectedLater(group)))
+    )
+      this.#ahead?.drop();
   }
 
   /** Whether the pending rows passed every filter and leave one read interval at a time. */
@@ -2947,7 +2972,8 @@ export class TableScan implements BatchSource {
    * Dense residual late materialization: decode only `#residualColList` for `[from, to)`, run
    * `#residual`, and skip or sparsely gather `#nonResidualColList` when few rows survive.
    * Returns `{ done: true, item }` if handled (including 0-survivor null), or `{ done: false }`
-   * to continue with the caller's normal path.
+   * to continue with the caller's normal path. The caller takes the pending positions when it is
+   * done: refused memory on the way leaves them as they were (`#emitPending`).
    */
   *#tryDenseResidualLate(
     group: OpenGroup,
@@ -2979,9 +3005,6 @@ export class TableScan implements BatchSource {
     }
     const rows = yield* this.#selectResidual({ length: span, columns, selection });
     this.stats.residualBatches += 1;
-    group.pendingCount = 0;
-    group.pendingAll = false;
-    group.pendingFiltered = false;
     if (rows.count === 0) return { done: true, item: null };
     yield* this.#ensureColumnsOpen(group, this.#all);
     if (rows.count < span * DENSE_SELECTION) {
@@ -3066,8 +3089,9 @@ export class TableScan implements BatchSource {
     const positions = this.#pending;
     const keyCols = this.#topNColList;
     const otherCols = this.#nonTopNColList;
+    const aheadDense = this.#options.filter === null && group.deletions === null;
     yield* this.#ensureColumnsOpen(group, keyCols);
-    yield* this.#loadPagesFor(group, { from, to }, keyCols);
+    yield* this.#loadPagesFor(group, { from, to }, keyCols, false, aheadDense);
     if (
       this.#bytesForCols(group, { from, to }, keyCols) > this.#target ||
       !this.#prepayCols(group, { from, to }, keyCols)
@@ -3086,42 +3110,195 @@ export class TableScan implements BatchSource {
     const keyVec = at(columns, topN.column);
     const survivors = this.#survivors;
     const kept = topN.gate.filter(keyVec, selRows, count, survivors);
-    group.pendingCount = 0;
-    group.pendingAll = false;
-    group.pendingFiltered = false;
     if (kept === 0) return { done: true, item: null };
     yield* this.#ensureColumnsOpen(group, this.#all);
-    if (kept < span * DENSE_SELECTION) {
+    if (
+      kept < span * DENSE_SELECTION ||
+      (span === 1 && this.#intervalRows > 1 && !group.anyLarge && group.allOpen)
+    ) {
       if (group.anyLarge) {
         const keyCol = at(group.columns, topN.column);
         if (keyCol.hasLarge) keyCol.pages?.releaseValues();
       }
       for (let k = 0; k < kept; k++) survivors[k] = from + (survivors[k] ?? 0);
-      const spec = specForRows(survivors, kept);
-      yield* this.#loadPagesFor(group, spec, otherCols);
-      if (this.#bytesFor(group, spec) <= this.#target && (yield* this.#prepay(group, spec))) {
-        yield* this.#decode(group, spec, this.#all, columns, owned, true);
-        this.stats.gatherBatches += 1;
-        return {
-          done: true,
-          item: {
-            batch: this.#withLocators(
-              { length: kept, columns, selection: null },
-              group,
-              (k) => survivors[k] ?? 0,
-            ),
-          },
+      let totalCount = kept;
+      let coalescedTo = to;
+      const end = this.#locatorRun?.to ?? group.segment.rowCount;
+      const keyPages = at(group.columns, topN.column).pages;
+      const canCoalesce =
+        !group.anyLarge &&
+        this.#options.filter === null &&
+        this.#locatorRun === undefined &&
+        this.emitReserved === TableScan.prototype.emitReserved &&
+        coalescedTo < end;
+      if (canCoalesce) {
+        const cap = Math.min(BATCH_ROWS, this.#options.rowsNeeded?.() ?? BATCH_ROWS, 32);
+        const intervalRows = this.#intervalRows;
+        const nextSurvivors = this.#positions;
+        const keepKeyPages =
+          keyPages === null ? null : new Set(keyPages.pagesForRows(survivors, 0, kept));
+        const totalKeyPages =
+          keyPages === null ? 0 : keyPages.pagesInRange(0, keyPages.rowCount)[1];
+        let keyReleaseFrom = keyPages === null ? 0 : keyPages.pagesInRange(from, from + 1)[0];
+        const releaseEmptyKeyPages = (upToRow: number | null): void => {
+          if (keyPages === null || keepKeyPages === null) return;
+          let extra: number[] | null = null;
+          let p = upToRow === null ? 0 : keyReleaseFrom;
+          for (; p < totalKeyPages; p++) {
+            if (upToRow !== null) {
+              const entry = keyPages.pageEntry?.(p);
+              if (entry === undefined || entry.firstRow + entry.rowCount > upToRow) break;
+            }
+            if (!keepKeyPages.has(p) && keyPages.isLoaded(p)) (extra ??= []).push(p);
+          }
+          if (upToRow !== null) keyReleaseFrom = p;
+          if (extra !== null) {
+            keyPages.release(extra);
+            group.releasedThrough[topN.column] = 0;
+            group.releaseAt[topN.column] = -1;
+          }
         };
+        try {
+          while (totalCount < cap && coalescedTo < end && !this.#clock.due(this.#interval)) {
+            const nextFrom = coalescedTo;
+            const nextTo = Math.min(nextFrom + intervalRows, end);
+            const nextSpan = nextTo - nextFrom;
+            if (keyPages?.pageEntry !== undefined) {
+              const [firstPage, stopPage] = keyPages.pagesInRange(nextFrom, nextTo);
+              if (stopPage - firstPage > 1) this.stats.topNMultiPageBatches += 1;
+              let mayMatch = false;
+              for (let p = firstPage; p < stopPage; p++) {
+                const entry = keyPages.pageEntry(p);
+                if (
+                  topN.gate.mayMatchStats(entry.rowCount, entry.nullCount, entry.min, entry.max)
+                ) {
+                  mayMatch = true;
+                  break;
+                }
+              }
+              if (!mayMatch) {
+                this.stats.pagesPruned += stopPage - firstPage;
+                coalescedTo = nextTo;
+                group.from = coalescedTo;
+                releaseEmptyKeyPages(nextTo);
+                continue;
+              }
+            }
+            try {
+              yield* this.#loadPagesFor(
+                group,
+                { from: nextFrom, to: nextTo },
+                keyCols,
+                false,
+                aheadDense,
+              );
+            } catch (error) {
+              if (!stepRefused(error)) throw error;
+              break;
+            }
+            if (
+              this.#bytesForCols(group, { from: nextFrom, to: nextTo }, keyCols) > this.#target ||
+              !this.#prepayCols(group, { from: nextFrom, to: nextTo }, keyCols)
+            ) {
+              break;
+            }
+            yield* this.#decode(
+              group,
+              { from: nextFrom, to: nextTo },
+              keyCols,
+              columns,
+              undefined,
+              true,
+            );
+            let nextSelRows: Uint16Array | null = null;
+            let nextCount = nextSpan;
+            if (group.deletions !== null) {
+              group.deletions.liveRows(nextFrom, nextSpan, null, this.#live);
+              nextCount = this.#live.count;
+              nextSelRows = this.#live.rows;
+            }
+            const nextKept =
+              nextCount === 0
+                ? 0
+                : topN.gate.filter(at(columns, topN.column), nextSelRows, nextCount, nextSurvivors);
+            if (nextKept >= nextSpan * DENSE_SELECTION) break;
+            if (totalCount + nextKept > cap) break;
+            for (let k = 0; k < nextKept; k++)
+              survivors[totalCount + k] = nextFrom + (nextSurvivors[k] ?? 0);
+            if (!group.oneInterval && nextKept > 0 && keyPages !== null && keepKeyPages !== null) {
+              for (const p of keyPages.pagesForRows(survivors, totalCount, totalCount + nextKept))
+                keepKeyPages.add(p);
+            }
+            totalCount += nextKept;
+            coalescedTo = nextTo;
+            group.from = coalescedTo;
+            releaseEmptyKeyPages(nextTo);
+          }
+        } finally {
+          releaseEmptyKeyPages(null);
+        }
       }
-      positions.set(survivors.subarray(0, kept));
-      group.pendingCount = kept;
+      const releaseOutsideFirstInterval = (): void => {
+        for (let c = 0; c < group.columns.length; c++) {
+          const pages = at(group.columns, c).pages;
+          if (pages === null) continue;
+          const keep = new Set(pages.pagesForRows(survivors, 0, kept));
+          const [, totalPages] = pages.pagesInRange(0, pages.rowCount);
+          let extra: number[] | null = null;
+          for (let p = 0; p < totalPages; p++) {
+            if (!keep.has(p) && pages.isLoaded(p)) (extra ??= []).push(p);
+          }
+          if (extra !== null) pages.release(extra);
+          group.releasedThrough[c] = 0;
+          group.releaseAt[c] = -1;
+        }
+        group.oneInterval = true;
+      };
+      const spec = specForRows(survivors, totalCount);
+      let loadedOther = !(group.oneInterval && totalCount > kept);
+      if (loadedOther) {
+        try {
+          yield* this.#loadPagesFor(group, spec, otherCols, false, aheadDense);
+        } catch (error) {
+          if (!stepRefused(error) || totalCount === kept) throw error;
+          loadedOther = false;
+          releaseOutsideFirstInterval();
+        }
+      }
+      if (loadedOther) {
+        const fitsTarget = this.#bytesFor(group, spec) <= this.#target;
+        if (fitsTarget && (yield* this.#prepay(group, spec))) {
+          yield* this.#decode(group, spec, this.#all, columns, owned, true);
+          this.stats.gatherBatches += 1;
+          return {
+            done: true,
+            item: {
+              batch: this.#withLocators(
+                { length: totalCount, columns, selection: null },
+                group,
+                (k) => survivors[k] ?? 0,
+              ),
+            },
+          };
+        }
+        if (totalCount > kept) {
+          const firstWs = fitsTarget ? null : this.#workingSet(group, specForRows(survivors, kept));
+          if (fitsTarget || (firstWs !== null && !this.#memory.prepay(firstWs.input))) {
+            releaseOutsideFirstInterval();
+          }
+        }
+      }
+      positions.set(survivors.subarray(0, totalCount));
+      group.pendingCount = totalCount;
       group.pendingAll = false;
       group.pendingFiltered = true;
+      group.pendingFrom = from;
+      group.pendingTo = coalescedTo;
       this.stats.topNFallbacks += 1;
       if (count < span) this.stats.topNFilteredFallbacks += 1;
       return { done: false };
     }
-    yield* this.#loadPagesFor(group, { from, to }, otherCols);
+    yield* this.#loadPagesFor(group, { from, to }, otherCols, aheadDense);
     if (
       this.#bytesFor(group, { from, to }) <= this.#target &&
       this.#prepayCols(group, { from, to }, otherCols)
@@ -3184,7 +3361,10 @@ export class TableScan implements BatchSource {
       this.#nonResidualColList.length > 0
     ) {
       const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
-      if (late.done) return late.item;
+      if (late.done) {
+        this.#takeAll(group);
+        return late.item;
+      }
       dense = false;
     } else if (
       dense &&
@@ -3195,7 +3375,10 @@ export class TableScan implements BatchSource {
       this.#nonTopNColList.length > 0
     ) {
       const late = yield* this.#tryDenseTopNLate(group, from, to, owned);
-      if (late.done) return late.item;
+      if (late.done) {
+        this.#takeAll(group);
+        return late.item;
+      }
       dense = false;
     }
     const count = group.pendingCount;
@@ -3211,8 +3394,7 @@ export class TableScan implements BatchSource {
           ? denseRowsView(from, to)
           : (this.#ensurePending(group), positions);
       if (this.#consumePages(group, consumeRows, count, from, to)) {
-        group.pendingCount = 0;
-        group.pendingAll = false;
+        this.#takeAll(group);
         this.stats.denseBatches++;
         return null;
       }
@@ -3231,8 +3413,7 @@ export class TableScan implements BatchSource {
         s.count = count;
         selection = s;
       }
-      group.pendingCount = 0;
-      group.pendingAll = false;
+      this.#takeAll(group);
       let batch: Batch = { length: span, columns, selection };
       if (group.deferred.length > 0) {
         const kept = this.#applyDeferred(group, columns, span, batch.selection);
@@ -3359,6 +3540,7 @@ export class TableScan implements BatchSource {
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
+    group.taken += 1;
     group.pendingCount = count - consumed;
     if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;

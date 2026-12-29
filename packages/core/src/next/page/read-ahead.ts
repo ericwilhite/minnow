@@ -132,10 +132,14 @@ export class ReadAhead {
     this.#limit = Math.min(MAX_SLAB, 2 * Math.max(MIN_AHEAD_BYTES, this.#limit));
     while (this.#limit > 0) {
       const refs: BlobRef[] = [];
+      const seen = new Set<number>();
       let bytes = 0;
       for (const ref of wanted()) {
+        const address = blobAddress(ref);
+        if (seen.has(address)) continue;
         if (bytes + ref.length > this.#limit) break;
         if (this.#space.peek(ref, { once: true }) !== null) continue;
+        seen.add(address);
         refs.push(ref);
         bytes += ref.length;
       }
