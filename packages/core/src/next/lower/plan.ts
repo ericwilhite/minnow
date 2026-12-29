@@ -309,6 +309,32 @@ export function unqualified(reference: string, qualifiers: readonly string[]): s
   return qualifiers.includes(reference.slice(0, dot)) ? reference.slice(dot + 1) : undefined;
 }
 
+interface TableColumnIndex {
+  readonly byName: ReadonlyMap<string, ColumnDef>;
+  readonly byId: ReadonlyMap<number, ColumnDef>;
+}
+
+const tableColumnIndexes = new WeakMap<TableDef, TableColumnIndex>();
+
+function tableIndex(table: TableDef): TableColumnIndex {
+  let cached = tableColumnIndexes.get(table);
+  if (cached === undefined) {
+    const byName = new Map<string, ColumnDef>();
+    const byId = new Map<number, ColumnDef>();
+    for (const col of table.columns) {
+      byName.set(col.name, col);
+      byId.set(col.id, col);
+    }
+    cached = { byName, byId };
+    tableColumnIndexes.set(table, cached);
+  }
+  return cached;
+}
+
+export function tableHasColumn(table: TableDef, name: string): boolean {
+  return tableIndex(table).byName.has(name);
+}
+
 /**
  * A base table read: the columns any expression references, collected on first use, so the scan
  * reads only those (late materialization and key lookups use the same list).
@@ -316,10 +342,13 @@ export function unqualified(reference: string, qualifiers: readonly string[]): s
 export class TableRead {
   readonly columns: number[] = [];
   readonly #positions = new Map<number, number>();
+  readonly #index: TableColumnIndex;
   constructor(
     readonly table: TableDef,
     readonly alias: string,
-  ) {}
+  ) {
+    this.#index = tableIndex(table);
+  }
   /** The output position of a catalog column, added on first use. */
   use(def: ColumnDef): number {
     let position = this.#positions.get(def.id);
@@ -335,12 +364,12 @@ export class TableRead {
     for (const def of this.table.columns) this.use(def);
   }
   columnByName(name: string): ColumnDef | undefined {
-    return this.table.columns.find((candidate) => candidate.name === name);
+    return this.#index.byName.get(name);
   }
   /** Output columns of the scan, in `columns` order (plus the locator when asked). */
   output(locator: boolean): OutputColumn[] {
     const columns: OutputColumn[] = this.columns.map((id) => {
-      const def = this.table.columns.find((candidate) => candidate.id === id);
+      const def = this.#index.byId.get(id);
       if (def === undefined) throw new PlanningError(`column ${String(id)} vanished`, "XX000");
       return { name: def.name, type: def.type, nullable: def.nullable };
     });

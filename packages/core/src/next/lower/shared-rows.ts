@@ -178,6 +178,7 @@ function resolved(call: AggregateCall, exprs: readonly ScalarExpr[]): unknown {
 class Shapes {
   readonly #ids = new Map<string, Shape>();
   readonly #rels = new Map<Rel, Shape>();
+  readonly #objects = new Map<object, Shape>();
   constructor(readonly constantSlots: ReadonlySet<number>) {}
 
   of(rel: Rel): Shape {
@@ -213,10 +214,20 @@ class Shapes {
   }
 
   #value(value: unknown): Shape {
-    if (Array.isArray(value)) return this.#parts("[", value);
-    if (ArrayBuffer.isView(value))
-      return this.#intern(`${value.constructor.name}:${(value as Uint8Array).join()}`, true);
-    if (typeof value === "object" && value !== null) return this.#object(value, false);
+    if (typeof value === "object" && value !== null) {
+      const cached = this.#objects.get(value);
+      if (cached !== undefined) return cached;
+      let shape: Shape;
+      if (Array.isArray(value)) {
+        shape = this.#parts("[", value);
+      } else if (ArrayBuffer.isView(value)) {
+        shape = this.#intern(`${value.constructor.name}:${(value as Uint8Array).join()}`, true);
+      } else {
+        shape = this.#object(value, false);
+      }
+      this.#objects.set(value, shape);
+      return shape;
+    }
     // -0 and 0 are different constants.
     return this.#intern(
       Object.is(value, -0) ? "number:-0" : `${typeof value}:${String(value)}`,
@@ -235,19 +246,47 @@ class Shapes {
     return this.#intern(key, stable);
   }
 
+  #outputShape(output: readonly OutputColumn[]): Shape {
+    const cached = this.#objects.get(output);
+    if (cached !== undefined) return cached;
+    let key = "output";
+    for (const col of output) {
+      const typePart = this.#value(col.type);
+      key += `${String(typePart.id)},${col.nullable ? "1" : "0"},`;
+    }
+    const shape = this.#intern(key, true);
+    this.#objects.set(output, shape);
+    return shape;
+  }
+
   #object(node: object, rel: boolean): Shape {
-    const fields = Object.entries(node).filter(([, value]) => value !== undefined);
-    fields.sort(([a], [b]) => (a < b ? -1 : 1));
+    const rec = node as Readonly<Record<string, unknown>>;
+    if (!rel) {
+      // Fast paths for the two most common immutable leaves (PhysicalType and column ScalarExpr).
+      if (rec.op === "column" && typeof rec.index === "number") {
+        const keys = Object.keys(node);
+        if (keys.length === 3 && rec.type !== undefined) {
+          const typeShape = this.#value(rec.type);
+          return this.#intern(`col:${String(rec.index)}:${String(typeShape.id)}`, true);
+        }
+      } else if (typeof rec.kind === "string" && rec.op === undefined) {
+        const keys = Object.keys(node);
+        if (keys.length === 1) {
+          return this.#intern(`type:${rec.kind}`, true);
+        }
+      }
+    }
+    const keys = Object.keys(node);
+    if (keys.length > 1) keys.sort();
     let key = "{",
-      stable = this.#stable(node as Readonly<Record<string, unknown>>);
-    for (const [name, value] of fields) {
+      stable = this.#stable(rec);
+    for (const name of keys) {
       if (rel && name === "id") continue;
+      const value = rec[name];
+      if (value === undefined) continue;
       const part =
         rel && name === "output"
-          ? this.#parts(
-              "output",
-              (node as Rel).output.flatMap(({ type, nullable }) => [type, nullable]),
-            )
+          ? this.#outputShape((node as Rel).output)
           : isRel(value)
             ? this.of(value)
             : name === "inputs"
@@ -262,8 +301,8 @@ class Shapes {
   #inputs(rels: readonly Rel[]): Shape {
     let key = "[",
       stable = true;
-    for (const rel of rels) {
-      const part = this.of(rel);
+    for (const item of rels) {
+      const part = this.of(item);
       key += `${String(part.id)},`;
       stable &&= part.stable;
     }

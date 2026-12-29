@@ -61,6 +61,7 @@ import {
   rememberDecorrelatedOrigin,
   scalarFunctionNames,
   scopedAliasesOf,
+  sharedCtesParsed,
   someChildExpression,
   splitCondition,
   statementDatetimeNames,
@@ -199,11 +200,50 @@ export function columnSpelling(block: CompiledQuery, reference: Expression): Spe
  * unchanged. The optimizer runs before subquery resolution, so subquery blocks optimize
  * recursively and predicates containing subqueries stay self-contained when they move.
  */
+/** Whether any block in `plan` can ever consult decorrelated subquery origins (ORDER BY, GROUP BY, DISTINCT, WINDOW, LATERAL, or shared CTEs). */
+function needsDecorrelatedOrigins(plan: CompiledQuery): boolean {
+  if (sharedCtesParsed()) return true;
+  let needed = false;
+  const visitExpr = (expression: Expression): void => {
+    if (needed) return;
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      visitBlock(expression.block);
+      return;
+    }
+    if (expression.kind === "window") {
+      needed = true;
+      return;
+    }
+    forEachChildExpression(expression, visitExpr);
+  };
+  const visitBlock = (block: CompiledQuery): void => {
+    if (needed) return;
+    if (
+      block.orderBy.length > 0 ||
+      block.groupBy.length > 0 ||
+      block.having.length > 0 ||
+      block.pendingSelectShape?.distinct === true ||
+      block.distinctWildcard === true ||
+      block.base.windowed !== undefined ||
+      block.joins.some((join) => join.lateral === true || join.windowed !== undefined) ||
+      block.select.some((item) => hasAggregate(item.expression))
+    ) {
+      needed = true;
+      return;
+    }
+    forEachNestedBlock(block, visitBlock);
+    forEachBlockExpression(block, visitExpr);
+  };
+  visitBlock(plan);
+  return needed;
+}
+
 export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
   planningWorkStats.optimizePlanCalls += 1;
   const optimized = options.owned === true ? plan : clonePlanRoot(plan);
   const aliases = new Set<string>();
   const invalidCast = collectPlanAliases(optimized, aliases);
+  const trackOrigins = options.nested === true || needsDecorrelatedOrigins(optimized);
   const prevTableColumns = activeTableColumns;
   const prevSpelling = activeSpelling;
   const prevCompatiblePartitionKey = activeCompatiblePartitionKey;
@@ -213,7 +253,12 @@ export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {})
   try {
     optimizeBlock(
       optimized,
-      correlationAliasFactory(aliases, options.resolvedNames === true, options.tableColumns),
+      correlationAliasFactory(
+        aliases,
+        options.resolvedNames === true,
+        options.tableColumns,
+        trackOrigins,
+      ),
       !invalidCast,
       options.nested !== true,
     );
@@ -267,6 +312,7 @@ export type Spelling = "one" | { readonly target: Expression; readonly comparabl
 type NextAlias = (() => string) & {
   readonly resolvedNames: boolean;
   readonly tableColumns?: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly trackOrigins: boolean;
   probeJoinFloor?: number | undefined;
   inConditional?: boolean | undefined;
   extraProbePredicates?: Predicate[] | undefined;
@@ -289,8 +335,9 @@ export function qualifyCorrelatedReferences(
   plan: CompiledQuery,
   tableColumns: ReadonlyMap<string, readonly string[]>,
   named?: (reference: string) => boolean,
+  owned = false,
 ): CompiledQuery {
-  return runJoinScopeAndCorrelation(plan, tableColumns, false, false, named);
+  return runJoinScopeAndCorrelation(plan, tableColumns, false, false, named, owned);
 }
 
 /**
@@ -312,11 +359,12 @@ function runJoinScopeAndCorrelation(
   scopesOnly: boolean,
   qualifyHoisted = false,
   named: (reference: string) => boolean = () => false,
+  owned = false,
 ): CompiledQuery {
   if (!scopesOnly && !blockHasSubqueries(plan) && mutationBaseExcludedJoinCount(plan) === 0) {
     return plan;
   }
-  const qualified = scopesOnly ? plan : clonePlanRoot(plan);
+  const qualified = scopesOnly || owned ? plan : clonePlanRoot(plan);
   // If a constructed DAG shares one subquery CompiledQuery across two distinct outer scopes,
   // detach the second occurrence before in-place qualification mutates the first. Normal trees
   // (where recordedJoinScopes shares the same wrapper expression node) incur zero clones.
@@ -2753,7 +2801,7 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
   };
   const signature = (predicate: Predicate): string =>
     `${encodeQueryIdentity(predicate)}\u0001${columnKey(predicate.left)}\u0001${columnKey(predicate.right)}`;
-  const present = new Set(block.predicates.map(signature));
+  let present: Set<string> | undefined;
   const implied: Predicate[] = [];
   const constantSide = (predicate: Predicate): "left" | "right" | undefined => {
     if (predicate.operator === "IN") {
@@ -2767,6 +2815,15 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
     if (predicate.left.kind === "column" && isBoundConstant(predicate.right)) return "right";
     if (predicate.right.kind === "column" && isBoundConstant(predicate.left)) return "left";
     return undefined;
+  };
+  const getPresent = (): Set<string> => {
+    if (present === undefined) {
+      present = new Set();
+      for (const pred of block.predicates) {
+        if (constantSide(pred) !== undefined) present.add(signature(pred));
+      }
+    }
+    return present;
   };
   for (const predicate of block.predicates) {
     const side = constantSide(predicate);
@@ -2787,8 +2844,9 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
           ? { ...predicate, left: replacement, right: clonePlanTree(predicate.right) }
           : { ...predicate, left: clonePlanTree(predicate.left), right: replacement };
       const key = signature(mirrored);
-      if (present.has(key)) continue;
-      present.add(key);
+      const seen = getPresent();
+      if (seen.has(key)) continue;
+      seen.add(key);
       implied.push(mirrored);
     }
     for (const hint of hinted) {
@@ -3940,12 +3998,12 @@ function rewriteCorrelatedExpression(
     !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
     blockReferencesOutside(expression.block)
   ) {
-    const origin = clonePlanTree(expression);
+    const origin = nextAlias.trackOrigins ? clonePlanTree(expression) : undefined;
     const rewritten = whileActive(expression.block, nextAlias, () =>
       decorrelateExistsExpression(block, expression, scope, nextAlias),
     );
     if (rewritten === undefined) return expression;
-    if (rewritten !== expression) {
+    if (origin !== undefined && rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
     }
     if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
@@ -3960,7 +4018,7 @@ function rewriteCorrelatedExpression(
       !deferUnresolvedQuotedDotted(expression.right.block, nextAlias) &&
       blockReferencesOutside(expression.right.block)
     ) {
-      const origin = clonePlanTree(expression);
+      const origin = nextAlias.trackOrigins ? clonePlanTree(expression) : undefined;
       const rightBlock = expression.right.block;
       const recordMintedLeaves = (expr: Expression): void => {
         const leaves = nextAlias.rewrittenGroupedLeaves;
@@ -3990,7 +4048,7 @@ function rewriteCorrelatedExpression(
         if (value === undefined) return expression;
         const rewritten: Expression =
           expression.operator === "NOT IN" ? { kind: "not", operand: value } : value;
-        rememberDecorrelatedOrigin(rewritten, origin);
+        if (origin !== undefined) rememberDecorrelatedOrigin(rewritten, origin);
         recordMintedLeaves(rewritten);
         return rewritten;
       }
@@ -4008,7 +4066,7 @@ function rewriteCorrelatedExpression(
           ),
         );
         if (rewritten === undefined) return expression;
-        if (rewritten !== expression) {
+        if (origin !== undefined && rewritten !== expression) {
           rememberDecorrelatedOrigin(rewritten, origin);
         }
         if (rewritten !== expression) recordMintedLeaves(rewritten);
@@ -4023,12 +4081,12 @@ function rewriteCorrelatedExpression(
     !deferUnresolvedQuotedDotted(expression.block, nextAlias) &&
     blockReferencesOutside(expression.block)
   ) {
-    const origin = clonePlanTree(expression);
+    const origin = nextAlias.trackOrigins ? clonePlanTree(expression) : undefined;
     const rewritten = whileActive(expression.block, nextAlias, () =>
       decorrelateScalarSubquery(block, expression, scope, nextAlias),
     );
     if (rewritten === undefined) return expression;
-    if (rewritten !== expression) {
+    if (origin !== undefined && rewritten !== expression) {
       rememberDecorrelatedOrigin(rewritten, origin);
     }
     if (nextAlias.rewrittenGroupedLeaves !== undefined && rewritten !== expression) {
@@ -4158,6 +4216,7 @@ function correlationAliasFactory(
   scope: Set<string>,
   resolvedNames: boolean,
   tableColumns?: ReadonlyMap<string, readonly string[]>,
+  trackOrigins = true,
 ): NextAlias {
   let sequence = 0;
   return Object.assign(
@@ -4171,7 +4230,7 @@ function correlationAliasFactory(
         }
       }
     },
-    { resolvedNames, tableColumns, deferred: new WeakSet<CompiledQuery>() },
+    { resolvedNames, tableColumns, trackOrigins, deferred: new WeakSet<CompiledQuery>() },
   );
 }
 
@@ -8478,6 +8537,13 @@ function oneOfEachType(constants: readonly Expression[], memo: ConstEvalMemo): E
 }
 
 function hasConstantErrorCandidateUncached(expression: Expression, memo: ConstEvalMemo): boolean {
+  if (
+    expression.kind === "column" ||
+    expression.kind === "parameter" ||
+    expression.kind === "wildcard"
+  ) {
+    return false;
+  }
   const expr = unwrapGuardedExpression(expression);
   if (expr.kind === "subquery" || expr.kind === "exists") return false;
   if (expr.kind === "logical") {

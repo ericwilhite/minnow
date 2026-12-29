@@ -24,6 +24,7 @@ interface Scope {
     readonly names: ReadonlySet<string>;
     readonly repeated: ReadonlySet<string>;
   }>;
+  readonly hasRepeated: boolean;
   readonly outer: Scope | undefined;
 }
 
@@ -104,15 +105,33 @@ export function rejectRepeatedColumnReferences(
   outer?: Scope,
 ): void {
   const all = [block.base, ...block.joins];
-  const scope: Scope = { sources: all.map((source) => described(source, columnsOf)), outer };
+  const sources = all.map((source) => described(source, columnsOf));
+  const hasRepeated =
+    outer?.hasRepeated === true || sources.some((source) => source.repeated.size > 0);
+  const scope: Scope = { sources, hasRepeated, outer };
   for (const source of all)
     for (const nested of nestedBlocks(source))
       rejectRepeatedColumnReferences(nested, columnsOf, source.lateral === true ? scope : outer);
-  for (const join of block.joins) {
-    const right = scope.sources[all.indexOf(join)];
-    for (const name of join.using ?? [])
+  for (let i = 0; i < block.joins.length; i++) {
+    const join = block.joins[i];
+    const right = scope.sources[i + 1];
+    if (join?.using === undefined) continue;
+    for (const name of join.using)
       if (right?.repeated.has(name) === true)
         throw new TypeError(`common column name "${name}" appears more than once in right table`);
+  }
+  if (!hasRepeated) {
+    // No source in scope or any enclosing query has repeated column names: only recurse into
+    // nested expression subqueries whose own FROM clauses may introduce repeated names.
+    const descend = (expression: Expression): void => {
+      if (expression.kind === "subquery" || expression.kind === "exists") {
+        rejectRepeatedColumnReferences(expression.block, columnsOf, scope);
+        return;
+      }
+      childExpressions(expression).forEach(descend);
+    };
+    forEachBlockExpression(block, descend);
+    return;
   }
   const check = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {

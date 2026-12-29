@@ -28,6 +28,7 @@ import {
   forEachNestedBlock,
   compileQuery,
   compileStatement,
+  cteScopesParsed,
   decorrelatedOriginOf,
   discardedExistsOf,
   emptySelectShell,
@@ -51,6 +52,7 @@ import {
   renamedOrderTargetsOf,
   replaceDiscardedExists,
   sharedCtesParsed,
+  syntheticProbeBlockKind,
   transparentProjectionSource,
 } from "../../engine/query.js";
 import { groupFloatKeysAsFloats } from "../../engine/float-keys.js";
@@ -364,6 +366,7 @@ export function prepareQuery(
 interface PrepareOptions {
   readonly nested?: boolean;
   readonly ctes?: StatementCtes | undefined;
+  readonly owned?: boolean;
 }
 
 /** What the queries around a nested block have names for. */
@@ -457,25 +460,68 @@ function bindQuotedIdentifiers(
     bindSource(join, inherited);
   }
   const sources = [plan.base, ...plan.joins];
+  const cachedNames = new Map<typeof plan.base, readonly string[] | undefined>();
   const names = (source: typeof plan.base): readonly string[] | undefined => {
-    if (source.columnAliases !== undefined) return source.columnAliases;
-    if (source.derived !== undefined) return blockOutputColumns(source.derived, columnsOf);
-    if (source.cte !== undefined) return blockOutputColumns(source.cte.body, columnsOf);
-    if (source.union !== undefined) {
+    if (cachedNames.has(source)) return cachedNames.get(source);
+    let result: readonly string[] | undefined;
+    if (source.columnAliases !== undefined) result = source.columnAliases;
+    else if (source.derived !== undefined) result = blockOutputColumns(source.derived, columnsOf);
+    else if (source.cte !== undefined) result = blockOutputColumns(source.cte.body, columnsOf);
+    else if (source.union !== undefined) {
       const first = source.union.blocks[0];
-      return first === undefined ? undefined : blockOutputColumns(first, columnsOf);
-    }
-    if (source.windowed !== undefined) {
+      result = first === undefined ? undefined : blockOutputColumns(first, columnsOf);
+    } else if (source.windowed !== undefined) {
       const innerCols = blockOutputColumns(source.windowed.block, columnsOf);
-      return innerCols === undefined
-        ? undefined
-        : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
-    }
-    if (source.recursive !== undefined) return undefined;
-    if (source.workTable === true) return source.workColumns;
-    if (source.noFrom === true) return [];
-    return columnsOf(source.table);
+      result =
+        innerCols === undefined
+          ? undefined
+          : [...innerCols, ...source.windowed.windows.map((spec) => spec.alias)];
+    } else if (source.recursive !== undefined) result = undefined;
+    else if (source.workTable === true) result = source.workColumns;
+    else if (source.noFrom === true) result = [];
+    else result = columnsOf(source.table);
+    cachedNames.set(source, result);
+    return result;
   };
+  const ordinalsBySource = new Map<typeof plan.base, Map<string, number[]> | null>();
+  const emptyOrdinals: readonly number[] = [];
+  const findOrdinals = (source: typeof plan.base, target: string): readonly number[] => {
+    let index = ordinalsBySource.get(source);
+    if (index === undefined) {
+      const columns = names(source);
+      if (columns === undefined) {
+        ordinalsBySource.set(source, null);
+        return emptyOrdinals;
+      }
+      index = new Map();
+      for (let ordinal = 0; ordinal < columns.length; ordinal++) {
+        const col = columns[ordinal];
+        if (col === undefined) continue;
+        const sep = col.indexOf(NUL);
+        const colName = sep > 0 ? col.slice(0, sep) : col;
+        const list = index.get(colName);
+        if (list === undefined) index.set(colName, [ordinal]);
+        else list.push(ordinal);
+      }
+      ordinalsBySource.set(source, index);
+    }
+    return index === null ? emptyOrdinals : (index.get(target) ?? emptyOrdinals);
+  };
+  const byExactAlias = new Map<string, Array<typeof plan.base>>();
+  const byLowerAlias = new Map<string, Array<typeof plan.base>>();
+  if (sources.length > 2) {
+    for (const entry of sources) {
+      const exact = byExactAlias.get(entry.alias);
+      if (exact === undefined) byExactAlias.set(entry.alias, [entry]);
+      else exact.push(entry);
+      const lower = entry.alias.toLowerCase();
+      if (lower !== entry.alias) {
+        const list = byLowerAlias.get(lower);
+        if (list === undefined) byLowerAlias.set(lower, [entry]);
+        else list.push(entry);
+      }
+    }
+  }
   const outputAliases = new Set<string>();
   for (const item of plan.select) {
     if (isAnonymousExpressionItem(item)) continue;
@@ -526,29 +572,36 @@ function bindQuotedIdentifiers(
       const matchAlias = (entry: typeof plan.base): boolean =>
         entry.alias === source.parts[0] ||
         (!source.quoted[0] && entry.alias === source.parts[0]?.toLowerCase());
-      const candidates = source.parts.length === 1 ? sources : sources.filter(matchAlias);
-      const findColumnOrdinals = (
-        columns: readonly string[] | undefined,
-        target: string,
-      ): number[] => {
-        if (columns === undefined) return [];
-        const found: number[] = [];
-        for (let ordinal = 0; ordinal < columns.length; ordinal++) {
-          const col = columns[ordinal];
-          if (col === undefined) continue;
-          const sep = col.indexOf(NUL);
-          const colName = sep > 0 ? col.slice(0, sep) : col;
-          if (colName === target) found.push(ordinal);
+      let candidates: ReadonlyArray<typeof plan.base>;
+      if (source.parts.length === 1) {
+        candidates = sources;
+      } else if (sources.length > 2) {
+        const qual = source.parts[0] ?? "";
+        const exact = byExactAlias.get(qual);
+        if (source.quoted[0]) {
+          candidates = exact ?? [];
+        } else {
+          const lower = qual.toLowerCase();
+          const loweredExact = lower === qual ? undefined : byExactAlias.get(lower);
+          const loweredAlias = byLowerAlias.get(lower);
+          if (exact === undefined && loweredExact === undefined && loweredAlias === undefined) {
+            candidates = [];
+          } else if (loweredExact === undefined && loweredAlias === undefined) {
+            candidates = exact ?? [];
+          } else {
+            candidates = sources.filter(matchAlias);
+          }
         }
-        return found;
-      };
+      } else {
+        candidates = sources.filter(matchAlias);
+      }
       if (candidates.length === 0) {
         if (source.parts.length >= 2) {
           // The nearest query with an entry of that name hides the ones around it.
           const entry = nearestEntry(outer, matchAlias);
           if (entry !== undefined) {
             const columns = names(entry);
-            const found = findColumnOrdinals(columns, name).length;
+            const found = findOrdinals(entry, name).length;
             if (found > 1)
               throw new PlanningError(`column reference "${name}" is ambiguous`, "42702");
             if (found === 1) expression.reference = `${entry.alias}.${name}`;
@@ -563,9 +616,12 @@ function bindQuotedIdentifiers(
           "42P01",
         );
       }
-      const matches = candidates.flatMap((entry) =>
-        findColumnOrdinals(names(entry), name).map((ordinal) => ({ entry, ordinal })),
-      );
+      const matches: Array<{ readonly entry: typeof plan.base; readonly ordinal: number }> = [];
+      for (const entry of candidates) {
+        for (const ordinal of findOrdinals(entry, name)) {
+          matches.push({ entry, ordinal });
+        }
+      }
       if (matches.length > 1) {
         if (
           source.parts.length === 1 &&
@@ -588,8 +644,7 @@ function bindQuotedIdentifiers(
       // The column of an outer query, which comes before a row of this one's sources.
       const outerColumn = (): boolean =>
         source.parts.length === 1 &&
-        nearestEntry(outer, (entry) => findColumnOrdinals(names(entry), name).length > 0) !==
-          undefined;
+        nearestEntry(outer, (entry) => findOrdinals(entry, name).length > 0) !== undefined;
       const match = matches[0];
       if (match !== undefined) {
         if (!hasMergedWildcardSource(match.entry) || name.includes(".")) {
@@ -699,12 +754,18 @@ function prepareTypedQuery(
   declareCtes(parsed, ctes);
   let front = statementCatalog(catalog, ctes);
   let columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+  let owned = options?.owned === true;
   completeColumnLists(parsed, columnsOf, blockOutputColumns);
-  parsed = bindCteScopes(parsed, columnsOf);
+  const afterCte = bindCteScopes(parsed, columnsOf);
+  if (afterCte !== parsed) owned = true;
+  parsed = afterCte;
   assertNoUnnamedParameterizedLateral(parsed, columnsOf);
   bindQuotedIdentifiers(parsed, columnsOf);
   let plan = foldIdentifierCase(parsed, front.columns);
-  plan = expandRowReferences(plan, columnsOf);
+  if (plan !== parsed) owned = true;
+  const afterRow1 = expandRowReferences(plan, columnsOf);
+  if (afterRow1 !== plan) owned = true;
+  plan = afterRow1;
   const viewBody = createViewBodyResolver(catalog, front, columnsOf, ctes);
   const lockBodies = new Map<string, CompiledQuery>();
   const lockViewBody = (name: string): CompiledQuery | undefined => {
@@ -715,9 +776,13 @@ function prepareTypedQuery(
   const preExpandPlan = plan;
   const hadWildcards = blockHasWildcard(plan);
   if (front.views.size > 0) {
-    plan = expandViewSources(plan, viewBody);
+    const expandedViews = expandViewSources(plan, viewBody);
+    if (expandedViews !== plan) owned = true;
+    plan = expandedViews;
   }
-  bindQuotedIdentifiers(plan, columnsOf);
+  if (front.views.size > 0 || plan !== parsed) {
+    bindQuotedIdentifiers(plan, columnsOf);
+  }
   rejectRepeatedColumnReferences(plan, columnsOf);
   validateRecordedJoinScopes(plan, front.columns, true);
   // Compute row-locking intent only from live (non-dead-CASE / non-shadowed-COALESCE) view
@@ -733,27 +798,53 @@ function prepareTypedQuery(
     ),
   ]);
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
-  if (front.keys.size > 0)
-    plan = extendGroupByWithKeyDependents(
+  if (front.keys.size > 0) {
+    const extended = extendGroupByWithKeyDependents(
       plan,
       (name) => front.keys.get(name),
       columnsOf,
       outsideColumns,
     );
+    if (extended !== plan) owned = true;
+    plan = extended;
+  }
   let typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
-  plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
-  plan = expandRowReferences(plan, columnsOf);
+  const beforePending = plan;
+  const deferOptimizeToSubqueryPass = blockHasSubqueries(plan);
+  plan = bindNativePendingSelectShapes(
+    plan,
+    columnsOf,
+    owned || deferOptimizeToSubqueryPass
+      ? {
+          ...nestedOption,
+          ...(owned ? { owned: true } : {}),
+          ...(deferOptimizeToSubqueryPass ? { skipOptimize: true } : {}),
+        }
+      : nestedOption,
+    typeOf,
+  );
+  if (plan !== beforePending) owned = true;
+  if (plan !== beforePending || front.views.size > 0) {
+    const afterRow2 = expandRowReferences(plan, columnsOf);
+    if (afterRow2 !== plan) owned = true;
+    plan = afterRow2;
+  }
   plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
   const spelling = columnSpellings(front.physicalTypes, typeOf);
   const compatiblePartitionKey = compatiblePartitionKeys(front.physicalTypes, typeOf);
+  let ranSubqueryOptimize = false;
   if (blockHasSubqueries(plan)) {
-    plan = separateAliases(plan, columnsOf);
-    // A plan with a subquery comes back from the first step as a copy.
-    plan = optimizePlan(qualifyCorrelatedReferences(plan, front.columns), {
+    ranSubqueryOptimize = true;
+    const separated = separateAliases(plan, columnsOf);
+    if (separated !== plan) owned = true;
+    plan = separated;
+    // When `owned`, `qualifyCorrelatedReferences` mutates our private plan in place without
+    // cloning every block, discarded EXISTS, and decorrelated origin again.
+    plan = optimizePlan(qualifyCorrelatedReferences(plan, front.columns, undefined, owned), {
       owned: true,
       resolvedNames: true,
       tableColumns: front.columns,
@@ -761,6 +852,7 @@ function prepareTypedQuery(
       compatiblePartitionKey,
       ...nestedOption,
     });
+    owned = true;
     if (ctes !== undefined && sharedCtesParsed()) {
       declareCtes(plan, ctes);
       front = statementCatalog(catalog, ctes);
@@ -771,7 +863,10 @@ function prepareTypedQuery(
   }
   groupFloatKeysAsFloats(plan, spelling);
   checkHavingNames(plan, columnsOf);
-  plan = prepareColumnarShape(plan, columnsOf, typeOf);
+  plan = prepareColumnarShape(plan, columnsOf, typeOf, {
+    owned,
+    skipPreBound: !ranSubqueryOptimize,
+  });
   if (front.views.size > 0 || hadWildcards) {
     optimizeDerivedAfterBinding(plan);
   }
@@ -851,6 +946,29 @@ function withoutLateral(
   }
 }
 
+function isPlainSingleTableBlock(block: CompiledQuery): boolean {
+  return (
+    block.joins.length === 0 &&
+    block.predicates.length === 0 &&
+    block.base.derived === undefined &&
+    block.base.union === undefined &&
+    block.base.windowed === undefined &&
+    block.base.recursive === undefined &&
+    block.base.cte === undefined &&
+    block.base.columnAliases === undefined &&
+    block.groupBy.length === 0 &&
+    block.having.length === 0 &&
+    block.orderBy.length === 0 &&
+    block.pendingSelectShape === undefined &&
+    block.pendingOutputAliases === undefined &&
+    block.pendingSetOrder !== true &&
+    block.distinctWildcard !== true &&
+    block.select.every(
+      (item) => item.expression.kind === "column" || item.expression.kind === "literal",
+    )
+  );
+}
+
 function prepareNestedBlock(
   origBlock: CompiledQuery,
   front: FrontEndCatalog,
@@ -860,6 +978,15 @@ function prepareNestedBlock(
   onPrepared?: (block: CompiledQuery) => void,
 ): CompiledQuery {
   planningWorkStats.prepareNestedBlockCalls += 1;
+  if (front.views.size === 0 && !cteScopesParsed() && isPlainSingleTableBlock(origBlock)) {
+    bindQuotedIdentifiers(origBlock, columnsOf, null, true);
+    let b = foldIdentifierCase(origBlock, front.columns, named);
+    b = expandRowReferences(b, columnsOf, named);
+    rejectRepeatedColumnReferences(b, columnsOf);
+    if (onPrepared !== undefined) onPrepared(b);
+    else prepareDecorrelatedOrigins(b, front, columnsOf, viewBody, named);
+    return b;
+  }
   completeColumnLists(origBlock, columnsOf, blockOutputColumns);
   origBlock = bindCteScopes(origBlock, columnsOf, named);
   bindQuotedIdentifiers(origBlock, columnsOf, null, true);
@@ -1017,7 +1144,17 @@ function prepareDecorrelatedOrigins(
     }
     for (const child of childExpressions(expr)) visitExpr(child, enclosing);
   };
+  const clearDiscardedDeep = (block: CompiledQuery): void => {
+    replaceDiscardedExists(block, []);
+    forEachNestedBlock(block, clearDiscardedDeep);
+  };
   const visitBlock = (block: CompiledQuery): void => {
+    // A synthetic correlation-probe block clones sources/joins from an enclosing block whose own
+    // `discardedExists` are already validated on that enclosing block; skip duplicate validation.
+    if (syntheticProbeBlockKind(block) !== undefined) {
+      clearDiscardedDeep(block);
+      return;
+    }
     around.push(block);
     const discarded = discardedExistsOf(block);
     if (discarded.length > 0 && discarded.some((entry) => !preparedDiscarded.has(entry))) {

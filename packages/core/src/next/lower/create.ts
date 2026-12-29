@@ -377,7 +377,7 @@ function lowerSelect(text: string, parsed: CompiledQuery, context: LoweringConte
   );
   if (catalogDeclarations(parsed) !== undefined) bindCatalogDeclarations(plan, context);
   const block = lowerBlock(
-    prepareQuery(parsed, context.catalog, { ctes: plan.builder.ctes }),
+    prepareQuery(parsed, context.catalog, { ctes: plan.builder.ctes, owned: true }),
     plan.builder,
   );
   return {

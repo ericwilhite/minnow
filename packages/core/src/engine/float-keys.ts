@@ -22,13 +22,23 @@ export function groupFloatKeysAsFloats(
   spelling: NonNullable<OptimizeOptions["spelling"]>,
 ): void {
   const visit = (block: CompiledQuery): void => {
+    let groupedDerived: Map<string, CompiledQuery> | undefined;
     for (const join of block.joins) {
-      groupAsFloat(block, join, spelling);
-      if (join.on !== undefined)
-        for (const condition of equalities(join.on)) groupAsFloat(block, condition, spelling);
+      if (join.derived !== undefined && join.derived.groupBy.length > 0) {
+        groupedDerived ??= new Map();
+        groupedDerived.set(join.alias, join.derived);
+      }
     }
-    for (const predicate of block.predicates)
-      if (predicate.operator === "=") groupAsFloat(block, predicate, spelling);
+    if (groupedDerived !== undefined) {
+      for (const join of block.joins) {
+        groupAsFloat(block, join, groupedDerived, spelling);
+        if (join.on !== undefined)
+          for (const condition of equalities(join.on))
+            groupAsFloat(block, condition, groupedDerived, spelling);
+      }
+      for (const predicate of block.predicates)
+        if (predicate.operator === "=") groupAsFloat(block, predicate, groupedDerived, spelling);
+    }
     forEachNestedBlock(block, visit);
     forEachBlockExpression(block, visitExpression);
   };
@@ -49,6 +59,7 @@ function equalities(expression: Expression): Array<Extract<Expression, { kind: "
 function groupAsFloat(
   block: CompiledQuery,
   { left, right }: Pick<Predicate, "left" | "right">,
+  groupedDerived: ReadonlyMap<string, CompiledQuery>,
   spelling: NonNullable<OptimizeOptions["spelling"]>,
 ): void {
   for (const [key, value] of [
@@ -56,18 +67,20 @@ function groupAsFloat(
     [right, left],
   ] as const) {
     if (key.kind !== "column") continue;
-    for (const { alias, derived } of block.joins) {
-      if (derived === undefined || !key.reference.startsWith(`${alias}.`)) continue;
-      const item = derived.select.find(
-        (output) => isMinted(output.alias) && key.reference === `${alias}.${output.alias}`,
-      );
-      if (item === undefined) continue;
-      const own = JSON.stringify(item.expression);
-      const at = derived.groupBy.findIndex((group) => JSON.stringify(group) === own);
-      if (at === -1 || !isFloatSpelling(spelling(block, value))) continue;
-      // A type that has no `=` with a float keeps its value, and the comparison its error.
-      item.expression = { kind: "call", name: FLOAT_KEY, arguments: [item.expression] };
-      derived.groupBy[at] = clonePlanTree(item.expression);
-    }
+    const dot = key.reference.indexOf(".");
+    if (dot === -1) continue;
+    const alias = key.reference.slice(0, dot);
+    const derived = groupedDerived.get(alias);
+    if (derived === undefined) continue;
+    const colName = key.reference.slice(dot + 1);
+    if (!isMinted(colName)) continue;
+    const item = derived.select.find((output) => output.alias === colName);
+    if (item === undefined || !isFloatSpelling(spelling(block, value))) continue;
+    const own = JSON.stringify(item.expression);
+    const at = derived.groupBy.findIndex((group) => JSON.stringify(group) === own);
+    if (at === -1) continue;
+    // A type that has no `=` with a float keeps its value, and the comparison its error.
+    item.expression = { kind: "call", name: FLOAT_KEY, arguments: [item.expression] };
+    derived.groupBy[at] = clonePlanTree(item.expression);
   }
 }

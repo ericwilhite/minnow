@@ -604,8 +604,24 @@ export function lowerFrom(
     base.derived === undefined && base.union === undefined && base.cte === undefined,
   );
   const makeScope = (subset: readonly Entry[]): Scope => {
-    const subsetByQualifier = (qualifier: string) =>
-      subset.filter((entry) => entry.qualifiers.includes(qualifier));
+    const emptyEntries: readonly Entry[] = [];
+    let qualifierMap: Map<string, Entry[]> | undefined;
+    const subsetByQualifier = (qualifier: string): readonly Entry[] => {
+      if (subset.length <= 2) {
+        return subset.filter((entry) => entry.qualifiers.includes(qualifier));
+      }
+      if (qualifierMap === undefined) {
+        qualifierMap = new Map();
+        for (const entry of subset) {
+          for (const q of entry.qualifiers) {
+            const list = qualifierMap.get(q);
+            if (list === undefined) qualifierMap.set(q, [entry]);
+            else list.push(entry);
+          }
+        }
+      }
+      return qualifierMap.get(qualifier) ?? emptyEntries;
+    };
     const scoped: Scope = {
       fts: (expression, current) => fullText.lower(expression, current),
       rowField: (qualifier, ordinal) => {

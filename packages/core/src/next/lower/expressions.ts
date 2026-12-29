@@ -168,6 +168,8 @@ export interface ExpressionState {
   collating?: Collating | undefined;
   /** Set when any expression lowered in the current query block carries a decorrelated origin. */
   sawDecorrelated?: boolean;
+  /** ScalarExprs lowered in the current query block carrying an unresolved `__decorrelatedExpr`. */
+  decorrelatedExprs?: ScalarExpr[] | undefined;
   /**
    * Subqueries in scopes that cannot attach one (HAVING, grouped select lists, DML
    * expressions): uncorrelated ones become init plans; anything else is refused.
@@ -1871,6 +1873,7 @@ export function lowerExpression(
   if (decorrelated !== undefined) {
     state.sawDecorrelated = true;
     rememberOrderOrigin(result.expr, { __decorrelatedExpr: decorrelated });
+    state.decorrelatedExprs?.push(result.expr);
   }
   return result;
 }

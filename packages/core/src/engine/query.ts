@@ -2825,11 +2825,19 @@ export function prepareColumnarShape(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
   columnTypeOf?: MergedJoinColumnTypeLookup,
+  options?: { readonly owned?: boolean; readonly skipPreBound?: boolean },
 ): CompiledQuery {
   const diagnostic = needsTypeAnalysis(plan);
-  plan = bindNativePendingSelectShapes(plan, columnsOf, undefined, columnTypeOf);
-  plan = expandSourceColumnAliases(plan, columnsOf);
-  plan = expandNaturalJoins(plan, columnsOf);
+  if (options?.skipPreBound !== true) {
+    plan = bindNativePendingSelectShapes(
+      plan,
+      columnsOf,
+      options?.owned === true ? { owned: true } : undefined,
+      columnTypeOf,
+    );
+    plan = expandSourceColumnAliases(plan, columnsOf);
+    plan = expandNaturalJoins(plan, columnsOf);
+  }
   if (!diagnostic) plan = expandQualifiedWildcards(plan, columnsOf);
   plan = expandDistinctWildcard(plan, columnsOf);
   plan = unifyPlanGroupedReferences(plan, columnsOf, columnTypeOf);
@@ -13698,7 +13706,7 @@ function planHasPendingSelectShapes(plan: CompiledQuery): boolean {
 export function bindNativePendingSelectShapes(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
-  options?: OptimizeOptions,
+  options?: OptimizeOptions & { readonly skipOptimize?: boolean },
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): CompiledQuery {
   return bindPendingSelectShapesInternal(
@@ -13706,6 +13714,8 @@ export function bindNativePendingSelectShapes(
     columnsOf,
     (next) => optimizePlan(next, { ...options, owned: true }),
     columnTypeOf,
+    options?.owned === true,
+    options?.skipOptimize === true,
   );
 }
 
@@ -13714,9 +13724,11 @@ function bindPendingSelectShapesInternal(
   columnsOf: (tableName: string) => readonly string[] | undefined,
   optimize: (plan: CompiledQuery) => CompiledQuery,
   columnTypeOf?: MergedJoinColumnTypeLookup,
+  owned = false,
+  skipOptimize = false,
 ): CompiledQuery {
   if (!planHasPendingSelectShapes(plan)) return plan;
-  const bound = clonePlanRoot(plan);
+  const bound = owned ? plan : clonePlanRoot(plan);
   const diagnostic = needsTypeAnalysis(bound);
   const preserveUnoptimizedShape = bound.preserveUnoptimizedShape === true;
   delete bound.preserveUnoptimizedShape;
@@ -13897,7 +13909,7 @@ function bindPendingSelectShapesInternal(
   }
 
   const lowered = bindBlock(bound);
-  return preserveUnoptimizedShape ? lowered : optimize(lowered);
+  return preserveUnoptimizedShape || skipOptimize ? lowered : optimize(lowered);
 }
 
 /** Whether any block of the plan still carries an unresolved NATURAL join marker. */
