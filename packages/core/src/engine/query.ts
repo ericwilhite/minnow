@@ -40,7 +40,9 @@ import {
   rememberRowField,
   rowFieldSource,
   rememberRowObject,
+  rowObjectSource,
   rememberRewrite,
+  rewriteSource,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -144,8 +146,15 @@ import {
   scanEscapeString,
 } from "./escape-strings.js";
 import { JsonNumber, parseJsonValue } from "./json-values.js";
-import { blockHasVolatileOrSequenceCall, optimizePlan, type OptimizeOptions } from "./optimizer.js";
+import { blockReadsOuterWorkTable } from "./lateral-probes.js";
+import {
+  blockHasVolatileOrSequenceCall,
+  expressionHasVolatileOrSequenceCall,
+  optimizePlan,
+  type OptimizeOptions,
+} from "./optimizer.js";
 import { separateAliases } from "./alias-scopes.js";
+import { isPreserved } from "./subquery-places.js";
 import { rejectRepeatedColumnReferences, sourceNames } from "./repeated-columns.js";
 import { boundedJsonText } from "./sql-domains.js";
 
@@ -436,10 +445,65 @@ export function sharedCtesParsed(): boolean {
   return sharedCtes > 0;
 }
 
-/** Creates a shared CTE programmatically (e.g. a materialized LATERAL prefix) and marks it active. */
+/** Creates a shared CTE and marks it active: a materialized LATERAL prefix, or one of a WITH. */
 export function registerSharedCte(label: string, body: CompiledQuery): SharedCte {
   return { name: mint("shared cte", ++sharedCtes, label), body };
 }
+
+/**
+ * How many AST nodes one statement copies before its plan takes another shape, with the same rows.
+ * Planning costs 3 to 6 µs for each. (Mutable for the tests.)
+ */
+export const copyLimits = {
+  /**
+   * For the CTEs it reads, plus `ctePerCharacter` of its text. A CTE is copied to each place that
+   * reads it, so each use has its own filters and columns. But where every CTE reads the one before
+   * it k times, the copies grow as k^n. A CTE whose copy would pass the limit is computed once,
+   * like a volatile one (`SharedCte`). Five uses of a CTE with 300 joins copy 15,000 nodes.
+   */
+  cte: 20_000,
+  /**
+   * The same for the CTEs that the text reads in one place, which are counted apart. PostgreSQL
+   * plans such a CTE as a subquery, so an error in a row that a join leaves out is not raised.
+   * They pass this limit only in a long chain: the last of n copies all before it.
+   */
+  cteReadOnce: 50_000,
+  ctePerCharacter: 4,
+};
+
+/** The CTE copies of the statement that is compiled. */
+export interface CteCopies {
+  /** None: a CTE that the text reads in several places is computed once. */
+  readonly none?: true;
+  /** What the rewrites of correlated subqueries may copy (`withRewriteCloneBudget`) beside one. */
+  readonly rewrites?: number;
+  /** Set when a CTE is copied. */
+  made?: true;
+  /** The first CTE whose copies pass the limit. */
+  large?: string;
+  /** Set when such a CTE has a name that is not in it: it may be a column of an outer row. */
+  unclear?: true;
+}
+let statementCteCopies: CteCopies | null = null;
+
+export function markUnclearCte(): void {
+  if (statementCteCopies !== null) statementCteCopies.unclear = true;
+}
+
+/** Runs `compile` by the rule of `copies`, which then tells whether a CTE was copied. */
+export function withCteCopies<T>(copies: CteCopies, compile: () => T): T {
+  const outer = statementCteCopies;
+  statementCteCopies = copies;
+  try {
+    return compile();
+  } finally {
+    statementCteCopies = outer;
+  }
+}
+
+/** Such a CTE has other rows for each outer row, so it can be neither copied nor computed once. */
+export const LARGE_CTE_OF_OUTER_ROW =
+  "SQL plan exceeds maximum AST size for the copies of a CTE that reads an outer row";
 
 /** PostgreSQL's longest VARCHAR(n) and CHAR(n) (MaxAttrSize). */
 const MAX_CHARACTER_LENGTH = 10_485_760;
@@ -2103,9 +2167,7 @@ const MAX_CLONED_AST_NODES = 1_000_000;
 
 interface CloneBudget {
   remaining: number;
-  readonly limit?: number;
-  position?: number;
-  length?: number;
+  readonly limit: number;
 }
 
 let activeCloneBudget: CloneBudget | null = null;
@@ -2115,7 +2177,7 @@ let rewriteCloneBudget: CloneBudget | null = null;
 export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
   const previous = activeCloneBudget;
   const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
-  const current = { remaining, limit: maxNodes };
+  const current = { remaining, limit: remaining };
   activeCloneBudget = current;
   try {
     return fn();
@@ -2136,7 +2198,7 @@ export function withPlanCloneBudget<T>(maxNodes: number, fn: () => T): T {
 export function withRewriteCloneBudget<T>(maxNodes: number, fn: () => T): T {
   const previous = rewriteCloneBudget;
   const remaining = previous === null ? maxNodes : Math.min(previous.remaining, maxNodes);
-  const current = { remaining, limit: maxNodes };
+  const current = { remaining, limit: remaining };
   rewriteCloneBudget = current;
   try {
     return fn();
@@ -2176,12 +2238,6 @@ function countedClone<T>(value: T, budget: CloneBudget): T {
   } finally {
     planCloneStats.nodes += memo.size;
   }
-}
-
-function clonePlanTreeBudgeted<T>(value: T, budget: CloneBudget, position = 0, length = 0): T {
-  budget.position = position;
-  budget.length = length;
-  return countedClone(value, budget);
 }
 
 /** A whole-plan pass copy (the pass returns it in place of its input). Metered at its own size. */
@@ -2633,9 +2689,9 @@ function cloneTreeValue(
   if (existing !== undefined) return existing;
   if (budget !== undefined && (budget.remaining -= 1) < 0) {
     throw new SqlCompileError(
-      `SQL plan exceeds maximum AST size (${String(budget.limit ?? MAX_CLONED_AST_NODES)} nodes)`,
-      budget.position ?? 0,
-      budget.length ?? 0,
+      `SQL plan exceeds maximum AST size (${String(budget.limit)} nodes)`,
+      0,
+      0,
     );
   }
   if (value instanceof Date) {
@@ -3552,12 +3608,60 @@ export function expandRowReferences(
   return cloned;
 }
 
+/** Column names of a FROM entry that determine others of it: a primary key and its row. */
+interface KeyDependency {
+  readonly key: readonly string[];
+  readonly columns: readonly string[];
+}
+
+/**
+ * What the keys of a FROM entry determine. The volatile rows of grouping sets hold the columns of
+ * several entries (`shareVolatileRows`), and the key of each still determines its columns there.
+ */
+function keyDependencies(
+  source: TableSource,
+  keyColumns: (table: string) => readonly string[] | undefined,
+  tableColumns: (table: string) => readonly string[] | undefined,
+): KeyDependency[] {
+  if (source.cte?.ofGroups === true) {
+    const { base, joins, select } = source.cte.body;
+    return [base, ...joins].flatMap((entry) => {
+      const outputs = (name: string): string[] =>
+        select.flatMap(({ expression, alias }) => {
+          if (expression.kind !== "column") return [];
+          const parts = columnExprParts(expression);
+          const qualifier = parts?.qualifier ?? (joins.length === 0 ? entry.alias : undefined);
+          return parts?.column === name && qualifier === entry.alias ? [alias] : [];
+        });
+      const rowOf = select.flatMap(({ expression, alias }) =>
+        rowObjectSource(expression) === entry.alias ? [alias] : [],
+      );
+      return keyDependencies(entry, keyColumns, tableColumns).flatMap(({ key, columns }) => {
+        const keys = key.map((name) => outputs(name)[0]);
+        return keys.every((name) => name !== undefined)
+          ? [{ key: keys, columns: [...columns.flatMap(outputs), ...rowOf] }]
+          : [];
+      });
+    });
+  }
+  const plain =
+    source.derived === undefined &&
+    source.union === undefined &&
+    source.windowed === undefined &&
+    source.recursive === undefined &&
+    source.cte === undefined &&
+    source.columnAliases === undefined;
+  const key = plain ? keyColumns(source.table) : undefined;
+  if (key === undefined || key.length === 0) return [];
+  return [{ key, columns: tableColumns(source.table) ?? key }];
+}
+
 /**
  * PostgreSQL's functional-dependency rule (SQL:2003 T301): once a table's whole primary key is
  * in GROUP BY, any other column of that table may appear ungrouped, because the key determines
  * the row. Minnow's executors group by the listed expressions only, so such a column is added
  * to GROUP BY here — the groups are unchanged, since the key already separates every row — and
- * the containment check then accepts it. Only plain table sources with a declared key
+ * the containment check then accepts it. Only the columns of plain tables with a declared key
  * qualify; a derived table exposes no key. Returns the same plan when nothing needed adding.
  */
 export function extendGroupByWithKeyDependents(
@@ -3622,17 +3726,10 @@ export function extendGroupByWithKeyDependents(
     };
     const selectAliases = new Set(block.select.map((item) => item.alias));
     const additions: Expression[] = [];
-    for (const source of sources) {
-      const plain =
-        source.derived === undefined &&
-        source.union === undefined &&
-        source.windowed === undefined &&
-        source.recursive === undefined &&
-        source.columnAliases === undefined;
-      if (!plain) continue;
-      const key = keyColumns(source.table);
-      if (key === undefined || key.length === 0) continue;
-      const columns = tableColumns(source.table) ?? key;
+    const dependencies = sources.flatMap((source) =>
+      keyDependencies(source, keyColumns, tableColumns).map((found) => ({ source, ...found })),
+    );
+    for (const { source, key, columns } of dependencies) {
       const keyGrouped = key.every((column) =>
         block.groupBy.some((expr) => groupMatchesSourceColumn(expr, source, columns, column)),
       );
@@ -3676,9 +3773,12 @@ export function extendGroupByWithKeyDependents(
           for (const read of outsideColumns(expression.block)) collect(read, insideAggregate);
           return;
         }
+        // The MIN of a grouping set's NULL key only keeps it grouped: its columns are read as keys.
         const aggregate =
           insideAggregate ||
-          (expression.kind === "call" && aggregateNames.has(expression.name as AggregateName));
+          (expression.kind === "call" &&
+            aggregateNames.has(expression.name as AggregateName) &&
+            rewriteSource(expression) !== 4);
         childExpressions(expression).forEach((child) => collect(child, aggregate));
       };
       for (const item of block.select) collect(item.expression, false);
@@ -5664,6 +5764,8 @@ class Parser {
   rowLockingCtes: CompiledQuery[] = [];
   readonly #cteRefCounts = new WeakMap<CompiledQuery, number>();
   readonly #cteReads = new WeakMap<CompiledQuery, CteReads>();
+  /** The CTEs that are NOT MATERIALIZED. */
+  readonly #notMaterialized = new WeakSet<CompiledQuery>();
   readonly #ctes = new Map<string, CompiledQuery>();
   readonly #cteReferences = new WeakSet<CompiledQuery>();
   /** The WITH clause of each CTE, by the query `#ctes` or `#recursiveCtes` holds. */
@@ -5683,7 +5785,10 @@ class Parser {
   #hasInvalidNumericTarget = false;
   #declarationScopes?: Map<object, readonly CompiledQuery[]>;
   #expressionDepth = 0;
-  readonly #cteCloneBudget: CloneBudget = { remaining: MAX_CLONED_AST_NODES };
+  /** The nodes that this statement may still copy, of CTEs it reads in many places and in one. */
+  readonly #cteNodesLeft: { many: number; one: number };
+  /** Where the text goes on after the query of a CTE. */
+  readonly #cteEnds = new Map<object, number>();
 
   #checkExpressionDepth(
     token: Token,
@@ -5705,6 +5810,11 @@ class Parser {
     private readonly parsingTypeModifiers = false,
   ) {
     this.text = text;
+    const forText = copyLimits.ctePerCharacter * text.length;
+    this.#cteNodesLeft = {
+      many: copyLimits.cte + forText,
+      one: copyLimits.cteReadOnce + forText,
+    };
   }
 
   #withClause(scope: WithScope): CompiledQuery[] {
@@ -5766,6 +5876,7 @@ class Parser {
       const body = this.#ctes.get(name) ?? recursiveBody?.base;
       if (body !== undefined) {
         this.#withScopes.set(body, scope);
+        if (inlined) this.#notMaterialized.add(body);
         // Retain both members under the declaration's external reference count. Its
         // self-reference alone does not plan it; an unused sibling's reference does.
         if (recursiveBody !== undefined)
@@ -5775,19 +5886,10 @@ class Parser {
         withRowLockCtes(body, this.rowLockingCtes);
         withRowLock(body, expandRowLockCteViews(body));
         declarations.push(body);
+        this.#cteEnds.set(body, this.#index);
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Parsing the query sets it.
         if (this.#volatileCte)
-          this.#sharedCtes.set(body, {
-            name: mint("shared cte", ++sharedCtes, name),
-            body:
-              recursiveBody === undefined || this.#ctes.has(name)
-                ? body
-                : wholeSourceBlock({
-                    table: mint("recursive source", this.nextDerivedSequence(), name),
-                    alias: name,
-                    recursive: recursiveBody,
-                  }),
-          });
+          this.#shareCte(name, body, this.#ctes.has(name) ? undefined : recursiveBody);
       }
       // The rows of a volatile CTE are the same for every reader, so its readers are not volatile.
       this.#volatileCte = outerVolatile;
@@ -5796,6 +5898,84 @@ class Parser {
       if (!this.#punctuation(",")) break;
     }
     return declarations;
+  }
+
+  /** From here on every reference to the CTE `declared` reads the rows of one run. */
+  #shareCte(
+    name: string,
+    declared: CompiledQuery,
+    recursive: RecursiveCte | undefined,
+    large?: true,
+  ): SharedCte {
+    const body =
+      recursive === undefined
+        ? declared
+        : wholeSourceBlock({
+            table: mint("recursive source", this.nextDerivedSequence(), name),
+            alias: name,
+            recursive,
+          });
+    const depth = this.#withScopes.get(declared)?.depth ?? 0;
+    const shared: SharedCte = {
+      ...registerSharedCte(name, body),
+      ...(large === undefined ? {} : { large }),
+      ...(depth > 0 ? {} : { alone: true }),
+      ...(depth > 1 ? { deep: true } : {}),
+    };
+    this.#sharedCtes.set(declared, shared);
+    if (large === true && statementCteCopies !== null) statementCteCopies.large ??= name;
+    return shared;
+  }
+
+  /** Whether the text reads the CTE `declared` in one place: too many are counted, never too few. */
+  #readOnce(name: string, declared: object): boolean {
+    let places = 0,
+      depth = 0;
+    // The name is known up to the parenthesis that ends the query with the WITH.
+    for (let at = this.#cteEnds.get(declared) ?? 0; at < this.tokens.length && depth >= 0; at++) {
+      const token = this.tokens[at];
+      if (token?.kind === "punctuation") {
+        if (token.text === "(") depth++;
+        else if (token.text === ")") depth--;
+      } else if (token?.kind === "identifier" && this.tokens[at + 1]?.text !== ".")
+        if ((token.quoted === true ? token.text : token.text.toLowerCase()) === name)
+          if (++places > 1) return false;
+    }
+    return true;
+  }
+
+  /** A copy of a CTE's query for one reference, or undefined if it would pass `copyLimits`. */
+  #copyCte<T extends CompiledQuery | RecursiveCte>(
+    name: string,
+    declared: CompiledQuery,
+    cte: T,
+  ): T | undefined {
+    let uses: "one" | "many" = this.#readOnce(name, declared) ? "one" : "many";
+    if (statementCteCopies?.none === true && uses === "many") {
+      const recursive = "step" in cte;
+      if (!recursive && !this.#notMaterialized.has(declared)) return undefined;
+      // Each copy of a subquery is rewritten again: that is what made the plan large.
+      const queries = recursive ? [cte.base, cte.step] : [declared];
+      if (queries.some(blockHasSubqueries)) return undefined;
+      // An endless recursion ends with the LIMIT of its reader, so its copies are the last to go.
+      if (recursive) uses = "one";
+    }
+    const left = this.#cteNodesLeft[uses];
+    const budget: CloneBudget = { remaining: left, limit: left };
+    try {
+      const copy = countedClone(cte, budget);
+      this.#cteNodesLeft[uses] = budget.remaining;
+      const copies = statementCteCopies;
+      if (copies !== null && copies.made !== true) {
+        copies.made = true;
+        if (copies.rewrites !== undefined && rewriteCloneBudget !== null)
+          rewriteCloneBudget.remaining = Math.min(rewriteCloneBudget.remaining, copies.rewrites);
+      }
+      return copy;
+    } catch (error) {
+      if (budget.remaining < 0) return undefined;
+      throw error;
+    }
   }
 
   /** PG skips a SELECT CTE only at refcount zero, even when its referrer is unused. */
@@ -9355,12 +9535,13 @@ class Parser {
       this.rowLocking = strongestRowLock([this.rowLocking, cte.rowLocking]);
       const shared = this.#sharedCtes.get(cte);
       if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
-      const source = clonePlanTreeBudgeted(
-        cte,
-        this.#cteCloneBudget,
-        tableToken.start,
-        Math.max(1, tableToken.end - tableToken.start),
-      );
+      const source = this.#copyCte(table, cte, cte);
+      if (source === undefined)
+        return this.#sharedCteSource(
+          this.#shareCte(table, cte, undefined, true),
+          table,
+          parsedAlias,
+        );
       this.#cteReferences.add(source);
       if (this.#symbolAhead("(")) {
         this.#expectPunctuation("(");
@@ -9384,15 +9565,17 @@ class Parser {
       ]);
       const shared = this.#sharedCtes.get(recursive.base);
       if (shared !== undefined) return this.#sharedCteSource(shared, table, parsedAlias);
+      const copy = this.#copyCte(table, recursive.base, recursive);
+      if (copy === undefined)
+        return this.#sharedCteSource(
+          this.#shareCte(table, recursive.base, recursive, true),
+          table,
+          parsedAlias,
+        );
       const recSource: TableSource = {
         table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
-        recursive: clonePlanTreeBudgeted(
-          recursive,
-          this.#cteCloneBudget,
-          tableToken.start,
-          Math.max(1, tableToken.end - tableToken.start),
-        ),
+        recursive: copy,
       };
       this.#markCteScope(recSource, recursive.base);
       if (this.#punctuation("(")) recSource.columnAliases = this.#columnAliases();
@@ -11886,6 +12069,202 @@ function stageGroupingSets(
   };
 }
 
+/** Whether an aggregate in `expression` reads a volatile value, which differs from row to row. */
+function aggregatesVolatile(expression: Expression): boolean {
+  if (isAggregateCall(expression)) return expressionHasVolatileOrSequenceCall(expression);
+  return childExpressions(expression).some(aggregatesVolatile);
+}
+
+/** The FROM and WHERE of a query with grouping sets, as a query that selects nothing yet. */
+const groupedRows = ({ base, joins, predicates }: SelectBlockParts): CompiledQuery => ({
+  sql: "(rows of the grouping sets)",
+  base,
+  joins,
+  select: [],
+  predicates,
+  groupBy: [],
+  having: [],
+  orderBy: [],
+});
+
+/** Whether the rows, keys or aggregated values of several grouping sets are volatile. */
+function groupsVolatileRows(parts: SelectBlockParts): boolean {
+  const sets = parts.groupingSets ?? [];
+  return (
+    sets.length > 1 &&
+    (blockHasVolatileOrSequenceCall(groupedRows(parts)) ||
+      sets.flat().some((key) => expressionHasVolatileOrSequenceCall(key)) ||
+      [
+        ...parts.select.map(({ expression }) => expression),
+        ...parts.having.flatMap(({ left, right }) => [left, right]),
+        ...parts.orderBy.map(({ expression }) => expression),
+      ].some(aggregatesVolatile))
+  );
+}
+
+/** Whether a query with several grouping sets reads a view with a volatile function. */
+function groupsVolatileViews(parts: SelectBlockParts): boolean {
+  if (volatileRelations === undefined || volatileRelations.size === 0) return false;
+  if ((parts.groupingSets?.length ?? 0) < 2) return false;
+  const names = new Set([...volatileRelations].map((name) => name.toLowerCase()));
+  const reads = (block: CompiledQuery): boolean => {
+    let found = [block.base, ...block.joins].some(({ table }) => names.has(table.toLowerCase()));
+    const visit = (expression: Expression): void => {
+      if (found) return;
+      if (expression.kind === "subquery" || expression.kind === "exists")
+        found = reads(expression.block);
+      else childExpressions(expression).forEach(visit);
+    };
+    forEachBlockExpression(block, visit);
+    forEachNestedBlock(block, (nested) => {
+      found ||= reads(nested);
+    });
+    return found;
+  };
+  const { select, having, orderBy, groupingSets = [] } = parts;
+  return reads({ ...groupedRows(parts), select, having, orderBy, groupBy: groupingSets.flat() });
+}
+
+/**
+ * A query with several grouping sets whose rows, keys or aggregated values are volatile, over a
+ * shared CTE of its FROM and WHERE. Each set is a query of its own, and PostgreSQL computes the
+ * rows once for all of them: the total is the sum of the groups, and `nextval` advances once for
+ * each row. Undefined for every other query.
+ */
+function shareVolatileRows(
+  parts: SelectBlockParts,
+  ownership: SourceColumnOwnership | undefined,
+  nextSequence: () => number,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+): SelectBlockParts | undefined {
+  if (!groupsVolatileRows(parts)) return undefined;
+  const { base, joins, groupingSets: sets = [] } = parts;
+  const rows = groupedRows(parts);
+  // A shared CTE knows no rows of the recursion around it.
+  if (blockReadsOuterWorkTable(rows)) return undefined;
+
+  const sources = [base, ...joins];
+  const sourceAliases = new Set(sources.map((source) => source.alias));
+  const outputNames = new Set(
+    parts.select.filter((item) => !isAnonymousExpressionItem(item)).map((item) => item.alias),
+  );
+  const normalize = (expression: Expression): Expression =>
+    normalizeBlockGroupingExpr(expression, ownership, sourceAliases);
+  const volatileKeys = new Set(
+    sets
+      .flat()
+      .filter((key) => expressionHasVolatileOrSequenceCall(key))
+      .map((key) => encodeQueryIdentity(normalize(key))),
+  );
+  const alias = mint("grouping sets rows", nextSequence());
+  const slots = new Map<string, number>();
+  /** The position a quoted name was bound to, where its entry has the name more than once. */
+  const position = (expression: Expression): ReturnType<typeof rowFieldSource> => {
+    const field = rowFieldSource(expression);
+    const source = sources.find((entry) => entry.alias === field?.qualifier);
+    if (field === undefined || source === undefined) return field;
+    const names = source.columnAliases ?? sourceWildcardColumns(source, lookupCols);
+    const name = names?.[field.ordinal];
+    return name !== undefined && names?.filter((other) => other === name).length === 1
+      ? undefined
+      : field;
+  };
+  const column = (expression: Expression): Expression => {
+    const field = rowFieldSource(expression);
+    const identity = JSON.stringify([encodeQueryIdentity(expression), field ?? null]);
+    let slot = slots.get(identity);
+    if (slot === undefined) {
+      slot = rows.select.length;
+      slots.set(identity, slot);
+      rows.select.push({ alias: mint("row value", slot), expression: copyLowered(expression) });
+    }
+    const name = rows.select[slot]?.alias ?? "";
+    const result: Expression = { kind: "column", reference: `${alias}.${name}` };
+    rememberIdentifierSource(result, [alias, name], [true, true]);
+    return result;
+  };
+  const isRowColumn = (expression: Expression): boolean => {
+    if (expression.kind !== "column" || isResolvedOrderTarget(expression)) return false;
+    const named = columnExprParts(expression);
+    if (named?.qualifier !== undefined) return sourceAliases.has(named.qualifier);
+    return named !== undefined && ownership?.known.has(named.column) === true;
+  };
+  const overRows = (expression: Expression, aggregated: boolean): Expression => {
+    if (volatileKeys.size > 0 && volatileKeys.has(encodeQueryIdentity(normalize(expression))))
+      return column(normalize(expression));
+    if (aggregated && expressionHasVolatileOrSequenceCall(expression))
+      return column(normalize(expression));
+    if (expression.kind === "column") {
+      if (position(expression) !== undefined) return column(expression);
+      return isRowColumn(expression) ? column(normalize(expression)) : expression;
+    }
+    const row = rowObjectSource(expression);
+    if (row !== undefined) {
+      const at = sources.findIndex((source) => source.alias === row);
+      if (at < 0) return expression;
+      // A row outside the aggregates is grouped by its columns. One of an outer join can be NULL,
+      // which only the row itself says.
+      if (aggregated || !isPreserved(rows, at)) return column(expression);
+      const fields = mapChildExpressions(expression, onRow);
+      rememberJsonCall(fields, "ROW_VALUE");
+      return fields;
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      const copy = copyLowered(expression);
+      const outer = new Set<Expression>();
+      subqueryReadsKey(
+        copy,
+        (node) => {
+          if (isRowColumn(node)) outer.add(node);
+          return false;
+        },
+        lookupCols,
+      );
+      for (const node of outer) {
+        const source = column(normalize(node));
+        if (node.kind !== "column" || source.kind !== "column") continue;
+        node.reference = source.reference;
+        rememberIdentifierSource(
+          node,
+          [alias, source.reference.slice(alias.length + 1)],
+          [true, true],
+        );
+      }
+      return copy;
+    }
+    const visit = (child: Expression): Expression =>
+      overRows(child, aggregated || isAggregateCall(expression));
+    if (expression.kind === "window") return mapWindowExpression(expression, visit);
+    return mapChildExpressions(expression, visit);
+  };
+  const onRow = (expression: Expression): Expression => overRows(expression, false);
+  const isOutputName = (expression: Expression): boolean => {
+    if (expression.kind !== "column") return false;
+    if (isResolvedOrderTarget(expression)) return true;
+    const named = columnExprParts(expression);
+    return named?.qualifier === undefined && outputNames.has(named?.column ?? "");
+  };
+  const shared: SelectBlockParts = {
+    ...parts,
+    joins: [],
+    predicates: [],
+    select: parts.select.map((item) => rowSelectItem(item, { expression: onRow(item.expression) })),
+    groupingSets: sets.map((set) => set.map(onRow)),
+    having: parts.having.map((predicate) => ({
+      ...predicate,
+      left: onRow(predicate.left),
+      right: onRow(predicate.right),
+    })),
+    orderBy: parts.orderBy.map((order) =>
+      isOutputName(order.expression) ? order : { ...order, expression: onRow(order.expression) },
+    ),
+  };
+  if (rows.select.length === 0)
+    rows.select.push({ alias: mint("row value", 0), expression: { kind: "literal", value: 1 } });
+  const cte: SharedCte = { ...registerSharedCte("grouping sets", rows), ofGroups: true };
+  return { ...shared, base: { table: cte.name, alias, cte } };
+}
+
 /**
  * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
  * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
@@ -11910,6 +12289,10 @@ function desugarGroupingSets(
     columnsOf,
     columnTypeOf,
   );
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  const shared = shareVolatileRows(parts, ownership, nextSequence, lookupCols);
+  if (shared !== undefined)
+    return desugarGroupingSets(shared, nextSequence, columnsOf, columnTypeOf);
   const sigOfNormalized = (expression: Expression): string =>
     signatureOf(normalizeBlockGroupingExpr(expression, ownership, sourceAliases));
   const universe = new Set(sets.flat().map(signatureOf));
@@ -11923,7 +12306,6 @@ function desugarGroupingSets(
       if (!universeExprBySig.has(norm)) universeExprBySig.set(norm, expr);
     }
   }
-  const lookupCols = columnsOf ?? ((): undefined => undefined);
   const baseAliasOf = (alias: string): string => {
     const sep = alias.indexOf(NUL);
     return sep > 0 ? alias.slice(0, sep) : alias;
@@ -12185,10 +12567,7 @@ function desugarGroupingSets(
             "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
           );
         }
-        return {
-          alias: item.alias,
-          expression: resolveGrouping(cloned),
-        };
+        return rowSelectItem(item, { expression: resolveGrouping(cloned) });
       })
       .map((item) => {
         if (hasAggregate(item.expression)) return item;
@@ -12223,6 +12602,8 @@ function desugarGroupingSets(
             rememberRewrite(5, synth);
             return synth;
           }
+          // Its columns are not the keys, so a whole row keeps the values a set leaves out.
+          if (rowObjectSource(expression) !== undefined) return expression;
           if (expression.kind === "column" && ownership !== undefined) {
             const colParts = columnExprParts(expression);
             if (colParts !== undefined && colParts.qualifier === undefined) {
@@ -12238,10 +12619,7 @@ function desugarGroupingSets(
         if (away.count === 0) return item;
         const wrapped: Expression = { kind: "call", name: "MIN", arguments: [nullified] };
         rememberRewrite(4, wrapped);
-        return {
-          alias: item.alias,
-          expression: wrapped,
-        };
+        return rowSelectItem(item, { expression: wrapped });
       });
     const hasMemberAggregate =
       select.some((item) => hasAggregate(item.expression)) ||
@@ -12987,6 +13365,10 @@ function lowerSelectBlock(
     if (columnsOf === undefined && parts.joins.length > 0 && ownership === undefined) {
       return pendingSelectBlock(parts);
     }
+    // The rows are computed once then (shareVolatileRows), which needs the columns and the views.
+    if (columnsOf === undefined && (groupsVolatileRows(parts) || groupsVolatileViews(parts))) {
+      return pendingSelectBlock(parts);
+    }
     const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));
     const selectAliases = new Set(
       parts.select
@@ -13360,7 +13742,8 @@ function catalogSource(source: TableSource): boolean {
     !source.derived &&
     !source.union &&
     !source.windowed &&
-    !source.recursive
+    !source.recursive &&
+    !source.cte
   );
 }
 
@@ -13632,6 +14015,8 @@ function sourceRowOutputNames(
   source: TableSource,
   columnsOf: (table: string) => readonly string[] | undefined,
 ): readonly string[] | undefined {
+  if (source.cte !== undefined)
+    return (source.columnAliases ?? sourceWildcardColumns(source, columnsOf))?.map(ownName);
   const listed = source.columnAliases ?? source.derived?.pendingOutputAliases?.columns;
   if (listed !== undefined) return listed;
   const unionProjection =
@@ -13784,7 +14169,9 @@ function bindPendingSelectShapesInternal(
     const sources = [block.base, ...block.joins];
     const shaped = sources.map((source) => ({
       source,
-      columns: source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
+      columns: isNoFromSource(source)
+        ? []
+        : (source.columnAliases ?? sourceWildcardColumns(source, columnsOf)),
     }));
     const unknown = shaped.find(({ columns }) => columns === undefined);
     if (unknown !== undefined) {
@@ -14035,9 +14422,10 @@ export function completeColumnLists(
     if (source.columnAliases === undefined) continue;
     const body = source.recursive?.base;
     const columns = body === undefined ? undefined : outputsOf(body, columnsOf);
+    const all = columns ?? sourceWildcardColumns(source, columnsOf);
     source.columnAliases = complete(
       source.columnAliases,
-      columns ?? sourceWildcardColumns(source, columnsOf),
+      source.cte === undefined ? all : all?.map(ownName),
     );
   }
   const visit = (inner: CompiledQuery): void => {

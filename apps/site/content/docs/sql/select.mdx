@@ -154,11 +154,12 @@ Compare several columns at once with a row on the left: `(store_id, status) IN (
 
 A subquery can read the row around it, whatever its form. Minnow runs it once for all rows and joins
 the result, so it does not run again for each row. Three of these can fail with `0A000`: a subquery
-that also calls a volatile function such as `random()`, one with a `FULL JOIN` of its own, and one in
+that also calls a volatile function such as `random()`, itself or in a view it reads, one with a `FULL JOIN` of its own, and one in
 the `ON` of an outer join that reads both sides of the join.
 
 A statement can have thousands of `OR`, `AND`, `+` or `||` terms, or `UNION ALL` parts. One nested
-too deeply fails with `54001`.
+too deeply, or with too many subqueries that read the rows around them, fails with `54001` before it
+runs.
 
 ## Grouping and aggregates
 
@@ -351,6 +352,7 @@ ORDER BY ticket
 - **A CTE that nothing uses** is not computed, so it takes no numbers from a sequence.
 - **Memory:** the rows of a CTE that is used more than once are kept while the query runs. Rows that take more than a sixteenth of the memory cap go to temporary storage. If there is no room to read them back, the query fails with `53200`.
 - **Outer rows:** such a CTE inside a `LATERAL` subquery cannot use columns of the query around it (`0A000`).
+- **CTEs that build on each other:** Minnow plans a CTE again for each place that reads it, so each place reads only the rows and columns it needs. When CTEs read each other many times, that would make a very large plan. The CTEs that are used more than once are then computed once, like the ones above, with the same rows. Each is computed whole, also when its readers need only a few rows of it. A CTE that is used once stays as it is written for longer, and so does a recursive or `NOT MATERIALIZED` one without subqueries. If a CTE in a very large plan uses columns of the query around it, the query fails with `54001`: move those columns into the join that reads the CTE.
 
 Generate calendars and number series with `WITH RECURSIVE`:
 

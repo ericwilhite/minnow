@@ -706,7 +706,12 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   #context(catalog: CatalogView): PlannerContext {
-    return { catalog, statistics: this.#statistics, costs: this.#options.costs ?? EXECUTOR_COSTS };
+    return {
+      catalog,
+      statistics: this.#statistics,
+      costs: this.#options.costs ?? EXECUTOR_COSTS,
+      capBytes: this.#options.governor.capBytes,
+    };
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */

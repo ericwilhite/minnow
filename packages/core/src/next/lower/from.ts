@@ -534,7 +534,8 @@ export function lowerFrom(
     }
     if (source.workTable) {
       const work = builder.workTables.get(source.table);
-      if (!work && builder.ctes?.lowering) throw outerRowsRefusal();
+      if (!work && builder.ctes?.lowering !== undefined)
+        throw outerRowsRefusal(builder.ctes.lowering);
       if (!work) throw new PlanningError("unbound recursive work table", "XX000");
       return derived({
         rel: {
