@@ -444,8 +444,9 @@ it("a loop runs a query in each of 334 frames, and the window still bounds concu
       void frame;
       frames++;
       expect((await db.query("SELECT 1 AS one")).rows()).toEqual([{ one: 1 }]);
-      if (frames === 300)
-        // 300 requests in flight at once, beside the cursor: more than the window holds.
+      if (frames === 100)
+        // 300 requests in flight at once, beside the cursor: more than the window holds. The rows
+        // still to come are far over 2 MiB, so the owner is not done with the cursor yet.
         concurrent = await Promise.allSettled(
           Array.from({ length: 300 }, () => db.query("SELECT 1 AS one")),
         );

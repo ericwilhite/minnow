@@ -1776,6 +1776,7 @@ export const PROJECTION_ARRAY_STEP_REACH = [
   "COALESCE",
   "dense",
   "sparse",
+  "one source",
   "exact encoding",
   "no payload allocation",
   "nondefault bounds",
