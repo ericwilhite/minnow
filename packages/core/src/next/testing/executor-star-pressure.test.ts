@@ -483,12 +483,12 @@ it("32 MiB retains the native cancellable minimum with no query holding while wa
     );
     await core.harness.path.recycleLog();
     await core.harness.path.quiesce();
-    const competitor = governor.tryAdmit({
+    // More than the caches would give back for the query.
+    const competitor = await governor.admit({
       label: "competing holder",
-      minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes - (1 << 20),
+      minimumBytes: 20 << 20,
       spillable: false,
     });
-    if (competitor === null) throw new Error("competitor admission");
     const stop = new AbortController(),
       admission = cancelPendingAdmission(governor, stop);
     try {

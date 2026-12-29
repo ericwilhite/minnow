@@ -114,7 +114,9 @@ it("waits for a held 3 MiB read, then writes six 1 MiB rows (two-row memtables)"
 it("cancels a multi-row write while it waits beside a read, writing nothing", async () => {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore(2);
-  Object.defineProperty(core.harness, "governor", { value: new Governor(32 * MiB) });
+  // So little that the statement waits for its buffers. Once it commits, a cancel comes too late
+  // (owner/compose.ts, "The commit boundary").
+  Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
   await core.open();
   let end: (() => Promise<void>) | null = null;
   try {

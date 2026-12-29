@@ -474,7 +474,7 @@ it("shares repeated outer-key distinct subplans across many LATERAL range joins"
   const cols = Array.from({ length: count }, (_, i) => `l${String(i)}.c${String(i)}`).join(", ");
   const sql = `SELECT t.id, ${cols} FROM t ${joins} ORDER BY t.id`;
   const lowered = core.lowerer.lower(sql, core.context());
-  expect(lowered.kind === "query" ? (lowered.plan.sharedPlans?.length ?? 0) : 0).toBeGreaterThan(0);
+  expect(lowered.kind === "query" ? (lowered.plan.ctePlans?.length ?? 0) : 0).toBeGreaterThan(0);
   await matches(sql);
   // Empty inner table stays identical to PostgreSQL.
   await both("DELETE FROM q");
@@ -872,16 +872,15 @@ it.each(seedsFor("next-lateral-chain", [0x7d01, 0x7d02]))(
           reach.reach("single LATERAL keeps unshared plan");
           const singleSql = `SELECT o.id AS oid, x1.id AS xid FROM t o JOIN q u ON u.id = o.id LEFT JOIN ${k1} ON true`;
           const singleLowered = core.lowerer.lower(singleSql, core.context());
-          expect(
-            singleLowered.kind === "query" ? (singleLowered.plan.ctePlans?.length ?? 0) : -1,
-            singleSql,
-          ).toBe(0);
+          // Its outer keys are groups that it repeats, and those are kept; the rows before it are not.
+          const prefixes = (lowered: typeof singleLowered): number =>
+            lowered.kind === "query"
+              ? (lowered.plan.ctePlans ?? []).filter(({ plan }) => plan.op !== "aggregate").length
+              : -1;
+          expect(prefixes(singleLowered), singleSql).toBe(0);
           const chainSql = `SELECT o.id AS oid, x2.id AS xid FROM t o LEFT JOIN ${k1} ON true LEFT JOIN ${k2} ON true`;
           const chainLowered = core.lowerer.lower(chainSql, core.context());
-          expect(
-            chainLowered.kind === "query" ? (chainLowered.plan.ctePlans?.length ?? 0) : 0,
-            chainSql,
-          ).toBeGreaterThan(0);
+          expect(prefixes(chainLowered), chainSql).toBeGreaterThan(0);
         }
       }),
       { seed, numRuns: 32 },
@@ -1803,8 +1802,7 @@ it.each(seedsFor("next-lateral-page-first", [0x8b11, 0x8b12]))(
           if (lowered.kind === "query") {
             checkPlan(lowered.plan, core.context().catalog);
             const hasAttemptWithCte =
-              (lowered.plan.sharedPlans?.some((sp) => sp.attempt !== undefined) ?? false) &&
-              (lowered.plan.ctePlans?.length ?? 0) > 0;
+              lowered.plan.pageAttempts !== undefined && (lowered.plan.ctePlans?.length ?? 0) > 0;
             if (hasAttemptWithCte) reach.reach("page-first attempt with placed CTE");
           }
           reach.reach(size === "small" ? "small inner table" : "large inner table");
@@ -3008,7 +3006,7 @@ it("reports exact SQLSTATEs (42703/42P01/42702/42883) without exponential work o
   }
 }, 60_000);
 
-it("checks sharedPlans count, ordinal/wildcard spelling, and volatile outer key handling", async () => {
+it("checks CTE reader counts, ordinal/wildcard spelling, and volatile outer key handling", async () => {
   core = await new StorageCore().open();
   await both("CREATE TABLE p26_ord(id INT PRIMARY KEY, n NUMERIC, k INT)");
   await both("CREATE TABLE p26_e(id INT PRIMARY KEY, k INT, v INT)");
@@ -3121,19 +3119,27 @@ it("checks sharedPlans count, ordinal/wildcard spelling, and volatile outer key 
     }
     expect((volKeyErr as { sqlState?: string } | undefined)?.sqlState).toBe("0A000");
 
-    // 3. Shared-plan reference counting (no timing dependency):
-    // a CTE scanned once in `root` and once in `sharedPlans` has 2 readers and MUST be placed in
+    // 3. Reference counting over page attempts (no timing dependency):
+    // a CTE scanned once in `root` and once in `pageAttempts` has 2 readers and MUST be placed in
     // `ctePlans` instead of duplicated in both plans.
     const baseLowered = core.lowerer.lower("SELECT id FROM p26_ord", core.context());
     if (baseLowered.kind !== "query") throw new Error("expected query");
     const body = baseLowered.plan.root;
     const scan = (id: number): Rel => ({ op: "cteScan", id, slot: -1, output: body.output });
     const placed = placeCtes(scan(901), [], new Map([[-1, body]]), () => 7, [
-      { slot: 1, plan: scan(902), leastBytes: 0 },
+      {
+        slot: 1,
+        plan: scan(902),
+        attempt: {
+          limit: { kind: "const", value: 1 },
+          outer: 902,
+          outerLimit: { kind: "const", value: 1 },
+        },
+      },
     ]);
     expect(placed.ctePlans).toEqual([{ slot: 7, plan: body }]);
     expect(placed.root).toMatchObject({ op: "cteScan", slot: 7 });
-    expect(placed.sharedPlans?.[0]?.plan).toMatchObject({ op: "cteScan", slot: 7 });
+    expect(placed.pageAttempts?.[0]?.plan).toMatchObject({ op: "cteScan", slot: 7 });
   } finally {
     await pg.exec("DROP TABLE IF EXISTS p26_ord, p26_e");
   }

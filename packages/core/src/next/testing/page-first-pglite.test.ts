@@ -1057,7 +1057,7 @@ describe("the work of a page", () => {
       if (attemptLowered.kind !== "query") throw new Error("Expected query");
       const attemptPlan = attemptLowered.plan;
       expect(
-        (attemptPlan.sharedPlans ?? []).some((sp) => {
+        (attemptPlan.pageAttempts ?? []).some((sp) => {
           let found = false;
           const walk = (rel: Rel): void => {
             if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) found = true;
@@ -1081,7 +1081,7 @@ describe("the work of a page", () => {
       // The attempt must succeed via its remapped fallbackRange without falling back to the main page.
       let mainPageId: number | undefined;
       const findShared = (rel: Rel): void => {
-        if ("shared" in rel && rel.op === "project") mainPageId = rel.input.id;
+        if (rel.op === "project" && rel.attempt !== undefined) mainPageId = rel.input.id;
         if ("input" in rel) findShared(rel.input);
         if ("left" in rel) {
           findShared(rel.left);

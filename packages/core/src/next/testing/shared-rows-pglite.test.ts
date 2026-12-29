@@ -1,13 +1,14 @@
 /**
  * Statements that name a CTE, a view or a subquery several times, against PostgreSQL. The groups,
  * windows and distinct rows such a statement repeats are computed once and read by every use
- * (lower/shared-rows.ts, exec/shared-rows.ts), unless a use differs, or the rows do not fit or are
- * given back. So the uses here are equal, narrowed by a filter, nested and correlated, and some
- * runs refuse the rows part way or take them back between two readers.
+ * (lower/shared-rows.ts, exec/cte-rows.ts), unless a use differs. So the uses here are equal,
+ * narrowed by a filter, nested and correlated, and in some runs the rows go to scratch pages, all
+ * of them or from the second batch on.
  */
 import fc from "fast-check";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { RowsRefused, SharedRows } from "../exec/shared-rows.js";
+import { CteRows } from "../exec/cte-rows.js";
+import { WorkQueue } from "../exec/work-queue.js";
 import { createReach, SHARED_ROWS_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -42,9 +43,10 @@ interface Body {
   readonly name: string;
   /** Rows of `k`, a value `v` and a text `w`. */
   readonly sql: (table: string) => string;
-  readonly joins?: true;
+  /** Whether `w` may raise: a use that does not read it then computes its own rows. */
+  readonly raises?: true;
 }
-/** More rows than a batch holds, so a refusal can come part way. */
+/** More rows than a batch holds, so memory can end part way. */
 const SEVERAL_BATCHES: Body = {
   name: "windows",
   sql: (t) =>
@@ -60,9 +62,8 @@ const BODIES: readonly Body[] = [
     sql: (t) => `SELECT k,max(f) v,max(s) w FROM ${t} WHERE id%7<>0 GROUP BY k`,
   },
   {
-    // Joined text may grow, so a core that spools computes it in phases of the statement.
     name: "groups",
-    joins: true,
+    raises: true,
     sql: (t) => `SELECT k,sum(m) v,max(s||'-'||k::text) w FROM ${t} GROUP BY k`,
   },
   {
@@ -148,6 +149,11 @@ const USES: readonly Use[] = [
     once: false,
   },
   {
+    name: "one use narrowed",
+    sql: "SELECT (SELECT max(w) FROM m) a,(SELECT count(*)::text FROM m WHERE v<=12) b,(SELECT max(w) FROM m WHERE v<=12) c",
+    once: false,
+  },
+  {
     name: "a use per row",
     sql: "SELECT a.k,a.v::text v,(SELECT count(*)::text FROM m b WHERE b.k<=a.k AND b.v<a.v) n FROM m a WHERE a.k<6 ORDER BY a.k,a.v,a.w",
     once: false,
@@ -185,22 +191,26 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
       if (from === 400) await oracle.flush();
     }
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-    const { append, read } = SharedRows.prototype;
-    let appended = 0,
-      reads = 0;
-    let trouble: "none" | "refused" | "given back" = "none";
-    vi.spyOn(SharedRows.prototype, "append").mockImplementation(function (
-      this: SharedRows,
-      ...args
+    const { read } = CteRows.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const { append } = WorkQueue.prototype;
+    let reads = 0,
+      spilled = 0;
+    /** The first batch of rows that finds no memory. */
+    let full = Infinity;
+    const batches = new WeakMap<WorkQueue, number>();
+    vi.spyOn(WorkQueue.prototype, "append").mockImplementation(function (
+      this: WorkQueue,
+      batch,
+      inMemory,
     ) {
-      if (trouble === "refused" && ++appended > 1) throw new RowsRefused();
-      append.apply(this, args);
+      const at = batches.get(this) ?? 0;
+      batches.set(this, at + 1);
+      return append.call(this, batch, inMemory !== false && at < full);
     });
-    vi.spyOn(SharedRows.prototype, "read").mockImplementation(function (this: SharedRows, ...args) {
+    vi.spyOn(CteRows.prototype, "read").mockImplementation(function (this: CteRows, ...args) {
       reads++;
-      // Someone waits for memory from now on, so the engine gives the rows back by its own rule:
-      // when the last operator that reads them leaves.
-      if (trouble === "given back") vi.spyOn(this.grant, "tryGrow").mockReturnValue(false);
+      spilled += this.spilledBytes;
       return read.apply(this, args);
     });
     await fc.assert(
@@ -208,9 +218,9 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
         body,
         use,
         fc.constantFrom("a CTE", "a CTE", "a view", "subqueries"),
-        fc.constantFrom("none", "none", "none", "refused", "given back"),
+        fc.constantFrom(Infinity, Infinity, Infinity, 0, 1),
         run,
-        async (rows, statement, form, problem, how) => {
+        async (rows, statement, form, memory, how) => {
           reach.beginHistory();
           const source = rows.sql(name),
             over = "SELECT k,count(*)+max(v) t FROM m GROUP BY k";
@@ -224,41 +234,39 @@ it.each(seedsFor("next-shared-rows", [0x5a01, 0x5a02]))(
             await oracle.both(`CREATE VIEW m AS ${source}`);
             sql = `WITH n AS (${over}) ${sql}`;
           } else sql = `WITH m AS (${source}),n AS (${over}) ${sql}`;
-          appended = reads = 0;
-          trouble = problem;
+          reads = 0;
+          spilled = 0;
+          full = memory;
           let result;
           try {
             result = await oracle.compare(sql, how);
           } finally {
-            trouble = "none";
+            full = Infinity;
             if (form === "a view") await oracle.both("DROP VIEW m");
           }
           reach.reach(statement.name);
-          if (rows.name === "growing values") reach.reach(rows.name);
           reach.reach(form);
           if ("state" in result) {
             reach.reach("an error");
             return;
           }
-          if (problem === "none") {
-            // Phases compute values that grow, and a filter goes below DISTINCT, in one use.
-            const alone =
-              rows.name === "growing values" ||
-              (how.spool && rows.joins === true) ||
-              (rows.name.includes("distinct") &&
-                statement.name === "compared with its own average");
-            if (statement.once && !alone)
-              expect(reads, `${sql}\nreads of shared rows`).toBeGreaterThan(1);
-            if (reads > 1) reach.reach(`${rows.name} kept`);
-            if (reads > 1 && how.hurried) reach.reach("stops and resumes");
-          } else if (appended > 1 && reads === 0) reach.reach("refused part way");
-          else if (problem === "given back" && reads === 1) reach.reach("given back between uses");
+          // A filter goes below DISTINCT, in one use. A CTE keeps what may raise, a subquery not.
+          const alone =
+            statement.name === "compared with its own average" &&
+            (rows.name.includes("distinct") || (rows.raises === true && form === "subqueries"));
+          if (statement.once && !alone)
+            expect(reads, `${sql}\nreads of shared rows`).toBeGreaterThan(1);
+          if (reads < 2) return;
+          reach.reach(`${rows.name} kept`);
+          if (how.hurried) reach.reach("stops and resumes");
+          if (spilled > 0)
+            reach.reach(memory === 0 ? "all on scratch pages" : "some on scratch pages");
         },
       ),
       {
         seed,
         numRuns: 160,
-        examples: [[SEVERAL_BATCHES, SCALARS, "a CTE", "refused", PLAIN]],
+        examples: [[SEVERAL_BATCHES, SCALARS, "a CTE", 1, PLAIN]],
       },
     );
     reach.assertReached();

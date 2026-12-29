@@ -11901,12 +11901,7 @@ function desugarGroupingSets(
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
   const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
-  if (copyMeterActive()) {
-    chargeSlotArrays([2 * groupingSetSlots(sets)]);
-    // Every member block shares the source, joins, filters and unchanged select items by
-    // reference, and each member lowers them again into its own IR.
-    if (sets.length > 1) chargeSubtree(blockParts, sets.length - 1);
-  }
+  if (copyMeterActive()) chargeSlotArrays([2 * groupingSetSlots(sets)]);
   const sources = [blockParts.base, ...blockParts.joins];
   const sourceAliases = new Set(sources.map((source) => source.alias));
   const ownership = sourceColumnOwnership(
@@ -12134,7 +12129,11 @@ function desugarGroupingSets(
         }))
       : rewrittenOrderBy;
   const memberSelectTemplate = [...visibleInner, ...hiddenOrderItems];
-  const members = sets.map((set) => {
+  const { base, joins, predicates } = blockParts;
+  const members = sets.map((set, at) => {
+    // The optimizer rewrites a block in place, subqueries and derived tables included. So no two
+    // members may hold the same one.
+    const rows = at === 0 ? { base, joins, predicates } : copyLowered({ base, joins, predicates });
     const setSignatures = new Set(set.map(signatureOf));
     const setNormalized = new Set(set.map(sigOfNormalized));
     /**
@@ -12269,6 +12268,7 @@ function desugarGroupingSets(
     return assembleBlock(
       {
         ...blockParts,
+        ...rows,
         sql: sets.length === 1 ? parts.sql : "(grouping set)",
         select,
         having: memberHaving,

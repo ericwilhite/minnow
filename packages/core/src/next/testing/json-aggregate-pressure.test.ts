@@ -45,7 +45,6 @@ it.each(seeds)(
             value,
             cancel,
             except,
-            blockerMode: "progress",
             checkCapacity: (maxCapacity) => {
               if (except) expect(maxCapacity).toBeGreaterThan(4096);
               else expect(maxCapacity).toBe(0);

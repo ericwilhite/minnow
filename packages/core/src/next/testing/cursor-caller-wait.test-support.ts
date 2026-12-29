@@ -47,11 +47,8 @@ export function useMemoryWaitHarness(): void {
 export type Db = MinnowDatabaseClient;
 
 /** The production owner over a memory backend, and clients over real ports (tabs). */
-export async function productionOwner(memoryLimitBytes?: number) {
-  const owner = await openOwner({
-    backend: new MemoryBackend(),
-    ...(memoryLimitBytes === undefined ? {} : { memoryLimitBytes }),
-  });
+export async function productionOwner(memoryLimitBytes = 256 * MiB) {
+  const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes });
   const closers: Array<() => void> = [];
   const connect = async () => {
     const channel = new MessageChannel();

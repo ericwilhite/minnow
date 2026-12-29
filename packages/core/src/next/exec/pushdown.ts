@@ -547,15 +547,19 @@ class EncodedColumn implements PushedColumn {
 /** A pushed predicate compiled once with the executor's kernels (over column 0). */
 export class CompiledFallback {
   readonly predicate: Compiled;
-  readonly target: ColumnTarget;
   readonly selection = { rows: new Uint16Array(0), count: 0 };
   readonly #out: { rows: Uint16Array; count: number };
-  constructor(pushed: PushedPredicate, type: PhysicalType, context: CompileContext) {
+  constructor(
+    pushed: PushedPredicate,
+    type: PhysicalType,
+    context: CompileContext,
+    /** Where the column is decoded. A decode is read before the next, so predicates share it. */
+    readonly target: ColumnTarget,
+  ) {
     this.predicate = compileExpr(pushed.expr, { ...context, input: [type] });
     const capacity = context.arena.capacity;
     context.arena.take(2 * capacity);
     this.#out = { rows: new Uint16Array(capacity), count: 0 };
-    this.target = new ColumnTarget(type, capacity, context.arena);
   }
   /** Slots of `vector` (a batch of `length` rows) where the predicate is true. */
   evaluate(vector: Vector, length: number): { rows: Uint16Array; count: number } {

@@ -174,6 +174,8 @@ export const WIDE_TEXT_SCAN_REACH = [
   "refused under a LIMIT",
   "one step refused with 53200",
   "read values of a megabyte",
+  "refused in a query that ends by itself",
+  "refused in a cursor",
 ] as const;
 
 /** next/testing/recursive-phase-pglite.test.ts: recursive queries beside a step with a phase. */
@@ -3607,21 +3609,113 @@ export const SCAN_INTERVAL_REACH = [
   "join",
 ] as const;
 
+/** next/testing/filtered-scan-memory-pglite.test.ts: filters over the columns of stored rows. */
+export const FILTERED_SCAN_MEMORY_REACH = [
+  "one table",
+  "joins",
+  "recent rows only",
+  "stored and recent rows",
+  "a query",
+  "a cursor",
+  "a filter over five columns and more",
+  "smaller batches",
+  "a long result under a small cap",
+] as const;
+
+/** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
+export const WIDE_ROWS_SMALL_TABLE_REACH = [
+  "stored rows, then rows in memory",
+  "rows in memory only",
+  "stored rows only",
+  "stored rows were deleted",
+  "values of 1 MB and more",
+  "ends by itself",
+  "a cursor",
+  "a cap of 24 MiB",
+  "a cap of 32 MiB",
+  "a cap of 64 MiB",
+  "all rows",
+  "sorted with a limit",
+  "a limit",
+  "grouped",
+  "joined",
+] as const;
+
+/** next/testing/cap-walk.test.ts: one query at every memory cap, a MiB at a time. */
+export const CAP_WALK_REACH = [
+  "all rows",
+  "filtered rows",
+  "a limit",
+  "an expression",
+  "distinct rows",
+  "distinct values",
+  "groups",
+  "sorted",
+  "sorted with a limit",
+  "a window",
+  "a join",
+  "a union",
+  "one key",
+  "an index",
+  "ends by itself",
+  "a cursor",
+  "refused at the smaller caps",
+  "several wide values in a row",
+  "a row alone, in new buffers",
+  "rows in memory only",
+  "stored rows only",
+  "stored rows, then rows in memory",
+] as const;
+
+/** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
+export const COMPACT_JOIN_REACH = [
+  "inner",
+  "left",
+  "right",
+  "full",
+  "semi",
+  "anti",
+  "mark",
+  "left, of numbers alone, larger batches after the first",
+  "inner spilled",
+  "left spilled",
+  "right spilled",
+  "full spilled",
+  "semi spilled",
+  "anti spilled",
+  "mark spilled",
+  "a step was lent",
+  "rows of 300 KB and more spilled",
+  "joined in chunks",
+  "a partition split again",
+  "spilled in a query that ends by itself",
+  "spilled in a cursor",
+] as const;
+
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */
 export const OPERATOR_MINIMUM_REACH = [
+  "filtered scan",
+  "a small stored table with deleted rows",
   "GROUP BY",
   "one group",
   "DISTINCT",
   "DISTINCT ON",
   "join",
+  "join on text it builds",
+  "widened after a phase",
+  "the least cap",
+  "a later phase",
   "semi join",
   "window",
   "ORDER BY",
   "set operation",
   "alone",
+  "first term of a recursion",
   "once per row",
   "beside another nested plan",
   "a hash aggregate that cannot hand over",
+  "a query that ends by itself",
+  "a cursor",
 ] as const;
 
 export const TEXT_OUTPUT_REACH = [
@@ -6131,7 +6225,7 @@ export const IN_LIST_REACH = ["short", "long"].flatMap((length) =>
 
 /**
  * Subqueries a statement names several times (next/testing/shared-rows-pglite.test.ts): how they
- * are written, what their uses do, which rows were kept for all uses, and how the keeping ended.
+ * are written, what their uses do, which rows were kept for all uses, and where.
  */
 export const SHARED_ROWS_REACH = [
   "a CTE",
@@ -6152,10 +6246,10 @@ export const SHARED_ROWS_REACH = [
   "repeated keys kept",
   "repeated distinct keys kept",
   "windows kept",
-  "growing values",
+  "growing values kept",
   "an error",
-  "refused part way",
-  "given back between uses",
+  "all on scratch pages",
+  "some on scratch pages",
   "stops and resumes",
 ] as const;
 
@@ -6836,4 +6930,103 @@ export const KYSELY_NAMES_REACH = [
   "column: space",
   "column: quote",
   "column: upper case",
+] as const;
+
+/** What phase-wide-rows-pglite.test.ts must reach: each operator over each kind of wide group. */
+export const PHASE_WIDE_ROWS_REACH = [
+  "sort over a wide key",
+  "window over a wide key",
+  "projection over a wide key",
+  "sort over a document",
+  "window over a document",
+  "projection over a document",
+  "a value of 1 MB and more",
+  "a query that ends by itself",
+  "a cursor",
+] as const;
+
+/** What start-over-pglite.test.ts must reach: inner plans that found no memory beside their reader. */
+export const START_OVER_REACH = [
+  "one plan computed first",
+  "several plans computed first",
+  "beside a scalar subquery",
+  "beside a set subquery",
+  "beside a shared subquery",
+  "joined to groups",
+  "joined on computed values",
+  "a wide parameter",
+] as const;
+
+/** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
+export const PLAN_MINIMUM_REACH = [
+  "many operators under a small cap",
+  "a minimum above the cap",
+  "empty tables",
+  "small tables",
+  "larger tables",
+  "seven joins and more",
+  "conditions four deep and more",
+  "documents in a row",
+  "many text columns",
+  "a CTE read twice",
+  "groups",
+  "lists of distinct text in order",
+  "windows",
+  "a union",
+  "a sort",
+  "a query that ends by itself",
+  "a cursor",
+] as const;
+
+/** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
+export const GROUPING_SET_SUBQUERY_CONDITIONS = [
+  "a count",
+  "a maximum by key",
+  "a scalar of no outer row",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY",
+  "ALL",
+  "a subquery beside an OR",
+  "a subquery in a CASE",
+  "a subquery in a subquery",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_PLACES = [
+  "in WHERE",
+  "in WHERE over a join",
+  "in the ON of an inner join",
+  "in the ON of an outer join",
+  "in WHERE beside a full join",
+  "in a derived table",
+  "in a view",
+  "in a CTE",
+  "in a LATERAL subquery",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_READERS = [
+  "a query",
+  "a set operation",
+  "a derived table with a filter",
+  "an IN",
+  "INSERT",
+  "CREATE TABLE AS",
+  "a live query",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_REACH = [
+  ...GROUPING_SET_SUBQUERY_CONDITIONS,
+  ...GROUPING_SET_SUBQUERY_PLACES,
+  ...GROUPING_SET_SUBQUERY_READERS,
+  "two conditions",
+  "HAVING",
+  "HAVING with a subquery",
+  "ORDER BY and LIMIT",
+  "FILTER",
+  "a DISTINCT aggregate",
+  "DISTINCT",
+  "a window",
+  "a scalar subquery in the SELECT list",
 ] as const;

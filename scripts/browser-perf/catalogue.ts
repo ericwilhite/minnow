@@ -455,18 +455,18 @@ export const TEXT_QUERIES: readonly AnalyticsQuery[] = [
     id: "spill_text_group",
     family: "spill",
     ordered: true,
-    sql: "SELECT body, COUNT(*) AS n FROM documents GROUP BY body ORDER BY n DESC, body LIMIT 100",
+    sql: "SELECT body || body AS body, COUNT(*) AS n FROM documents GROUP BY 1 ORDER BY n DESC, body LIMIT 100",
   },
   {
     id: "spill_text_distinct",
     family: "spill",
-    sql: "SELECT COUNT(*) AS n FROM (SELECT DISTINCT body FROM documents) t",
+    sql: "SELECT COUNT(*) AS n FROM (SELECT DISTINCT body || body FROM documents) t",
   },
   {
     id: "spill_text_sort",
     family: "spill",
     ordered: true,
-    sql: "SELECT id, body FROM documents ORDER BY body, id",
+    sql: "SELECT id, body || body AS body FROM documents ORDER BY body, id",
   },
 ];
 
@@ -501,8 +501,8 @@ export const SPILL_BUDGETS: ReadonlyArray<{ readonly label: string; readonly byt
 /** The spill shapes measure 1M-row work; on the smaller tables they would not spill. */
 export const SPILL_DATASETS: readonly string[] = ["W1M", "W5M", "W50K"];
 /**
- * 5 MB of texts fit from about 28 MiB up, and 20 MiB is the least a database can write with: under
- * this cap each of the three writes them to disk.
+ * The spill shapes read each text of 1 KiB twice over. 5 MB of texts would fit here, and 20 MiB is
+ * the least a database can write with; 10 MB do not, so each of the three writes them to disk.
  */
 export const TEXT_SPILL_BUDGETS: typeof SPILL_BUDGETS = [
   { label: "22MiB", bytes: 22 * 1024 * 1024 },
