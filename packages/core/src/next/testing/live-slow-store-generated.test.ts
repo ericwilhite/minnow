@@ -10,7 +10,8 @@
  * without waiting for the next commit.
  *
  * Each round, one statement or transaction changes a row, its key or not, and others change that row
- * by its old key and add children of it. They start while the first one runs, so they wait for it,
+ * by its old key and add children of it. In some rounds two tables are made, one after the other, and
+ * a live query waits for the second. They start while the first one runs, so they wait for it,
  * and are often told of while a run waits for the first one to be stored. The store delays each flush
  * of its log by a random time, over the simulated IndexedDB and over OPFS files.
  */
@@ -44,6 +45,8 @@ const until = (check: () => boolean) => pollUntil(check, 20_000, 1);
 const ROUNDS = 12;
 /** The longest that a flush is delayed, in milliseconds. */
 const SLOW_MS = 8;
+/** Many more runs than the live queries of a page need for one round. */
+const MOST_RUNS = 1_000;
 
 const STORES = {
   IndexedDB: () =>
@@ -128,10 +131,13 @@ for (const seed of seedsFor(
     const { owner, live, pages, listener, rest, close } = await open(on, tabs, () =>
       sleep(int(SLOW_MS)),
     );
+    let runs = 0;
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      if (args[0] !== "live") return openSession(...args);
+      // Such runs would follow each other without a pause, and the test would never go on.
+      if (++runs > MOST_RUNS) throw new Error("Live queries run again and again");
       const session = openSession(...args);
-      if (args[0] !== "live") return session;
       const pin = session.pinSnapshot.bind(session);
       session.pinSnapshot = () => {
         pin();
@@ -188,12 +194,27 @@ for (const seed of seedsFor(
         const old = `old${String(round)}`,
           key = `new${String(round)}`,
           label = `round ${String(round)}`;
+        runs = 0;
         await db.execute("INSERT INTO item VALUES ($1, 'first', false)", [old]);
         const forms = pages.map((page) =>
           watch("the form", page, "SELECT * FROM item WHERE k = $1", [old]),
         );
         await until(() => forms.every(({ store }) => store.getSnapshot().status === "ready"));
         if (random() < 0.7) await rest();
+        if ((round + seed) % 3 === 0) {
+          const [other, table] = [`other${String(round)}`, `later${String(round)}`];
+          const later = watch("the table made later", any(), `SELECT * FROM ${table}`);
+          await until(() => later.store.getSnapshot().status === "error");
+          const making = { other: true };
+          const before = db.execute(`CREATE TABLE ${other} (a INTEGER)`);
+          void before.then(() => (making.other = false));
+          await sleep(int(4));
+          if (making.other) reach.reach("a schema change beside another one");
+          await Promise.all([before, any().execute(`CREATE TABLE ${table} (a INTEGER)`)]);
+          await rest();
+          await compare([later], label);
+          await later.store.close();
+        }
 
         const moves = random() < 0.5;
         reach.reach(moves ? "a key changed" : "only values changed");

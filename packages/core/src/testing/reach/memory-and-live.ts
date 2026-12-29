@@ -331,4 +331,5 @@ export const LIVE_SLOW_STORE_REACH = [
   "a second writer beside the first one",
   "a child by the old key",
   "a run read less than the runtime had heard of",
+  "a schema change beside another one",
 ] as const;
