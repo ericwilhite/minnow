@@ -1654,8 +1654,6 @@ export class LiveRuntime {
         resultRoom: {
           bytes: place.asked,
           granted: (room) => {
-            // Its plan started over: nobody has seen a row of the run before.
-            place.grant?.close();
             place.grant = room;
           },
         },

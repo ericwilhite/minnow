@@ -237,6 +237,11 @@ export class ResultChannel implements ResultStream {
     return this.#outstanding;
   }
 
+  /** Whether a frame was offered: a caller may have some of the result. */
+  get offered(): boolean {
+    return this.#sequence > 0;
+  }
+
   /** Whether the stream waits for its caller (`ResultChannelOptions.onParked`). */
   get parked(): boolean {
     return this.#parked;

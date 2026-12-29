@@ -100,6 +100,8 @@ export function startingOver(current: Execution, read: Read): StartingOver {
     try {
       // What it kept is what the work waits for.
       await settledOf(from);
+      // Until then its caller could still take the frames it had made.
+      if (seen) return false;
       read.rest();
       let endTurn: (() => void) | null = null;
       if (beside !== null) {

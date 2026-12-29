@@ -80,7 +80,10 @@ for (const seed of seedsFor("next-live-memory-returns", [
       // The live share is a quarter of what the reserve leaves.
       const most = Math.floor((capBytes * MIB * 7) / 8 / 4 / ROW_BYTES);
       const tight = close || random() < 0.4;
-      const rows = Math.floor(most * (tight ? 0.94 + 0.1 * random() : 0.2 + 0.6 * random()));
+      const rows = Math.floor(
+        most *
+          (close ? 0.98 + 0.04 * random() : tight ? 0.94 + 0.1 * random() : 0.2 + 0.6 * random()),
+      );
       await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)");
       for (let from = 1; from <= rows; from += 500)
         await db.execute(
@@ -161,7 +164,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
       reach.reach(little ? "a little memory held" : "nearly all memory held");
       const held = Math.floor(
         little
-          ? (close ? 4.5 + 2.5 * random() : 1 + 3 * random()) * MIB
+          ? (close ? 4.2 + 1.3 * random() : 1 + 3 * random()) * MIB
           : free - (2 + 3 * random()) * MIB,
       );
       const hold = async (bytes: number) => {

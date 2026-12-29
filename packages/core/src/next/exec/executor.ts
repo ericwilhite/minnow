@@ -251,7 +251,11 @@ export interface PreparedPlan {
  */
 export interface ResultRoom {
   readonly bytes: number;
-  /** The room, with `bytes` or less: the caller closes it. Not called by a run without a plan. */
+  /**
+   * The room, with `bytes` or less: the caller closes it. Not called by a run without a plan. An
+   * attempt that ends before it gave a frame closes it, since the caller has nothing in it then: a
+   * run that starts over asks for another, and would wait beside this one.
+   */
   granted(room: Grant): void;
 }
 
