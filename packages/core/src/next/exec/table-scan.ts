@@ -1802,7 +1802,7 @@ export class TableScan implements BatchSource {
     all: boolean,
     loads: readonly PageLoad[],
     k: number,
-  ): Step<void> {
+  ): Step<boolean> {
     const chunkOf = (c: number): ColumnChunkRef | null => group.segment.chunk(at(this.#defs, c).id);
     const blobs = function* ({ column, reader, pages }: PageLoad): Generator<BlobRef> {
       const chunk = chunkOf(column);
@@ -1820,7 +1820,7 @@ export class TableScan implements BatchSource {
     const ahead = this.#readAhead();
     let missing = false;
     for (const ref of blobs(at(loads, k))) if ((missing ||= ahead.misses(ref))) break;
-    if (!missing) return;
+    if (!missing) return false;
     const sure = all && this.#options.filter === null && group.deletions === null;
     const demand = (this.#options.rowsAhead ?? this.#options.rowsNeeded)?.() ?? Infinity;
     const later = sure && "from" in spec ? spec.to : Infinity;
@@ -1861,6 +1861,7 @@ export class TableScan implements BatchSource {
         ahead.drop();
       },
     );
+    return true;
   }
 
   /**
@@ -2401,7 +2402,13 @@ export class TableScan implements BatchSource {
   }
 
   /** Loads the pages of `cols` that `spec` touches, coalescing gathers via `loadTogether` when available. */
-  *#loadPagesFor(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): Step<void> {
+  *#loadPagesFor(
+    group: OpenGroup,
+    spec: DecodeSpec,
+    cols: readonly number[],
+    aheadAll = cols === this.#all,
+    keepAhead = false,
+  ): Step<void> {
     if (group.windowRows > 0 && "from" in spec && spec.to <= group.windowEnd) return;
     const loads: PageLoad[] = [];
     for (const c of cols) {
@@ -2429,13 +2436,19 @@ export class TableScan implements BatchSource {
       yield* this.#wait(reads.loadTogether(loads), retired);
       return;
     }
-    const all = cols === this.#all;
+    const all = aheadAll;
+    let refilled = false;
     for (const [k, { reader, pages }] of loads.entries()) {
-      if (this.#transactional) yield* this.#pagesAhead(group, spec, all, loads, k);
+      if (this.#transactional)
+        refilled = (yield* this.#pagesAhead(group, spec, all, loads, k)) || refilled;
       yield* this.#wait(loadProfiled(reader, pages, this.stats), retired);
     }
     // Only the rows that surely follow are worth holding on to.
-    if (!all || !("from" in spec || this.#selectedLater(group))) this.#ahead?.drop();
+    if (
+      (!all && (!keepAhead || refilled)) ||
+      (all && !("from" in spec || this.#selectedLater(group)))
+    )
+      this.#ahead?.drop();
   }
 
   /** Whether the pending rows passed every filter and leave one read interval at a time. */
@@ -3067,8 +3080,9 @@ export class TableScan implements BatchSource {
     const positions = this.#pending;
     const keyCols = this.#topNColList;
     const otherCols = this.#nonTopNColList;
+    const aheadDense = this.#options.filter === null && group.deletions === null;
     yield* this.#ensureColumnsOpen(group, keyCols);
-    yield* this.#loadPagesFor(group, { from, to }, keyCols);
+    yield* this.#loadPagesFor(group, { from, to }, keyCols, false, aheadDense);
     if (
       this.#bytesForCols(group, { from, to }, keyCols) > this.#target ||
       !this.#prepayCols(group, { from, to }, keyCols)
@@ -3092,37 +3106,150 @@ export class TableScan implements BatchSource {
     group.pendingFiltered = false;
     if (kept === 0) return { done: true, item: null };
     yield* this.#ensureColumnsOpen(group, this.#all);
-    if (kept < span * DENSE_SELECTION) {
+    if (
+      kept < span * DENSE_SELECTION ||
+      (span === 1 && this.#intervalRows > 1 && !group.anyLarge && group.allOpen)
+    ) {
       if (group.anyLarge) {
         const keyCol = at(group.columns, topN.column);
         if (keyCol.hasLarge) keyCol.pages?.releaseValues();
       }
       for (let k = 0; k < kept; k++) survivors[k] = from + (survivors[k] ?? 0);
-      const spec = specForRows(survivors, kept);
-      yield* this.#loadPagesFor(group, spec, otherCols);
-      if (this.#bytesFor(group, spec) <= this.#target && (yield* this.#prepay(group, spec))) {
+      let totalCount = kept;
+      let coalescedTo = to;
+      const end = this.#locatorRun?.to ?? group.segment.rowCount;
+      const canCoalesce =
+        !group.anyLarge &&
+        this.#options.filter === null &&
+        this.#locatorRun === undefined &&
+        this.emitReserved === TableScan.prototype.emitReserved &&
+        coalescedTo < end;
+      if (canCoalesce) {
+        const cap = Math.min(BATCH_ROWS, this.#options.rowsNeeded?.() ?? BATCH_ROWS, 32);
+        const keyPages = at(group.columns, topN.column).pages;
+        const intervalRows = this.#intervalRows;
+        const nextSurvivors = this.#positions;
+        while (totalCount < cap && coalescedTo < end && !this.#clock.due(this.#interval)) {
+          const nextFrom = coalescedTo;
+          const nextTo = Math.min(nextFrom + intervalRows, end);
+          const nextSpan = nextTo - nextFrom;
+          if (keyPages?.pageEntry !== undefined) {
+            const [firstPage, stopPage] = keyPages.pagesInRange(nextFrom, nextTo);
+            if (stopPage - firstPage > 1) this.stats.topNMultiPageBatches += 1;
+            let mayMatch = false;
+            for (let p = firstPage; p < stopPage; p++) {
+              const entry = keyPages.pageEntry(p);
+              if (topN.gate.mayMatchStats(entry.rowCount, entry.nullCount, entry.min, entry.max)) {
+                mayMatch = true;
+                break;
+              }
+            }
+            if (!mayMatch) {
+              this.stats.pagesPruned += stopPage - firstPage;
+              coalescedTo = nextTo;
+              group.from = coalescedTo;
+              continue;
+            }
+          }
+          try {
+            yield* this.#loadPagesFor(
+              group,
+              { from: nextFrom, to: nextTo },
+              keyCols,
+              false,
+              aheadDense,
+            );
+          } catch (error) {
+            if (!stepRefused(error)) throw error;
+            break;
+          }
+          if (
+            this.#bytesForCols(group, { from: nextFrom, to: nextTo }, keyCols) > this.#target ||
+            !this.#prepayCols(group, { from: nextFrom, to: nextTo }, keyCols)
+          ) {
+            break;
+          }
+          yield* this.#decode(
+            group,
+            { from: nextFrom, to: nextTo },
+            keyCols,
+            columns,
+            undefined,
+            true,
+          );
+          let nextSelRows: Uint16Array | null = null;
+          let nextCount = nextSpan;
+          if (group.deletions !== null) {
+            group.deletions.liveRows(nextFrom, nextSpan, null, this.#live);
+            nextCount = this.#live.count;
+            nextSelRows = this.#live.rows;
+          }
+          const nextKept =
+            nextCount === 0
+              ? 0
+              : topN.gate.filter(at(columns, topN.column), nextSelRows, nextCount, nextSurvivors);
+          if (nextKept >= nextSpan * DENSE_SELECTION) break;
+          if (totalCount + nextKept > cap) break;
+          for (let k = 0; k < nextKept; k++)
+            survivors[totalCount + k] = nextFrom + (nextSurvivors[k] ?? 0);
+          totalCount += nextKept;
+          coalescedTo = nextTo;
+          group.from = coalescedTo;
+        }
+      }
+      const spec = specForRows(survivors, totalCount);
+      let loadedOther = !(group.oneInterval && totalCount > kept);
+      if (loadedOther) {
+        try {
+          yield* this.#loadPagesFor(group, spec, otherCols, false, aheadDense);
+        } catch (error) {
+          if (!stepRefused(error) || totalCount === kept) throw error;
+          loadedOther = false;
+          for (let c = 0; c < group.columns.length; c++) {
+            const pages = at(group.columns, c).pages;
+            if (pages === null) continue;
+            const keep = new Set(pages.pagesForRows(survivors, 0, kept));
+            const [, totalPages] = pages.pagesInRange(0, pages.rowCount);
+            let extra: number[] | null = null;
+            for (let p = 0; p < totalPages; p++) {
+              if (!keep.has(p) && pages.isLoaded(p)) (extra ??= []).push(p);
+            }
+            if (extra !== null) pages.release(extra);
+            group.releasedThrough[c] = 0;
+            group.releaseAt[c] = -1;
+          }
+          group.oneInterval = true;
+        }
+      }
+      if (
+        loadedOther &&
+        this.#bytesFor(group, spec) <= this.#target &&
+        (yield* this.#prepay(group, spec))
+      ) {
         yield* this.#decode(group, spec, this.#all, columns, owned, true);
         this.stats.gatherBatches += 1;
         return {
           done: true,
           item: {
             batch: this.#withLocators(
-              { length: kept, columns, selection: null },
+              { length: totalCount, columns, selection: null },
               group,
               (k) => survivors[k] ?? 0,
             ),
           },
         };
       }
-      positions.set(survivors.subarray(0, kept));
-      group.pendingCount = kept;
+      positions.set(survivors.subarray(0, totalCount));
+      group.pendingCount = totalCount;
       group.pendingAll = false;
       group.pendingFiltered = true;
+      group.pendingFrom = from;
+      group.pendingTo = coalescedTo;
       this.stats.topNFallbacks += 1;
       if (count < span) this.stats.topNFilteredFallbacks += 1;
       return { done: false };
     }
-    yield* this.#loadPagesFor(group, { from, to }, otherCols);
+    yield* this.#loadPagesFor(group, { from, to }, otherCols, aheadDense);
     if (
       this.#bytesFor(group, { from, to }) <= this.#target &&
       this.#prepayCols(group, { from, to }, otherCols)
