@@ -355,7 +355,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
 
 // The page of an older tab can do nothing with `DatabaseReplacedError`: a new client of the same old
 // version is refused as well. Only a reload helps, and `SupersededError` says so.
-const BUSY_MS = 5_000;
+const BUSY_MS = 8_000;
 for (const [store, how] of [
   ["memory", "that starts empty"],
   ["opfs", "that a snapshot replaced"],
