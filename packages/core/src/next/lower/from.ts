@@ -2079,6 +2079,17 @@ function scanScalarDeps(expr: ScalarExpr): ScalarDeps {
  * column/parameter, and whether it contains a column/parameter-free constant error. Delegates
  * pure-constant subtrees directly to the injected 1.0 scalar kernel evaluator.
  */
+const ROW_BOOL_ANALYSIS: ZeroSourceBoolAnalysis = {
+  value: undefined,
+  mayError: false,
+  hasCol: true,
+  hasConstError: false,
+};
+
+function isSimpleScalarLeaf(expr: ScalarExpr): boolean {
+  return expr.op === "column" || expr.op === "param" || expr.op === "literal";
+}
+
 function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
   if (expr.op === "literal") {
     if (expr.value.validity !== null) {
@@ -2092,7 +2103,28 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
     };
   }
   if (expr.op === "param" || expr.op === "column") {
-    return { value: undefined, mayError: false, hasCol: true, hasConstError: false };
+    return ROW_BOOL_ANALYSIS;
+  }
+  if (expr.op === "isNull" && (expr.arg.op === "column" || expr.arg.op === "param")) {
+    return ROW_BOOL_ANALYSIS;
+  }
+  if (
+    expr.op === "compare" &&
+    isSimpleScalarLeaf(expr.left) &&
+    isSimpleScalarLeaf(expr.right) &&
+    (expr.left.op === "column" ||
+      expr.left.op === "param" ||
+      expr.right.op === "column" ||
+      expr.right.op === "param")
+  ) {
+    return ROW_BOOL_ANALYSIS;
+  }
+  if (
+    expr.op === "inList" &&
+    (expr.arg.op === "column" || expr.arg.op === "param") &&
+    expr.list.every(isSimpleScalarLeaf)
+  ) {
+    return ROW_BOOL_ANALYSIS;
   }
   const deps = scanScalarDeps(expr);
   if (!deps.hasCol && !deps.hasVolatile) {

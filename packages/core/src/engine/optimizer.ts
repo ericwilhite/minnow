@@ -9216,7 +9216,12 @@ function orderFallibleRowPredicates(
   predicates: readonly Predicate[],
   memo: ConstEvalMemo,
 ): Predicate[] {
-  if (predicates.length <= 1) return [...predicates];
+  if (
+    predicates.length <= 1 ||
+    !predicates.some((p) => expressionHasDivOrMod(p.left) || expressionHasDivOrMod(p.right))
+  ) {
+    return [...predicates];
+  }
   const out: Predicate[] = [];
   let run: Array<{
     readonly pred: Predicate;
@@ -9257,12 +9262,94 @@ function orderFallibleRowPredicates(
   return out;
 }
 
+const INFALLIBLE_CONDITION_OPS: ReadonlySet<string> = new Set([
+  "=",
+  "!=",
+  "<>",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "IS NULL",
+  "IS NOT NULL",
+  "IS TRUE",
+  "IS FALSE",
+  "IS NOT TRUE",
+  "IS NOT FALSE",
+  "IS DISTINCT FROM",
+  "IS NOT DISTINCT FROM",
+  "IN",
+  "NOT IN",
+]);
+
+function isPlainInfallibleLeaf(expr: Expression): boolean {
+  if (expr.kind === "column" || expr.kind === "parameter") return true;
+  if (expr.kind === "literal") {
+    return (
+      expr.exactText === undefined &&
+      expr.sqlDomain === undefined &&
+      expr.declaredTypeName === undefined &&
+      (expr.value === null ||
+        typeof expr.value === "number" ||
+        typeof expr.value === "boolean" ||
+        typeof expr.value === "string")
+    );
+  }
+  if (expr.kind === "list") return expr.items.every(isPlainInfallibleLeaf);
+  return false;
+}
+
+function isInfallibleRowExpr(expr: Expression): boolean {
+  if (expr.kind === "column" || expr.kind === "parameter") return true;
+  if (expr.kind === "not") return isInfallibleRowExpr(expr.operand);
+  if (expr.kind === "logical") {
+    return isInfallibleRowExpr(expr.left) && isInfallibleRowExpr(expr.right);
+  }
+  if (expr.kind === "condition") {
+    if (!INFALLIBLE_CONDITION_OPS.has(expr.operator)) return false;
+    const leftLeaf = isPlainInfallibleLeaf(expr.left);
+    const rightLeaf = isPlainInfallibleLeaf(expr.right);
+    if (leftLeaf && rightLeaf) {
+      return (
+        expr.left.kind === "column" ||
+        expr.left.kind === "parameter" ||
+        expr.right.kind === "column" ||
+        expr.right.kind === "parameter"
+      );
+    }
+    return (
+      (leftLeaf || isInfallibleRowExpr(expr.left)) &&
+      (rightLeaf || isInfallibleRowExpr(expr.right)) &&
+      (!leftLeaf || !rightLeaf)
+    );
+  }
+  return false;
+}
+
+function isInfallibleRowPredicate(pred: Predicate): boolean {
+  if (!INFALLIBLE_CONDITION_OPS.has(pred.operator)) return false;
+  const leftLeaf = isPlainInfallibleLeaf(pred.left);
+  const rightLeaf = isPlainInfallibleLeaf(pred.right);
+  if (leftLeaf && rightLeaf) {
+    return (
+      pred.left.kind === "column" ||
+      pred.left.kind === "parameter" ||
+      pred.right.kind === "column" ||
+      pred.right.kind === "parameter"
+    );
+  }
+  return (
+    (leftLeaf || isInfallibleRowExpr(pred.left)) && (rightLeaf || isInfallibleRowExpr(pred.right))
+  );
+}
+
 /**
  * Promotes predicates with constant errors (`22003`, `22012`, etc.) ahead of row-dependent filters
  * while respecting PostgreSQL's left-to-right `FALSE AND ...` short-circuiting and preserving the
  * relative order of all non-error predicates (and ordering fallible row runs by PG eval cost).
  */
 function promoteConstantErrorPredicates(predicates: readonly Predicate[]): Predicate[] {
+  if (predicates.every(isInfallibleRowPredicate)) return [...predicates];
   const memo = createConstEvalMemo();
   let firstFalseIndex = -1;
   let lastErrIndex = -1;

@@ -262,18 +262,84 @@ class Shapes {
   #object(node: object, rel: boolean): Shape {
     const rec = node as Readonly<Record<string, unknown>>;
     if (!rel) {
-      // Fast paths for the two most common immutable leaves (PhysicalType and column ScalarExpr).
-      if (rec.op === "column" && typeof rec.index === "number") {
-        const keys = Object.keys(node);
-        if (keys.length === 3 && rec.type !== undefined) {
+      // Fast paths for the most common immutable leaves and scalar expression shapes.
+      const op = rec.op;
+      if (typeof op === "string") {
+        if (
+          op === "column" &&
+          typeof rec.index === "number" &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 3
+        ) {
           const typeShape = this.#value(rec.type);
           return this.#intern(`col:${String(rec.index)}:${String(typeShape.id)}`, true);
         }
-      } else if (typeof rec.kind === "string" && rec.op === undefined) {
-        const keys = Object.keys(node);
-        if (keys.length === 1) {
-          return this.#intern(`type:${rec.kind}`, true);
+        if (
+          op === "param" &&
+          typeof rec.slot === "number" &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 3
+        ) {
+          const typeShape = this.#value(rec.type);
+          return this.#intern(
+            `prm:${String(rec.slot)}:${String(typeShape.id)}`,
+            this.constantSlots.has(rec.slot),
+          );
         }
+        if (
+          op === "isNull" &&
+          typeof rec.negated === "boolean" &&
+          rec.arg !== undefined &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 4
+        ) {
+          const arg = this.#value(rec.arg);
+          const typeShape = this.#value(rec.type);
+          return this.#intern(
+            `isn:${rec.negated ? "1" : "0"}:${String(arg.id)}:${String(typeShape.id)}`,
+            arg.stable,
+          );
+        }
+        if (
+          op === "not" &&
+          rec.arg !== undefined &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 3
+        ) {
+          const arg = this.#value(rec.arg);
+          const typeShape = this.#value(rec.type);
+          return this.#intern(`not:${String(arg.id)}:${String(typeShape.id)}`, arg.stable);
+        }
+        if (
+          op === "compare" &&
+          typeof rec.cmp === "string" &&
+          rec.left !== undefined &&
+          rec.right !== undefined &&
+          rec.collation !== undefined &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 6
+        ) {
+          const left = this.#value(rec.left);
+          const right = this.#value(rec.right);
+          const col = this.#value(rec.collation);
+          const typeShape = this.#value(rec.type);
+          return this.#intern(
+            `cmp:${rec.cmp}:${String(left.id)}:${String(right.id)}:${String(col.id)}:${String(typeShape.id)}`,
+            left.stable && right.stable,
+          );
+        }
+        if (
+          (op === "and" || op === "or") &&
+          Array.isArray(rec.args) &&
+          rec.type !== undefined &&
+          Object.keys(node).length === 3
+        ) {
+          const args = this.#parts("[", rec.args);
+          const typeShape = this.#value(rec.type);
+          return this.#intern(`${op}:${String(args.id)}:${String(typeShape.id)}`, args.stable);
+        }
+      } else if (typeof rec.kind === "string" && Object.keys(node).length === 1) {
+        return this.#intern(`type:${rec.kind}`, true);
       }
     }
     const keys = Object.keys(node);
