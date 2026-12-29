@@ -11,7 +11,7 @@ import { ROOT_BANK_BYTES } from "../storage/root-memory.js";
 import { METADATA_WORKSPACE_BYTES } from "../storage/metadata-journal.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
 import type { WritePathImpl } from "../write/engine.js";
-import { archive, backendFor, freshRows, MIB, seedOld, turn } from "./import-outcome-support.js";
+import { archive, backendFor, freshRows, MIB, seedOld } from "./import-outcome-support.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -51,7 +51,10 @@ it("reports a reopened store that failed before its import ended, with no reques
   };
   try {
     await client.importSnapshot(bytes);
-    for (let i = 0; i < 50 && reported.mock.calls.length === 0; i++) await turn();
+    // The check runs on a timer, which many turns of the event loop can come before.
+    await vi.waitFor(() => {
+      expect(reported).toHaveBeenCalled();
+    }, 5_000);
     expect(reported.mock.calls[0]).toEqual([
       "Native owner fatal storage/write-path failure; closing",
       failure,
