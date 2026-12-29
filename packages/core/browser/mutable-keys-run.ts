@@ -22,6 +22,8 @@ type Told =
 
 export class AppTab {
   #db: MinnowDatabaseClient | null = null;
+  /** Every owner worker of this tab that runs. */
+  readonly #workers = new Set<Worker>();
   readonly told: Told[] = [];
   readonly errors: string[] = [];
 
@@ -37,7 +39,9 @@ export class AppTab {
       createOwnerWorker: () => {
         const url = new URL("./published-worker.ts", import.meta.url);
         url.searchParams.set("store", store);
-        return new Worker(url, { type: "module" });
+        const worker = new Worker(url, { type: "module" });
+        worker.addEventListener("message", () => this.#workers.add(worker), { once: true });
+        return worker;
       },
       openBroker:
         typeof SharedWorker === "function"
@@ -108,6 +112,13 @@ export class AppTab {
   }
   async run(sql: string, params: readonly number[] = []): Promise<number> {
     return (await this.db.execute(sql, params)).affectedRows ?? 0;
+  }
+  /**
+   * Ends the owner, if this tab has it. Not a worker whose file still loads: the browser says
+   * nothing of its end, so the page waits for it as on a slow network.
+   */
+  kill(): void {
+    for (const worker of this.#workers) worker.terminate();
   }
 }
 
