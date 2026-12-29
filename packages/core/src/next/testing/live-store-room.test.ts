@@ -158,6 +158,62 @@ for (const keyed of [true, false]) {
     await store.close();
   });
 
+  it(`live queries that show nothing take no more room than they keep (${name})`, async () => {
+    const all = await size(keyed, 2000);
+    const loads = async (liveMemoryBytes: number, others: number) => {
+      const { client, open } = page(liveMemoryBytes);
+      const idle = Array.from({ length: others }, () => open(keyed).store);
+      const kept = LiveStore.clientUsedBytes(client);
+      const { store, deliver } = open(keyed);
+      await deliver(2000);
+      const { status } = store.getSnapshot();
+      for (const one of [...idle, store]) await one.close();
+      return { status, kept };
+    };
+    const { kept } = await loads(1 << 30, 12);
+    let tight = 0;
+    // From a page where it does not fit at all to one with room for its next result too.
+    for (let room = 1; room < 3; room += 0.02) {
+      const bytes = Math.floor(all * room);
+      const alone = await loads(bytes, 0),
+        beside = await loads(bytes + kept, 12);
+      if (alone.status === "ready") {
+        expect(beside.status, `${room.toFixed(2)} of its size`).toBe("ready");
+        if (room < 2) tight++;
+      }
+    }
+    expect(tight).toBeGreaterThan(5);
+  });
+
+  it(`a large first result waits for one that is still being made (${name})`, async () => {
+    const all = await size(keyed, 2000);
+    let waited = 0;
+    for (let room = 2; room < 4; room += 0.1) {
+      const { open } = page(Math.floor(all * room));
+      let made: () => void = () => undefined;
+      const slow = open(
+        keyed,
+        undefined,
+        () =>
+          new Promise<readonly Row[]>((resolve) => {
+            made = () => resolve([{ id: 1, s: "one" }]);
+          }) as never,
+      );
+      await slow.deliver(600);
+      const large = open(keyed);
+      await large.deliver(2000);
+      const early = large.store.getSnapshot().status;
+      made();
+      await turn();
+      expect(slow.store.getSnapshot().status).toBe("ready");
+      // The room for its next result was missing for as long as the other took more than it keeps.
+      waited += Number(early === "loading" && large.store.getSnapshot().status === "ready");
+      await large.store.close();
+      await slow.store.close();
+    }
+    expect(waited).toBeGreaterThan(1);
+  });
+
   it(`a first result without room loads once another live query closes (${name})`, async () => {
     const all = await size(keyed, 2000);
     const { client, open } = page(Math.floor(all * 1.7));

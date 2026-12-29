@@ -257,6 +257,11 @@ export interface ResultRoom {
    * run that starts over asks for another, and would wait beside this one.
    */
   granted(room: Grant): void;
+  /**
+   * The result has at least so many rows: told while a sort still collects them, before any is
+   * delivered, so that a caller who can never keep them ends the run by throwing.
+   */
+  expects?(rows: number): void;
 }
 
 interface ExecuteBase {

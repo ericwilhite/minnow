@@ -5,14 +5,17 @@
  * Law (site docs, live queries, "How many fit"): every one of them loads and follows each commit,
  * without an error once it shows rows, for as long as each result fits by itself; statements beside them are served.
  */
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { until as pollUntil } from "../async.test-support.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
 const TABLES = 6;
 const ROWS = 12_000;
@@ -115,7 +118,16 @@ for (const seed of seedsFor("next-live-page-joins", [0x3a101, 0x3a102, 0x3a103])
               stores.every((store) => store.getSnapshot().status === "ready"))
           );
         };
-        await pollUntil(idle, 60_000, 5);
+        // Slow is not stuck: for as long as results come, it goes on.
+        const results = () => owner.engine.live?.stats.results ?? 0;
+        for (let before = results(); ; before = results()) {
+          const rests = await pollUntil(idle, 60_000, 5).then(
+            () => true,
+            () => false,
+          );
+          if (rests) break;
+          if (results() === before) throw new Error(`${what}: no result in a minute`);
+        }
         expect([...errors], what).toEqual([]);
       };
       await rest("loading");
@@ -146,4 +158,4 @@ for (const seed of seedsFor("next-live-page-joins", [0x3a101, 0x3a102, 0x3a103])
       for (const close of pages) close();
       await owner.close();
     }
-  }, 240_000);
+  });

@@ -203,6 +203,8 @@ export class LiveStore<R extends object = Row> {
   #settled = 0;
   /** What it would have had to keep at the last refusal. */
   #refused = 0;
+  /** Its deliveries at work. */
+  #delivering = 0;
   /** What had to stay free beside that. */
   #beside: (() => number) | null = null;
   /** Its first result had no room on the page: it subscribes again once there is some. */
@@ -566,7 +568,7 @@ export class LiveStore<R extends object = Row> {
     signal: AbortSignal,
     delivery: ClientLiveDelivery,
   ): Promise<void> {
-    this.#account.started();
+    this.#starts();
     let way = "leaves room" as Way;
     try {
       for (;;) {
@@ -591,23 +593,33 @@ export class LiveStore<R extends object = Row> {
             most = this.#refused - this.#settled,
             bytes = () => most + (beside?.() ?? 0),
             kind = this.#input === null ? "first" : "update";
-          this.#account.ended();
+          this.#ends();
           const room = await this.#account.room(bytes, this.#limit, kind, signal);
-          this.#account.started();
+          this.#starts();
           if (room) continue;
           this.#giveBack(bytes, signal);
           return;
         }
       }
     } finally {
-      this.#account.ended();
+      this.#ends();
     }
+  }
+  #starts(): void {
+    this.#delivering++;
+    this.#account.started();
+  }
+  #ends(): void {
+    this.#delivering--;
+    this.#account.ended();
   }
   /** What stays free beside a first result of `whole` bytes, so that all shown can be updated. */
   #reserve(whole: number): number {
-    const { headroom } = this.#account,
+    const { headroom, working, used } = this.#account,
       update = Math.max(headroom, whole),
-      free = this.#limit - this.#used - whole;
+      // Others that show nothing, and are not about to, keep what they have: it never gets free.
+      others = headroom === 0 && working === this.#delivering ? used - this.#used : 0,
+      free = this.#limit - this.#used - others - whole;
     if (whole * SMALL <= update) return Math.min(whole, free);
     const reserve = Math.ceil(update * (1 + SMALL_ROOM));
     // One too large to leave room for its own next result loads all the same.

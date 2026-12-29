@@ -46,6 +46,8 @@ export class MemoryAdmissionError extends RangeError implements MinnowError {
     /** Why, when it is not a minimum above the cap (a read refused memory, memory held beside). */
     reason?: string,
   ) {
+    // Whole bytes, also where they were estimated: what is missing rounded up, what is there down.
+    [bytes, capacity] = [Math.ceil(bytes), Math.floor(capacity)];
     // The in-process `cause` keeps the figures as data for callers that inspect it; the wire
     // (owner/errors.ts `toWireError`) drops a non-Error cause, and `bytes`/`capacity` cross as is.
     super(

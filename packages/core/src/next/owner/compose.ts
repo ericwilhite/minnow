@@ -1018,6 +1018,10 @@ class ComposedEngine implements CatalogOwnerEngine {
     return known;
   }
 
+  tableRows(tableId: number): number {
+    return this.#statistics.table(tableId)?.rowCount ?? 0;
+  }
+
   readSet(statement: PlannedStatement): readonly number[] {
     const lowered = statement.lowered;
     if (lowered.kind !== "query" && lowered.kind !== "modify") return [];
