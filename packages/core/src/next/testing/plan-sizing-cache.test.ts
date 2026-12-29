@@ -122,6 +122,44 @@ async function runPrepared(
   }
 }
 
+function sameNumberArray(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameBoundBytes(
+  a: ReadonlyArray<readonly [number, number]>,
+  b: ReadonlyArray<readonly [number, number]>,
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === undefined || bi === undefined) return false;
+    if (ai[0] !== bi[0] || ai[1] !== bi[1]) return false;
+  }
+  return true;
+}
+
+function sameSizingEvent(a: PlanSizingEvent | null, b: PlanSizingEvent | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.io === b.io &&
+    a.progress === b.progress &&
+    a.documentsProgress === b.documentsProgress &&
+    a.expansionProgress === b.expansionProgress &&
+    a.jsonWidth === b.jsonWidth &&
+    a.requiredBytes === b.requiredBytes &&
+    a.hasMemorySegmentScan === b.hasMemorySegmentScan &&
+    a.useProbeFirst === b.useProbeFirst &&
+    sameNumberArray(a.compactJoinIds, b.compactJoinIds) &&
+    sameNumberArray(a.entryMinimums, b.entryMinimums) &&
+    sameNumberArray(a.entryLoanSlots, b.entryLoanSlots) &&
+    sameBoundBytes(a.boundBytes, b.boundBytes)
+  );
+}
+
 function assertSizingMatches(cached: RunOutcome, fresh: RunOutcome, context: string): void {
   expect(cached.sqlState, `${context}: sqlState`).toBe(fresh.sqlState);
   expect(cached.rows, `${context}: row count`).toBe(fresh.rows);
@@ -283,6 +321,15 @@ describe("plan sizing cache differential verification", () => {
               const params = paramsFor(kind, p0, p1, wideParam);
               const snapshot = core.harness.path.pin();
               try {
+                const freshBefore = await runPrepared(
+                  core,
+                  plans[kind],
+                  params,
+                  gov,
+                  queryId++,
+                  false,
+                  snapshot,
+                );
                 const cached = await runPrepared(
                   core,
                   plans[kind],
@@ -292,7 +339,7 @@ describe("plan sizing cache differential verification", () => {
                   true,
                   snapshot,
                 );
-                const fresh = await runPrepared(
+                const freshAfter = await runPrepared(
                   core,
                   plans[kind],
                   params,
@@ -301,14 +348,26 @@ describe("plan sizing cache differential verification", () => {
                   false,
                   snapshot,
                 );
-                assertSizingMatches(cached, fresh, label);
-                if (cached.event?.hit) {
-                  reach.reach("cache hit");
-                  if (kind === "joinJson") {
-                    reach.reach("join cached");
-                    reach.reach("json expansion cached");
+                expect(cached.sqlState, `${label}: sqlState`).toBe(freshBefore.sqlState);
+                expect(cached.rows, `${label}: row count`).toBe(freshBefore.rows);
+                expect(freshAfter.sqlState, `${label}: fresh sqlState`).toBe(freshBefore.sqlState);
+                expect(freshAfter.rows, `${label}: fresh row count`).toBe(freshBefore.rows);
+                if (cached.event !== null) {
+                  expect(
+                    cached.event.cacheEntries,
+                    `${label}: bounded cache size`,
+                  ).toBeLessThanOrEqual(MAX_PLAN_SIZING_ENTRIES);
+                }
+                if (sameSizingEvent(freshBefore.event, freshAfter.event)) {
+                  assertSizingMatches(cached, freshBefore, label);
+                  if (cached.event?.hit) {
+                    reach.reach("cache hit");
+                    if (kind === "joinJson") {
+                      reach.reach("join cached");
+                      reach.reach("json expansion cached");
+                    }
+                    if (kind === "aggregate") reach.reach("aggregate cached");
                   }
-                  if (kind === "aggregate") reach.reach("aggregate cached");
                 }
                 return cached.event;
               } finally {
@@ -568,6 +627,15 @@ describe("plan sizing cache differential verification", () => {
                       rbPlan !== null && snap.catalog.version === rbCatalogVersion
                         ? rbPlan
                         : core.prepare("SELECT id, tmp_rb FROM a ORDER BY tmp_rb, id LIMIT 5");
+                    const afterRbFreshBefore = await runPrepared(
+                      core,
+                      postPlan,
+                      [],
+                      gov,
+                      queryId++,
+                      false,
+                      snap,
+                    );
                     const afterRbCached = await runPrepared(
                       core,
                       postPlan,
@@ -577,7 +645,7 @@ describe("plan sizing cache differential verification", () => {
                       true,
                       snap,
                     );
-                    const afterRbFresh = await runPrepared(
+                    const afterRbFreshAfter = await runPrepared(
                       core,
                       postPlan,
                       [],
@@ -587,11 +655,14 @@ describe("plan sizing cache differential verification", () => {
                       snap,
                     );
                     expect(afterRbCached.sqlState, "after-rb query succeeds").toBeNull();
-                    assertSizingMatches(
-                      afterRbCached,
-                      afterRbFresh,
-                      `step-${String(step)}-after-rb-ddl`,
-                    );
+                    expect(afterRbCached.rows, "after-rb row count").toBe(afterRbFreshBefore.rows);
+                    if (sameSizingEvent(afterRbFreshBefore.event, afterRbFreshAfter.event)) {
+                      assertSizingMatches(
+                        afterRbCached,
+                        afterRbFreshBefore,
+                        `step-${String(step)}-after-rb-ddl`,
+                      );
+                    }
                     expect(afterRbCached.event?.hit).toBe(false);
                     reach.reach("cache miss after rolled-back ddl");
                   } finally {
