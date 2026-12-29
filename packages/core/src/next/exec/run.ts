@@ -241,6 +241,8 @@ function isPureBatchModifyInput(rel: Rel): boolean {
   }
 }
 
+const NO_SAVINGS: ReadonlyMap<number, number> = new Map();
+
 /** Per-execution only: never retained by an immutable prepared plan. */
 export class QueryRuntime {
   /** Test-only hook invoked whenever an optional plan falls back to its smaller twin on refusal. */
@@ -654,8 +656,18 @@ export class QueryRuntime {
    * stored values alone reserves the step that its widest row needs, instead of 1 MiB at least.
    */
   readonly compactJoins = new Set<number>();
-  /** The others do so too: else the plan is over what admission can ever grant. */
-  leastJoinSteps = false;
+  /** The joins that can have compact buffers, with what those save. */
+  compactSavings: ReadonlyMap<number, number> = NO_SAVINGS;
+  /** Every join in its least form: else the plan is over what admission can ever grant. */
+  leastJoins = false;
+  /** Chooses `leastJoins`. False when that changes nothing. */
+  takeLeastJoins(): boolean {
+    if (this.leastJoins) return false;
+    this.leastJoins = [...this.compactSavings.keys()].some(
+      (id) => !this.compactJoins.has(id) || !this.readsStoredValues(id),
+    );
+    return this.leastJoins;
+  }
   /** Whether every value that reaches operator `id` is one a source stores. */
   readsStoredValues(id: number): boolean {
     return this.#operatorInputs?.get(id)?.stored === true;
@@ -909,7 +921,8 @@ export class QueryRuntime {
     this.#restored = null;
     this.#operatorInputs = null;
     this.compactJoins.clear();
-    this.leastJoinSteps = false;
+    this.compactSavings = NO_SAVINGS;
+    this.leastJoins = false;
     this.smallerBatches = 1;
     this.#expressions = null;
     this.#turns = null;
@@ -1648,7 +1661,7 @@ export class QueryRuntime {
     const fixedBytes = compact ? COMPACT_JOIN_FIXED_BYTES : 0;
     // The width of a value that the plan makes is not known: 1 MiB is room for most.
     const least =
-      compact && (this.leastJoinSteps || this.readsStoredValues(rel.id))
+      compact && (this.leastJoins || this.readsStoredValues(rel.id))
         ? COMPACT_JOIN_STEP_BYTES
         : MAX_BLOB_BYTES;
     if (columns !== null)
@@ -3839,7 +3852,17 @@ export class QueryExecution implements Execution {
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
     let nextProgram = program;
-    const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    // Memory held for good can grow while a wide plan is sized, so that the credit it needs is never
+    // served: the same plan is prepared in its least form then, before a smaller plan or a refusal.
+    const regrow = async (): Promise<void> => {
+      try {
+        await preparation.regrow(error, this.#signal(), () => this.#beside(view));
+      } catch (refusal) {
+        if (!(refusal instanceof MemoryAdmissionError && refusal.overCap)) throw refusal;
+        if (!runtime.takeLeastJoins()) throw refusal;
+        if (this.#runtime !== null) this.#runtime.leastJoins = true;
+      }
+    };
     // The plans computed first need the room that the credit holds.
     if (this.#first.size === 0) {
       try {
@@ -3861,8 +3884,10 @@ export class QueryExecution implements Execution {
     } else preparation.returnCredit();
     this.#signal().throwIfAborted();
     const fresh = this.#newRuntime();
-    if (nextProgram === program) fresh.computeFirst(this.#first, regrow);
-    else if (this.#first.size > 0) fresh.computeFirst(this.#first);
+    if (nextProgram === program) {
+      fresh.leastJoins = runtime.leastJoins;
+      fresh.computeFirst(this.#first, regrow);
+    } else if (this.#first.size > 0) fresh.computeFirst(this.#first);
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;

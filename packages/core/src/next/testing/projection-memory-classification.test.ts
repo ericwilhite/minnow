@@ -18,6 +18,7 @@ import {
   productionOwner,
   fillWide,
   timed,
+  parkRest,
   type Db,
   useMemoryWaitHarness,
 } from "./cursor-caller-wait.test-support.js";
@@ -214,28 +215,32 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(res.error, `k=${String(k)} r=${String(round)}`).toBeNull();
         }
       }
-      // Park five cursors (~165 MiB held) so a 60 MiB projection (repeat(body, 12)) cannot fit
-      // beside them (fixed-width scalar max() no longer wastes a phantom progress reservation),
-      // yet fits once they close: must be refused transient (overCap: false).
+      // A 60 MiB projection (repeat(body, 12)) must be refused as transient (overCap: false) beside
+      // parked cursors, and fit once they close. How much a cursor keeps depends on what was free
+      // when it opened, so `parkRest` takes what three of them leave.
       const sql = "SELECT max(length(repeat(body, 12))) FROM t";
       const cursors: Array<ReturnType<Db["cursor"]>> = [];
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 3; i++) {
         const client = (await opened.connect()).db;
         const cur = client.cursor("SELECT id, body FROM t", [], { frameRows: 1 });
         await cur[Symbol.asyncIterator]().next();
         cursors.push(cur);
       }
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      const unpark = await parkRest(opened.governor);
       let closed = false;
       try {
         const beside = await timed("beside the cursors", opened.db.query(sql));
         expect(beside.error).toMatchObject(TRANSIENT);
         expect(classifyError(beside.error)).toMatchObject({ retryable: true });
+        unpark();
         for (const cur of cursors) await cur.close();
         closed = true;
         expect((await timed("idle after", opened.db.query(sql))).error).toBeNull();
       } finally {
-        if (!closed) for (const cur of cursors) await cur.close();
+        if (!closed) {
+          unpark();
+          for (const cur of cursors) await cur.close();
+        }
       }
     } finally {
       await opened.close();

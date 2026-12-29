@@ -1,5 +1,7 @@
+import fc from "fast-check";
 import { expect, it } from "vitest";
-import { Governor } from "../memory/governor.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { Governor, type Loan } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
 import { ReservedGrant } from "./admission.js";
 import { DeferredGrant } from "./deferred-grant.js";
@@ -47,6 +49,66 @@ it("keeps progress loans independent and frees both accounts exactly", async () 
   fixed.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+// Rule 2 (memory/README.md): what a loan promises is there for its step, whatever others borrow.
+it.each(seedsFor("reserved-grant-loans", [0xad31, 0xad32]))(
+  "gives each of several loans all of its bytes (seed %i)",
+  async (seed) => {
+    let together = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 0, max: 400 }),
+        fc.integer({ min: 1, max: 400 }),
+        fc.array(fc.record({ bytes: fc.nat(500), use: fc.boolean(), at: fc.nat(8) }), {
+          minLength: 4,
+          maxLength: 20,
+        }),
+        async (credit, lane, steps) => {
+          const governor = new Governor(8 * 1024 * 1024);
+          const admit = (label: string, minimumBytes: number) =>
+            governor.admit({ label, minimumBytes, spillable: true });
+          const fixed = await admit("fixed", credit),
+            extra = await admit("extra", 0),
+            loans = new StepLoans(await admit("progress", lane), lane, "query#1/window#2");
+          // Bounded: a step that needs more than its loan and the credit has nowhere to take it.
+          const grant = new ReservedGrant(fixed, extra, credit, loans, true);
+          const out: Array<{ readonly loan: Loan; used: boolean }> = [];
+          const use = (step: (typeof out)[number]) => {
+            if (step.used) return;
+            expect(grant.allocate(step.loan.bytes)).toBe(true);
+            step.used = true;
+          };
+          const giveBack = (at: number) => {
+            const [step] = out.splice(at % out.length, 1);
+            if (step === undefined) return;
+            use(step);
+            grant.free(step.loan.bytes);
+            step.loan.repay();
+          };
+          for (const { bytes, use: now, at } of steps) {
+            const lent = out.reduce((sum, { loan }) => sum + loan.bytes, 0);
+            expect(grant.lendable).toBeLessThanOrEqual(credit + lane - lent);
+            if (bytes > (grant.lendable ?? 0)) {
+              await expect(grant.borrow(bytes)).rejects.toMatchObject({ sqlState: "53200" });
+              if (out.length > 0) giveBack(at);
+              else expect(bytes).toBeGreaterThan(credit + lane);
+              continue;
+            }
+            const step = { loan: await grant.borrow(bytes), used: false };
+            if (bytes > 0 && lent > 0 && lent + bytes > credit) together++;
+            out.push(step);
+            if (now) use(step);
+          }
+          while (out.length > 0) giveBack(steps.length);
+          expect(grant.lendable).toBe(credit + lane);
+          expect(grant.allocated).toBe(0);
+        },
+      ),
+      { seed, numRuns: 100 },
+    );
+    expect(together, "loans that take more together than the credit").toBeGreaterThan(20);
+  },
+);
 
 it("growRequiredExtra bounds extra allocation to loan.bytes, closes the gate and releases idle extra on repay, handles needed === 0, and unwinds on close during await", async () => {
   const governor = new Governor(8 * 1024 * 1024);
