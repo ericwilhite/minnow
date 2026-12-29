@@ -151,6 +151,8 @@ class Entry {
   rowBytes = 0;
   /** Runs since then that ended at the number of rows. */
   judged = 0;
+  /** Tries since it rests that nothing asked for. */
+  unasked = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
   resultBytes = FIRST_RESULT_BYTES;
   /** What its frames took when there was no memory to join them, or 0. */
@@ -242,7 +244,7 @@ class Entry {
   admitted(): void {
     this.tries = this.alone = this.woken = this.restsUntil = 0;
     this.over = false;
-    this.rowBytes = this.judged = 0;
+    this.rowBytes = this.judged = this.unasked = 0;
     this.refusedSince = null;
     this.told = null;
   }
@@ -315,10 +317,12 @@ const REST_MS = 2_000;
 /**
  * A query whose result can never fit rests so many times as long as its run took, within these
  * bounds: it takes a tenth of the time at most, however often its tables change. The rest ends
- * early when one of its tables lost this part of its rows, for the result may fit then.
+ * early when one of its tables lost this part of its rows, for the result may fit then. Without a
+ * change of its tables it rests twice as long each time, up to a minute.
  */
 const REST_RUNS = 10;
 const REST_MAX_MS = 600_000;
+const REST_UNASKED_MS = 60_000;
 const FEWER_ROWS = 1 / 8;
 /** So often its size is judged by the number of its rows before it is measured again. */
 const JUDGED_RUNS = 3;
@@ -692,10 +696,12 @@ export class LiveRuntime {
           "needs memory that other open live queries and cursors keep: close those you no longer use, or raise memoryLimitBytes",
         );
   }
-  /** The most that a plan can have. */
-  #plannable(): number {
-    const { capBytes, reserveBytes, permanentBytes = 0, pinnedCacheBytes = 0 } = this.governor;
-    return capBytes - reserveBytes - permanentBytes - pinnedCacheBytes;
+  /** The most that a plan can have, also when only `entry` is still open. */
+  #plannable(entry?: Entry): number {
+    const { capBytes, reserveBytes, permanentBytes = 0, pinnedCacheBytes = 0 } = this.governor,
+      beside =
+        entry === undefined ? 0 : this.#keptBeside(entry) + (this.governor.passingBytes ?? 0);
+    return capBytes - reserveBytes - permanentBytes - pinnedCacheBytes + beside;
   }
   /** The most that a result can have: what the open queries keep, run or not, is never free. */
   #most(): number {
@@ -878,7 +884,7 @@ export class LiveRuntime {
     if (entry.restsUntil === 0 || short === undefined || now < short.least) return;
     const rows = this.#rowsOf(entry);
     if (!short.rows.some((had, at) => had > 0 && (rows[at] ?? 0) <= had * (1 - FEWER_ROWS))) return;
-    entry.restsUntil = 0;
+    entry.restsUntil = entry.unasked = 0;
     entry.invalidate();
   }
   /** A query that rests has one more try. */
@@ -1221,7 +1227,8 @@ export class LiveRuntime {
       // fits may change with the tables' statistics, which no commit tells of; and a run that ended
       // before its result was known has not seen the last change.
       unasked = !waits && (place?.seen !== true || (entry.over && !error.overCap)),
-      again = now + (waits ? REST_MS : Math.min(REST_MAX_MS, Math.max(REST_MS, REST_RUNS * ran)));
+      least = unasked ? Math.min(REST_UNASKED_MS, REST_MS * 2 ** entry.unasked++) : REST_MS,
+      again = now + (waits ? REST_MS : Math.min(REST_MAX_MS, Math.max(least, REST_RUNS * ran)));
     entry.restsUntil = waits ? 0 : again;
     if (unasked) entry.dirty = true;
     this.#short.set(entry, {
@@ -1586,11 +1593,12 @@ export class LiveRuntime {
     if (session === null || plan === null) return;
     await entry.ready;
     const usedBefore = this.#inUse(),
-      // Then it has all the memory that a run can ever have.
+      // Then it has all the memory that a run can ever have, or about that: small statements beside
+      // it, which come and go all the time, do not decide whether its result fits.
       free =
         place.alone &&
         (this.governor.otherWorkHeldBytes?.({ grants: [] }) ?? 0) <=
-          (this.governor.pinnedCacheBytes ?? 0);
+          (this.governor.pinnedCacheBytes ?? 0) + LITTLE_BYTES;
     const own = () => entry.metadata + entry.dependencyBytes;
     const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
     const take = (more: number, label: string): void => {
@@ -1603,7 +1611,9 @@ export class LiveRuntime {
     };
     let run: ReturnType<EngineSession["run"]> | null = null,
       squeezed = false,
-      refusal: unknown = null;
+      refusal: unknown = null,
+      /** Its plan leaves too little for it. */
+      beside: unknown = null;
     let cut = false;
     const size = new ResultSize();
     const needs = () => Math.max(size.bytes, place.bytes);
@@ -1702,11 +1712,7 @@ export class LiveRuntime {
               unused = place.grant === null ? 0 : place.grant.held - place.grant.allocated;
             left = { share: share + place.room, memory: memory + place.bytes + unused };
             // Alone it had all that its plan can leave it: more never comes.
-            cut =
-              place.alone &&
-              !place.cramped &&
-              place.grant !== null &&
-              place.grant.held < place.asked;
+            cut = place.alone && place.asked > 0 && (place.grant?.held ?? 0) < place.asked;
             joined.clear();
             this.#giveBack(place);
             continue;
@@ -1732,13 +1738,18 @@ export class LiveRuntime {
           bytes = Math.max(needs(), least);
         learn(bytes);
         // Beside a room for more than it needs, its plan did not take the form that leaves the most.
-        cut &&= place.asked <= entry.resultBytes + entry.copiedBytes + JOINING_BYTES;
+        // Small frames that were not joined say nothing, unless it is too large joined as well.
+        cut &&=
+          place.asked <=
+            Math.max(entry.resultBytes + entry.copiedBytes, entry.apartBytes) + 2 * JOINING_BYTES &&
+          (needs() > memory || (!place.cramped && place.grant !== null));
         // Its plan left it too little room, and leaves it more now that the size is known.
         if (Math.min(bytes, this.#most()) > place.asked - JOINING_BYTES)
           entry.alone = Math.min(entry.alone, TRIES_ALONE - 2);
         const refused = this.#refusal("live query result", bytes, own(), left, entry.over);
         const kept = bytes <= share && bytes - memory <= this.#keptBeside(entry);
-        if ((cut || kept) && !refused.overCap) throw this.#neverFits(entry, bytes, memory);
+        if ((cut || kept) && !refused.overCap)
+          throw (beside = this.#neverFits(entry, bytes, memory));
         throw (refusal = refused);
       }
       join();
@@ -1816,15 +1827,31 @@ export class LiveRuntime {
       if (
         error instanceof MemoryAdmissionError &&
         error.overCap &&
-        (error === refusal
-          ? !entry.over && (squeezed || !free || place.cramped)
-          : error.bytes <= this.#plannable())
+        (error === beside
+          ? !free
+          : error === refusal
+            ? !entry.over && (squeezed || !free || place.cramped)
+            : error.bytes <= this.#plannable())
       )
         error = new MemoryAdmissionError(
           error.label,
           error.bytes,
           error.capacity,
           "needs memory that other statements hold or wait for: it runs again once there is some",
+        );
+      else if (
+        error instanceof MemoryAdmissionError &&
+        error !== refusal &&
+        error !== beside &&
+        (error.overCap || error.bytes > this.#plannable(entry))
+      )
+        // What stands beside its plan is its own: its parameters. Whoever wrote the query plans no
+        // batches, so the text of the executor does not help.
+        error = deterministicAdmissionError(
+          error.label,
+          error.bytes,
+          error.capacity,
+          "does not fit with nothing else running: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes",
         );
       this.#prepareFailure(entry, error, place, cut);
       run?.results.cancel();
