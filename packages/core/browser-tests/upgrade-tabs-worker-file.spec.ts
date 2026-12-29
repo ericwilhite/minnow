@@ -285,9 +285,12 @@ for (const store of ["opfs", "indexeddb"] as const) {
       await context.addInitScript((step) => {
         if (new URL(location.href).searchParams.get("tab") !== "hidden") return;
         const later = window.setTimeout.bind(window);
+        const again = window.setInterval.bind(window);
         const slow = (run: () => void, ms = 0) =>
           later(run, Math.ceil((performance.now() + ms) / step) * step - performance.now());
-        Object.assign(window, { setTimeout: slow });
+        const slowAgain = (run: () => void, ms = 0) =>
+          again(run, Math.max(1, Math.ceil(ms / step)) * step);
+        Object.assign(window, { setTimeout: slow, setInterval: slowAgain });
       }, seconds * 1_000);
       await withApp(context, store, current, async (app) => {
         app.site.slow.set(current.worker, { ms: 25_000 });
@@ -308,7 +311,8 @@ for (const store of ["opfs", "indexeddb"] as const) {
         for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
         expect(answered(), "both tabs work in the end").toBe(true);
         for (const tab of tabs) expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
-        expect(app.starts(current), "starts of the worker").toBeLessThanOrEqual(4);
+        // The waiting tab may take the start over once from a tab that gives no sign.
+        expect(app.starts(current), "starts of the worker").toBeLessThanOrEqual(2);
         await app.audit("seen", [current]);
       });
     });
