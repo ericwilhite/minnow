@@ -39,6 +39,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
   0x2a018,
   0x2a01c,
   0x2a024,
+  980004,
 ]))
   it(`every refresh ends, and what it leaves is current or says why not (seed ${String(seed)})`, async () => {
     reach.beginHistory();

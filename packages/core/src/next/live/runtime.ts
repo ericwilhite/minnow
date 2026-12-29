@@ -1838,14 +1838,16 @@ export class LiveRuntime {
         await run?.cleaned?.catch(() => undefined);
       };
       // That a result fits nowhere is only known when it is too large by any count, or did not fit
-      // beside nothing; and that a plan does not, when it is too large beside what is held for good.
+      // beside nothing, before and after; and that a plan does not, when it is too large beside what
+      // is held for good.
       if (
         error instanceof MemoryAdmissionError &&
         error.overCap &&
         (error === beside
           ? !free
           : error === refusal
-            ? !entry.over && (squeezed || !free || place.cramped)
+            ? !entry.over &&
+              (squeezed || !free || (place.cramped && (await ended(), !nothingElse())))
             : error.bytes <= this.#plannable())
       )
         error = new MemoryAdmissionError(
