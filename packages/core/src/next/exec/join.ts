@@ -1018,10 +1018,6 @@ class Shared {
   /** Refused, the grant is asked again after this many more batches that outgrow the small stores. */
   #growAfter = 1;
   #outgrown = 0;
-  /**
-   * More rows are ready than a small store holds: makes the stores full-sized, if the grant has
-   * the room. Between batches only: what the stores held is gone.
-   */
   get files(): SpillFiles {
     return (this.#files ??= new SpillFiles(
       this.context.spill,
@@ -1110,6 +1106,10 @@ class Shared {
     return this.#files === null ? Promise.resolve() : this.#files.closeAll();
   }
 
+  /**
+   * More rows are ready than a small store holds: makes the stores full-sized, if the grant has
+   * the room. Between batches only: what the stores held is gone.
+   */
   growOutputs(): boolean {
     if (++this.#outgrown < this.#growAfter) return false;
     this.#outgrown = 0;

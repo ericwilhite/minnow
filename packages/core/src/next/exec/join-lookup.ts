@@ -23,10 +23,9 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
-import { ReadDeniedError } from "../access/space.js";
 import type { Grant } from "../memory/governor.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
-import { PageBudgetError } from "../page/reader.js";
+import { readRefused } from "../page/read-ahead.js";
 import { taskClock, yieldTask } from "../task.js";
 import type { ScalarExpr, Rel } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
@@ -351,8 +350,7 @@ export function canDirectJoinLookup(
 ): boolean {
   if (isRecursive || volatile) return false;
   if (rel.algorithm !== "hash") return false;
-  if (rel.kind !== "inner" && rel.kind !== "left" && rel.kind !== "semi" && rel.kind !== "anti")
-    return false;
+  if (rel.kind !== "inner" && rel.kind !== "left") return false;
   if (rel.leftKeys.length === 0 || rel.keySlots !== undefined) return false;
   if (jsonDescendants.has(rel.id) || hybridDescendants.has(rel.id)) return false;
   if (rel.right.op !== "scan" || rel.right.emitLocator || rel.right.filter !== null) return false;
@@ -373,10 +371,6 @@ export function canDirectUniqueJoin(
   if (!leftIdentity || !rightIdentity) return false;
   if (spec.probeKeyIndexes.length !== rel.leftKeys.length) return false;
   return rel.nullSafe.every((ns) => !ns);
-}
-
-function isBudgetFallbackError(error: unknown): boolean {
-  return error instanceof ReadDeniedError || error instanceof PageBudgetError;
 }
 
 /** Finds a full-key index on `rel.right` (a plain scan) covered by non-nullSafe join keys. */
@@ -790,7 +784,7 @@ async function fetchDirectRows(
     }
     return outCols;
   } catch (error) {
-    if (isBudgetFallbackError(error)) return null;
+    if (readRefused(error)) return null;
     throw error;
   } finally {
     for (let i = openReaders.length - 1; i >= 0; i--) openReaders[i]?.close();
@@ -813,7 +807,7 @@ export interface DirectJoinLookupContext {
 }
 
 /**
- * Adaptive probe-first batched index lookup for non-recursive inner/left/semi/anti joins.
+ * Adaptive probe-first batched index lookup for non-recursive inner/left joins.
  * When the probe side produces few distinct keys relative to the right table's row count, probes
  * the right index in one batch and gathers only matching rows into `HashJoin` using headroom
  * already admitted on the join's grant; gives up to a full right-side scan once the probe or
@@ -833,7 +827,17 @@ export class DirectJoinLookup {
 
   async open(): Promise<void> {
     const { runtime, grant, spec, whole } = this.context;
-    const table = await runtime.table(spec.tableId, grant);
+    let table: TableSnapshot;
+    try {
+      table = await runtime.table(spec.tableId, grant);
+    } catch (error) {
+      if (readRefused(error)) {
+        await whole();
+        this.#whole = true;
+        return;
+      }
+      throw error;
+    }
     const liveRows = table.liveRowCount;
     if (liveRows < DIRECT_MIN_TABLE_ROWS) {
       await whole();
@@ -965,10 +969,11 @@ export class DirectJoinLookup {
     let filled = 0;
     for (const key of keys) {
       signal.throwIfAborted();
-      const plan = index.planProbe(key);
-      if (freeRoom(grant) < plan.minimumBytes) return null;
-      const cursor: IndexCursor = plan.open({ budget: grant, signal });
+      let cursor: IndexCursor | null = null;
       try {
+        const plan = index.planProbe(key);
+        if (freeRoom(grant) < plan.minimumBytes) return null;
+        cursor = plan.open({ budget: grant, signal });
         for (;;) {
           const sub = buf.subarray(filled, maxLocators + 1);
           const gotMaybe = cursor.next(sub);
@@ -978,8 +983,11 @@ export class DirectJoinLookup {
           filled += got;
           if (filled > maxLocators) return null;
         }
+      } catch (error) {
+        if (readRefused(error)) return null;
+        throw error;
       } finally {
-        cursor.close();
+        cursor?.close();
       }
     }
     const count = sortAndDedupLocators(buf, filled);
@@ -1088,7 +1096,16 @@ export class DirectUniqueJoin {
     const { runtime, grant, fallbackMinimum, spec } = this.context;
     // Keep the join's admitted minimum reserved until close or HashJoin fallback takes ownership.
     grant.onReclaimRequest(() => releaseIdle(grant, fallbackMinimum));
-    const table = await runtime.table(spec.tableId, grant);
+    let table: TableSnapshot;
+    try {
+      table = await runtime.table(spec.tableId, grant);
+    } catch (error) {
+      if (readRefused(error)) {
+        await this.#enterFallback();
+        return;
+      }
+      throw error;
+    }
     this.#table = table;
     this.#liveRows = table.liveRowCount;
     if (this.#liveRows > 0) {
@@ -1292,10 +1309,11 @@ export class DirectUniqueJoin {
       }
       const key = keys[d];
       if (key === undefined) return null;
-      const plan = index.planProbe(key);
-      if (freeRoom(grant) < plan.minimumBytes) return null;
-      const cursor: IndexCursor = plan.open({ budget: grant, signal });
+      let cursor: IndexCursor | null = null;
       try {
+        const plan = index.planProbe(key);
+        if (freeRoom(grant) < plan.minimumBytes) return null;
+        cursor = plan.open({ budget: grant, signal });
         let foundLoc = -1;
         for (;;) {
           const gotMaybe = cursor.next(pair);
@@ -1310,10 +1328,10 @@ export class DirectUniqueJoin {
         }
         distinctToLocator[d] = foundLoc;
       } catch (error) {
-        if (isBudgetFallbackError(error)) return null;
+        if (readRefused(error)) return null;
         throw error;
       } finally {
-        cursor.close();
+        cursor?.close();
       }
     }
     return distinctToLocator;
