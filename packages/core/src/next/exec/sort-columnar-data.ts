@@ -2,25 +2,32 @@
 import { layoutOf, type PhysicalType } from "../types.js";
 import { allocateData, dataBytes, type FlatVector, type VectorData } from "../vector/vector.js";
 import { SHORT_COPY_BYTES } from "../vector/varlen.js";
-import { ColumnStore, TIER_INT64, wordsOf } from "./column-store.js";
+import { ColumnStore, TIER_INT128, TIER_INT64, wordsOf } from "./column-store.js";
 import { compareRanges, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import type { SortDictionary } from "./sort-dictionary.js";
 import { frameTransferList } from "./frame-buffers.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
 type Varlen = Extract<VectorData, { layout: "varlen" }>;
+type Decimal = Extract<VectorData, { layout: "decimal" }>;
+type Interval = Extract<VectorData, { layout: "interval" }>;
 export interface GatherColumn {
   readonly type: PhysicalType;
   readonly chunks: Array<FlatVector | undefined>;
   readonly nullable: boolean;
   /** The homogeneous representation survives retirement of every earlier chunk. */
   readonly wideInt64: boolean;
+  readonly decimalTier: number;
+  readonly decimalSpecials: boolean;
   readonly floats: Array<Float64Array | undefined>;
   readonly integers: Array<Int32Array | undefined>;
   readonly singles: Array<Float32Array | undefined>;
   readonly booleans: Array<Uint8Array | undefined>;
   readonly wide: Array<Int32Array | undefined>;
   readonly variable: Array<Varlen | undefined>;
+  readonly fixed16: Array<Uint8Array | undefined>;
+  readonly intervals: Array<Interval | undefined>;
+  readonly decimals: Array<Decimal | undefined>;
 }
 
 /** Drop every cached view when the store's whole chunk leaves its ownership. */
@@ -33,6 +40,9 @@ export function retireGatherChunk(source: GatherColumn, k: number): void {
     source.booleans,
     source.wide,
     source.variable,
+    source.fixed16,
+    source.intervals,
+    source.decimals,
   ])
     cache[k] = undefined;
 }
@@ -45,10 +55,14 @@ export function* gatherSource(
 ): SlicedJob<GatherColumn> {
   const type = store.types[c];
   if (!type) throw new TypeError("Missing gather type");
+  const layout = layoutOf(type);
+  const tier = store.tier(c);
   const source: GatherColumn = {
     type,
     nullable: store.hasNulls(c),
-    wideInt64: layoutOf(type) === "int64" && store.tier(c) === TIER_INT64,
+    wideInt64: (layout === "int64" || layout === "interval") && tier === TIER_INT64,
+    decimalTier: layout === "decimal" ? tier : 0,
+    decimalSpecials: layout === "decimal",
     chunks: [],
     floats: [],
     integers: [],
@@ -56,6 +70,9 @@ export function* gatherSource(
     booleans: [],
     wide: [],
     variable: [],
+    fixed16: [],
+    intervals: [],
+    decimals: [],
   };
   for (let k = 0; k < store.chunkCount; k++) {
     const chunk = store.chunk(c, k),
@@ -81,8 +98,15 @@ export function* gatherSource(
       case "varlen":
         source.variable.push(data);
         break;
-      default:
-        throw new TypeError("Unsupported gather layout");
+      case "fixed16":
+        source.fixed16.push(data.bytes);
+        break;
+      case "interval":
+        source.intervals.push(data);
+        break;
+      case "decimal":
+        source.decimals.push(data);
+        break;
     }
     if ((k & 31) === 31 && slice.due()) yield;
   }
@@ -237,7 +261,13 @@ export function varlenGatherBytes(
 }
 
 export function gatherBytes(source: GatherColumn, n: number, varlen: number): number {
-  return dataBytes(source.type, n, varlen) + (source.nullable ? 4 * Math.ceil(n / 32) : 0);
+  const decimalExtra =
+    layoutOf(source.type) === "decimal"
+      ? (source.decimalSpecials ? n : 0) + (source.decimalTier === TIER_INT128 ? 8 * n : 0)
+      : 0;
+  return (
+    dataBytes(source.type, n, varlen) + decimalExtra + (source.nullable ? 4 * Math.ceil(n / 32) : 0)
+  );
 }
 
 /** Each output is a dedicated exact-length buffer; payload values never pass through keys. */
@@ -251,10 +281,33 @@ export function gatherColumn(
   varlen: number,
 ): FlatVector {
   const chunks = source.chunks;
+  const layout = layoutOf(source.type);
   let data: VectorData;
-  if (source.wideInt64)
+  if (layout === "int64" && source.wideInt64)
     data = { layout: "int64", values: { repr: "int64", values: new BigInt64Array(n) } };
-  else data = allocateData(source.type, n, varlen);
+  else if (layout === "interval" && source.wideInt64)
+    data = {
+      layout: "interval",
+      months: new Int32Array(n),
+      days: new Int32Array(n),
+      micros: { repr: "int64", values: new BigInt64Array(n) },
+    };
+  else if (layout === "decimal") {
+    const declared = source.type.kind === "decimal" ? source.type.scale : null;
+    const coefficients =
+      source.decimalTier === TIER_INT128
+        ? ({ repr: "int128", limbs: new Uint32Array(n * 4) } as const)
+        : source.decimalTier === TIER_INT64
+          ? ({ repr: "int64", values: new BigInt64Array(n) } as const)
+          : ({ repr: "safe", values: new Float64Array(n) } as const);
+    data = {
+      layout: "decimal",
+      scale: declared === null ? null : Math.max(0, declared),
+      scales: declared === null ? new Uint16Array(n) : null,
+      coefficients,
+      specials: source.decimalSpecials ? new Uint8Array(n) : null,
+    };
+  } else data = allocateData(source.type, n, varlen);
   const validity = source.nullable ? new Uint32Array(Math.ceil(n / 32)).fill(0xffff_ffff) : null;
   if (validity !== null)
     for (let i = 0; i < n; i++) {
@@ -323,8 +376,108 @@ export function gatherColumn(
       }
       break;
     }
-    default:
-      throw new TypeError(`Unsupported columnar payload ${layoutOf(source.type)}`);
+    case "fixed16": {
+      const outBytes = data.bytes;
+      const fixed = source.fixed16;
+      for (let i = 0; i < n; i++) {
+        const id = ids[from + i] ?? 0;
+        const src = fixed[id >>> shift];
+        if (src === undefined) continue;
+        const s = (id & mask) * 16;
+        const d = i * 16;
+        for (let b = 0; b < 16; b++) outBytes[d + b] = src[s + b] ?? 0;
+      }
+      break;
+    }
+    case "interval": {
+      const outMonths = data.months;
+      const outDays = data.days;
+      const intervals = source.intervals;
+      if (data.micros.repr === "safe") {
+        const outMicros = data.micros.values;
+        for (let i = 0; i < n; i++) {
+          const id = ids[from + i] ?? 0;
+          const src = intervals[id >>> shift];
+          if (src === undefined) continue;
+          const slot = id & mask;
+          outMonths[i] = src.months[slot] ?? 0;
+          outDays[i] = src.days[slot] ?? 0;
+          outMicros[i] =
+            src.micros.repr === "safe"
+              ? (src.micros.values[slot] ?? 0)
+              : Number(src.micros.values[slot] ?? 0n);
+        }
+      } else {
+        const outWords = wordsOf(data.micros.values);
+        for (let i = 0; i < n; i++) {
+          const id = ids[from + i] ?? 0;
+          const src = intervals[id >>> shift];
+          if (src === undefined) continue;
+          const slot = id & mask;
+          outMonths[i] = src.months[slot] ?? 0;
+          outDays[i] = src.days[slot] ?? 0;
+          if (src.micros.repr === "int64") {
+            const srcWords = wordsOf(src.micros.values);
+            outWords[i * 2] = srcWords[slot * 2] ?? 0;
+            outWords[i * 2 + 1] = srcWords[slot * 2 + 1] ?? 0;
+          }
+        }
+      }
+      break;
+    }
+    case "decimal": {
+      const decimals = source.decimals;
+      const outScales = data.scales;
+      const outSpecials = data.specials;
+      const dstC = data.coefficients;
+      if (dstC.repr === "safe") {
+        const dstV = dstC.values;
+        for (let i = 0; i < n; i++) {
+          const id = ids[from + i] ?? 0;
+          const src = decimals[id >>> shift];
+          if (src === undefined) continue;
+          const slot = id & mask;
+          if (src.coefficients.repr === "safe") dstV[i] = src.coefficients.values[slot] ?? 0;
+          if (outScales !== null) outScales[i] = src.scales?.[slot] ?? src.scale ?? 0;
+          if (outSpecials !== null) outSpecials[i] = src.specials?.[slot] ?? 0;
+        }
+      } else if (dstC.repr === "int64") {
+        const dstW = wordsOf(dstC.values);
+        for (let i = 0; i < n; i++) {
+          const id = ids[from + i] ?? 0;
+          const src = decimals[id >>> shift];
+          if (src === undefined) continue;
+          const slot = id & mask;
+          if (src.coefficients.repr === "int64") {
+            const srcW = wordsOf(src.coefficients.values);
+            dstW[i * 2] = srcW[slot * 2] ?? 0;
+            dstW[i * 2 + 1] = srcW[slot * 2 + 1] ?? 0;
+          }
+          if (outScales !== null) outScales[i] = src.scales?.[slot] ?? src.scale ?? 0;
+          if (outSpecials !== null) outSpecials[i] = src.specials?.[slot] ?? 0;
+        }
+      } else if (dstC.repr === "int128") {
+        const dstL = dstC.limbs;
+        for (let i = 0; i < n; i++) {
+          const id = ids[from + i] ?? 0;
+          const src = decimals[id >>> shift];
+          if (src === undefined) continue;
+          const slot = id & mask;
+          if (src.coefficients.repr === "int128") {
+            const srcL = src.coefficients.limbs;
+            const s = slot * 4;
+            const d = i * 4;
+            dstL[d] = srcL[s] ?? 0;
+            dstL[d + 1] = srcL[s + 1] ?? 0;
+            dstL[d + 2] = srcL[s + 2] ?? 0;
+            dstL[d + 3] = srcL[s + 3] ?? 0;
+          }
+          if (outScales !== null) outScales[i] = src.scales?.[slot] ?? src.scale ?? 0;
+          if (outSpecials !== null) outSpecials[i] = src.specials?.[slot] ?? 0;
+        }
+      }
+      break;
+    }
   }
   return { form: "flat", type: source.type, length: n, validity, data };
 }
