@@ -46,6 +46,7 @@ import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
 import { isAggregateCall } from "../../engine/query.js";
 import { constantRows } from "./constant-rows.js";
+import { packLiteralValues } from "./values-pack.js";
 import { lowerRecursive, WORK_TABLE_ROWS } from "./recursive.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
@@ -4380,11 +4381,15 @@ export function lowerSetOperation(
     branches: [first, ...rest].map((member) => member.orderMeta ?? member.orderExprs),
   };
   const rows = constantRows(acc.rel);
-  return rows === null
-    ? { ...acc, orderMeta }
-    : {
-        ...acc,
-        rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) },
-        orderMeta,
-      };
+  if (rows === null) return { ...acc, orderMeta };
+  const output = outputColumns(acc.columns);
+  const chunks = packLiteralValues(rows, output);
+  return {
+    ...acc,
+    rel:
+      chunks !== null
+        ? { op: "values", id: builder.id(), rows: [], chunks, output }
+        : { op: "values", id: builder.id(), rows, output },
+    orderMeta,
+  };
 }

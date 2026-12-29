@@ -181,7 +181,7 @@ function isPureBatchModifyInput(rel: Rel): boolean {
     case "input":
       return true;
     case "values":
-      return rel.rows.length <= 1;
+      return rel.chunks !== undefined || rel.rows.length <= 1;
     case "project":
       return isPureBatchModifyInput(rel.input);
     default:

@@ -3057,6 +3057,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           );
       }
       case "values": {
+        if (rel.chunks !== undefined) {
+          const chunks = rel.chunks;
+          fixed(rel, 4096, rel.id, 0);
+          return (runtime, downstream) => {
+            let at = 0;
+            const source: BatchSource = {
+              next() {
+                const chunk = chunks[at++];
+                if (chunk === undefined) return null;
+                return { batch: { length: chunk.length, columns: chunk.columns, selection: null } };
+              },
+              abort() {
+                at = chunks.length;
+              },
+            };
+            return drive(source, counted(runtime, rel, downstream), runtime.signal);
+          };
+        }
         const hasVariable = rel.rows.some((row) => row.some(jsonExpression));
         const compileRows = (context: CompileContext, charge: ByteCharge, signal?: AbortSignal) => {
           const grant = "tryGrow" in charge ? (charge as Grant) : undefined;

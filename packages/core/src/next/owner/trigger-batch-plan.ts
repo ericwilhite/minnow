@@ -593,7 +593,7 @@ function insertTuples(
   const { input } = modifyOf(body, plan);
   const none = (): never => rowByRow();
   const values = input.op === "project" ? input.input : input;
-  if (values.op !== "values") rowByRow();
+  if (values.op !== "values" || values.chunks !== undefined) rowByRow();
   return values.rows.map((row) => {
     const tuple = row.map((expr) => rebind(expr, none, param));
     // A value read twice would be computed twice.

@@ -323,6 +323,12 @@ export interface KeyEnds {
   readonly tied: number;
 }
 
+/** Pre-packed columnar literal batch for multi-row `VALUES` (`<= BATCH_ROWS` rows). */
+export interface ValuesChunk {
+  readonly length: number;
+  readonly columns: readonly FlatVector[];
+}
+
 export type Rel =
   | (RelBase & {
       readonly op: "scan";
@@ -437,7 +443,12 @@ export type Rel =
    * columns, casts and RETURNING are the same plan as SQL INSERT.
    */
   | (RelBase & { readonly op: "input" })
-  | (RelBase & { readonly op: "values"; readonly rows: ReadonlyArray<readonly ScalarExpr[]> })
+  | (RelBase & {
+      readonly op: "values";
+      readonly rows: ReadonlyArray<readonly ScalarExpr[]>;
+      /** Pre-packed columnar literal chunks (`rows` is empty when present). */
+      readonly chunks?: readonly ValuesChunk[];
+    })
   | (RelBase & {
       readonly op: "fts";
       readonly input: Rel;

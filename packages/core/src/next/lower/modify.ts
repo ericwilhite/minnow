@@ -21,6 +21,7 @@ import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/co
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import { triggersNeedOldRow } from "../access/trigger-def.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
+import { packLiteralValues } from "./values-pack.js";
 import {
   blockHasSubqueries,
   containsSubquery,
@@ -394,12 +395,12 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
       type: def.type,
       nullable: cells.some((row) => row[index]?.nullable ?? true),
     }));
-    rows = {
-      op: "values",
-      id: builder.id(),
-      rows: cells.map((row) => row.map((cell) => cell.expr)),
-      output,
-    };
+    const exprRows = cells.map((row) => row.map((cell) => cell.expr));
+    const chunks = packLiteralValues(exprRows, output);
+    rows =
+      chunks !== null
+        ? { op: "values", id: builder.id(), rows: [], chunks, output }
+        : { op: "values", id: builder.id(), rows: exprRows, output };
     supplied = (def) => {
       const position = activeTargets.indexOf(def);
       return position === -1

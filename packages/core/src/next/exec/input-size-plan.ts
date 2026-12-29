@@ -124,13 +124,46 @@ export function columnInputBytes(
       const expr = rel.exprs[column];
       return expr ? expressionInputBytes(expr, rel.input, sizes, coefficient) : null;
     }
-    case "values":
+    case "values": {
+      if (rel.chunks !== undefined) {
+        let largest = 0;
+        for (const chunk of rel.chunks) {
+          const vec = chunk.columns[column];
+          if (vec === undefined) continue;
+          const data = vec.data;
+          if (data.layout === "decimal" && data.coefficients.repr === "wide") return null;
+          if (data.layout === "varlen") {
+            const validity = vec.validity;
+            const offsets = data.offsets;
+            for (let i = 0; i < chunk.length; i++) {
+              if (validity !== null && (((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0)
+                continue;
+              const len = (offsets[i + 1] ?? 0) - (offsets[i] ?? 0);
+              if (len > largest) largest = len;
+            }
+          } else {
+            const validity = vec.validity;
+            if (validity === null) {
+              if (chunk.length > 0 && 16 > largest) largest = 16;
+            } else {
+              for (let i = 0; i < chunk.length; i++) {
+                if ((((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0) {
+                  if (16 > largest) largest = 16;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        return coefficient * largest;
+      }
       return maximum(
         rel.rows.map((row) => {
           const expr = row[column];
           return expr ? expressionInputBytes(expr, rel, sizes, coefficient) : null;
         }),
       );
+    }
     case "filter":
     case "limit":
     case "sort":

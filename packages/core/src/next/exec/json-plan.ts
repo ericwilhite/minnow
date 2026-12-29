@@ -59,7 +59,10 @@ export function jsonInputsBounded(
         return bounded;
       }
       case "values":
-        return rel.rows.every((row) => row[index] !== undefined && origin(row[index], rel));
+        return (
+          rel.chunks !== undefined ||
+          rel.rows.every((row) => row[index] !== undefined && origin(row[index], rel))
+        );
       case "project":
         return rel.exprs[index] !== undefined && origin(rel.exprs[index], rel.input);
       case "fetch":

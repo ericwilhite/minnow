@@ -2182,3 +2182,25 @@ export const RESIDENT_SCAN_REACH = [
   "cap-64m",
   "cap-128m",
 ] as const;
+
+/** next/testing/values-pack-pglite.test.ts: columnar literal VALUES packing against PGlite. */
+export const VALUES_PACK_REACH = [
+  "packed-insert-multi-row",
+  "packed-upsert-update",
+  "packed-upsert-nothing",
+  "packed-returning",
+  "packed-over-batch-rows",
+  "packed-wide-varlen-split",
+  "packed-all-types-and-nulls",
+  "packed-mixed-decimals",
+  "packed-standalone-values",
+  "packed-with-trigger",
+  "fallback-param-row",
+  "fallback-single-row",
+  "error-overflow-22003",
+  "error-cast-22P02",
+  "error-conflict-twice-21000",
+  "cap-32m",
+  "cap-64m",
+  "cap-128m",
+] as const;

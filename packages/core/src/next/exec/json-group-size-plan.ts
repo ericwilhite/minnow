@@ -3,7 +3,7 @@ import type { Collation, Rel, ScalarExpr } from "../ir/ir.js";
 export function singleGroupInput(rel: Rel): boolean {
   switch (rel.op) {
     case "values":
-      return rel.rows.length <= 1;
+      return rel.chunks === undefined && rel.rows.length <= 1;
     case "project":
     case "filter":
     case "sort":

@@ -20,7 +20,8 @@ export function constantRows(rel: Rel): ReadonlyArray<readonly ScalarExpr[]> | n
         if (input !== undefined) stack.push(input);
       }
     } else if (node.op === "values") {
-      if (!node.rows.every((row) => row.every(isConstant))) return null;
+      if (node.chunks !== undefined || !node.rows.every((row) => row.every(isConstant)))
+        return null;
       for (const row of node.rows) rows.push(row);
     } else if (
       node.op === "project" &&

@@ -69,13 +69,15 @@ export function aggregateProgressLayout(
       return e ? expr(e, input.input) : zero;
     }
     if (input.op === "values")
-      return {
-        op: "max",
-        args: input.rows.map((row) => {
-          const e = row[index];
-          return e ? expr(e, input) : zero;
-        }),
-      };
+      return input.chunks !== undefined
+        ? zero
+        : {
+            op: "max",
+            args: input.rows.map((row) => {
+              const e = row[index];
+              return e ? expr(e, input) : zero;
+            }),
+          };
     if (input.op === "join")
       return index < input.left.output.length
         ? column(input.left, index)
