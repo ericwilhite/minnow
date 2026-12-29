@@ -16,7 +16,10 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { KeyChangeRun } from "../access/key-changes.js";
+import { Harness } from "../write/test-support.js";
+import { gatedBackend } from "./gated-storage.fixture.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: 180_000 });
 
@@ -231,6 +234,65 @@ it("a result that was too large is shown once its wide column is dropped", async
     expect(store.getSnapshot().rows[999]).toEqual({ id: 1000, n: 2000 });
     await store.close();
   } finally {
+    clock.mockRestore();
+    await owner.close();
+  }
+});
+
+it("a column dropped while the run that is refused waits for storage ends its rest as well", async () => {
+  /** What the next flushes of the log wait for. */
+  const flushes: Array<Promise<void>> = [];
+  const harness = new Harness("strict", "memory");
+  Object.defineProperty(harness, "backend", {
+    value: gatedBackend(harness.backend, "flushLog", () => flushes.shift() ?? Promise.resolve()),
+  });
+  const owner = await publicOwner({
+    capBytes: CAP,
+    core: new StorageCore(undefined, undefined, harness),
+  });
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const live = owner.engine.live ?? expect.unreachable("no live runtime");
+  const clock = slowRuns(owner.engine);
+  const ends: Array<() => void> = [];
+  const gate = () => {
+    flushes.push(new Promise((resolve) => ends.push(resolve)));
+  };
+  try {
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, wide TEXT)");
+    await db.execute(
+      "INSERT INTO t SELECT i, i * 2, repeat('x', 20000) || i FROM generate_series(1, 1000) g(i)",
+    );
+    const store = db.liveQuery("SELECT * FROM t ORDER BY id", []);
+    store.subscribe(() => undefined);
+    const idle = () => live.stats.running + live.stats.dirty === 0;
+    await pollUntil(() => store.getSnapshot().status === "error" && idle(), 25_000, 5);
+    // The run waits until the first commit is stored. It goes on once it is told of the second one,
+    // which is stored only after the run was refused.
+    gate();
+    gate();
+    const { runs } = live.stats;
+    const first = db.execute("CREATE TABLE u (a INTEGER)");
+    await pollUntil(() => flushes.length === 1, 5_000, 1);
+    const heard = live.seenLsn,
+      durable = owner.engine.durable.bind(owner.engine);
+    vi.spyOn(owner.engine, "durable").mockImplementationOnce(async (lsn) => {
+      await durable(lsn);
+      await pollUntil(() => live.seenLsn > heard, 5_000, 1);
+    });
+    void store.refresh();
+    await pollUntil(() => live.stats.running === 1, 5_000, 1);
+    const second = db.execute("ALTER TABLE t DROP COLUMN wide");
+    ends[0]?.();
+    await pollUntil(() => live.stats.runs > runs && live.stats.running === 0, 25_000, 1);
+    ends[1]?.();
+    await Promise.all([first, second]);
+    await pollUntil(() => store.getSnapshot().status === "ready", 10_000, 5).catch(() => undefined);
+    expect(store.getSnapshot()).toMatchObject({ status: "ready" });
+    expect(store.getSnapshot().rows).toHaveLength(1000);
+    expect(store.getSnapshot().rows[0]).toEqual({ id: 1, n: 2 });
+    await store.close();
+  } finally {
+    for (const end of ends) end();
     clock.mockRestore();
     await owner.close();
   }
