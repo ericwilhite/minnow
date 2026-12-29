@@ -470,9 +470,40 @@ it("a server never answers: only one worker of a call gets the long wait for a f
   expect(performance.now() - began).toBeGreaterThan(4_500);
   expect(performance.now() - began).toBeLessThan(5_800);
   expect([waits, tab.starts]).toEqual([[1_600], 4]);
-  await call();
-  await until(() => waits.length === 2, 5_000);
+  // Each worker but the first may wait for the request of the one before, also in the next call.
+  expect(tab.fileHangs).toEqual([false, true, true, true]);
+  tab.file = undefined;
+  tab.loadMs = 0;
+  // Such a call starts the next worker, and 50 ms may be too short for its own answer.
+  const works = () =>
+    tab.db.query("SELECT 1").then(
+      () => true,
+      () => false,
+    );
+  await expect.poll(works, { timeout: 2_000 }).toBe(true);
+  expect(tab.fileHangs.slice(4)).toEqual([true]);
+  // Once a worker ran, the file did come.
+  tab.kill();
+  await until(() => tab.starts === 6, 5_000);
+  expect(tab.fileHangs[5]).toBe(false);
 });
+
+it.each([
+  [true, false],
+  [false, true],
+] as const)(
+  "a worker is silent: whether its file came (%s) says if the next one must ask anew (%s)",
+  async (came, anew) => {
+    const tab = open({ brokerBoundMs: 200, unresponsiveAfterMs: 50 });
+    tab.loadMs = 60_000;
+    tab.file = () => {
+      tab.loadMs = 0;
+      return Promise.resolve(came);
+    };
+    expect((await within(3_000, tab.db.query("SELECT 1 AS one"))).rows()).toEqual([{ one: 1 }]);
+    expect(tab.fileHangs).toEqual([false, anew]);
+  },
+);
 
 it("a page closes while its worker file loads, with no broker: those that waited for it go on", async () => {
   stoppedHostTiming.ms = 500;

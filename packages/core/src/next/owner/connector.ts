@@ -184,7 +184,8 @@ export interface OwnerHandle {
   stepDown?(reason: StepDown["reason"], untilStored?: boolean): Promise<void>;
 }
 
-export type StartOwner = (init: Omit<OwnerHostInit, "t">) => OwnerHandle;
+/** `fileHangs`: the last worker did not get its file, so a browser may let the next one wait for it. */
+export type StartOwner = (init: Omit<OwnerHostInit, "t">, fileHangs?: boolean) => OwnerHandle;
 
 export interface ConnectorOptions {
   readonly database: string;
@@ -456,6 +457,8 @@ export class OwnerConnector {
   #loading = false;
   /** This attempt waited for a first byte of the worker file, and none came. */
   #noByte = false;
+  /** The file of the last own worker did not come (`StartOwner`). */
+  #fileHangs = false;
   /** The next `#host` takes the lock from that one. */
   #steals = false;
   #connecting: Promise<void> | null = null;
@@ -762,6 +765,7 @@ export class OwnerConnector {
           if (there === true) await this.#nextRegistration(ms / 3);
           if (enough.signal.aborted) return;
           this.#noByte ||= there === null;
+          this.#fileHangs = there !== true;
           reject(new SilentWorkerError(ms));
         })();
       });
@@ -1271,6 +1275,7 @@ export class OwnerConnector {
       this.#ownStartAt = 0;
       this.#client.waits = true;
       this.#loadTries = this.#loadAt = this.#patienceMs = 0;
+      this.#fileHangs = false;
       if (this.#hosting !== null) {
         this.#vainTakeovers = 0;
         this.#client.asksNobody = (welcome.engine ?? 0) < this.#client.engine;
@@ -1361,7 +1366,7 @@ export class OwnerConnector {
       try {
         const ports = { clientPort: port2, brokerPort: null };
         const probe = { database: "", build: "", settings: {}, ...ports };
-        handle = startOwner(probe);
+        handle = startOwner(probe, this.#fileHangs);
         handle.progress?.(own.progressed);
         await this.#untilClosed(Promise.race([handle.ready, own.silent]));
       } catch (error) {
@@ -1567,7 +1572,7 @@ export class OwnerConnector {
     try {
       brokerPort = this.#openBroker?.() ?? null;
       this.#pace.started();
-      handle = start({
+      const init = {
         database,
         build: this.#options.build ?? "",
         clientPort: channel.port2,
@@ -1585,7 +1590,8 @@ export class OwnerConnector {
           progressBoundMs: this.#boundMs,
           serveForMs: this.#pace.leastMs,
         },
-      });
+      };
+      handle = start(init, this.#fileHangs);
     } catch (error) {
       // Nothing started: the ports it would have taken are this context's to close.
       channel.port1.close();
@@ -2613,7 +2619,7 @@ export class OwnerConnector {
 }
 
 /**
- * The worker that `create` makes, and the URL of its file, which `arrives` fetches: a `Worker` does
+ * The worker that `create` makes, and the URL of its file if a page can fetch it: a `Worker` does
  * not tell it. So the class is another one for this call, which must be plain to put back. The URL
  * is resolved here, as the page may have another address later.
  */
@@ -2638,7 +2644,7 @@ function created(create: () => Worker): [Worker, string | null] {
   Object.defineProperty(globalThis, "Worker", { ...own, value });
   try {
     const worker = create();
-    return [worker, worker === made ? url : null];
+    return [worker, worker === made && !/^(blob|data):/u.test(url ?? "") ? url : null];
   } finally {
     if (globalThis.Worker === value) Object.defineProperty(globalThis, "Worker", own);
   }
@@ -2651,7 +2657,7 @@ async function arrives(
   quietMs: number,
   firstMs: number,
 ): Promise<boolean | null> {
-  if (url === null || /^(blob|data):/iu.test(url)) return false;
+  if (url === null) return false;
   const quiet = new AbortController();
   const end = () => {
     quiet.abort();
@@ -2676,6 +2682,18 @@ async function arrives(
 }
 
 /**
+ * Requests `url` anew, as far as the first byte of the answer. Without this a browser can let every
+ * later worker wait for a download that hangs, and ending that worker does not end the download.
+ */
+async function renew(url: string, enough: AbortSignal): Promise<void> {
+  try {
+    await (await fetch(url, { cache: "reload", signal: enough })).body?.cancel();
+  } catch {
+    // This page may not fetch it, or it was enough.
+  }
+}
+
+/**
  * `StartOwner` for a page: spawns the owner worker (`createWorker`), sends it `minnow:host` and
  * relays lifecycle events; terminating it frees its handles (5–40 ms, storage probe).
  */
@@ -2683,22 +2701,26 @@ export function workerOwner(
   createWorker: () => Worker,
   platform: HostContext["platform"],
 ): StartOwner {
-  return (init) => {
+  let url: string | null = null;
+  return (init, fileHangs = false) => {
     // The ports go to the worker only once `minnow:host` is posted. A worker that cannot be
     // created, or a post that throws (a port already transferred, a detached buffer in the
     // settings), leaves no worker running and no port open behind the thrown error.
+    const renewal = new AbortController();
     const closeInitPorts = () => {
       init.clientPort.close();
       init.brokerPort?.close();
     };
     let worker: Worker;
-    let url: string | null = null;
+    if (fileHangs && url !== null) void renew(url, renewal.signal);
     try {
       [worker, url] = created(createWorker);
     } catch (error) {
+      renewal.abort();
       closeInitPorts();
       throw error;
     }
+    const file = url;
     let resolveReady: (ownerId: string) => void = () => undefined;
     let rejectReady: (error: Error) => void = () => undefined;
     let resolveStopped: (reason: StepDown["reason"]) => void = () => undefined;
@@ -2738,6 +2760,7 @@ export function workerOwner(
     const reattachListeners: Array<(instance: string) => void> = [];
     worker.onmessage = (event: MessageEvent) => {
       heard = true;
+      renewal.abort();
       const status = event.data as OwnerHostStatus;
       switch (status.t) {
         case "minnow:ready":
@@ -2793,12 +2816,14 @@ export function workerOwner(
       worker.onmessage = null;
       worker.onerror = null;
       worker.terminate();
+      renewal.abort();
       // A post that throws transfers nothing (the structured clone fails before any transfer).
       closeInitPorts();
       throw error;
     }
     void stopped.then(() => {
       finished = true;
+      renewal.abort();
     });
     const terminate = () => {
       if (finished) return;
@@ -2817,7 +2842,7 @@ export function workerOwner(
       progress: (listener) => {
         progressListeners.push(listener);
       },
-      file: (enough, quietMs, firstMs) => arrives(url, enough, quietMs, firstMs),
+      file: (enough, quietMs, firstMs) => arrives(file, enough, quietMs, firstMs),
       attachClient: (clientPort) => {
         if (finished) {
           clientPort.close();

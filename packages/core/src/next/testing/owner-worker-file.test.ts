@@ -279,3 +279,87 @@ it.each([
   expect(globalThis.Worker).toBe(Native);
   expect(asked).toEqual([]);
 });
+
+/** Two starts of one page; the file of the first worker hangs. What the page did, in order. */
+const startedAgain = (make: () => Worker, answer: (signal: AbortSignal) => Promise<Response>) => {
+  at("https://app.example/");
+  vi.stubGlobal("Worker", Native);
+  const did: string[] = [];
+  let signal: AbortSignal | null = null;
+  vi.stubGlobal("fetch", (url: string, init: RequestInit & { signal: AbortSignal }) => {
+    did.push(`${String(init.cache)} ${url}`);
+    signal = init.signal;
+    return answer(init.signal);
+  });
+  let worker = null as Worker | null;
+  const start = workerOwner(
+    () => {
+      did.push("worker");
+      return (worker = make());
+    },
+    { mobile: false },
+  );
+  start(init()).terminate();
+  const again = () => start(init(), true);
+  return { did, again, signal: () => signal, worker: () => worker };
+};
+const never = () => new Promise<Response>(() => undefined);
+
+it("is requested anew before the next worker is made if it hangs, as far as its first byte", async () => {
+  let ended = false;
+  const body = new ReadableStream({
+    cancel: () => {
+      ended = true;
+    },
+  });
+  const { did, again } = startedAgain(create, () => Promise.resolve(new Response(body)));
+  again();
+  expect(did).toEqual(["worker", `reload ${URL_OF_FILE}`, "worker"]);
+  await sleep(1);
+  expect(ended).toBe(true);
+});
+
+it.each([
+  ["a blob", () => new Worker("blob:https://app.example/1")],
+  ["a worker made some other way", silent],
+] as const)("is not requested anew for %s", (_, make) => {
+  const { did, again } = startedAgain(make, never);
+  again();
+  expect(did).toEqual(["worker", "worker"]);
+});
+
+it("starts the next worker though the page may not request it anew", async () => {
+  const { did, again } = startedAgain(create, () => Promise.reject(new TypeError("refused")));
+  again();
+  await sleep(1);
+  expect(did.length).toBe(3);
+});
+
+it.each([
+  [
+    "its worker speaks",
+    (_: { terminate(): void }, worker: Worker | null) => {
+      worker?.onmessage?.({ data: { t: "minnow:progress", phase: "" } } as MessageEvent);
+    },
+  ],
+  ["its worker is ended", (handle: { terminate(): void }) => handle.terminate()],
+])("is not requested anew any longer once %s", async (_, happens) => {
+  const { again, signal, worker } = startedAgain(create, never);
+  const handle = again();
+  await sleep(1);
+  expect(signal()?.aborted).toBe(false);
+  happens(handle, worker());
+  await sleep(1);
+  expect(signal()?.aborted).toBe(true);
+});
+
+it("is not requested anew any longer if the next worker cannot be made", () => {
+  let fails = false;
+  const { again, signal } = startedAgain(() => {
+    if (fails) throw new Error("no worker");
+    return create();
+  }, never);
+  fails = true;
+  expect(again).toThrow("no worker");
+  expect(signal()?.aborted).toBe(true);
+});

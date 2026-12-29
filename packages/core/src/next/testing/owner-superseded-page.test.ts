@@ -393,7 +393,9 @@ it("each further reload waits longer, and a page that worked for a minute starts
   const page = new Page(world);
   const at: number[] = [];
   const old = cached(page, () => {
-    at.push(performance.now());
+    // From one reload to the next, as the page noted them: a slow start of a page is no pause.
+    const note = page.notes.get(reloadNoteName("db"));
+    at.push(note === undefined ? Date.now() : (JSON.parse(note) as { at: number }).at);
     return open(page, []);
   });
   // A newer tab comes whenever the old one works, and leaves as soon as that is superseded.

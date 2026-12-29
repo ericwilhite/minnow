@@ -101,7 +101,7 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
   const startOwner: ConnectorOptions["startOwner"] =
     originalStart === null
       ? null
-      : (init) => {
+      : (init, fileHangs) => {
           if (isClosed()) throw new ClientClosedError();
           let resolve: () => void = () => undefined,
             reject: (reason: unknown) => void = () => undefined;
@@ -120,7 +120,7 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
           );
           let handle: OwnerHandle;
           try {
-            handle = originalStart(init);
+            handle = originalStart(init, fileHangs);
           } catch (error) {
             resolve();
             throw error;
