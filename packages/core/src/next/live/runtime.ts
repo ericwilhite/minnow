@@ -657,7 +657,7 @@ export class LiveRuntime {
         label,
         own + bytes,
         alone,
-        `needs more than the database worker keeps for live queries${stopped ? ", and its run stopped there" : ""}: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes`,
+        `needs more than the database worker keeps for live queries${stopped ? ", at least about the size given at the end, where its run stopped" : ""}: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes`,
       );
     if (bytes <= left.share)
       return new MemoryAdmissionError(

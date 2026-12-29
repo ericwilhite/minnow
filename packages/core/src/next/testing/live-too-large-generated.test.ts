@@ -194,8 +194,9 @@ for (const seed of seedsFor(
         error: {
           code: "MINNOW_MEMORY_ADMISSION",
           overCap: true,
+          // The run stopped before it had seen all of the result.
           message: expect.stringContaining(
-            "more than the database worker keeps for live queries",
+            "more than the database worker keeps for live queries, at least about the size",
           ) as string,
         },
       });
