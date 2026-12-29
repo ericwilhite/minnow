@@ -775,10 +775,11 @@ describe("live-query runtime skip", () => {
         const runsDuring1 = live.stats.runs;
 
         live.resetSkipStats();
-        await db.execute("UPDATE t SET v = 21 WHERE id = 2");
-        await db.execute("UPDATE t SET v = 22 WHERE id = 2");
-        await db.execute("UPDATE t SET v = 23 WHERE id = 2");
-        await until(() => live.seenLsn === live.feed.probe());
+        for (const v of [21, 22, 23]) {
+          await db.execute("UPDATE t SET v = $1 WHERE id = 2", [v]);
+          // The feed may tell of several commits at once: then they count as one.
+          await until(() => live.seenLsn === live.feed.probe());
+        }
         expect(live.skipStats.skipped).toBe(3);
         expect(live.skipStats.ran).toBe(0);
 
