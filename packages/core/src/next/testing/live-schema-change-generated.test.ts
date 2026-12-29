@@ -34,6 +34,7 @@ const reach = createReach("live queries beside schema changes", [
   "a memory error after another error",
   "a result too large before the change, and small after it",
   "rows of many short columns",
+  "a column dropped while the query rests after a slow run",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -59,6 +60,18 @@ const sameRows = (shown: Rows, rows: Rows | null) =>
     );
   });
 
+/** Each run of a live query takes ten seconds of the clock, as on a slow device with large tables. */
+function slowRuns(engine: Awaited<ReturnType<typeof publicOwner>>["engine"]) {
+  const real = performance.now.bind(performance),
+    open = engine.openSession.bind(engine);
+  let ahead = 0;
+  vi.spyOn(engine, "openSession").mockImplementation((...args) => {
+    if (args[0] === "live") ahead += 10_000;
+    return open(...args);
+  });
+  return vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
+}
+
 for (const seed of seedsFor(
   "next-live-schema-change",
   Array.from({ length: 12 }, (_, at) => 0xdd100 + at),
@@ -72,6 +85,8 @@ for (const seed of seedsFor(
     const owner = await publicOwner({ capBytes: CAP });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const live = owner.engine.live ?? expect.unreachable("no live runtime");
+    const slow = Math.floor(seed / 2) % 2 === 1 && seed % 8 !== 7;
+    const clock = slow ? slowRuns(owner.engine) : null;
     const names = Array.from({ length: columns }, (_, at) => `c${String(at)}`);
     const insert = async (from: number, to: number) => {
       for (let at = from; at <= to; at += 500)
@@ -159,6 +174,9 @@ for (const seed of seedsFor(
         else if (change === "an index made")
           await db.execute(`CREATE INDEX i${String(step)} ON t (c${String(step)})`);
         else if (change === "a column it names dropped and added again") {
+          const [first] = stores;
+          if (slow && first !== undefined && codeOf(first.store) === "MINNOW_MEMORY_ADMISSION")
+            reach.reach("a column dropped while the query rests after a slow run");
           await db.execute("ALTER TABLE t DROP COLUMN extra");
           expect(await holds("its column was dropped")).toBe("MINNOW_PLANNING");
           await db.execute("ALTER TABLE t ADD COLUMN extra INTEGER");
@@ -187,10 +205,36 @@ for (const seed of seedsFor(
       }
       for (const { store } of stores) await store.close();
     } finally {
+      clock?.mockRestore();
       await owner.close();
     }
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
+
+it("a result that was too large is shown once its wide column is dropped", async () => {
+  const owner = await publicOwner({ capBytes: CAP });
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const clock = slowRuns(owner.engine);
+  try {
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, wide TEXT)");
+    await db.execute(
+      "INSERT INTO t SELECT i, i * 2, repeat('x', 20000) || i FROM generate_series(1, 1000) g(i)",
+    );
+    const store = db.liveQuery("SELECT * FROM t ORDER BY id", []);
+    store.subscribe(() => undefined);
+    await pollUntil(() => store.getSnapshot().status === "error", 25_000, 5);
+    expect(store.getSnapshot()).toMatchObject({ error: { overCap: true } });
+    await db.execute("ALTER TABLE t DROP COLUMN wide");
+    await pollUntil(() => store.getSnapshot().status === "ready", 10_000, 5).catch(() => undefined);
+    expect(store.getSnapshot()).toMatchObject({ status: "ready" });
+    expect(store.getSnapshot().rows).toHaveLength(1000);
+    expect(store.getSnapshot().rows[999]).toEqual({ id: 1000, n: 2000 });
+    await store.close();
+  } finally {
+    clock.mockRestore();
+    await owner.close();
+  }
+});
 
 it("says after five seconds that it was refused, whatever small thing its run asked for", async () => {
   const real = performance.now.bind(performance);
