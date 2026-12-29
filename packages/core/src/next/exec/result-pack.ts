@@ -5,7 +5,6 @@
  * `ResultSink` never constructs, grows, or discards trial `ColumnStore`s and never carries
  * power-of-two varlen slack onto the wire or into live caches.
  */
-import type { PhysicalType } from "../types.js";
 import type { FlatVector, Validity, Vector, VectorData } from "../vector/vector.js";
 import type { WireFlat } from "./result.js";
 
@@ -18,12 +17,11 @@ interface ResolvedColumn {
   /** 0 flat, 1 constant, 2 dictionary. */
   readonly form: 0 | 1 | 2;
   readonly flat: FlatVector;
+  /** The rows' own: no valid code names a NULL entry (vector/vector.ts, "Value rules"). */
   readonly validity: Validity | null;
-  readonly dictValidity: Validity | null;
   readonly codes: Int32Array | null;
   readonly layout: VectorData["layout"];
   readonly fixedPerRow: number;
-  readonly nullable: boolean;
 }
 
 export interface PackedFramePlan {
@@ -67,7 +65,6 @@ export function resolvePackColumns(columns: readonly Vector[]): ResolvedColumn[]
     let form: 0 | 1 | 2;
     let flat: FlatVector;
     let validity: Validity | null;
-    let dictValidity: Validity | null = null;
     let codes: Int32Array | null = null;
     if (vector.form === "flat") {
       form = 0;
@@ -81,7 +78,6 @@ export function resolvePackColumns(columns: readonly Vector[]): ResolvedColumn[]
       form = 2;
       flat = vector.dictionary;
       validity = vector.validity;
-      dictValidity = vector.dictionary.validity;
       codes = vector.codes;
     }
     const fixedPerRow = fixedRowBytes(flat.data);
@@ -90,11 +86,9 @@ export function resolvePackColumns(columns: readonly Vector[]): ResolvedColumn[]
       form,
       flat,
       validity,
-      dictValidity,
       codes,
       layout: flat.data.layout,
       fixedPerRow,
-      nullable: validity !== null || dictValidity !== null,
     };
   }
   return out;
@@ -162,7 +156,7 @@ function measureColumn(
   at: number,
   n: number,
 ): { readonly varlenBytes: number; readonly hasNulls: boolean; readonly nullsEmpty: boolean } {
-  const { form, flat, validity, dictValidity, codes, layout } = col;
+  const { form, flat, validity, codes, layout } = col;
   if (form === 1) {
     const isNull = validity !== null && !isValidBit(validity, 0);
     if (isNull) return { varlenBytes: 0, hasNulls: true, nullsEmpty: true };
@@ -236,12 +230,9 @@ function measureColumn(
       hasNulls = true;
       continue;
     }
+    if (offsets === null) continue;
     const code = codes?.[row] ?? 0;
-    if (dictValidity !== null && !isValidBit(dictValidity, code)) {
-      hasNulls = true;
-      continue;
-    }
-    if (offsets !== null) bytes += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
+    bytes += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
   }
   return { varlenBytes: bytes, hasNulls, nullsEmpty: false };
 }
@@ -269,7 +260,7 @@ export function planPackedFrame(
     const col = columns[c];
     if (col === undefined) continue;
     fixedPerRow += col.fixedPerRow;
-    if (col.nullable) nullableCount++;
+    if (col.validity !== null) nullableCount++;
     if (col.layout === "varlen") {
       fixedBase += 4;
       varlenCols.push(c);
@@ -335,9 +326,7 @@ export function planPackedFrame(
           }
         } else if (col.validity === null || isValidBit(col.validity, row)) {
           const code = col.codes?.[row] ?? 0;
-          if (col.dictValidity === null || isValidBit(col.dictValidity, code)) {
-            rowVarlen += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
-          }
+          rowVarlen += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
         }
       }
       if (fit > 0 && fixedUpper(fit + 1) + totalVarlen + rowVarlen > budgetBytes) break;
@@ -369,42 +358,23 @@ export function planPackedFrame(
 }
 
 function packValidity(
-  col: ResolvedColumn,
+  { form, validity }: ResolvedColumn,
   selection: Uint16Array | null,
   at: number,
   n: number,
   hasNulls: boolean,
 ): Uint32Array | null {
   if (!hasNulls) return null;
-  const words = (n + 31) >>> 5;
-  const dst = new Uint32Array(words);
-  if (col.form === 1) {
-    // Only reached when constant is NULL -> all bits 0.
+  const dst = new Uint32Array((n + 31) >>> 5);
+  // Only reached when the constant is NULL: all bits 0.
+  if (form === 1 || validity === null) return dst;
+  if (selection === null) {
+    copyValidityRange(validity, at, n, dst);
     return dst;
   }
-  if (col.form === 0 && col.validity !== null) {
-    if (selection === null) {
-      copyValidityRange(col.validity, at, n, dst);
-      return dst;
-    }
-    dst.fill(0xffff_ffff);
-    const src = col.validity;
-    for (let i = 0; i < n; i++) {
-      if (!isValidBit(src, selection[at + i] ?? 0)) {
-        dst[i >>> 5] = (dst[i >>> 5] ?? 0) & ~(1 << (i & 31));
-      }
-    }
-    return dst;
-  }
-  // Dictionary
   dst.fill(0xffff_ffff);
-  const { validity, dictValidity, codes } = col;
   for (let i = 0; i < n; i++) {
-    const row = selection === null ? at + i : (selection[at + i] ?? 0);
-    if (
-      (validity !== null && !isValidBit(validity, row)) ||
-      (dictValidity !== null && !isValidBit(dictValidity, codes?.[row] ?? 0))
-    ) {
+    if (!isValidBit(validity, selection[at + i] ?? 0)) {
       dst[i >>> 5] = (dst[i >>> 5] ?? 0) & ~(1 << (i & 31));
     }
   }
@@ -425,7 +395,6 @@ function packSlot(
 /** Allocates exact-sized buffers and copies `plan.rows` rows into wire-ready `WireFlat` columns. */
 export function materializePackedFrame(
   plan: PackedFramePlan,
-  _types: readonly PhysicalType[],
   selection: Uint16Array | null,
   at: number,
 ): WireFlat[] {

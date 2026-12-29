@@ -550,7 +550,6 @@ export class ResultSink implements Operator {
       if (owned !== null) return owned;
     }
     const input = this.#dictionaryPlan?.columns ?? batch.columns;
-    const types = this.#dictionaryPlan?.types ?? this.types;
     const stage = (frame: FrameStore) =>
       this.#dictionaryPlan === null || this.#dictionaries.stage(this.#dictionaryPlan, frame);
     const count = batch.selection?.count ?? batch.length;
@@ -605,7 +604,7 @@ export class ResultSink implements Operator {
             } else {
               frame.extraBytes += plan.payloadBytes;
               payloadClaimed = true;
-              const flats = materializePackedFrame(plan, types, selection, this.#at);
+              const flats = materializePackedFrame(plan, selection, this.#at);
               const dictPlan = this.#dictionaryPlan;
               frame.columns =
                 dictPlan === null
