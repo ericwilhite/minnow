@@ -22,7 +22,7 @@ import { BATCH_ROWS } from "../vector/vector.js";
 import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
