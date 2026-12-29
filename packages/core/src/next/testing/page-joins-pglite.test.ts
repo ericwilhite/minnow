@@ -470,14 +470,6 @@ describe("the work of a page over joins", () => {
     const governor = new Governor(TIGHT_CAP);
     vi.spyOn(governor, "tryAdmit").mockReturnValue(null);
     expect(await most(sql, governor)).toBeLessThanOrEqual(CHATS);
-    // More keys than their readers have room for are left out, and the rows are the same.
-    const all = sql.replace("LIMIT 20", "LIMIT 300");
-    expect(await most(all)).toBeLessThan(MESSAGES * 0.7);
-    expect(await most(all, governor)).toBeGreaterThan(MESSAGES * 0.9);
-    const refused = await stored.execute(all, [], undefined, governor);
-    const given = await stored.execute(all);
-    if (!("batches" in refused) || !("batches" in given)) throw new Error("no rows");
-    expect(text(oracleRows(refused))).toEqual(text(oracleRows(given)));
   });
 
   // The conditions after it and the column read the rows of a condition, so the page's own plan

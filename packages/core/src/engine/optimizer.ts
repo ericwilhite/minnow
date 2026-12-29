@@ -187,8 +187,21 @@ function recordLateralEqualityDecorrelated(): void {
 }
 
 let activeTableColumns: ReadonlyMap<string, readonly string[]> | undefined;
+/** Whether a name in FROM is a view, which a statement that was only parsed does not show. */
+let activeIsView: ((name: string) => boolean) | undefined;
 let activeSpelling: OptimizeOptions["spelling"];
 let activeCompatiblePartitionKey: OptimizeOptions["compatiblePartitionKey"];
+
+/** Runs `compile` with the views of the catalog known, whose columns may raise. */
+export function compileWithViews<T>(isView: (name: string) => boolean, compile: () => T): T {
+  const outer = activeIsView;
+  activeIsView = isView;
+  try {
+    return compile();
+  } finally {
+    activeIsView = outer;
+  }
+}
 
 /** How the column `reference` of `block`'s sources is spelled (`OptimizeOptions.spelling`). */
 export function columnSpelling(block: CompiledQuery, reference: Expression): Spelling | undefined {
@@ -6527,14 +6540,23 @@ function decorrelateGeneralScalar(
   };
   const boundCondition = buildBoundCondition(rows.limit, rows.limitParameter, rows.offsetParameter);
   // Anchor inner predicates to `probesAlias` so `lower/from.ts` cannot push them below the
-  // correlation join onto unmatched inner rows (e.g. an unmatched key with `1/(x-900)=0`).
+  // correlation join onto unmatched inner rows (e.g. an unmatched key with `1/(x-900)=0`). The
+  // anchor itself moves down to the outer rows, so it reads a column that raises nothing, if any.
+  const outerSources = [block.base, ...block.joins];
+  const anchor =
+    probeReferences[
+      Math.max(
+        0,
+        outerExpressions.findIndex((outer) => computesWithoutError(outer, outerSources)),
+      )
+    ];
   const probeAnchor: Expression | undefined =
-    probeReferences[0] !== undefined
+    anchor !== undefined
       ? {
           kind: "condition",
           operator: "IS NOT DISTINCT FROM",
-          left: clonePlanTree(probeReferences[0]),
-          right: clonePlanTree(probeReferences[0]),
+          left: clonePlanTree(anchor),
+          right: clonePlanTree(anchor),
         }
       : undefined;
   const guardPredicatesWith = (
@@ -9356,6 +9378,79 @@ export function isFallibleFreePredicate(predicate: Predicate): boolean {
   );
 }
 
+/** Whether `expression` raises nothing over columns that are computed already. */
+function cannotRaise(expression: Expression): boolean {
+  return (
+    expression.kind === "wildcard" ||
+    isFallibleFreeExpression(expression) ||
+    (expression.kind === "call" &&
+      ["COUNT", "MIN", "MAX"].includes(expression.name) &&
+      childExpressions(expression).every(cannotRaise))
+  );
+}
+
+/**
+ * Whether `expression` raises nothing and neither do the columns it reads of `sources`, each
+ * followed to where it is computed: a view of `12 / n AS q` divides for a row only where something
+ * reads `q` of it. What is not known here may raise.
+ */
+function computesWithoutError(
+  expression: Expression,
+  sources: readonly TableSource[],
+  known = new Map<TableSource, Map<string, boolean>>(),
+): boolean {
+  if (expression.kind !== "column")
+    return (
+      cannotRaise(expression) &&
+      childExpressions(expression).every(
+        (child) => child.kind === "wildcard" || computesWithoutError(child, sources, known),
+      )
+    );
+  const parts = identifierSource(expression)?.parts ?? expression.reference.split(".");
+  const name = parts.at(-1);
+  // One name may be a column or a whole row, and three a field of a column.
+  if (name === undefined || parts.length > 2) return false;
+  const from =
+    parts.length === 2
+      ? sources.filter(({ alias }) => alias === parts[0])
+      : sources.filter(
+          (source) => source.alias === name || (knownSourceColumns(source)?.includes(name) ?? true),
+        );
+  if (parts.length === 1 && from.some(({ alias }) => alias === name)) return false;
+  return from.length > 0 && from.every((source) => columnCannotRaise(source, name, known));
+}
+
+function columnCannotRaise(
+  source: TableSource,
+  name: string,
+  known: Map<TableSource, Map<string, boolean>>,
+): boolean {
+  const { derived, union, cte, windowed, recursive, workTable } = source;
+  if ((windowed ?? recursive ?? workTable) !== undefined) return false;
+  const blocks = derived !== undefined ? [derived] : (union?.blocks ?? (cte && [cte.body]));
+  if (blocks === undefined) return activeIsView?.(source.table) === false;
+  const columns = known.get(source) ?? new Map<string, boolean>();
+  known.set(source, columns);
+  const before = columns.get(name);
+  if (before !== undefined) return before;
+  const at = (source.columnAliases ?? knownBlockColumns(blocks[0]))?.indexOf(name) ?? -1;
+  const safe =
+    at >= 0 &&
+    blocks.every((block) => {
+      const names = knownBlockColumns(block);
+      if (block.pendingSelectShape !== undefined || names?.[at] === undefined) return false;
+      const sources = [block.base, ...block.joins];
+      const item = block.select[block.select.length === 1 ? 0 : at]?.expression;
+      if (item?.kind !== "wildcard")
+        return item !== undefined && computesWithoutError(item, sources, known);
+      const of =
+        item.table === undefined ? block.base : sources.find((x) => x.alias === item.table);
+      return of !== undefined && columnCannotRaise(of, names[at], known);
+    });
+  columns.set(name, safe);
+  return safe;
+}
+
 /**
  * Whether a correlated subquery raises no error but the one for a second row, whatever outer rows
  * it is computed for. `keys` are the conditions already taken out of it.
@@ -9365,12 +9460,6 @@ function raisesOnlyCardinality(
   keys: readonly CorrelationKey[] = [],
   ...expressions: readonly Expression[]
 ): boolean {
-  const cannotRaise = (expression: Expression): boolean =>
-    expression.kind === "wildcard" ||
-    isFallibleFreeExpression(expression) ||
-    (expression.kind === "call" &&
-      ["COUNT", "MIN", "MAX"].includes(expression.name) &&
-      childExpressions(expression).every(cannotRaise));
   if (block.pendingSelectShape !== undefined) return false;
   for (const { derived, union, windowed, recursive, cte } of [block.base, ...block.joins]) {
     if ((union ?? windowed ?? recursive ?? cte) !== undefined) return false;
@@ -9386,9 +9475,10 @@ function raisesOnlyCardinality(
 
 /**
  * The distinct outer rows a subquery is computed for. `plain`: the subquery raises at most the
- * error for a second row (`raisesOnlyCardinality`). Then the last joins of the block that are an
- * EXISTS or IN before it stay out: they cost each subquery a join and a grouping of their own, and
- * the caller holds that error back (`skippedFilter`).
+ * error for a second row (`raisesOnlyCardinality`). Then, if the outer columns it reads raise
+ * nothing either (`computesWithoutError`), the last joins of the block that are an EXISTS or IN
+ * before it stay out: they cost each subquery a join and a grouping of their own, and the caller
+ * holds that error back (`skippedFilter`).
  */
 export function outerProbeBlockWithMeta(
   block: CompiledQuery,
@@ -9407,7 +9497,10 @@ export function outerProbeBlockWithMeta(
     extraPredicates,
     shareRows,
     plain &&
-      outerExpressions.every(isFallibleFreeExpression) &&
+      [
+        ...outerExpressions,
+        ...extraPredicates.flatMap((predicate) => [predicate.left, predicate.right]),
+      ].every((expression) => computesWithoutError(expression, [block.base, ...block.joins])) &&
       extraPredicates.every(isFallibleFreePredicate),
   );
   const retainedJoins = block.joins.slice(0, prefix.lastSource);
