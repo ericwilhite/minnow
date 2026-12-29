@@ -104,7 +104,6 @@ const cases: ReadonlyArray<readonly [string, string, unknown]> = [
     `INSERT INTO last VALUES (NEW.id, ${wide("NEW.p")})`,
     [...OLD, [7, LONG, "k"], KEPT],
   ],
-  ["DELETE", `DELETE FROM last WHERE id < 2 AND p <> ${wide("NEW.p")}`, [KEPT]],
   [
     "UPDATE",
     `UPDATE last SET p = ${wide("NEW.p")} WHERE id < 2`,
@@ -119,6 +118,19 @@ it.each(cases)("a nested trigger's %s waits for memory", async (_, body, expecte
   expect(other).toEqual({ taken: true, given: true });
   undo();
   expect(await rows()).toEqual(expected);
+  await close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("a nested trigger's DELETE needs none of the memory that others hold", async () => {
+  const { governor, write, rows, close } = await open(
+    `DELETE FROM last WHERE id < 2 AND p <> ${wide("NEW.p")}`,
+  );
+  const other = starve(governor, 100_000, null);
+  await write();
+  expect(other).toEqual({ taken: true, given: false });
+  undo();
+  expect(await rows()).toEqual([KEPT]);
   await close();
   expect(governor.usedBytes).toBe(0);
 });

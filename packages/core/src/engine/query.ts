@@ -6272,6 +6272,13 @@ class Parser {
     const checks: Array<{ name: string; sql: string }> = [];
     const foreignKeys: ForeignKeyDefinition[] = [];
     const uniqueConstraints: UniqueConstraintDefinition[] = [];
+    /** Constraints written without a name: theirs is chosen once all are known. */
+    const unnamed = new Set<{ name: string }>();
+    const constraint = <T extends { name: string }>(entry: T, name: string | undefined): T => {
+      if (name === undefined) unnamed.add(entry);
+      else entry.name = name;
+      return entry;
+    };
     let primaryKey: string[] | undefined;
     const constraintColumns = (): string[] => {
       this.#expectPunctuation("(");
@@ -6305,7 +6312,7 @@ class Parser {
           this.#keyword("KEY");
           const names = constraintColumns();
           foreignKeys.push(
-            this.#references(constraintName ?? `${table}_${names.join("_")}_fkey`, names),
+            constraint(this.#references(`${table}_${names.join("_")}_fkey`, names), constraintName),
           );
           if (!this.#punctuation(",")) break;
           continue;
@@ -6321,19 +6328,16 @@ class Parser {
         if (this.#isKeyword("UNIQUE")) {
           this.#keyword("UNIQUE");
           const names = constraintColumns();
-          uniqueConstraints.push({
-            name: constraintName ?? `${table}_${names.join("_")}_key`,
-            columns: names,
-          });
+          uniqueConstraints.push(
+            constraint({ name: `${table}_${names.join("_")}_key`, columns: names }, constraintName),
+          );
           if (!this.#punctuation(",")) break;
           continue;
         }
         if (!this.#isKeyword("CHECK")) {
           throw new TypeError("Expected PRIMARY KEY, UNIQUE, CHECK, or FOREIGN KEY");
         }
-        checks.push(
-          this.#checkConstraint(constraintName ?? `${table}_check_${String(checks.length + 1)}`),
-        );
+        checks.push(constraint(this.#checkConstraint(table, constraintName), constraintName));
         if (!this.#punctuation(",")) break;
         continue;
       }
@@ -6389,34 +6393,36 @@ class Parser {
           continue;
         }
         if (this.#isKeyword("CONSTRAINT")) {
-          // `CONSTRAINT name` before a column constraint names a CHECK or FOREIGN KEY; the
-          // name of a PRIMARY KEY, UNIQUE, or NOT NULL constraint is informational here.
+          // `CONSTRAINT name` before a column constraint names a CHECK, FOREIGN KEY, or UNIQUE;
+          // the name of a PRIMARY KEY or NOT NULL constraint is informational here.
           this.#keyword("CONSTRAINT");
           const constraintName = this.#identifier();
           if (this.#isKeyword("CHECK")) {
-            checks.push(this.#checkConstraint(constraintName));
+            checks.push(this.#checkConstraint(table, constraintName));
             continue;
           }
           if (this.#isKeyword("REFERENCES")) {
             foreignKeys.push(this.#references(constraintName, [name]));
             continue;
           }
-          if (
-            this.#isKeyword("PRIMARY") ||
-            this.#isKeyword("UNIQUE") ||
-            this.#isKeyword("NOT") ||
-            this.#isKeyword("NULL")
-          ) {
+          if (this.#isKeyword("UNIQUE")) {
+            this.#keyword("UNIQUE");
+            uniqueConstraints.push({ name: constraintName, columns: [name] });
+            continue;
+          }
+          if (this.#isKeyword("PRIMARY") || this.#isKeyword("NOT") || this.#isKeyword("NULL")) {
             continue;
           }
           throw new TypeError(`Expected a constraint after CONSTRAINT ${constraintName}`);
         }
         if (this.#isKeyword("CHECK")) {
-          checks.push(this.#checkConstraint(`${table}_${name}_check`));
+          checks.push(constraint(this.#checkConstraint(table), undefined));
           continue;
         }
         if (this.#isKeyword("REFERENCES")) {
-          foreignKeys.push(this.#references(`${table}_${name}_fkey`, [name]));
+          foreignKeys.push(
+            constraint(this.#references(`${table}_${name}_fkey`, [name]), undefined),
+          );
           continue;
         }
         if (this.#isKeyword("PRIMARY") || this.#isKeyword("UNIQUE")) {
@@ -6428,7 +6434,9 @@ class Parser {
             nullable = false;
           } else {
             this.#keyword("UNIQUE");
-            uniqueConstraints.push({ name: `${table}_${name}_key`, columns: [name] });
+            uniqueConstraints.push(
+              constraint({ name: `${table}_${name}_key`, columns: [name] }, undefined),
+            );
           }
           continue;
         }
@@ -6476,13 +6484,26 @@ class Parser {
       if (!declared.has(name)) throw new TypeError(`Constraint column is not declared: ${name}`);
     }
     for (const check of checks) {
-      for (const column of rowColumnNames(compileCheckExpression(check.sql, check.name), table)) {
+      const label = unnamed.has(check) ? `(${check.sql})` : check.name;
+      const read = new Set(rowColumnNames(compileCheckExpression(check.sql, label), table));
+      for (const column of read) {
         if (!declared.has(column)) {
-          throw new TypeError(
-            `CHECK ${check.name} refers to a column this table has no: ${column}`,
-          );
+          throw new TypeError(`CHECK ${label} refers to a column this table has no: ${column}`);
         }
       }
+      const [column] = read;
+      if (unnamed.has(check) && read.size === 1 && column !== undefined)
+        check.name = `${table}_${column}_check`;
+    }
+    this.#oneKeyPerColumns(uniqueConstraints, primaryKey, unnamed);
+    // PostgreSQL names the checks first, then the keys, then the foreign keys, and numbers a name
+    // that is taken: t_x_fkey, t_x_fkey1, t_x_fkey2. (One written later than that repeats it.)
+    const taken = new Set<string>();
+    for (const entry of [...checks, ...uniqueConstraints, ...foreignKeys]) {
+      const base = entry.name;
+      if (unnamed.has(entry))
+        for (let n = 1; taken.has(entry.name); n++) entry.name = base + String(n);
+      taken.add(entry.name);
     }
     for (const column of columns) {
       if (column.defaultValue !== undefined && column.generatedValue !== undefined) {
@@ -6547,6 +6568,30 @@ class Parser {
       [tableQuoted, ...columnQuoted],
     );
     return created;
+  }
+
+  /**
+   * UNIQUE over the columns of the primary key, or of an earlier UNIQUE, adds no key of its own. Its
+   * name goes to the earlier one if that has none.
+   */
+  #oneKeyPerColumns(
+    unique: UniqueConstraintDefinition[],
+    primaryKey: readonly string[] | undefined,
+    unnamed: Set<{ name: string }>,
+  ): void {
+    const same = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((name, k) => name === b[k]);
+    const kept: UniqueConstraintDefinition[] = [];
+    for (const key of unique) {
+      if (primaryKey !== undefined && same(primaryKey, key.columns)) continue;
+      const first = kept.find((one) => same(one.columns, key.columns));
+      if (first === undefined) kept.push(key);
+      else if (unnamed.has(first) && !unnamed.has(key)) {
+        first.name = key.name;
+        unnamed.delete(first);
+      }
+    }
+    unique.splice(0, unique.length, ...kept);
   }
 
   /**
@@ -6658,23 +6703,26 @@ class Parser {
   /**
    * `CHECK (expression)`: the text is kept as written so the catalog stores what the author
    * declared, and compiled once here to reject a constraint the engine could never evaluate.
+   * One without a name is called by its text in errors: what it reads decides its name.
    */
-  #checkConstraint(fallbackName: string): { name: string; sql: string } {
+  #checkConstraint(table: string, name?: string): { name: string; sql: string } {
     this.#keyword("CHECK");
     const open = this.#peek();
     this.#expectPunctuation("(");
     const expression = this.#expression();
     const close = this.#peek();
     this.#expectPunctuation(")");
+    const sql = this.text.slice(open.start + 1, close.start).trim();
     if (hasAggregate(expression) || containsWindow(expression)) {
       throw new TypeError(
         `${containsWindow(expression) ? "window" : "aggregate"} functions are not allowed in check constraints`,
       );
     }
     if (containsParameter(expression)) {
-      throw new TypeError(`CHECK ${fallbackName} cannot take a parameter`);
+      const label = name ?? `(${sql})`;
+      throw new TypeError(`CHECK ${label} cannot take a parameter`);
     }
-    return { name: fallbackName, sql: this.text.slice(open.start + 1, close.start).trim() };
+    return { name: name ?? `${table}_check`, sql };
   }
 
   /** Parses one whole expression and nothing else — the form a CHECK constraint stores. */

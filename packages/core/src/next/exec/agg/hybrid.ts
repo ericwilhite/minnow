@@ -71,6 +71,8 @@ export const HYBRID_IO_BYTES = 2 << 20;
  * the batch it is staged in and that batch's page (64 KiB each, checkpoint.ts), and the directory.
  */
 export const LEAST_HYBRID_IO_BYTES = 640 << 10;
+/** The least room worth taking for them. */
+const IO_PART_BYTES = 128 << 10;
 /** An output batch's size: a pass keeps twice this free for it, so the rest can hold groups. */
 const OUTPUT_TARGET_BYTES = 256 << 10;
 /** Pool room the write buffers leave: one step's keys, staging page, encoder and directory. */
@@ -208,6 +210,8 @@ export class HybridAggregateOperator implements Operator {
   readonly #grants: SortGrants;
   readonly #hashGrant: Grant;
   readonly #ioPool: Pool;
+  /** What the I/O pool still lacks of its usual size. */
+  #missingIo: number;
   readonly #files: SpillFiles;
   readonly #buffers: WriteBuffers;
   readonly #pages: PageWriter;
@@ -287,6 +291,7 @@ export class HybridAggregateOperator implements Operator {
     this.#hashGrant = this.#grants.fork(shared.hashMinimum, 0);
     const ioGrant = this.#grants.fork(shared.ioMinimum, 1);
     this.#ioPool = new Pool(new Charge(ioGrant), shared.ioMinimum);
+    this.#missingIo = Math.max(0, HYBRID_IO_BYTES - shared.ioMinimum);
     this.#buffers = shared.resume?.buffers ?? new WriteBuffers();
     this.#files =
       shared.resume?.files ?? new SpillFiles(shared.spill, shared.queryId, this.#buffers);
@@ -357,10 +362,30 @@ export class HybridAggregateOperator implements Operator {
       },
     );
   }
-  /** Rows begin to leave memory: takes the room of the usual buffers, if the grant has it. */
+  /**
+   * Takes the room of the usual buffers, or as much as the grant has. Rows leave memory once the
+   * groups have taken the rest of the grant, so a pass asks when its groups hold as much, and again
+   * while it sets rows aside. With the least buffers no file has a write buffer, and each short
+   * page is a write of its own.
+   */
   #fillPool(): void {
-    const missing = HYBRID_IO_BYTES - this.shared.ioMinimum;
-    if (missing > 0) this.#ioPool.grow(missing);
+    for (
+      let part = this.#missingIo;
+      part >= IO_PART_BYTES;
+      part = Math.min(part, this.#missingIo)
+    ) {
+      if (this.#ioPool.grow(part)) this.#missingIo -= part;
+      else part = Math.floor(part / 2);
+    }
+  }
+  /** Rows are about to leave memory: `#fillPool`, with what others can give back. */
+  async #fundPool(): Promise<void> {
+    this.#fillPool();
+    if (this.#missingIo < IO_PART_BYTES) return;
+    const { grant } = this.#io.context;
+    await grant.reclaimRoom?.(this.#missingIo, this.#controller.signal);
+    this.#fillPool();
+    this.#check();
   }
   #dir(): TapeDirectory {
     if (this.#directory === null) this.#fillPool();
@@ -440,6 +465,7 @@ export class HybridAggregateOperator implements Operator {
         this.#grants.stateCapacity(this.#hashGrant),
         "has no room for one more group's row",
       );
+    await this.#fundPool();
     await this.#parts?.drain();
     this.#checkpoint = new GroupCheckpoint(this.#dir(), this.rel.groupBy.length);
     await this.#checkpoint.save(
@@ -538,6 +564,11 @@ export class HybridAggregateOperator implements Operator {
     const count = batch.selection?.count ?? batch.length;
     if (count === 0) return "ready";
     this.#passRead += count;
+    if (
+      this.#missingIo >= IO_PART_BYTES &&
+      (this.#frozen !== null || this.#workspace.used > this.#missingIo)
+    )
+      this.#fillPool();
     if (!this.#evicted && this.#frozen === null && !this.#slice.due()) {
       const previous = this.#resident;
       const keys = this.#workspace.used + this.#hash.keyGrowthBytes(batch);
@@ -795,6 +826,7 @@ export class HybridAggregateOperator implements Operator {
     if (!table) throw new Error("Variable scalar state needs eviction, not new-group spilling");
     // A freeze stops admission permanently for this pass, including key IDs assigned
     // in preparation but never transitioned. They are not resident groups.
+    await this.#fundPool();
     // Keys read by now may have filled the pool past its size.
     await this.#io.need(FREEZE_BYTES);
     this.#check();

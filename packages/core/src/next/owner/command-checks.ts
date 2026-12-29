@@ -555,46 +555,75 @@ export class NativeCommandChecks {
   }
 
   /** Unchanged and NULL OLD keys have no RI action. Save equality bytes in prepaid
-   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. */
+   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode.
+   * `columnId`: asks about this column of the key alone. */
   parentKeyChanged(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
+    columnId?: number,
   ): Promise<boolean> {
-    return this.#work(signal, (stop) => {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        columnIds = columnId === undefined ? index.columnIds : [columnId],
+        old = await this.#key(row, index, columnIds, stop, "old"),
+        previous = this.#previous ?? invalid();
+      if (!old) return false;
+      if (old.length > previous.length) invalid();
+      previous.set(old);
+      const length = old.length,
+        next = await this.#key(row, index, columnIds, stop, "new");
+      if (next?.length !== length) return true;
+      for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
+      return false;
+    });
+  }
+  /** Whether `row` had the values of the key `indexId` in the columns `others` too before its change. */
+  hadInBoth(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    others: readonly number[],
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid();
-      return this.#keyChanges(row, index, index.columnIds, stop);
+      return this.#sameKey(row, index.columnIds, row, others, index, stop);
     });
   }
-  /** Whether writing `row`, a child, changes its reference. */
-  referenceChanges(
-    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+  /** Whether `child` references the key that `parent` had before its change. */
+  referencesOldKey(
+    child: Pick<AcceptedCommandRow, "tableId" | "images">,
     fk: ForeignKeyDef,
+    parent: Pick<AcceptedCommandRow, "tableId" | "images">,
     signal: AbortSignal,
   ): Promise<boolean> {
-    return this.#work(signal, (stop) => {
-      const parent = tableOf(this.scope.statement.catalog, fk.parentTableId),
-        index = parent.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid();
-      return this.#keyChanges(row, index, fk.columnIds, stop);
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, fk.parentTableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid();
+      return this.#sameKey(child, fk.columnIds, parent, index.columnIds, index, stop);
     });
   }
-  async #keyChanges(
-    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+  /** Whether two rows had the same values, as a key of `index`, in some of their columns each. */
+  async #sameKey(
+    a: Pick<AcceptedCommandRow, "tableId" | "images">,
+    aColumns: readonly number[],
+    b: Pick<AcceptedCommandRow, "tableId" | "images">,
+    bColumns: readonly number[],
     index: IndexDef,
-    ids: readonly number[],
     signal: AbortSignal,
   ): Promise<boolean> {
-    const old = await this.#key(row, index, ids, signal, "old"),
+    const held = await this.#key(a, index, aColumns, signal, "old"),
       previous = this.#previous ?? invalid();
-    if (!old) return false;
-    if (old.length > previous.length) invalid();
-    previous.set(old);
-    const length = old.length,
-      next = await this.#key(row, index, ids, signal, "new");
-    if (next?.length !== length) return true;
-    for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
-    return false;
+    if (!held) return false;
+    if (held.length > previous.length) invalid();
+    previous.set(held);
+    const length = held.length,
+      key = await this.#key(b, index, bColumns, signal, "old");
+    if (key?.length !== length) return false;
+    for (let i = 0; i < length; i++) if (previous[i] !== key[i]) return false;
+    return true;
   }
   /** A NULL NEW reference has no child check. Unlike parent actions, NULL OLD to
    * non-NULL NEW is a change and must not be silently skipped. */
@@ -696,6 +725,23 @@ export class NativeCommandChecks {
         key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
       const names = uniqueViolationNames(catalog, table.id, indexId);
       return new UniqueViolationError(table.id, indexId, key.slice(), names);
+    });
+  }
+  /** The refusal (23503) of a child that got the key of `row` when no row held it any more. */
+  missingParentRefusal(
+    child: TableDef,
+    fk: ForeignKeyDef,
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    signal: AbortSignal,
+  ): Promise<Error> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
+        key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
+      return new ForeignKeyViolationError(child.id, fk.id, "missingParent", key.slice(), {
+        tableName: child.name,
+        constraintName: fk.name,
+      });
     });
   }
   /** Whether two rows of one parent table left the same key. */

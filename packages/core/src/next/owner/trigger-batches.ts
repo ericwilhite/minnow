@@ -290,7 +290,7 @@ export class TriggerBatches implements TableRowTriggers {
   capture(
     tableId: number,
     event: TriggerEvent,
-    old: readonly Vector[] | null,
+    old: ReadonlyArray<Vector | undefined> | null,
     next: readonly Vector[] | null,
     rows: Uint16Array | null,
     count: number,

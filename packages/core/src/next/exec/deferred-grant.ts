@@ -43,14 +43,6 @@ export class DeferredGrant implements Grant {
     this.#onClose = null;
     return target;
   }
-  /** Retention moves ordinary allocation from the installed account without exposing a stale
-   * target across a phase handoff. The synchronous callback must publish ownership atomically. */
-  adopt(take: (source: Grant, bytes: number) => boolean, bytes: number): boolean {
-    if (this.#closed || this.#target === null) return false;
-    return this.#target instanceof ReservedGrant
-      ? this.#target.adopt(take, bytes)
-      : take(this.#target, bytes);
-  }
   get inner(): Grant | null {
     return this.#target;
   }

@@ -33,7 +33,11 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
 import type { NativeGrantGroupOptions } from "../memory/governor.js";
-import { createReach, ROW_WAIT_RECLAIM_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  READ_AFTER_REFUSAL_REACH,
+  ROW_WAIT_RECLAIM_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { rowsOf } from "../write/test-support.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -251,6 +255,61 @@ it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionErro
     await core.close();
   }
 }, 60_000);
+
+// Statement atomicity: the wide rows that a refused UPDATE staged are not there for a later read,
+// and so they take none of its memory. A read of the four short rows runs at the same cap.
+it.each(seedsFor("next-read-after-refusal", [0x6203, 0x6204]))(
+  "reads the old rows at the cap that refused an UPDATE of them (seed %i)",
+  async (seed) => {
+    const reach = createReach("read after a refusal", READ_AFTER_REFUSAL_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<readonly [cap: number, least: number, most: number]>(
+          [24, 2.5, 5],
+          [28, 3.4, 4],
+          [32, 4.6, 5.2],
+          [40, 4.9, 5.5],
+        ),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        async ([cap, least, most], at) => {
+          reach.beginHistory();
+          const core = new StorageCore();
+          Object.defineProperty(core.harness, "governor", { value: new Governor(cap * MiB) });
+          await core.open();
+          try {
+            await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+            await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+            const bytes = Math.round((least + (most - least) * at) * 1_000_000);
+            const refusal = await core.execute("UPDATE t SET v = $1", ["x".repeat(bytes)]).then(
+              () => null,
+              (error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+            );
+            if (refusal === null) return;
+            expect(refusal).toMatchObject(TYPED);
+            reach.reach(
+              /write path (memtable|metadata)/u.test(refusal.message)
+                ? "refused after it staged rows"
+                : "refused before its first row",
+            );
+            for (const order of ["", " ORDER BY id", " ORDER BY v"]) {
+              const rows = await core.execute(`SELECT id, v FROM t${order}`);
+              if (!("batches" in rows)) throw new Error("Expected SELECT rows");
+              expect(
+                oracleRows(rows),
+                `${String(bytes)} bytes at ${String(cap)} MiB${order}`,
+              ).toEqual(["a", "b", "c", "d"].map((v, i) => ({ id: i + 1, v })));
+            }
+          } finally {
+            await core.close();
+          }
+        },
+      ),
+      { seed, numRuns: 16 },
+    );
+    reach.assertReached();
+  },
+  120_000,
+);
 
 it("writes four values of 3,000,000 bytes at 28 MiB", async () => {
   Governor.stallAfterMs = 5_000;

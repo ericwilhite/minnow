@@ -23,6 +23,7 @@ export const TYPES: Readonly<Record<string, PhysicalType>> = {
   int64: { kind: "int64" },
   timestamp: { kind: "timestamp", zoned: true },
   decimal: { kind: "decimal", precision: null, scale: null },
+  "wide decimal": { kind: "decimal", precision: 600, scale: null },
   interval: { kind: "interval" },
   uuid: { kind: "uuid" },
   text: { kind: "text" },
@@ -65,6 +66,15 @@ function dataOf(type: PhysicalType, values: readonly number[], draw: Draw): Vect
       };
     case "decimal": {
       const perSlot = draw(2) === 0;
+      if (type.precision !== null)
+        return {
+          layout: "decimal",
+          scale: perSlot ? null : 2,
+          scales: perSlot ? new Uint16Array(values.length).fill(2) : null,
+          // 1 to about 300 digits, positive and negative.
+          coefficients: { repr: "wide", values: values.map((v) => (-7n) ** BigInt(v * 43)) },
+          specials: null,
+        };
       return {
         layout: "decimal",
         scale: perSlot ? null : 2,

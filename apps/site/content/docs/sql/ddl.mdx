@@ -34,6 +34,10 @@ CREATE TABLE order_items (
 
 `UNIQUE` follows PostgreSQL: the column takes any number of `NULL`s unless it is also `NOT NULL`. In a table with no `PRIMARY KEY`, the first `UNIQUE` constraint on one `NOT NULL` column is the row key that batch writes such as `db.upsert()` use.
 
+A constraint without a name gets the one PostgreSQL gives it, and errors report it: `order_items_quantity_check`, `order_items_order_id_line_no_key`, or `order_items_order_id_fkey`. A `CHECK` that does not read exactly one column is named after the table alone: `order_items_check`. When another constraint of the table has the name, a number follows, as in `order_items_order_id_fkey1`. Unlike in PostgreSQL, constraints of two tables can have the same name, and names longer than 63 bytes are not shortened.
+
+Errors for the row key always report `order_items_pkey`. That includes a `UNIQUE`, even one with a name of its own, that covers the same column as the `PRIMARY KEY` or is the row key itself.
+
 ## Data types & JavaScript mapping
 
 Minnow preserves exact precision across the wire — numbers never silently lose bits and timestamps never truncate to milliseconds:
@@ -92,7 +96,7 @@ CREATE INDEX idx_orders_customer_date ON orders (customer_id, placed_at DESC)
 CREATE UNIQUE INDEX idx_customers_email ON customers (email)
 ```
 
-- Unique indexes and primary keys are checked when a statement ends. `UPDATE t SET n = n + 1` works on a unique `n`; PostgreSQL checks after each row and can refuse it. If other tables reference `n` with `ON UPDATE CASCADE`, each child row stays with its own parent row. One case fails with `23505`, as in PostgreSQL: the column that references `n` is itself unique, and a trigger or a second foreign key with an `ON UPDATE` clause changes that child table too.
+- Unique indexes and primary keys are checked when a statement ends. `UPDATE t SET n = n + 1` works on a unique `n`; PostgreSQL checks after each row and can refuse it. If other tables reference `n` with `ON UPDATE CASCADE`, each child row stays with its own parent row. One case fails with `23505`, as in PostgreSQL: the column that references `n` is itself unique, and a trigger or a second foreign key with an `ON UPDATE` clause changes that child table too. If the new value reaches one child column through two foreign keys, one row cannot take the value of another in the same `UPDATE` (`0A000`): see [when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
 - Multi-column indexes support mixed `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST` directions.
 - You can add an index to a table of any size. Keys that do not fit in memory are [sorted in parts on storage](/docs/engine/memory#automatic-spilling-to-storage), so the index can be larger than the memory cap.
 - An indexed text key can hold about 13,000 characters (16,384 for a single-column primary key). If a value in a non-unique secondary index is longer, Minnow keeps your write succeeding and marks only that index invalid (`checkIntegrity()` reports it; once the oversized value is fixed, `db.reindex()` rebuilds it online). Primary keys and unique indexes refuse a key that is too long with `IndexKeyLimitError` (SQLSTATE `54000`).

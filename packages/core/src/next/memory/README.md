@@ -68,7 +68,9 @@ statement for something its own statement does not need.
   (`testing/cap-walk.test.ts`). The least step of a scan is one row, with room for that row's bytes
   alone. When memory is refused to it, the scan first gives back the buffers of its earlier batches.
   A plan that leaves less than its widest row free, the reserve aside, takes its smaller forms as one
-  over the cap does: its expressions grow into what it leaves.
+  over the cap does: its expressions grow into what it leaves. Two steps of one operator that run at
+  once, a window's row to storage and the merge step under it that made the row, borrow from the one
+  progress room that the plan reserved.
 - **In turn.** A join reads its build side to the end before its probe side, and a set operation one
   input after the other. The operators under such inputs take their shares of one grant, one input
   after the other, so the plan reserves for the largest input and not for the sum
@@ -194,8 +196,8 @@ everything the waiting session requests keep. One that needs their memory waits 
   When nothing does, the backstop refuses it, since it lacks room, and those behind it get theirs.
 - A read refused only because the owner's work goes first (`BehindOwnWorkError`), or because other
   reads run beside it (`BesideOthersError`), starts over when its caller has seen nothing of it
-  (`owner/starting-over.ts`). It gives everything back, its snapshot too, and waits until those reads
-  have ended. Reads that start over run one at a time. A read that only open cursors or live queries
+  (`owner/starting-over.ts`). It gives everything back, its snapshot and the room for its result
+  too, and waits until those reads have ended. Reads that start over run one at a time. A read that only open cursors or live queries
   keep from its memory does not start over: nothing says that they will end.
 - Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
   maintenance too. One that did not would leave new writers at the turnstile.
@@ -238,8 +240,9 @@ The safety order is only as exact as each holder's figure. So the governor also 
 anything waits (`watchQuiet`). When nothing has moved for three ticks of 100 ms, and nothing that
 runs could free memory, the youngest waiting statement is refused.
 
-- **What runs.** A grant that no waiter keeps counts as running work. The write path's own work holds
-  no such grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
+- **What runs.** A grant that no waiter keeps counts as running work. Idle credit that queries in
+  phases share does not: the head of the queue has it already. The write path's own work holds no such
+  grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
   is in flight, and it moves when one starts or settles.
 - **What must be named.** All that the statement with the writer's turn keeps is named in
   `StatementImpl.keptWhileWaiting`. A grant left out looks like running work, and the wait is never

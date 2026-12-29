@@ -141,6 +141,10 @@ function serializeWireError(error: unknown, depth = 0): WireError {
   };
 }
 
+function hasMinnowCode({ props }: WireError): boolean {
+  return typeof props?.code === "string" && props.code.startsWith("MINNOW_");
+}
+
 function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Error {
   const cause =
     serialized.cause === undefined ? undefined : rehydrateWireError(serialized.cause, registry);
@@ -167,10 +171,7 @@ function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Err
     if (typeof builtin === "function") {
       Object.setPrototypeOf(error, (builtin as { prototype: object }).prototype);
     }
-  } else if (
-    typeof serialized.props?.code === "string" &&
-    serialized.props.code.startsWith("MINNOW_")
-  ) {
+  } else if (hasMinnowCode(serialized)) {
     Object.setPrototypeOf(error, MinnowError.prototype);
   }
   Object.defineProperty(error, "message", {
@@ -195,6 +196,24 @@ function rehydrateWireError(serialized: WireError, registry: ErrorRegistry): Err
   }
   if (serialized.props !== undefined) Object.assign(error, serialized.props);
   return error;
+}
+
+/**
+ * The classes to rebuild `wire` with where `error`, which it was made from, still is: its own and
+ * its causes'. A registry would do the same, and bring every error class with it. `wire` may also
+ * be the refusal to copy `error` (live/errors.ts), so `MemoryAdmissionError` is always known.
+ */
+export function errorClasses(error: unknown, wire: WireError): ErrorRegistry {
+  const classes = new Map<string, new (...args: never[]) => Error>();
+  let from = error;
+  for (let copy: WireError | undefined = wire; copy !== undefined; copy = copy.cause) {
+    if (!(from instanceof Error)) break;
+    if (hasMinnowCode(copy))
+      classes.set(copy.name, from.constructor as new (...args: never[]) => Error);
+    // Only a cause that was copied is read: any other may be a getter of the application's.
+    if (copy.cause !== undefined) from = from.cause;
+  }
+  return classes.set("MemoryAdmissionError", MemoryAdmissionError);
 }
 
 /** Shared error classes re-exported for the client API. */
@@ -676,10 +695,4 @@ export const sqlErrorRegistry: ErrorRegistry = new Map<string, new (...args: nev
   ["BatchTooLargeError", BatchTooLargeError],
   ["SequenceExhaustedError", SequenceExhaustedError],
   ["IndexKeyLimitError", IndexKeyLimitError],
-]);
-
-/** Every error a client rebuilds by default: the SQL errors, then the owner's own. */
-export const defaultErrorRegistry: ErrorRegistry = new Map([
-  ...sqlErrorRegistry,
-  ...ownerErrorRegistry,
 ]);
