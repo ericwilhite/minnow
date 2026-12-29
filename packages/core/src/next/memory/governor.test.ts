@@ -495,6 +495,25 @@ describe("loan races", () => {
     await reserveIntact(governor);
   });
 
+  it("asks a step's memory back after its task, also while its loan is in use", async () => {
+    const governor = new Governor(16 * MiB);
+    const rest = await governor.admit({ label: "rest", minimumBytes: 13 * MiB, spillable: false });
+    const step = await governor.admit({ label: "step", minimumBytes: 0, spillable: true });
+    expect(await step.reclaimRoom?.(4096, undefined, true)).toBe(true);
+    expect(step.allocate(4096)).toBe(true);
+    const waiting = governor.admit({ label: "waiting", minimumBytes: 2 * MiB, spillable: false });
+    const loan = await step.borrow(1024);
+    expect(step.allocate(1024)).toBe(true);
+    // An error thrown by the timer would be uncaught, and fail the run.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    step.free(1024);
+    loan.repay();
+    rest.close();
+    (await waiting).close();
+    step.close();
+    await reserveIntact(governor);
+  });
+
   it("loan-backed bytes leave only through repay", async () => {
     const governor = new Governor(16 * MiB);
     const a = await governor.admit({ label: "a", minimumBytes: 14 * MiB, spillable: true });
@@ -530,9 +549,11 @@ describe("loan races", () => {
       "releaseRefused",
       "repaid",
       "repayRefused",
+      "releaseNothingBesideLoan",
+      "keptForStepBesideLoan",
       "chargeRefused",
     ] as const;
-    // Each state must be entered in at least 6 of the 60 histories (observed: 7–60).
+    // Each state must be entered in at least 6 of the 90 histories.
     const reach = createReach("governor interleavings", states, { minimum: 6 });
     const cancelled = new Error("cancelled");
     const done = new Error("done");
@@ -541,7 +562,7 @@ describe("loan races", () => {
       new Promise<void>((resolve) => {
         setTimeout(resolve, 0);
       });
-    for (let seed = 1; seed <= 60; seed++) {
+    for (let seed = 1; seed <= 90; seed++) {
       reach.beginHistory();
       let state = seed;
       const random = () => {
@@ -576,6 +597,7 @@ describe("loan races", () => {
       let queuedAdmissions = 0;
       const aborts: AbortController[] = [];
       const pending: Array<Promise<unknown>> = [];
+      const kept: Live[] = [];
       const releasable = (live: Live) => live.grant.held - live.grant.allocated - live.grant.loaned;
       const check = (step: string) => {
         // Exact accounting: every charged byte is a delivered grant's or the cache's.
@@ -693,7 +715,9 @@ describe("loan races", () => {
           }
         } else if (roll < 0.62) {
           const before = { held: live.grant.held, used: governor.usedBytes };
-          if (amount > releasable(live)) {
+          // Nothing can always be returned, also while the loan's bytes are in use.
+          if (amount === 0 && releasable(live) < 0) reach.reach("releaseNothingBesideLoan");
+          if (amount > Math.max(0, releasable(live))) {
             expect(() => {
               live.grant.release(amount);
             }).toThrow(LoanBackedReleaseError);
@@ -719,6 +743,13 @@ describe("loan races", () => {
           target.loan = null;
           target.grant.close();
           grants.splice(grants.indexOf(target), 1);
+        } else {
+          // A step keeps its memory until its task ends. Prefer one that holds a loan, and let it
+          // use all it has.
+          const target = pick(grants.filter((entry) => entry.loan !== null)) ?? live;
+          target.grant.keepForStep?.();
+          target.grant.allocate(target.grant.held - target.grant.allocated);
+          kept.push(target);
         }
       };
       for (let step = 0; step < 80; step++) {
@@ -730,6 +761,14 @@ describe("loan races", () => {
           await ticks(Math.floor(random() * 4));
         }
         await quiesce();
+        if (kept.length > 0) {
+          if (queuedAdmissions > 0 && kept.some((live) => !live.closed && releasable(live) < 0))
+            reach.reach("keptForStepBesideLoan");
+          kept.length = 0;
+          // What was asked of the grants meanwhile is asked again now.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          await quiesce();
+        }
         if (queuedAdmissions > 0) reach.reach("admissionQueued");
         if (governor.loanedBytes > 0) reach.reach("stepWithLoan");
         check(`seed ${String(seed)} step ${String(step)}`);
