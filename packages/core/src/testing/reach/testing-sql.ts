@@ -3568,6 +3568,8 @@ export const COMPACT_JOIN_REACH = [
   "a partition split again",
   "spilled in a query that ends by itself",
   "spilled in a cursor",
+  "stored rows",
+  "rows in memory",
 ] as const;
 
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */

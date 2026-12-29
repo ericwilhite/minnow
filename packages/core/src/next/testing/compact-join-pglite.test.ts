@@ -19,6 +19,7 @@ import { HashJoin } from "../exec/join.js";
 import { Governor } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { BATCH_ROWS } from "../vector/vector.js";
+import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
@@ -178,7 +179,11 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
                 await pg.exec(sql);
               }
             }
-            if (stored) await core.harness.path.quiesce();
+            if (stored) {
+              await core.harness.path.recycleLog();
+              await core.harness.path.quiesce();
+            }
+            const kinds = [segmentKinds(core, "a"), segmentKinds(core, "b")];
             for (const drawn of queries) {
               const sql = sqlOf(drawn);
               // Rows of one key multiply: a result of many MB takes PostgreSQL too long, and so do
@@ -242,6 +247,8 @@ it.each(seedsFor("compact-join", [0xc301, 0xc302, 0xc303, 0xc304]))(
                 for (const { spec, profile } of joins) {
                   if (spec.compact !== true) continue;
                   reach.reach(spec.kind);
+                  if (kinds.every((of) => of.has("group"))) reach.reach("stored rows");
+                  if (kinds.every((of) => of.has("memory"))) reach.reach("rows in memory");
                   if (spec.kind === "left" && drawn.narrow && pairs > BATCH_ROWS && given > 0)
                     reach.reach("left, of numbers alone, larger batches after the first");
                   if (profile.spilledBytes === 0) continue;
