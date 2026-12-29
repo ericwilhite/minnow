@@ -1479,18 +1479,19 @@ export class LiveRuntime {
     if (entry.estimatedBytes > 0) return entry.estimatedBytes;
     return Math.min(4 << 20, Math.max(1 << 20, Math.floor(usable * 0.04)));
   }
-  #dependencies(entry: Entry, plan: PlannedStatement, reuseIfSame = false): void {
+  #dependencies(place: Place, plan: PlannedStatement): void {
+    const { entry } = place;
     // Keep the old index intact if admission refuses the replacement.
     const tables = this.engine.readSet(plan);
-    if (
-      reuseIfSame &&
-      tables.length === entry.tables.length &&
-      tables.every((id, i) => id === entry.tables[i])
-    ) {
+    if (tables.length === entry.tables.length && tables.every((id, i) => id === entry.tables[i])) {
       entry.dependenciesKnown = true;
       return;
     }
     const bytes = 256 * tables.length;
+    // The room for its result may be all of the live share: then this comes out of that.
+    const given = Math.min(place.room, bytes);
+    place.room -= given;
+    this.#used -= given;
     this.#charge(bytes, "live dependency index", entry.metadata);
     if (entry.closed) {
       this.#free(bytes);
@@ -1919,12 +1920,11 @@ export class LiveRuntime {
       // plan through the engine's governor-accounted PlanCache (never retain an unbudgeted plan on
       // Entry).
       session.pinSnapshot();
-      const hadKnownDeps = entry.dependenciesKnown;
       entry.dependenciesKnown = false;
       entry.plan = session.plan(entry.sql);
       if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
       entry.planError = false;
-      this.#dependencies(entry, entry.plan, hadKnownDeps);
+      this.#dependencies(place, entry.plan);
       // The gate that this run brings is of this plan.
       entry.gateVoid = false;
       return !entry.failed;
