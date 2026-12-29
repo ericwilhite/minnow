@@ -611,8 +611,8 @@ export function chooseExpansion(
   plan: PhysicalPlan,
   sites: readonly Site[],
   direct: Program,
-  spooled: Program | null,
-  mixed: { readonly sites: readonly Site[]; readonly program: Program } | null = null,
+  spooled: (() => Program | null) | null,
+  mixed: { readonly sites: readonly Site[]; readonly program: () => Program | null } | null = null,
 ): Program {
   const joined = hasJoin(plan.root);
   const attempt = (
@@ -661,10 +661,16 @@ export function chooseExpansion(
       direct,
       spooled === null
         ? null
-        : () =>
-            mixed === null
-              ? spooled(runtime, sink)
-              : attempt(runtime, sink, mixed.sites, mixed.program, () => spooled(runtime, sink)),
+        : () => {
+            const resolved = spooled();
+            if (resolved === null) return attempt(runtime, sink, sites, direct, null);
+            if (mixed === null) return resolved(runtime, sink);
+            const resolvedMixed = mixed.program();
+            if (resolvedMixed === null) return resolved(runtime, sink);
+            return attempt(runtime, sink, mixed.sites, resolvedMixed, () =>
+              resolved(runtime, sink),
+            );
+          },
     );
   // Admission is atomic for every compiled plan (`FtsPlan.wrap`).
   return Object.assign(program, { atomic: direct.atomic === true });

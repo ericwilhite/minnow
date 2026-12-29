@@ -1,3 +1,4 @@
+import { planningWorkStats } from "../../engine/query.js";
 import {
   compileFastInitPlan,
   compileFastPoint,
@@ -1458,8 +1459,8 @@ export interface CompileOptions {
 interface RecipeOptions extends CompileOptions {
   /** The controls as given: each init plan chooses for itself. */
   readonly controls: CompileOptions;
-  /** A direct plan's other plan, for an execution whose cap cannot hold the direct one. */
-  readonly spooled?: Program;
+  /** Lazily compiles a direct plan's spooled fallback if execution ever needs it. */
+  readonly spooled?: () => Program | null;
   /** The sites a spooled plan still runs as batches (exec/expansion.ts `sitesUnderAggregates`). */
   readonly directSites?: ReadonlySet<number>;
 }
@@ -1528,7 +1529,10 @@ function compileExpansion(
   const recipe = { ...options, controls: options };
   const compile = (
     expansion: "direct" | "spooled",
-    other: { readonly spooled?: Program; readonly directSites?: ReadonlySet<number> } = {},
+    other: {
+      readonly spooled?: () => Program | null;
+      readonly directSites?: ReadonlySet<number>;
+    } = {},
   ) => compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
   // A phase's memory is sized from stored values, and a recursion's values grow with its levels.
   if (options.expansion === undefined && !plan.volatile && recursesOverWideValues(plan.root)) {
@@ -1541,31 +1545,44 @@ function compileExpansion(
     }
   }
   if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
-  let spooled: Program;
-  try {
-    spooled = compile("spooled");
-  } catch (error) {
-    if (!(error instanceof UnsupportedPlanError)) throw error;
-    // A phase must bound a JSON document before it parses it, so it refuses a computed one
-    // (`('{"a":' || x || '}')::jsonb`). The batch operators grow for the document they get.
-    try {
-      return chooseExpansion(plan, sites, compile("direct"), null);
-    } catch (refusal) {
-      throw refusal instanceof UnsupportedPlanError ? error : refusal;
+  let spooledCompiled = false;
+  let spooledProgram: Program | null = null;
+  const getSpooled = (): Program | null => {
+    if (!spooledCompiled) {
+      spooledCompiled = true;
+      try {
+        spooledProgram = compile("spooled");
+      } catch (error) {
+        if (!(error instanceof UnsupportedPlanError)) throw error;
+        spooledProgram = null;
+      }
     }
-  }
+    return spooledProgram;
+  };
+  let direct: Program;
   try {
-    const direct = compile("direct", { spooled });
-    const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
-    if (inner.length === 0) return chooseExpansion(plan, sites, direct, spooled);
-    const directSites = new Set(inner.map((site) => site.id));
-    const mixed = compile("spooled", { spooled, directSites });
-    return chooseExpansion(plan, sites, direct, spooled, { sites: inner, program: mixed });
+    direct = compile("direct", { spooled: getSpooled });
   } catch (error) {
-    // Some kernels exist only as a resumable phase.
-    if (error instanceof UnsupportedPlanError) return spooled;
+    // Some kernels exist only as a resumable phase; when both refuse, surface spooled's error.
+    if (error instanceof UnsupportedPlanError) return compile("spooled");
     throw error;
   }
+  const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
+  if (inner.length === 0) return chooseExpansion(plan, sites, direct, getSpooled);
+  const directSites = new Set(inner.map((site) => site.id));
+  let mixedCompiled = false;
+  let mixedProgram: Program | null = null;
+  const getMixed = (): Program | null => {
+    if (!mixedCompiled) {
+      mixedCompiled = true;
+      const spooled = getSpooled();
+      if (spooled !== null) {
+        mixedProgram = compile("spooled", { spooled: () => spooled, directSites });
+      }
+    }
+    return mixedProgram;
+  };
+  return chooseExpansion(plan, sites, direct, getSpooled, { sites: inner, program: getMixed });
 }
 interface FastConstantPlan {
   readonly batch: Batch;
@@ -1621,6 +1638,7 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
 
 /** Compile capability checks and recipes, never retaining a mutable kernel instance. */
 function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
+  planningWorkStats.compileRecipeCalls += 1;
   // Volatile plans always run the ordinary batch operators.
   const allDirect = plan.volatile || options.expansion === "direct";
   const isDirect = (rel: Rel): boolean => allDirect || options.directSites?.has(rel.id) === true;
@@ -4096,13 +4114,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           starCompilers.set(rel.id, minimum);
           fixed(identity, 0, rel.id);
         }
-        const externalCompiler = measureCompilerBuffers(
-          compilation,
-          input,
-          BATCH_ROWS,
-          (context) => aggregate.aggregates.map((call) => externalCallArguments(call, context)),
-          () => undefined,
-        );
+        const externalCompiler =
+          aggregate.aggregates.length === 0
+            ? 0
+            : measureCompilerBuffers(
+                compilation,
+                input,
+                BATCH_ROWS,
+                (context) =>
+                  aggregate.aggregates.map((call) => externalCallArguments(call, context)),
+                () => undefined,
+              );
         const external: AggregateStrategy = {
           kind: "external",
           minimum:
@@ -4664,6 +4686,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           right = prepare(rel.right),
           lt = types(rel.left),
           rt = types(rel.right);
+        const leftPlain = rel.leftKeys.every((expr) => expr.op === "column");
+        const rightPlain = rel.rightKeys.every((expr) => expr.op === "column");
         const lk = keyProjection(lt, rel.leftKeys),
           rk = keyProjection(rt, rel.rightKeys);
         compoundColumns.set(rel.id, Math.max(variableColumns(lk.types), variableColumns(rk.types)));
@@ -4923,25 +4947,64 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           return { join, build, probe, gate, spec, keyArena, setKeyGrant, hasVariableKey };
         };
         let base = 0;
-        const measured = measureCompilerBuffers(
-          compilation,
-          lt,
-          BATCH_ROWS,
-          (context) => {
-            const value = make(context, null, DISCARD);
-            base = hashJoinMinimumBytes(value.spec);
-            compactSavings.set(
-              rel.id,
-              base - hashJoinMinimumBytes({ ...value.spec, compact: true }),
-            );
-            return value;
-          },
-          (value) => {
-            value.probe.abort(undefined);
-            value.build.abort(undefined);
-            value.keyArena?.close();
-          },
-        );
+        let measured = 0;
+        if (
+          leftPlain &&
+          rightPlain &&
+          rel.residual === null &&
+          (rel.filter === undefined || rel.filter === null)
+        ) {
+          // Plain column-key hash joins allocate zero compiler buffers; validate and size once.
+          const spec: HashJoinSpec = {
+            oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
+            kind: rel.kind === "cross" ? "inner" : rel.kind,
+            probeTypes: lt,
+            buildTypes: rt,
+            probeKeys: lk.indexes,
+            buildKeys: rk.indexes,
+            nullSafe: rel.nullSafe,
+            ...(rel.correlated === undefined ? {} : { correlated: rel.correlated }),
+            residual: null,
+            range: null,
+            either: null,
+            filter: null,
+            publishes: [],
+            compact: false,
+            unusedBuild: unusedOf(rel, lt.length, rt.length, rt.length),
+            unusedProbe: unusedOf(rel, 0, lt.length, lt.length),
+          };
+          try {
+            validateHashJoinSpec(spec);
+          } catch (error) {
+            const tooDeep = stackDepthError(error);
+            if (tooDeep) throw tooDeep;
+            if (error instanceof TypeError || error instanceof RangeError)
+              throw new UnsupportedPlanError(error.message, { construct: "expression" });
+            throw error;
+          }
+          base = hashJoinMinimumBytes(spec);
+          compactSavings.set(rel.id, base - hashJoinMinimumBytes({ ...spec, compact: true }));
+        } else {
+          measured = measureCompilerBuffers(
+            compilation,
+            lt,
+            BATCH_ROWS,
+            (context) => {
+              const value = make(context, null, DISCARD);
+              base = hashJoinMinimumBytes(value.spec);
+              compactSavings.set(
+                rel.id,
+                base - hashJoinMinimumBytes({ ...value.spec, compact: true }),
+              );
+              return value;
+            },
+            (value) => {
+              value.probe.abort(undefined);
+              value.build.abort(undefined);
+              value.keyArena?.close();
+            },
+          );
+        }
         const slots: KeySlotSource[] = (rel.keySlots ?? []).map(({ slot, key }) => {
           const column = at(rk.indexes, key);
           return { slot, column, type: at(rk.types, column) };
@@ -6968,19 +7031,39 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
       );
     /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
-    const smallerProgram = (least: () => number, other: Program | null): Program | null => {
-      const smaller = options.spooled ?? other;
+    const smallerProgram = (
+      leastWithSpooled: () => number,
+      leastWithoutSpooled: () => number,
+      other: Program | null,
+    ): Program | null => {
+      const getSpooled = options.spooled;
       // Most statements have neither, and `servableCap` is not cheap.
-      if (smaller === null && !expansionTightens(runtime)) return null;
-      if (least() <= servableCap()) return null;
-      if (smaller === null) tightenExpansion(runtime);
-      return smaller ?? genericProgram;
+      if (getSpooled === undefined && other === null && !expansionTightens(runtime)) return null;
+      const cap = servableCap();
+      if (getSpooled !== undefined) {
+        if (leastWithSpooled() > cap) {
+          const spooled = getSpooled();
+          if (spooled !== null) return spooled;
+          if (other === null && !expansionTightens(runtime)) return null;
+          if (leastWithoutSpooled() <= cap) return null;
+          if (other === null) tightenExpansion(runtime);
+          return other ?? genericProgram;
+        }
+        return null;
+      }
+      if (leastWithoutSpooled() <= cap) return null;
+      if (other === null) tightenExpansion(runtime);
+      return other ?? genericProgram;
     };
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
-      const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
+      const smaller = smallerProgram(
+        () => expansionMinimumBytes(runtime, entries),
+        () => expansionMinimumBytes(runtime, entries),
+        null,
+      );
       if (smaller !== null) return smaller(runtime, sink);
       runtime.compactJoins.clear();
       if (!hasJson) {
@@ -7702,10 +7785,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
       // it would be refused where the ordinary recipe is served.
       const smaller = smallerProgram(
-        () =>
-          options.spooled === undefined
-            ? runtime.requiredBytes(entries)
-            : expansionMinimumBytes(runtime, entries),
+        () => expansionMinimumBytes(runtime, entries),
+        () => runtime.requiredBytes(entries),
         aggregatePlanners.size === 0 ? fallback : null,
       );
       if (smaller !== null) {
