@@ -1,7 +1,8 @@
 /**
  * Each set of ROLLUP, CUBE and GROUPING SETS groups the same rows: those that FROM and WHERE give
  * (PostgreSQL's documentation, "GROUPING SETS, CUBE, and ROLLUP"). So a condition with a subquery
- * counts for every set, wherever it stands and whatever reads the groups. PGlite is the oracle.
+ * counts for every set, wherever it stands and whatever reads the groups. The result's columns have
+ * the names of the select list, also a name that stands there twice. PGlite is the oracle.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -57,7 +58,14 @@ const PLACES: Readonly<Record<Place, (condition: string) => string>> = {
   "in a CTE": () => "c x",
   "in a LATERAL subquery": (condition) =>
     `t x, LATERAL (SELECT max(y.id) AS id FROM u y WHERE y.k = x.k AND ${condition}) y`,
+  "over an inner join with two conditions": () => "t x JOIN u y ON y.id = x.id AND y.n = x.n",
+  "over an inner join that uses two columns": () => "t x JOIN u y USING (id, n)",
 };
+/** Where the condition is not part of the query. */
+const NO_CONDITION: ReadonlySet<Place> = new Set<Place>([
+  "over an inner join with two conditions",
+  "over an inner join that uses two columns",
+]);
 const SETS = [
   "ROLLUP (x.n)",
   "ROLLUP (x.n, x.k)",
@@ -66,6 +74,12 @@ const SETS = [
   "GROUPING SETS ((x.n), (x.k), ())",
   "GROUPING SETS ((x.k), (x.k), (x.n, x.k))",
 ];
+/** How the select list names its three items. */
+const NAMES = {
+  apart: ["AS a", "AS b", "AS c"],
+  "one repeated output name": ["AS a", "AS a", "AS a"],
+  "names of the functions": ["", "", ""],
+} as const;
 const HAVING = {
   "": undefined,
   "HAVING count(*) > 1": "HAVING",
@@ -86,8 +100,10 @@ const statements = fc.record({
     "count(DISTINCT x.k)",
     "sum(count(*)) OVER ()",
     "(SELECT max(z.id) FROM u z)",
+    "COALESCE(x.n, -1)",
   ),
   having: fc.constantFrom(...(Object.keys(HAVING) as Array<keyof typeof HAVING>)),
+  names: fc.constantFrom(...(Object.keys(NAMES) as Array<keyof typeof NAMES>)),
   distinct: fc.boolean(),
   limit: fc.option(fc.integer({ min: 1, max: 5 }), { freq: 2 }),
 });
@@ -114,6 +130,14 @@ it.each(seedsFor("next-grouping-set-subqueries", [0x9b01, 0x9b02]))(
     const expected = async (sql: string): Promise<string[]> =>
       text((await pg.query<unknown[]>(sql, [], { rowMode: "array" })).rows);
     const actual = async (sql: string): Promise<string[]> => text((await db.execute(sql)).tuples());
+    const sameNames = async (sql: string): Promise<void> => {
+      const { fields } = await pg.query(sql);
+      const { columns } = await db.execute(sql);
+      expect(
+        columns.map(({ name }) => name),
+        sql,
+      ).toEqual(fields.map(({ name }) => name));
+    };
     const live = async (sql: string): Promise<string[]> => {
       const store = db.liveQuery<Record<string, unknown>>(sql);
       const stop = store.subscribe(() => undefined);
@@ -140,7 +164,11 @@ it.each(seedsFor("next-grouping-set-subqueries", [0x9b01, 0x9b02]))(
         const cte = place === "in a CTE" ? `WITH c AS (${kept}) ` : "";
         // Only a whole order says which rows a LIMIT keeps.
         const order = drawn.limit === null ? "" : `ORDER BY 1, 2, 3 LIMIT ${String(drawn.limit)}`;
-        const groups = `SELECT ${drawn.distinct ? "DISTINCT " : ""}x.n AS a, count(*) AS b, ${third} AS c FROM ${PLACES[place](condition)} GROUP BY ${sets} ${having} ${order}`;
+        // The other readers name the columns.
+        const names =
+          reader === "a query" || reader === "a set operation" ? drawn.names : ("apart" as const);
+        const [a, b, c] = NAMES[names];
+        const groups = `SELECT ${drawn.distinct ? "DISTINCT " : ""}x.n ${a}, count(*) ${b}, ${third} ${c} FROM ${PLACES[place](condition)} GROUP BY ${sets} ${having} ${order}`;
         try {
           if (reader === "INSERT" || reader === "CREATE TABLE AS") {
             await both("DROP TABLE IF EXISTS made");
@@ -163,19 +191,21 @@ it.each(seedsFor("next-grouping-set-subqueries", [0x9b01, 0x9b02]))(
             expect(await (reader === "a live query" ? live : actual)(sql), sql).toEqual(
               await expected(sql),
             );
+            await sameNames(sql);
           }
         } finally {
           if (place === "in a view") await both("DROP VIEW kept");
         }
         const rows = await expected("SELECT x.id FROM t x");
-        for (const kind of kinds)
+        for (const kind of NO_CONDITION.has(place) ? [] : kinds)
           if (
             (await expected(`SELECT x.id FROM t x WHERE ${CONDITIONS[kind]}`)).length < rows.length
           )
             reach.reach(kind);
         reach.reach(place);
         reach.reach(reader);
-        if (kinds.size > 1) reach.reach("two conditions");
+        if (names !== "apart") reach.reach(names);
+        if (kinds.size > 1 && !NO_CONDITION.has(place)) reach.reach("two conditions");
         if (drawn.distinct) reach.reach("DISTINCT");
         if (order !== "") reach.reach("ORDER BY and LIMIT");
         const havingState = HAVING[having];

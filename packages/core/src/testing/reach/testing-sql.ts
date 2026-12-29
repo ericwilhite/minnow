@@ -6929,6 +6929,8 @@ export const GROUPING_SET_SUBQUERY_PLACES = [
   "in a view",
   "in a CTE",
   "in a LATERAL subquery",
+  "over an inner join with two conditions",
+  "over an inner join that uses two columns",
 ] as const;
 
 export const GROUPING_SET_SUBQUERY_READERS = [
@@ -6945,6 +6947,8 @@ export const GROUPING_SET_SUBQUERY_REACH = [
   ...GROUPING_SET_SUBQUERY_CONDITIONS,
   ...GROUPING_SET_SUBQUERY_PLACES,
   ...GROUPING_SET_SUBQUERY_READERS,
+  "one repeated output name",
+  "names of the functions",
   "two conditions",
   "HAVING",
   "HAVING with a subquery",

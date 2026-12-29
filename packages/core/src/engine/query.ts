@@ -12267,10 +12267,7 @@ function desugarGroupingSets(
             "Correlated subqueries over rolled-up GROUPING SETS columns are not supported",
           );
         }
-        return {
-          alias: item.alias,
-          expression: resolveGrouping(cloned),
-        };
+        return rowSelectItem(item, { expression: resolveGrouping(cloned) });
       })
       .map((item) => {
         if (hasAggregate(item.expression)) return item;
@@ -12320,10 +12317,7 @@ function desugarGroupingSets(
         if (away.count === 0) return item;
         const wrapped: Expression = { kind: "call", name: "MIN", arguments: [nullified] };
         rememberRewrite(4, wrapped);
-        return {
-          alias: item.alias,
-          expression: wrapped,
-        };
+        return rowSelectItem(item, { expression: wrapped });
       });
     const hasMemberAggregate =
       select.some((item) => hasAggregate(item.expression)) ||
