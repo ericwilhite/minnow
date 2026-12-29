@@ -825,7 +825,10 @@ export class QueryRuntime {
   /** The part of an admission that asks for that room beside the `plan` bytes; null for none. */
   #resultRoomPart(plan: number): AdmissionPart | null {
     const wanted = this.resultRoomWanted;
-    if (wanted === 0) return null;
+    if (wanted === 0) {
+      this.#cutResultRoom(plan);
+      return null;
+    }
     const servable =
       this.request.governor.servableNow?.(this.waitingHoldings(), true) ??
       this.request.governor.capBytes;
@@ -842,6 +845,23 @@ export class QueryRuntime {
     this.#resultRoom = room;
     this.#meter(room);
     this.request.resultRoom?.granted(room);
+  }
+  /**
+   * Gives back what the plan lacks of `bytes` that it asks for beside the room: a later phase can
+   * need more than the first, which the room was cut to, and nothing else will make space for it.
+   */
+  #cutResultRoom(bytes: number): void {
+    const room = this.#resultRoom;
+    if (room === null) return;
+    const unused = room.held - room.allocated,
+      servable = this.request.governor.servableNow?.(this.waitingHoldings(), true) ?? Infinity,
+      missing = bytes - servable;
+    if (missing > 0 && unused > 0)
+      room.release(Math.min(unused, missing + Math.ceil((servable + room.held) / 64)));
+  }
+  /** Its caller has nothing in the room, and this plan never gives it anything (`ResultRoom`). */
+  closeResultRoom(): void {
+    this.#resultRoom?.close();
   }
   #growthRoom(): number {
     return Math.max(
@@ -2707,6 +2727,7 @@ export class QueryRuntime {
     };
     const immediate = governor.tryAdmit(options);
     if (immediate !== null) return this.#adopt(immediate, rel);
+    this.#cutResultRoom(options.minimumBytes);
     const start = performance.now();
     // The plan's reservation covers most operators. The rest (an operator inside a recursive CTE
     // once a later phase runs, `Phases` in exec/plan.ts) are admitted beside what it already
@@ -3624,6 +3645,15 @@ export class QueryExecution implements Execution {
     return runtime;
   }
 
+  /**
+   * Ends an attempt that has not succeeded. Whatever comes after it (another attempt, or the read
+   * once more when others have ended: owner/starting-over.ts) waits beside nothing that it held.
+   */
+  #abandon(runtime: QueryRuntime, reason: unknown): void {
+    runtime.abort(reason);
+    if (!this.results.offered) runtime.closeResultRoom();
+  }
+
   /** One preparation attempt; a would-wait restarts it from scratch (exec/preparation.ts). */
   #attempt(program: Program): MaybePromise<void> {
     const runtime = this.#runtime,
@@ -3659,7 +3689,7 @@ export class QueryExecution implements Execution {
     )
       throw refusal;
     this.#first.add(slot);
-    runtime.abort(RESTART);
+    this.#abandon(runtime, RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     this.#sink.abort(RESTART);
@@ -3708,7 +3738,7 @@ export class QueryExecution implements Execution {
       this.#restarts = 0;
     } else this.#restarts++;
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
-    runtime.abort(RESTART);
+    this.#abandon(runtime, RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
@@ -3915,7 +3945,7 @@ export class QueryExecution implements Execution {
     if (!this.#aborted) this.#abortSignal(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();
-    this.#runtime?.abort(error);
+    if (this.#runtime !== null) this.#abandon(this.#runtime, error);
     this.request.statement?.rollback();
     this.#sink?.abort(error);
     if (this.#cancelled) this.results.cancel(error);

@@ -6847,6 +6847,7 @@ export const START_OVER_REACH = [
   "joined to groups",
   "joined on computed values",
   "a wide parameter",
+  "room for the rows",
 ] as const;
 
 /** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
