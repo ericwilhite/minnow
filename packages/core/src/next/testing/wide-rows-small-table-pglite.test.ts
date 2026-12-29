@@ -15,9 +15,9 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createReach, WIDE_ROWS_SMALL_TABLE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
-import { countingBudget } from "../storage/space-test-support.js";
 import { oracleRows } from "./differential-adapter.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
@@ -77,25 +77,14 @@ it.each(seedsFor("wide-rows-small-table", [0xd601, 0xd602, 0xd603]))(
               await both(
                 `INSERT INTO t SELECT g, (g*7)%17, 'v'||g, repeat(chr(97+g%26), ${String(least)}+(g*37)%${String(span)}) FROM generate_series(${String(from)}, ${String(Math.min(rows, from + each - 1))}) s(g)`,
               );
-              if (after !== null && Math.ceil((rows + 1 - from) / each) - 1 === after)
+              if (after !== null && Math.ceil((rows + 1 - from) / each) - 1 === after) {
+                await core.harness.path.recycleLog();
                 await core.harness.path.quiesce();
+              }
             }
             if (updated > 0)
               await both(`UPDATE t SET k = k + 1, w = w || 'u' WHERE id <= ${String(updated)}`);
-            const view = core.harness.path.pin();
-            const kinds = new Set<string>();
-            try {
-              const id = core.harness.path.catalog.tableByName("t")?.id ?? -1;
-              const { segments } = view.table(id, { budget: countingBudget(Infinity) });
-              for (const segment of segments)
-                if (segment.rowCount > 0) {
-                  kinds.add(segment.kind);
-                  if (segment.kind === "group" && segment.liveRowCount !== segment.rowCount)
-                    kinds.add("deleted");
-                }
-            } finally {
-              view.release();
-            }
+            const kinds = segmentKinds(core, "t");
             for (const [name, sql] of QUERIES) {
               const expected = bag((await pg.query(sql)).rows);
               for (const [cap, small, ends] of CAPS.flatMap(
