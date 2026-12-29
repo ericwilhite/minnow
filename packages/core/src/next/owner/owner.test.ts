@@ -67,6 +67,38 @@ describe("RequestSequencer", () => {
     }).toThrow(RangeError);
   });
 
+  it.each(seedsFor("next-request-sequencer", [1, 2, 3, 4]))(
+    "says the highest sequence with all before it resolved, after replies in any order (seed %i)",
+    (seed) => {
+      const random = mulberry32(seed);
+      const sequencer = new RequestSequencer(12);
+      const waiting: number[] = [];
+      const seen = { empty: 0, gap: 0, jump: 0 };
+      for (let step = 0, issued = 0, before = 0; step < 3_000; step++) {
+        if (waiting.length === 0 || random() < 0.5) {
+          const seq = sequencer.issue(random() < 0.2);
+          if (seq !== null) {
+            expect(seq).toBe(++issued);
+            waiting.push(seq);
+          }
+        } else {
+          const [seq] = waiting.splice(Math.floor(random() ** 2 * waiting.length), 1);
+          sequencer.resolve(seq ?? 0);
+          // A second reply changes nothing.
+          if (random() < 0.1) sequencer.resolve(seq ?? 0);
+        }
+        const through = waiting.length === 0 ? issued : Math.min(...waiting) - 1;
+        expect(sequencer.resolvedThrough).toBe(through);
+        expect(sequencer.unresolved).toEqual(issued > through + 12 ? waiting : null);
+        if (waiting.length === 0) seen.empty++;
+        if (issued > through + 12) seen.gap++;
+        if (through > before + 1) seen.jump++;
+        before = through;
+      }
+      expect(Object.values(seen).every((count) => count >= 10)).toBe(true);
+    },
+  );
+
   it("stops issuing at a full window and resumes when any request resolves", () => {
     const sequencer = new RequestSequencer(3);
     expect([sequencer.issue(), sequencer.issue(), sequencer.issue()]).toEqual([1, 2, 3]);

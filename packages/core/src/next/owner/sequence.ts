@@ -57,6 +57,9 @@ export class RequestSequencer {
   #next = 1;
   /** Issued and not resolved, oldest first (a Set keeps its insertion order). */
   readonly #unresolved = new Set<number>();
+  /** Kept as a number, since every request reads it: in Firefox an iterator over the set, made
+   * for each read, slows the deletions after it. */
+  #resolvedThrough = 0;
 
   constructor(maxOutstanding: number = MAX_OUTSTANDING_REQUESTS) {
     if (!Number.isSafeInteger(maxOutstanding) || maxOutstanding < 1)
@@ -65,8 +68,7 @@ export class RequestSequencer {
   }
 
   get resolvedThrough(): number {
-    const oldest = this.#unresolved.values().next();
-    return (oldest.done === true ? this.#next : oldest.value) - 1;
+    return this.#resolvedThrough;
   }
 
   /**
@@ -116,6 +118,8 @@ export class RequestSequencer {
     if (!Number.isSafeInteger(seq) || seq < 1 || seq >= this.#next)
       throw new RangeError(`Sequence ${String(seq)} was never issued`);
     this.#unresolved.delete(seq);
+    if (this.#unresolved.size === 0) this.#resolvedThrough = this.#next - 1;
+    else while (!this.#unresolved.has(this.#resolvedThrough + 1)) this.#resolvedThrough++;
   }
 }
 
