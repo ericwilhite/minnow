@@ -92,11 +92,19 @@ for (const seed of seedsFor(
       const store = db.liveQuery<{ id: number; big: string }>(sql, ["p".repeat(parameter)]);
       store.subscribe(() => undefined);
       const status = () => store.getSnapshot().status;
+      /** It is shown, or says that it never fits. Until then a flush may have been in its way. */
+      const settled = () => {
+        const now = store.getSnapshot();
+        return (
+          now.status === "ready" ||
+          (now.status === "error" && (now.error as { overCap?: boolean }).overCap === true)
+        );
+      };
       // Two seconds of rest at most are between two tries before it says so.
       const tell = async () => {
-        for (let second = 0; second < 8 && status() === "loading"; second++) {
-          await pollUntil(() => status() !== "loading" || idle(), 60_000, 1);
-          if (status() !== "loading") return;
+        for (let second = 0; second < 12 && !settled(); second++) {
+          await pollUntil(() => settled() || idle(), 60_000, 1);
+          if (settled()) return;
           ahead += 1_000;
           vi.advanceTimersByTime(1_000);
           await new Promise((resolve) => setTimeout(resolve, 5));

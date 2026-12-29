@@ -1600,10 +1600,11 @@ export class LiveRuntime {
     const usedBefore = this.#inUse(),
       // Then it has all the memory that a run can ever have, or about that: small statements beside
       // it, which come and go all the time, do not decide whether its result fits.
-      free =
+      nothingElse = () =>
         place.alone &&
         (this.governor.otherWorkHeldBytes?.({ grants: [] }) ?? 0) <=
-          (this.governor.pinnedCacheBytes ?? 0) + LITTLE_BYTES;
+          (this.governor.pinnedCacheBytes ?? 0) + LITTLE_BYTES,
+      free = nothingElse();
     const own = () => entry.metadata + entry.dependencyBytes;
     const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
     const take = (more: number, label: string): void => {
@@ -1827,6 +1828,11 @@ export class LiveRuntime {
       place.room = place.bytes = place.charged = 0;
     } catch (failure) {
       let error: unknown = failure;
+      const ended = async () => {
+        run?.results.cancel();
+        await run?.done.catch(() => undefined);
+        await run?.cleaned?.catch(() => undefined);
+      };
       // That a result fits nowhere is only known when it is too large by any count, or did not fit
       // beside nothing; and that a plan does not, when it is too large beside what is held for good.
       if (
@@ -1848,7 +1854,11 @@ export class LiveRuntime {
         error instanceof MemoryAdmissionError &&
         error !== refusal &&
         error !== beside &&
-        (error.overCap || error.bytes > this.#plannable(entry))
+        // Its plan may ask for little at a time. Refused beside nothing, before and after, it was
+        // its own memory that was missing.
+        (error.overCap ||
+          error.bytes > this.#plannable(entry) ||
+          (free && (await ended(), nothingElse())))
       )
         // What stands beside its plan is its own: its parameters. Whoever wrote the query plans no
         // batches, so the text of the executor does not help.
@@ -1859,9 +1869,7 @@ export class LiveRuntime {
           "does not fit with nothing else running: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes",
         );
       this.#prepareFailure(entry, error, place, cut);
-      run?.results.cancel();
-      await run?.done.catch(() => undefined);
-      await run?.cleaned?.catch(() => undefined);
+      await ended();
     }
   }
   #retire(entry: Entry): void {
