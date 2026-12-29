@@ -1661,7 +1661,7 @@ export class LiveRuntime {
         return;
       }
       entry.told = error.overCap ? "never" : inLine ? "in line" : "waits";
-    }
+    } else entry.told = null;
     // Admission can reenter close(). Keep the prepaid scratch alive until preparation returns.
     const running = entry.running;
     entry.running = true;

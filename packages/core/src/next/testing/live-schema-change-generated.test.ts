@@ -5,6 +5,7 @@
  * cannot): when all is quiet, each shows what the same ordinary query returns, or an error that a
  * fresh live query gives too. A schema change makes every query plan again: that is no change of
  * its rows, and must not cost it the room it had.
+ * One that breaks a query and one that mends it are told as well.
  *
  * And whatever refuses its run, its subscriber hears of it after five seconds (`live/constants.ts`
  * `LIVE_REFUSAL_GRACE_MS`), unless it did not get its turn yet.
@@ -24,11 +25,13 @@ const CHANGES = [
   "a column added",
   "an index made",
   "its table dropped and made again",
+  "a column it names dropped and added again",
 ] as const;
 const reach = createReach("live queries beside schema changes", [
   ...CHANGES,
   "schema change beside a result larger than half of the share",
   "several of them at once",
+  "a memory error after another error",
   "a result too large before the change, and small after it",
   "rows of many short columns",
 ]);
@@ -155,7 +158,13 @@ for (const seed of seedsFor(
           await db.execute(`ALTER TABLE t ADD COLUMN z${String(step)} INTEGER`);
         else if (change === "an index made")
           await db.execute(`CREATE INDEX i${String(step)} ON t (c${String(step)})`);
-        else {
+        else if (change === "a column it names dropped and added again") {
+          await db.execute("ALTER TABLE t DROP COLUMN extra");
+          expect(await holds("its column was dropped")).toBe("MINNOW_PLANNING");
+          await db.execute("ALTER TABLE t ADD COLUMN extra INTEGER");
+          if ((await holds("its column came back")) === "MINNOW_MEMORY_ADMISSION")
+            reach.reach("a memory error after another error");
+        } else {
           await db.execute("DROP TABLE t");
           if (random() < 0.5) await pollUntil(quiet, 25_000, 5);
           await create();
