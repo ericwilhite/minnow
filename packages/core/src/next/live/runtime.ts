@@ -471,7 +471,8 @@ export class LiveRuntime {
   #freedNoted = false;
   /** Errors their subscribers have not heard of: too early to tell, or no memory to tell it. */
   readonly #unheard = new Map<Entry, unknown>();
-  /** Runs so far, and the results sent. */
+  /** How often it looked for something to do, the runs so far, and the results sent. */
+  #turns = 0;
   #ran = 0;
   #sent = 0;
   /** When a result or a run last gave its room back. */
@@ -591,7 +592,8 @@ export class LiveRuntime {
       waiting,
       /** Those that wait for memory after their last try, with an error or soon to have one. */
       short: this.#short.size,
-      /** Runs so far, and results sent. */
+      /** How often it looked for something to do, runs so far, and results sent. */
+      turns: this.#turns,
       runs: this.#ran,
       results: this.#sent,
       bytes: this.#used,
@@ -716,6 +718,8 @@ export class LiveRuntime {
     };
   }
   #free(bytes: number): void {
+    // It would wake whoever waits for memory, although nothing changed.
+    if (bytes === 0) return;
     this.#used -= bytes;
     this.#cache.release(bytes);
   }
@@ -1031,6 +1035,7 @@ export class LiveRuntime {
   }
   /** Gives the free places to the queries that wait, and sends what need not wait any more. */
   #start(): void {
+    this.#turns++;
     while (!this.#closed && this.#places.size < this.#width) {
       const place = this.#next();
       if (place === null) break;

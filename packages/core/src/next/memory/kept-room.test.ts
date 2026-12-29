@@ -67,3 +67,22 @@ for (const seed of seedsFor("next-memory-kept-room", [0x4e01, 0x4e02]))
       vi.useRealTimers();
     }
   });
+
+it("whoever listens for memory that comes back hears nothing of a release of zero bytes", async () => {
+  const governor = new Governor(32 * MIB);
+  const [grant] = await governor.admitGroup({
+    label: "a statement",
+    includesProgress: false,
+    grants: [{ label: "a statement", minimumBytes: MIB, spillable: false }],
+    holdings: () => ({ grants: [] }),
+  });
+  let heard = 0;
+  const stop = governor.watchFreed(() => heard++);
+  grant?.release(0);
+  expect(heard).toBe(0);
+  grant?.release(1);
+  expect(heard).toBe(1);
+  grant?.close();
+  expect(heard).toBe(2);
+  stop();
+});

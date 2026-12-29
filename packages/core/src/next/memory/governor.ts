@@ -511,8 +511,8 @@ export interface MemoryGovernor {
   };
   /**
    * Calls `listener` whenever memory was given back, whoever held it: for work that was refused and
-   * waits in no queue here. It runs inside the release, so it may only take note. Returns the
-   * unregistration. Optional for wrapping governors.
+   * waits in no queue here. A release of zero bytes gives none back. It runs inside the release, so
+   * it may only take note. Returns the unregistration. Optional for wrapping governors.
    */
   watchFreed?(listener: () => void): () => void;
   /**
@@ -1635,9 +1635,7 @@ class GrantImpl implements Grant {
     this.stepKeep = keep;
     setTimeout(() => {
       this.stepKeep = null;
-      // Whoever asked looks again. Nothing is released: with a loan in use there may be less than
-      // nothing to release.
-      if (keep.asked && !this.closed) this.#giveBack(0);
+      if (keep.asked) this.release(0);
     }, 0);
   }
 
@@ -4105,7 +4103,7 @@ export class Governor implements MemoryGovernor {
             request.reclaimTried = false;
           }
     this.#drain();
-    if (this.#freedWatchers.size > 0) for (const listener of this.#freedWatchers) listener();
+    if (bytes > 0) for (const listener of this.#freedWatchers) listener();
   }
 
   readonly #freedWatchers = new Set<() => void>();
