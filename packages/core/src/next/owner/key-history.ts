@@ -303,8 +303,10 @@ export class KeyHistory {
   }
 
   #highest(through: number): number {
-    const told = [...this.#listeners].map(({ after }) => after ?? 0);
-    return Math.max(through, ...told, ...this.host.lives());
+    let highest = through;
+    for (const { after } of this.#listeners) highest = Math.max(highest, after ?? 0);
+    for (const at of this.host.lives()) highest = Math.max(highest, at);
+    return highest;
   }
 
   #needed(): number {
@@ -325,7 +327,8 @@ export class KeyHistory {
     for (const waiting of [...this.#waiting])
       if (waiting.from >= this.#floor && (this.#through ?? -1) >= waiting.through) waiting.wake();
     const needed = this.#needed();
-    const used = Math.min(needed, ...this.host.lives());
+    let used = needed;
+    for (const at of this.host.lives()) used = Math.min(used, at);
     for (;;) {
       const [part] = this.#parts;
       if (part === undefined) return;
