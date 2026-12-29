@@ -948,6 +948,9 @@ export class ColumnarSortOperator implements Operator {
     const startAt = Math.min(ids.length, this.spec.offset);
     const stopAt =
       this.spec.limit === null ? ids.length : Math.min(ids.length, startAt + this.spec.limit);
+    const canTransfer =
+      this.context.columnarOwnership !== false && this.downstream.reclassifiesTransfers === true;
+    const emitPool = canTransfer ? null : (this.context.scratchPool ?? null);
     for (let at = startAt; at < stopAt;) {
       let n = Math.min(BATCH_ROWS, stopAt - at),
         sizes: number[],
@@ -960,7 +963,10 @@ export class ColumnarSortOperator implements Operator {
         );
         bytes =
           META_BYTES +
-          this.#columns.reduce((sum, column, c) => sum + gatherBytes(column, n, sizes[c] ?? 0), 0);
+          this.#columns.reduce(
+            (sum, column, c) => sum + gatherBytes(column, n, sizes[c] ?? 0, emitPool),
+            0,
+          );
         if (bytes <= Math.min(BATCH_TARGET_BYTES, this.#reserved - RadixScratch.BYTES - META_BYTES))
           break;
         if (n === 1) throw new RangeError("Columnar output exceeded its reserved frame");
@@ -969,17 +975,13 @@ export class ColumnarSortOperator implements Operator {
       // This frame and radix are covered by the admitted reserve, never a progress loan.
       const columns: Array<FlatVector | DictionaryVector> = [];
       const movedChunks: ChunkTransfer[] = [];
-      const canTransfer =
-        this.context.columnarOwnership !== false && this.downstream.reclassifiesTransfers === true;
       try {
         for (let c = 0; c < this.#columns.length; c++) {
           const column = this.#columns[c];
           if (column === undefined) throw new TypeError("Missing payload column");
-          const moved =
-            this.context.columnarOwnership === false
-              ? null
-              : moveGatherColumn(column, ids, at, n, shift, mask);
-          const gathered = moved ?? gatherColumn(column, ids, at, n, shift, mask, sizes[c] ?? 0);
+          const moved = !canTransfer ? null : moveGatherColumn(column, ids, at, n, shift, mask);
+          const gathered =
+            moved ?? gatherColumn(column, ids, at, n, shift, mask, sizes[c] ?? 0, emitPool);
           if (moved !== null && canTransfer) {
             const k = (ids[at] ?? 0) >>> shift;
             movedChunks.push(this.#store.transferChunk(c, k, () => retireGatherChunk(column, k)));
@@ -1016,6 +1018,13 @@ export class ColumnarSortOperator implements Operator {
             };
         if (this.downstream.push({ length: n, columns, selection: null }, transfer) === "blocked")
           yield this.downstream.ready();
+        // Only after downstream finishes consuming the non-transferred batch can its
+        // internal gather buffers return to the scratch pool.
+        if (emitPool !== null) {
+          for (const col of columns) {
+            if (col.form === "flat") emitPool.giveVectorBuffers(col);
+          }
+        }
         this.#rowsOut += n;
       } finally {
         columns.length = 0;

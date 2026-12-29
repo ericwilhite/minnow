@@ -3,6 +3,11 @@ import type { PhysicalType } from "../../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import type { Slice, SlicedJob } from "../slices.js";
+import {
+  SCRATCH_POOL_MAX_BYTES,
+  scratchCapacity,
+  type ScratchBufferPool,
+} from "../scratch-pool.js";
 import { jsonValue, JSON_VALUE_KINDS } from "./json-value.js";
 import {
   JsonScan,
@@ -118,7 +123,9 @@ export class JsonNode implements Compiled {
   /** Whether any `#raw` slot may be set since the last reset. */
   #rawUsed = false;
   #bytes = 0;
+  #pooled = false;
   #writing = false;
+  readonly #scratchPool: ScratchBufferPool | null;
   /** A cast of a constant, `'{"a": 1}'::jsonb`, is parsed once: its input, and its result. */
   #constantInput: FlatVector | null = null;
   #constantResult: FlatVector | null = null;
@@ -151,6 +158,7 @@ export class JsonNode implements Compiled {
     this.#output = { ...out.vector, data: this.#data };
     this.#validity = out.validity;
     this.#memory = host.memory(this);
+    this.#scratchPool = arena.scratchPool;
   }
   discard(job: SlicedJob<Vector>): void {
     job.return(this.#output);
@@ -348,14 +356,23 @@ export class JsonNode implements Compiled {
     return true;
   }
   reset(): void {
+    const returnBuffer =
+      this.#pooled &&
+      this.#bytes > 0 &&
+      this.#data.bytes !== EMPTY_BYTES &&
+      this.#data.bytes.buffer.byteLength === this.#bytes
+        ? this.#data.bytes.buffer
+        : null;
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);
     this.#bytes = 0;
+    this.#pooled = false;
     this.#rawBytes = 0;
     if (this.#rawUsed) {
       this.#raw.fill(undefined);
       this.#rawUsed = false;
     }
     this.#data.bytes = EMPTY_BYTES;
+    if (returnBuffer !== null) this.#scratchPool?.give(returnBuffer);
   }
   *#validated(bytes: Uint8Array): SlicedJob<JsonScan> {
     const scan = new JsonScan(bytes, this.host.slice, this.fn !== "validate_json");
@@ -680,18 +697,45 @@ export class JsonNode implements Compiled {
     const writer = this.rowWriter
       ? (this.batchWriter?.(vectors, indexes, count) ?? null)
       : jsonRowWriter(this.fn, this.type, vectors, indexes, count);
-    if (writer === null || writer.bound > MAX_OUTPUT || !this.#tryTake(writer.bound)) return false;
-    this.#bytes = writer.bound;
-    let bytes = new Uint8Array(this.#bytes);
+    if (writer === null || writer.bound > MAX_OUTPUT) return false;
+    const pool = this.#scratchPool;
+    let allocBytes = writer.bound;
+    let pooled = false;
+    if (pool !== null && writer.bound > 0 && writer.bound <= SCRATCH_POOL_MAX_BYTES) {
+      const classed = Math.min(SCRATCH_POOL_MAX_BYTES, scratchCapacity(writer.bound));
+      if (this.#tryTake(classed)) {
+        allocBytes = classed;
+        pooled = true;
+      } else if (!this.#tryTake(writer.bound)) {
+        return false;
+      }
+    } else if (!this.#tryTake(writer.bound)) {
+      return false;
+    }
+    this.#bytes = allocBytes;
+    this.#pooled = pooled;
+    const recycled = pooled && pool !== null ? pool.takeExact(allocBytes) : null;
+    let bytes = recycled !== null ? new Uint8Array(recycled) : new Uint8Array(allocBytes);
     /** Room for `least` more bytes past `at`; false when it is refused. */
     const grow = (at: number, least: number): boolean => {
-      const next = Math.max(2 * bytes.length, at + least);
+      const rawNext = Math.max(2 * bytes.length, at + least);
+      const next =
+        pool !== null && rawNext <= SCRATCH_POOL_MAX_BYTES
+          ? Math.min(SCRATCH_POOL_MAX_BYTES, scratchCapacity(rawNext))
+          : rawNext;
       if (next > MAX_OUTPUT || !this.#tryTake(next)) return false;
-      const grown = new Uint8Array(next);
+      const recycledNext =
+        pool !== null && next <= SCRATCH_POOL_MAX_BYTES ? pool.takeExact(next) : null;
+      const grown = recycledNext !== null ? new Uint8Array(recycledNext) : new Uint8Array(next);
       grown.set(bytes.subarray(0, at));
+      const oldBytes = bytes;
+      const oldSize = this.#bytes;
+      const wasPooled = this.#pooled;
       bytes = grown;
-      this.#memory.free(this.#bytes);
+      this.#memory.free(oldSize);
       this.#bytes = next;
+      this.#pooled = pool !== null && next <= SCRATCH_POOL_MAX_BYTES;
+      if (wasPooled && oldBytes.buffer.byteLength === oldSize) pool?.give(oldBytes.buffer);
       return true;
     };
     const refused = (): false => {

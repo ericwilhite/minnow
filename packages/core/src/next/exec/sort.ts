@@ -52,6 +52,7 @@ import {
 import { lsdSortIds } from "./sort-lsd.js";
 import { validAt } from "./kernels/vectors.js";
 import { ColumnarSortOperator, columnarSort } from "./sort-columnar.js";
+import type { ScratchBufferPool } from "./scratch-pool.js";
 import type { TaskClock } from "./pipeline.js";
 import { ColumnStore, columnStoreFixedBytes } from "./column-store.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
@@ -188,6 +189,8 @@ interface GroupTopKSpec {
 export interface SortContext {
   /** Raw record recipe: no additional normalized byte-key payload in spill pages. */
   readonly valueComparison?: boolean;
+  /** Optional engine scratch pool for strictly internal, non-transferred buffers. */
+  readonly scratchPool?: ScratchBufferPool | null;
 
   /** Optional JSON-host workspace; decoded caches are ordinary, never required progress. */
   readonly semanticStep?: SemanticStep;

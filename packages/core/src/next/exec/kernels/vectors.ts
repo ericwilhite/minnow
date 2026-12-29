@@ -22,6 +22,7 @@
 import { samePhysicalType, type PhysicalType } from "../../types.js";
 import { BATCH_ROWS, dataBytes, allocateData, newDictionaryId } from "../../vector/vector.js";
 import type { ByteCharge } from "../../vector/varlen.js";
+import type { ScratchBufferPool } from "../scratch-pool.js";
 import type {
   Batch,
   DictionaryVector,
@@ -109,6 +110,9 @@ export class OutputArena {
         `Batch length ${String(length)} exceeds OutputArena capacity ${String(this.capacity)}`,
       );
   }
+
+  /** Engine-owned pool for strictly internal borrowed expression scratch buffers. */
+  scratchPool: ScratchBufferPool | null = null;
 
   /** Charges `bytes` or throws a `RangeError` (compile-time minimums are admitted first). */
   take(bytes: number): void {

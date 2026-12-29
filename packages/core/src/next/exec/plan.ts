@@ -43,6 +43,7 @@ import {
   modifySpoolBytes,
 } from "./modify-spool.js";
 import { Charge, Pool } from "./spill-pool.js";
+import { scratchPoolFor } from "./scratch-pool.js";
 import { FtsPlan, configurePlanFtsArena } from "./fts-plan.js";
 import {
   columnInputBytes,
@@ -822,6 +823,7 @@ function instantiate<T>(
         grant = new BoundedGrant(grant, minimum);
       }
       const resources = new Resources(grant, capacity);
+      resources.arena.scratchPool = scratchPoolFor(runtime.governor);
       configurePlanFtsArena(runtime, resources.arena);
       runtime.dispose(() => resources.close());
       // Fixed buffers remain charged. Only unused holdings can be surrendered to another admission.
@@ -4769,6 +4771,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 columnarOwnership: true,
                 columnarDictionaries: true,
                 columnarCompression: true,
+                scratchPool: scratchPoolFor(runtime.governor),
               },
               output,
             );

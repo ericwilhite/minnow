@@ -132,6 +132,7 @@ import {
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
 import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
+import { ScratchBufferPool } from "../exec/scratch-pool.js";
 import type { SpillService } from "../spill/contract.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
 import type { LoweredRowLocking, TransactionModes } from "../lower/lowerer.js";
@@ -541,6 +542,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   #statistics: PlanningStatistics;
   /** Compiled table rules for the committed catalog (rule-cache.ts). */
   readonly #rules: RuleCache;
+  readonly #scratchPool: ScratchBufferPool;
   #prepared = new WeakMap<PhysicalPlan, PreparedPlan>();
   readonly #commitListeners = new Set<(tables: readonly number[]) => void>();
   #queryId = 0;
@@ -561,6 +563,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     };
     this.#rules = new RuleCache(options.governor);
     this.#plans = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
+    this.#scratchPool = new ScratchBufferPool(options.governor);
   }
 
   get snapshots(): OwnerSnapshotOperations | undefined {
@@ -570,6 +573,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   installWritePath(path: WritePath): void {
     this.#plans.clear();
     this.#rules.clear();
+    this.#scratchPool.evict(Infinity);
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
     this.#prepared = new WeakMap();
@@ -1094,6 +1098,7 @@ class ComposedEngine implements CatalogOwnerEngine {
       // The committed catalog's rules go with the engine, whether or not the write path closed.
       this.#rules.close();
       this.#plans.close();
+      this.#scratchPool.close();
       for (const cache of this.#sessionPlans) cache.close();
       this.#sessionPlans.clear();
       await this.#options.closeStorage?.();

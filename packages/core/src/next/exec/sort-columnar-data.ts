@@ -5,6 +5,12 @@ import { ColumnStore, TIER_INT128, TIER_INT64, wordsOf } from "./column-store.js
 import { compareRanges, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import type { SortDictionary } from "./sort-dictionary.js";
 import { frameTransferList } from "./frame-buffers.js";
+import {
+  SCRATCH_POOL_MAX_BYTES,
+  SCRATCH_POOL_MIN_BYTES,
+  scratchCapacity,
+  type ScratchBufferPool,
+} from "./scratch-pool.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
 type Varlen = Extract<VectorData, { layout: "varlen" }>;
@@ -259,14 +265,122 @@ export function varlenGatherBytes(
   return bytes;
 }
 
-export function gatherBytes(source: GatherColumn, n: number, varlen: number): number {
+export function gatherVarlenAllocBytes(varlen: number, pool: ScratchBufferPool | null): number {
+  if (pool === null || varlen < SCRATCH_POOL_MIN_BYTES || varlen > SCRATCH_POOL_MAX_BYTES)
+    return varlen;
+  return Math.min(SCRATCH_POOL_MAX_BYTES, scratchCapacity(varlen));
+}
+
+export function gatherBytes(
+  source: GatherColumn,
+  n: number,
+  varlen: number,
+  pool: ScratchBufferPool | null = null,
+): number {
+  const layout = layoutOf(source.type);
+  const allocVarlen = layout === "varlen" ? gatherVarlenAllocBytes(varlen, pool) : varlen;
   const decimalExtra =
-    layoutOf(source.type) === "decimal"
+    layout === "decimal"
       ? (source.decimalSpecials ? n : 0) + (source.decimalTier === TIER_INT128 ? 8 * n : 0)
       : 0;
   return (
-    dataBytes(source.type, n, varlen) + decimalExtra + (source.nullable ? 4 * Math.ceil(n / 32) : 0)
+    dataBytes(source.type, n, allocVarlen) +
+    decimalExtra +
+    (source.nullable ? 4 * Math.ceil(n / 32) : 0)
   );
+}
+
+function allocPooledData(
+  source: GatherColumn,
+  n: number,
+  varlen: number,
+  pool: ScratchBufferPool,
+): VectorData {
+  const layout = layoutOf(source.type);
+  const takeU8 = (len: number, zero = false): Uint8Array => {
+    const b = pool.takeExact(len);
+    if (b === null) return new Uint8Array(len);
+    const a = new Uint8Array(b);
+    if (zero) a.fill(0);
+    return a;
+  };
+  const takeI32 = (len: number): Int32Array => {
+    const b = pool.takeExact(len * 4);
+    return b === null ? new Int32Array(len) : new Int32Array(b);
+  };
+  const takeF64 = (len: number): Float64Array => {
+    const b = pool.takeExact(len * 8);
+    return b === null ? new Float64Array(len) : new Float64Array(b);
+  };
+  const takeBigI64 = (len: number): BigInt64Array => {
+    const b = pool.takeExact(len * 8);
+    return b === null ? new BigInt64Array(len) : new BigInt64Array(b);
+  };
+  switch (layout) {
+    case "bool":
+      return { layout: "bool", values: takeU8(n) };
+    case "i32":
+      return { layout: "i32", values: takeI32(n) };
+    case "f32": {
+      const b = pool.takeExact(n * 4);
+      return { layout: "f32", values: b === null ? new Float32Array(n) : new Float32Array(b) };
+    }
+    case "f64":
+      return { layout: "f64", values: takeF64(n) };
+    case "int64":
+      return source.wideInt64
+        ? { layout: "int64", values: { repr: "int64", values: takeBigI64(n) } }
+        : { layout: "int64", values: { repr: "safe", values: takeF64(n) } };
+    case "varlen": {
+      const offsets = takeI32(n + 1);
+      offsets[0] = 0;
+      return {
+        layout: "varlen",
+        bytes: takeU8(gatherVarlenAllocBytes(varlen, pool)),
+        offsets,
+      };
+    }
+    case "fixed16":
+      return { layout: "fixed16", bytes: takeU8(n * 16) };
+    case "interval":
+      return {
+        layout: "interval",
+        months: takeI32(n),
+        days: takeI32(n),
+        micros: source.wideInt64
+          ? { repr: "int64", values: takeBigI64(n) }
+          : { repr: "safe", values: takeF64(n) },
+      };
+    case "decimal": {
+      const declared = source.type.kind === "decimal" ? source.type.scale : null;
+      const scalesBuf = declared === null ? pool.takeExact(n * 2) : null;
+      const scales =
+        declared === null
+          ? scalesBuf === null
+            ? new Uint16Array(n)
+            : new Uint16Array(scalesBuf)
+          : null;
+      let coefficients: Extract<VectorData, { layout: "decimal" }>["coefficients"];
+      if (source.decimalTier === TIER_INT128) {
+        const b = pool.takeExact(n * 16);
+        coefficients = {
+          repr: "int128",
+          limbs: b === null ? new Uint32Array(n * 4) : new Uint32Array(b),
+        };
+      } else if (source.decimalTier === TIER_INT64) {
+        coefficients = { repr: "int64", values: takeBigI64(n) };
+      } else {
+        coefficients = { repr: "safe", values: takeF64(n) };
+      }
+      return {
+        layout: "decimal",
+        scale: declared === null ? null : Math.max(0, declared),
+        scales,
+        coefficients,
+        specials: source.decimalSpecials ? takeU8(n, true) : null,
+      };
+    }
+  }
 }
 
 /** Each output is a dedicated exact-length buffer; payload values never pass through keys. */
@@ -278,11 +392,13 @@ export function gatherColumn(
   shift: number,
   mask: number,
   varlen: number,
+  pool: ScratchBufferPool | null = null,
 ): FlatVector {
   const chunks = source.chunks;
   const layout = layoutOf(source.type);
   let data: VectorData;
-  if (layout === "int64" && source.wideInt64)
+  if (pool !== null) data = allocPooledData(source, n, varlen, pool);
+  else if (layout === "int64" && source.wideInt64)
     data = { layout: "int64", values: { repr: "int64", values: new BigInt64Array(n) } };
   else if (layout === "interval" && source.wideInt64)
     data = {
