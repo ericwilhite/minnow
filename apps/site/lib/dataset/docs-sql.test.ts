@@ -132,7 +132,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (15 blocks)
+  // sql/dml.mdx (14 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -237,6 +237,13 @@ const documentedSqlCases: DocumentedSqlCase[] = [
       "INSERT INTO orders VALUES ('tmp:42')",
     ],
   },
+  { file: "sql/dml.mdx", block: 13, split: (sql) => sql.split(/;\n/) },
+  {
+    file: "sql/dml.mdx",
+    block: 14,
+    setup: ["CREATE TABLE tenants (id INT PRIMARY KEY)", "INSERT INTO tenants VALUES (1), (2)"],
+    split: (sql) => sql.split(/;\n/),
+  },
   // sql/changing-keys.mdx (3 blocks)
   ...[1, 2, 3].map<DocumentedSqlCase>((block) => ({
     file: "sql/changing-keys.mdx",
@@ -247,18 +254,6 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     ],
     ...(block === 1 ? { split: (sql: string) => sql.split("\n\n") } : {}),
   })),
-  {
-    file: "sql/dml.mdx",
-    block: 13,
-    setup: ["CREATE TABLE shipments (shipment_id INTEGER PRIMARY KEY, order_id TEXT)"],
-  },
-  { file: "sql/dml.mdx", block: 14, split: (sql) => sql.split(/;\n/) },
-  {
-    file: "sql/dml.mdx",
-    block: 15,
-    setup: ["CREATE TABLE tenants (id INT PRIMARY KEY)", "INSERT INTO tenants VALUES (1), (2)"],
-    split: (sql) => sql.split(/;\n/),
-  },
   // sql/full-text-search.mdx (4 blocks)
   ...[1, 2, 3, 4].map<DocumentedSqlCase>((block) => ({
     file: "sql/full-text-search.mdx",
@@ -327,10 +322,10 @@ describe("the other SQL guides' examples", () => {
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(34);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(36);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(34);
+    ).toBe(36);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

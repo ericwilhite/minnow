@@ -1266,7 +1266,7 @@
               "name": "UniqueViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    });\n}"
+                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    }, isOldKey?: boolean);\n}"
               ]
             },
             {
@@ -2370,7 +2370,7 @@
               "name": "UniqueViolationError",
               "kind": "type-and-value",
               "declarations": [
-                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    });\n}"
+                "export declare class UniqueViolationError extends ConstraintError {\n    readonly indexId: number;\n    readonly key: Uint8Array;\n    readonly code = \"MINNOW_UNIQUE_VIOLATION\";\n    readonly sqlState = \"23505\";\n    readonly indexName?: string;\n    readonly constraintName?: string;\n    readonly columnName?: string;\n    constructor(tableId: number, indexId: number, key: Uint8Array, names?: {\n        readonly tableName?: string;\n        readonly indexName?: string;\n        readonly constraintName?: string;\n        readonly columnName?: string;\n    }, isOldKey?: boolean);\n}"
               ]
             },
             {

@@ -313,6 +313,12 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
           if (state === "ok") expect(intact(rows), about).toBe(true);
           continue;
         }
+        // UNIQUE, and written by two foreign keys: refused whatever the other keys do (docs, sql/dml.mdx).
+        const writers = keys.filter(
+          ({ columns, action }) =>
+            columns.includes("x") && (action === null || action === "CASCADE"),
+        );
+        if (unique && passed.length > 0 && writers.length > 1 && state === "23505") continue;
         if (crossed && state === "23505") {
           reach.reach("a key is passed along, refused for the order of the rows");
           continue;

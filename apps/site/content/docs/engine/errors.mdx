@@ -101,7 +101,7 @@ Constraint violations and SQL errors carry standard PostgreSQL `sqlState` values
 
 | SQLSTATE          | Meaning                                                                                                                                                       |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `23505`           | `UNIQUE` or `PRIMARY KEY` violation                                                                                                                           |
+| `23505`           | `UNIQUE` or `PRIMARY KEY` violation. Also a primary key that a row had before and that [still stands for that row](/docs/sql/changing-keys)                   |
 | `23502`           | `NOT NULL` violation                                                                                                                                          |
 | `23503`           | `FOREIGN KEY` violation                                                                                                                                       |
 | `23001`           | A `RESTRICT` foreign key blocked the change (`RestrictViolationError`)                                                                                        |
