@@ -122,7 +122,9 @@ export class ReservedGrant implements Grant {
       throw new RangeError("nonnegative byte count required");
     if (this.#closed || this.#closing) return false;
     const base = Math.min(bytes, this.#credit - this.#used);
-    const loan = Math.min(bytes - base, this.#loanExtra - (this.progress?.budget.allocated ?? 0));
+    // A step may also have taken lane bytes without a loan (`StepCharge`).
+    const lane = Math.max(0, this.#loanExtra - (this.progress?.budget.allocated ?? 0));
+    const loan = Math.min(bytes - base, lane);
     const overflow = bytes - base - loan;
     if (
       overflow > 0 &&
