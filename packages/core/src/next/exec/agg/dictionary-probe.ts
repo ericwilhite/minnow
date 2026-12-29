@@ -21,7 +21,6 @@ import { YIELD_INTERVAL_MS } from "../pipeline.js";
 import { TableScan } from "../table-scan.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { MemoryAdmissionError, batchTargetFor, type Grant } from "../../memory/governor.js";
-import { ParseBudgetError } from "../../page/group-aggregate.js";
 import { SnapshotReleasedError } from "../../access/snapshot.js";
 import { GROUP_PROBE_BYTES, GroupPartitionProbe, type PartitionBounds } from "./partition-probe.js";
 
@@ -59,6 +58,8 @@ export function probeDictionaryGroups(
   label = "aggregate-domain-planning",
   maxGroups = 1024,
   allowScan = false,
+  /** Null only for want of memory: with more of it the answer may differ. */
+  onRefused?: () => void,
 ): MaybePromise<PartitionBounds | null> {
   signal.throwIfAborted();
   if (view.released) throw new SnapshotReleasedError();
@@ -120,7 +121,10 @@ export function probeDictionaryGroups(
         }),
       ),
     );
-    if (parts === null) return null;
+    if (parts === null) {
+      onRefused?.();
+      return null;
+    }
     const domains = parts[0],
       budget = parts[1];
     if (!domains || !budget) throw new Error("Missing dictionary planning minimum");
@@ -273,7 +277,10 @@ export function probeDictionaryGroups(
                   check,
                 );
                 if (offered === null) {
-                  if (!allowScan) return null;
+                  if (!allowScan) {
+                    onRefused?.();
+                    return null;
+                  }
                   scanFlat = true;
                   break segments;
                 }
@@ -308,8 +315,9 @@ export function probeDictionaryGroups(
       }
       return sealed;
     } catch (error) {
-      if (probeRefused(error)) return null;
-      throw error;
+      if (!probeRefused(error)) throw error;
+      onRefused?.();
+      return null;
     } finally {
       probe?.close();
       for (const part of parts) part.close();
@@ -319,9 +327,7 @@ export function probeDictionaryGroups(
 
 /** Whether the probe ended only for want of memory: the plan then does without its answer. */
 function probeRefused(error: unknown): boolean {
-  return (
-    readRefused(error) || error instanceof ParseBudgetError || error instanceof MemoryAdmissionError
-  );
+  return readRefused(error) || error instanceof MemoryAdmissionError;
 }
 
 /**

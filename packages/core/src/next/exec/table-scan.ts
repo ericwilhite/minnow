@@ -1,7 +1,6 @@
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
 import {
-  ParseBudgetError,
   groupAggregateMinimum,
   readGroupAggregates,
   type ColumnChunk,
@@ -1527,7 +1526,7 @@ export class TableScan implements BatchSource {
       this.stats.groupsRead += 1;
       return true;
     } catch (error) {
-      if (error instanceof ParseBudgetError || readRefused(error)) return false;
+      if (readRefused(error)) return false;
       throw error;
     } finally {
       batchLease?.release();

@@ -45,6 +45,7 @@ export function readRefused(error: unknown): boolean {
   return (
     code === "MINNOW_READ_DENIED" ||
     code === "MINNOW_PAGE_BUDGET" ||
+    code === "MINNOW_PARSE_BUDGET" ||
     code === "MINNOW_READ_STEP_BOUNDARY"
   );
 }
