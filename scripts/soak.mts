@@ -97,6 +97,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/live-queries-generated.test.ts",
   },
   {
+    name: "next-live-too-large-rekey",
+    file: "packages/core/src/next/testing/live-too-large-rekey-generated.test.ts",
+  },
+  {
     name: "next-live-key-stream",
     file: "packages/core/src/next/testing/live-key-stream.test.ts",
   },
