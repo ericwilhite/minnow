@@ -94,6 +94,14 @@ export class OutputArena {
   /** Adaptive projection steps avoid geometric over-allocation across disjoint prefixes. */
   exactVarlenGrowth = false;
 
+  /** Throws if a batch's row indices would exceed this arena's allocated row capacity. */
+  assertBatch(length: number): void {
+    if (length > this.capacity)
+      throw new RangeError(
+        `Batch length ${String(length)} exceeds OutputArena capacity ${String(this.capacity)}`,
+      );
+  }
+
   /** Charges `bytes` or throws a `RangeError` (compile-time minimums are admitted first). */
   take(bytes: number): void {
     if (!this.charge.allocate(bytes)) throw new ExpressionMemoryError(bytes);

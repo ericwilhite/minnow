@@ -139,6 +139,7 @@ export class ReturningProjector {
     }
   }
   async emit(batch: Batch): Promise<void> {
+    this.context.arena.assertBatch(batch.length);
     if (this.#project !== null) {
       if (this.#project.push(batch) === "blocked") await this.#project.ready();
       return;
@@ -260,6 +261,7 @@ export class ReturningWriter implements Operator {
     return "blocked";
   }
   async #write(batch: Batch): Promise<void> {
+    if (this.#project !== null) this.context.arena.assertBatch(batch.length);
     const total = batch.selection?.count ?? batch.length;
     const directBatch =
       this.#hooks === undefined && this.#project === null && batch.selection === null;
@@ -279,6 +281,10 @@ export class ReturningWriter implements Operator {
         let stepSelection: Selection | null = null;
         if (!whole) {
           if (count > MODIFY_ROWS) count = MODIFY_ROWS;
+          if (count > this.#part.rows.length)
+            throw new RangeError(
+              `Modify slice count ${String(count)} exceeds selection buffer capacity ${String(this.#part.rows.length)}`,
+            );
           for (let k = 0; k < count; k++)
             this.#part.rows[k] = batch.selection?.rows[from + k] ?? from + k;
           this.#part.count = count;

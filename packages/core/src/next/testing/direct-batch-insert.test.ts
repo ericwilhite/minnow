@@ -11,6 +11,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { ModifySpool } from "../exec/modify-spool.js";
+import { OutputArena } from "../exec/kernels/vectors.js";
 
 describe("pure batch insert & upsert ModifySpool bypass", () => {
   it("skips ModifySpool for pure batch insert & guarded upsert with generated column while keeping it for INSERT ... SELECT", async () => {
@@ -353,4 +354,102 @@ describe("pure batch insert & upsert ModifySpool bypass", () => {
       }
     }, 60_000);
   }
+
+  it("never overwrites row 0 on conflicts past index 255, handles 257-row updates and conflictWhere past 255, and fails loud on arena overflow", async () => {
+    // Direct unit proof of the per-batch fail-loud guard.
+    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 256);
+    expect(() => arena.assertBatch(256)).not.toThrow();
+    expect(() => arena.assertBatch(257)).toThrow(RangeError);
+    arena.close();
+
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      memoryLimitBytes: 128 * 1024 * 1024,
+    });
+    try {
+      // 1. Reviewer's silent wrong-row case: ids 1000, 2000, 3000 stored; upsert [2000, 300 new rows, 3000].
+      await db.execute("CREATE TABLE rev (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
+      await db.insert("rev", [
+        { id: 1000, label: "one" },
+        { id: 2000, label: "two" },
+        { id: 3000, label: "three" },
+      ]);
+      const revBatch = [
+        { id: 2000, label: "TWO" },
+        ...Array.from({ length: 300 }, (_, i) => ({ id: 4000 + i, label: `new_${String(i)}` })),
+        { id: 3000, label: "THREE" },
+      ];
+      const spoolSpy = vi.spyOn(ModifySpool.prototype, "push");
+      try {
+        await db.upsert("rev", revBatch);
+        expect(spoolSpy).not.toHaveBeenCalled();
+      } finally {
+        spoolSpy.mockRestore();
+      }
+      expect(
+        (
+          await db.query("SELECT id, label FROM rev WHERE id IN (1000, 2000, 3000) ORDER BY id")
+        ).rows(),
+      ).toEqual([
+        { id: 1000, label: "one" },
+        { id: 2000, label: "TWO" },
+        { id: 3000, label: "THREE" },
+      ]);
+      expect((await db.query("SELECT COUNT(*) AS n FROM rev")).rows()).toEqual([{ n: 303 }]);
+
+      // 2. 257 stored rows updated in one direct batch.
+      await db.execute("CREATE TABLE t257 (id INTEGER PRIMARY KEY, val TEXT NOT NULL)");
+      await db.insert(
+        "t257",
+        Array.from({ length: 257 }, (_, i) => ({ id: i + 1, val: `old_${String(i + 1)}` })),
+      );
+      await db.upsert(
+        "t257",
+        Array.from({ length: 257 }, (_, i) => ({ id: i + 1, val: `new_${String(i + 1)}` })),
+      );
+      const rows257 = (await db.query("SELECT id, val FROM t257 ORDER BY id")).rows() as Array<{
+        id: number;
+        val: string;
+      }>;
+      expect(rows257).toHaveLength(257);
+      expect(rows257[0]).toEqual({ id: 1, val: "new_1" });
+      expect(rows257[255]).toEqual({ id: 256, val: "new_256" });
+      expect(rows257[256]).toEqual({ id: 257, val: "new_257" });
+
+      // 3. conflictWhere past place 255 (true, false, NULL guards).
+      await db.execute("CREATE TABLE guard255 (id INTEGER PRIMARY KEY, flag BOOLEAN, val TEXT)");
+      await db.insert(
+        "guard255",
+        Array.from({ length: 300 }, (_, i) => ({
+          id: i,
+          flag: i % 3 === 0 ? true : i % 3 === 1 ? false : null,
+          val: `seed_${String(i)}`,
+        })),
+      );
+      await db.upsert(
+        "guard255",
+        Array.from({ length: 300 }, (_, i) => ({
+          id: i,
+          flag: true,
+          val: `upd_${String(i)}`,
+        })),
+        { conflictWhere: { column: "flag", operator: "=", value: true } },
+      );
+      const checkRows = (
+        await db.query(
+          "SELECT id, flag, val FROM guard255 WHERE id IN (0, 255, 256, 257, 258, 299) ORDER BY id",
+        )
+      ).rows();
+      expect(checkRows).toEqual([
+        { id: 0, flag: true, val: "upd_0" },
+        { id: 255, flag: true, val: "upd_255" },
+        { id: 256, flag: false, val: "seed_256" },
+        { id: 257, flag: null, val: "seed_257" },
+        { id: 258, flag: true, val: "upd_258" },
+        { id: 299, flag: null, val: "seed_299" },
+      ]);
+    } finally {
+      await db.close();
+    }
+  });
 });

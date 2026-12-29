@@ -5064,6 +5064,10 @@ export class TableWriterImpl implements TableWriter {
         batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
+      if (written !== null && count > written.rows.length)
+        throw new RangeError(
+          `Insert count ${String(count)} exceeds written selection capacity ${String(written.rows.length)}`,
+        );
       const done = (): MaybePromise<number> =>
         this.#writeSliceDue(count) ? yieldTask().then(() => count) : count;
       return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
@@ -7119,6 +7123,15 @@ export class TableWriterImpl implements TableWriter {
 
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void> {
     checkBatchRows(batch);
+    if (
+      batch.length > out.kinds.length ||
+      batch.length > out.locators.length ||
+      batch.length > out.earlier.length ||
+      batch.length > out.indexIds.length
+    )
+      throw new RangeError(
+        `Conflict batch length ${String(batch.length)} exceeds ConflictOutput capacity`,
+      );
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
       this.#checkShape(

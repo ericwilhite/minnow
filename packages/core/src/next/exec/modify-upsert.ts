@@ -768,6 +768,7 @@ export class UpsertWriter implements Operator {
   async #updateTogether(proposed: Batch, rows: Uint16Array): Promise<boolean> {
     this.signal.throwIfAborted();
     const length = rows.length;
+    this.context.arena.assertBatch(length);
     const charge = { bytes: 0 };
     const generated = this.rel.deferGenerated === true;
     try {
@@ -871,6 +872,7 @@ export class UpsertWriter implements Operator {
   ): Promise<Updates | null> {
     const n = this.table.columns.length;
     const length = rows.length;
+    this.context.arena.assertBatch(length);
     const tooLarge = (
       values: ReadonlyArray<Vector | undefined>,
       selection: Selection | null,
@@ -1288,6 +1290,14 @@ export class UpsertWriter implements Operator {
     }
     // Phase 1b: single-pass conflict arbitration inside Statement.guard(). Never catch and retry
     // after a guarded writer call fails — propagate constraint/writer errors unchanged.
+    if (
+      batch.length > this.#insertRows.length ||
+      batch.length > this.#existingRows.length ||
+      batch.length > this.#matchedRows.length
+    )
+      throw new RangeError(
+        `Upsert batch length ${String(batch.length)} exceeds fixed row buffer capacity`,
+      );
     const conflictBatch: Batch = {
       length: batch.length,
       selection: batch.selection,

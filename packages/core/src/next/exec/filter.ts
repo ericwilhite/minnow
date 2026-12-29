@@ -271,6 +271,7 @@ export class FilterOperator implements Operator {
     return this.#hold.after(result, transfer);
   }
   push(batch: Batch, transfer?: Transfer): PushResult {
+    this.context.arena.assertBatch(batch.length);
     this.#pending = null;
     if (this.#rowByRowSequences) {
       this.#pending = this.#precise(batch).finally(() => transfer?.release());
@@ -572,6 +573,7 @@ export class ProjectOperator implements Operator {
     }
     if (this.progress?.host) this.#context.arena.retireVarlen();
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+    if (this.#columnsOnly === null) this.#context.arena.assertBatch(batch.length);
     let evalStart = 0;
     const canResumeFrom = (from: number, to: number): boolean => {
       if (this.#sequenceAttempt !== null || this.progress?.host !== undefined) return false;
