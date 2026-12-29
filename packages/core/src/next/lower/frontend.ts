@@ -735,7 +735,17 @@ function prepareTypedQuery(
   let typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
+  const declareNewCtes = (): void => {
+    if (ctes === undefined || !sharedCtesParsed()) return;
+    declareCtes(plan, ctes);
+    front = statementCatalog(catalog, ctes);
+    columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
+    typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
+      front.columnTypes.get(tableName)?.get(columnName);
+  };
+  const unbound = plan;
   plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
+  if (plan !== unbound) declareNewCtes();
   plan = expandRowReferences(plan, columnsOf);
   plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
@@ -753,13 +763,7 @@ function prepareTypedQuery(
       compatiblePartitionKey,
       ...nestedOption,
     });
-    if (ctes !== undefined && sharedCtesParsed()) {
-      declareCtes(plan, ctes);
-      front = statementCatalog(catalog, ctes);
-      columnsOf = (name: string): readonly string[] | undefined => front.columns.get(name);
-      typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
-        front.columnTypes.get(tableName)?.get(columnName);
-    }
+    declareNewCtes();
   }
   groupFloatKeysAsFloats(plan, spelling);
   checkHavingNames(plan, columnsOf);

@@ -6905,6 +6905,46 @@ export const PLAN_MINIMUM_REACH = [
   "a cursor",
 ] as const;
 
+/** What grouping-set-rows-pglite.test.ts must reach: where the volatile call stands, and who reads. */
+export const GROUPING_SET_ROW_SOURCES = [
+  "a column of a derived table",
+  "WHERE",
+  "WHERE of a derived table",
+  "a view",
+  "a set operation",
+  "a derived table in a join",
+  "a derived table in a join that uses a column",
+  "WHERE over a join",
+  "a derived table beside a LATERAL subquery",
+  "a key",
+  "a subquery in WHERE",
+  "a CTE",
+] as const;
+
+export const GROUPING_SET_ROW_READERS = [
+  "a query",
+  "a derived table with a filter",
+  "a join with itself",
+  "an IN",
+  "INSERT",
+  "CREATE TABLE AS",
+  "a view of the groups",
+] as const;
+
+export const GROUPING_SET_ROW_REACH = [
+  ...GROUPING_SET_ROW_SOURCES,
+  ...GROUPING_SET_ROW_READERS,
+  "HAVING",
+  "ORDER BY and LIMIT",
+  "DISTINCT",
+  "a window",
+  "GROUPING",
+  "a subquery in an aggregate that reads the row",
+  "a subquery that reads a key",
+  "an aggregate with an ORDER BY",
+  "one repeated set",
+] as const;
+
 /** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
 export const GROUPING_SET_SUBQUERY_CONDITIONS = [
   "a count",

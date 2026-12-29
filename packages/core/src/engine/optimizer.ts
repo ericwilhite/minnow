@@ -10438,7 +10438,13 @@ function refuseSharedCtesOver(block: CompiledQuery, outer: ReadonlySet<string>):
     if (cte !== undefined && outsideReferencesOf(cte).some((ref) => outer.has(outerSourceOf(ref))))
       throw cte.large === true
         ? new TypeError(LARGE_CTE_OF_OUTER_ROW)
-        : new TypeError("A CTE with a volatile function that reads an outer row is not supported");
+        : cte.ofGroups === true
+          ? new TypeError(
+              "Grouping sets over rows of a volatile function that read an outer row are not supported",
+            )
+          : new TypeError(
+              "A CTE with a volatile function that reads an outer row is not supported",
+            );
   forEachNestedBlock(block, (nested) => {
     refuseSharedCtesOver(nested, outer);
   });

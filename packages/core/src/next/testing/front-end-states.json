@@ -291,6 +291,11 @@
   },
   {
     "file": "optimizer.ts",
+    "message": "Grouping sets over rows of a volatile function that read an outer row are not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "optimizer.ts",
     "message": "A CTE with a volatile function that reads an outer row is not supported",
     "state": "0A000"
   },

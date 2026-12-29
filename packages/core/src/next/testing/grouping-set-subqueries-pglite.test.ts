@@ -3,6 +3,7 @@
  * (PostgreSQL's documentation, "GROUPING SETS, CUBE, and ROLLUP"). So a condition with a subquery
  * counts for every set, wherever it stands and whatever reads the groups. The result's columns have
  * the names of the select list, also a name that stands there twice. PGlite is the oracle.
+ * (Volatile functions: grouping-set-rows-pglite.test.ts.)
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";

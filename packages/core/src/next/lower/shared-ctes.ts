@@ -70,7 +70,7 @@ export class SharedCtes {
     if (entry === undefined) return undefined;
     try {
       const { columns } = this.#lower(entry).rel;
-      return entry.cte.ofJoin === true
+      return entry.cte.ofJoin === true || entry.cte.ofGroups === true
         ? columns
         : columns.filter((column) => !isMinted(column.name));
     } catch (error) {
@@ -213,7 +213,12 @@ function mayReadOuterRow(cte: SharedCte, failure: unknown): boolean {
 export const outerRowsRefusal = (cte: SharedCte) =>
   cte.large === true
     ? new PlanningError(LARGE_CTE_OF_OUTER_ROW, "54001")
-    : unsupported("correlatedSubquery", "a CTE with a volatile function that reads an outer row");
+    : unsupported(
+        "correlatedSubquery",
+        cte.ofGroups === true
+          ? "grouping sets over rows of a volatile function that read an outer row"
+          : "a CTE with a volatile function that reads an outer row",
+      );
 
 /**
  * Puts the CTE queries of a statement in its plan: in the place of the leaf, where one operator

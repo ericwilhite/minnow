@@ -40,6 +40,7 @@ import {
   rememberRowField,
   rowFieldSource,
   rememberRowObject,
+  rowObjectSource,
   rememberRewrite,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
@@ -144,7 +145,13 @@ import {
   scanEscapeString,
 } from "./escape-strings.js";
 import { JsonNumber, parseJsonValue } from "./json-values.js";
-import { blockHasVolatileOrSequenceCall, optimizePlan, type OptimizeOptions } from "./optimizer.js";
+import { blockReadsOuterWorkTable } from "./lateral-probes.js";
+import {
+  blockHasVolatileOrSequenceCall,
+  expressionHasVolatileOrSequenceCall,
+  optimizePlan,
+  type OptimizeOptions,
+} from "./optimizer.js";
 import { separateAliases } from "./alias-scopes.js";
 import { rejectRepeatedColumnReferences, sourceNames } from "./repeated-columns.js";
 import { boundedJsonText } from "./sql-domains.js";
@@ -11968,6 +11975,160 @@ function stageGroupingSets(
   };
 }
 
+/** Whether an aggregate in `expression` reads a volatile value, which differs from row to row. */
+function aggregatesVolatile(expression: Expression): boolean {
+  if (isAggregateCall(expression)) return expressionHasVolatileOrSequenceCall(expression);
+  return childExpressions(expression).some(aggregatesVolatile);
+}
+
+/** The FROM and WHERE of a query with grouping sets, as a query that selects nothing yet. */
+const groupedRows = ({ base, joins, predicates }: SelectBlockParts): CompiledQuery => ({
+  sql: "(rows of the grouping sets)",
+  base,
+  joins,
+  select: [],
+  predicates,
+  groupBy: [],
+  having: [],
+  orderBy: [],
+});
+
+/** Whether the rows, keys or aggregated values of several grouping sets are volatile. */
+function groupsVolatileRows(parts: SelectBlockParts): boolean {
+  const sets = parts.groupingSets ?? [];
+  return (
+    sets.length > 1 &&
+    (blockHasVolatileOrSequenceCall(groupedRows(parts)) ||
+      sets.flat().some((key) => expressionHasVolatileOrSequenceCall(key)) ||
+      [
+        ...parts.select.map(({ expression }) => expression),
+        ...parts.having.flatMap(({ left, right }) => [left, right]),
+        ...parts.orderBy.map(({ expression }) => expression),
+      ].some(aggregatesVolatile))
+  );
+}
+
+/**
+ * A query with several grouping sets whose rows, keys or aggregated values are volatile, over a
+ * shared CTE of its FROM and WHERE. Each set is a query of its own, and PostgreSQL computes the
+ * rows once for all of them: the total is the sum of the groups, and `nextval` advances once for
+ * each row. Undefined for every other query.
+ */
+function shareVolatileRows(
+  parts: SelectBlockParts,
+  ownership: SourceColumnOwnership | undefined,
+  nextSequence: () => number,
+  lookupCols: (tableName: string) => readonly string[] | undefined,
+): SelectBlockParts | undefined {
+  if (!groupsVolatileRows(parts)) return undefined;
+  const { base, joins, groupingSets: sets = [] } = parts;
+  const rows = groupedRows(parts);
+  // A shared CTE knows no rows of the recursion around it.
+  if (blockReadsOuterWorkTable(rows)) return undefined;
+
+  const sources = [base, ...joins];
+  const sourceAliases = new Set(sources.map((source) => source.alias));
+  const outputNames = new Set(
+    parts.select.filter((item) => !isAnonymousExpressionItem(item)).map((item) => item.alias),
+  );
+  const normalize = (expression: Expression): Expression =>
+    normalizeBlockGroupingExpr(expression, ownership, sourceAliases);
+  const volatileKeys = new Set(
+    sets
+      .flat()
+      .filter((key) => expressionHasVolatileOrSequenceCall(key))
+      .map((key) => encodeQueryIdentity(normalize(key))),
+  );
+  const alias = mint("grouping sets rows", nextSequence());
+  const slots = new Map<string, number>();
+  const column = (expression: Expression): Expression => {
+    const field = rowFieldSource(expression);
+    const identity = JSON.stringify([encodeQueryIdentity(expression), field ?? null]);
+    let slot = slots.get(identity);
+    if (slot === undefined) {
+      slot = rows.select.length;
+      slots.set(identity, slot);
+      rows.select.push({ alias: mint("row value", slot), expression: copyLowered(expression) });
+    }
+    const name = rows.select[slot]?.alias ?? "";
+    const result: Expression = { kind: "column", reference: `${alias}.${name}` };
+    rememberIdentifierSource(result, [alias, name], [true, true]);
+    return result;
+  };
+  const isRowColumn = (expression: Expression): boolean => {
+    if (expression.kind !== "column" || isResolvedOrderTarget(expression)) return false;
+    const named = columnExprParts(expression);
+    if (named?.qualifier !== undefined) return sourceAliases.has(named.qualifier);
+    return named !== undefined && ownership?.known.has(named.column) === true;
+  };
+  const overRows = (expression: Expression, aggregated: boolean): Expression => {
+    if (volatileKeys.size > 0 && volatileKeys.has(encodeQueryIdentity(normalize(expression))))
+      return column(normalize(expression));
+    if (aggregated && expressionHasVolatileOrSequenceCall(expression))
+      return column(normalize(expression));
+    if (expression.kind === "column") {
+      if (rowFieldSource(expression) !== undefined) return column(expression);
+      return isRowColumn(expression) ? column(normalize(expression)) : expression;
+    }
+    if (rowObjectSource(expression) !== undefined) {
+      return sourceAliases.has(rowObjectSource(expression) ?? "") ? column(expression) : expression;
+    }
+    if (expression.kind === "subquery" || expression.kind === "exists") {
+      const copy = copyLowered(expression);
+      const outer = new Set<Expression>();
+      subqueryReadsKey(
+        copy,
+        (node) => {
+          if (isRowColumn(node)) outer.add(node);
+          return false;
+        },
+        lookupCols,
+      );
+      for (const node of outer) {
+        const source = column(normalize(node));
+        if (node.kind !== "column" || source.kind !== "column") continue;
+        node.reference = source.reference;
+        rememberIdentifierSource(
+          node,
+          [alias, source.reference.slice(alias.length + 1)],
+          [true, true],
+        );
+      }
+      return copy;
+    }
+    const visit = (child: Expression): Expression =>
+      overRows(child, aggregated || isAggregateCall(expression));
+    if (expression.kind === "window") return mapWindowExpression(expression, visit);
+    return mapChildExpressions(expression, visit);
+  };
+  const onRow = (expression: Expression): Expression => overRows(expression, false);
+  const isOutputName = (expression: Expression): boolean => {
+    if (expression.kind !== "column") return false;
+    if (isResolvedOrderTarget(expression)) return true;
+    const named = columnExprParts(expression);
+    return named?.qualifier === undefined && outputNames.has(named?.column ?? "");
+  };
+  const shared: SelectBlockParts = {
+    ...parts,
+    joins: [],
+    predicates: [],
+    select: parts.select.map((item) => rowSelectItem(item, { expression: onRow(item.expression) })),
+    groupingSets: sets.map((set) => set.map(onRow)),
+    having: parts.having.map((predicate) => ({
+      ...predicate,
+      left: onRow(predicate.left),
+      right: onRow(predicate.right),
+    })),
+    orderBy: parts.orderBy.map((order) =>
+      isOutputName(order.expression) ? order : { ...order, expression: onRow(order.expression) },
+    ),
+  };
+  if (rows.select.length === 0)
+    rows.select.push({ alias: mint("row value", 0), expression: { kind: "literal", value: 1 } });
+  const cte: SharedCte = { ...registerSharedCte("grouping sets", rows), ofGroups: true };
+  return { ...shared, base: { table: cte.name, alias, cte } };
+}
+
 /**
  * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
  * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
@@ -11992,6 +12153,10 @@ function desugarGroupingSets(
     columnsOf,
     columnTypeOf,
   );
+  const lookupCols = columnsOf ?? ((): undefined => undefined);
+  const shared = shareVolatileRows(parts, ownership, nextSequence, lookupCols);
+  if (shared !== undefined)
+    return desugarGroupingSets(shared, nextSequence, columnsOf, columnTypeOf);
   const sigOfNormalized = (expression: Expression): string =>
     signatureOf(normalizeBlockGroupingExpr(expression, ownership, sourceAliases));
   const universe = new Set(sets.flat().map(signatureOf));
@@ -12005,7 +12170,6 @@ function desugarGroupingSets(
       if (!universeExprBySig.has(norm)) universeExprBySig.set(norm, expr);
     }
   }
-  const lookupCols = columnsOf ?? ((): undefined => undefined);
   const baseAliasOf = (alias: string): string => {
     const sep = alias.indexOf(NUL);
     return sep > 0 ? alias.slice(0, sep) : alias;
@@ -13063,6 +13227,13 @@ function lowerSelectBlock(
     if (columnsOf === undefined && parts.joins.length > 0 && ownership === undefined) {
       return pendingSelectBlock(parts);
     }
+    // The rows are computed once then (shareVolatileRows), which needs the columns and the views.
+    if (
+      columnsOf === undefined &&
+      (groupsVolatileRows(parts) || (volatileRelations?.size ?? 0) > 0)
+    ) {
+      return pendingSelectBlock(parts);
+    }
     const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));
     const selectAliases = new Set(
       parts.select
@@ -13863,7 +14034,9 @@ function bindPendingSelectShapesInternal(
     const sources = [block.base, ...block.joins];
     const shaped = sources.map((source) => ({
       source,
-      columns: source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
+      columns: isNoFromSource(source)
+        ? []
+        : (source.columnAliases ?? sourceWildcardColumns(source, columnsOf)),
     }));
     const unknown = shaped.find(({ columns }) => columns === undefined);
     if (unknown !== undefined) {
