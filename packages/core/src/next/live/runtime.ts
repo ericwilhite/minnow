@@ -144,8 +144,9 @@ class Entry {
   failed = false;
   session: EngineSession | null = null;
   plan: PlannedStatement | null = null;
-  /** The most memory a run of it took. */
+  /** The memory that a run of it takes, about, and what its last one seemed to take. */
   estimatedBytes = 0;
+  #observedBytes = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
   resultBytes = FIRST_RESULT_BYTES;
   /** What its frames took when there was no memory to join them, or 0. */
@@ -222,6 +223,15 @@ class Entry {
   /** Whether it is known to be quick. */
   get quick(): boolean {
     return this.cost !== null && this.cost <= DEAR_MS;
+  }
+
+  /**
+   * A run of it ended, and `bytes` more were in use at some time meanwhile. Others that ran beside
+   * it may have taken them, so the smaller of its last two runs counts.
+   */
+  learn(bytes: number): void {
+    this.estimatedBytes = this.#observedBytes === 0 ? bytes : Math.min(this.#observedBytes, bytes);
+    this.#observedBytes = bytes;
   }
 
   /** A run had the memory it needed, or it is to start at once: refusals count from anew. */
@@ -397,6 +407,8 @@ export class LiveRuntime {
   #microScheduled = false;
   /** The runs that have a place, and every run until its cleanup is done. */
   readonly #places = new Set<Place>();
+  /** What was in use before the first of them started. */
+  #usedBefore = 0;
   readonly #runs = new Set<Promise<void>>();
   /**
    * What waits for a place, the first to start first (`startOrder`). An entry joins when it becomes
@@ -815,8 +827,12 @@ export class LiveRuntime {
   }
   /** What a request could have at once. */
   #unused(): number {
-    const { capBytes, reserveBytes, usedBytes, evictableCacheBytes = 0 } = this.governor;
-    return capBytes - reserveBytes - usedBytes + evictableCacheBytes;
+    const { capBytes, reserveBytes } = this.governor;
+    return capBytes - reserveBytes - this.#inUse();
+  }
+  /** What is in use, without what caches give back as soon as somebody asks. */
+  #inUse(): number {
+    return this.governor.usedBytes - (this.governor.evictableCacheBytes ?? 0);
   }
   /**
    * Queries that rest run again once what they missed may be free. At a look at the clock (`look`)
@@ -1001,13 +1017,19 @@ export class LiveRuntime {
   #next(): Place | null {
     const queue = this.#queue;
     const usable = Math.max(0, this.governor.capBytes - this.governor.reserveBytes);
+    const used = this.#inUse();
+    if (this.#places.size === 0) this.#usedBefore = used;
+    // With its first rows a run has passed the most it takes: a sort gives its memory back then.
+    // What the others took so far counts once: it is in use, unless it may belong to one of those.
     let expected = 0,
+      taken = used - this.#usedBefore,
       quick = 0;
     for (const place of this.#places) {
-      expected += Math.max(0, place.estimate - place.observed);
+      if (place.seen) taken = 0;
+      else expected += place.estimate;
       quick += Number(place.entry.quick);
     }
-    const free = usable - this.governor.usedBytes - expected;
+    const free = usable - used - Math.max(0, expected - Math.max(0, taken));
     for (const { alone } of this.#places) if (alone) return null;
     const most = this.#most(),
       { share } = this.#left();
@@ -1533,7 +1555,7 @@ export class LiveRuntime {
     const { session, plan } = entry;
     if (session === null || plan === null) return;
     await entry.ready;
-    const usedBefore = this.governor.usedBytes,
+    const usedBefore = this.#inUse(),
       // Then it has all the memory that a run can ever have.
       free =
         place.alone &&
@@ -1578,8 +1600,7 @@ export class LiveRuntime {
       void run.done.catch(() => undefined);
       void run.cleaned?.catch(() => undefined);
       const observe = () => {
-        place.observed = Math.max(place.observed, this.governor.usedBytes - usedBefore);
-        entry.estimatedBytes = Math.max(entry.estimatedBytes, place.observed);
+        place.observed = Math.max(place.observed, this.#inUse() - usedBefore);
       };
       observe();
       const joined = new KeptFrames();
@@ -1609,6 +1630,8 @@ export class LiveRuntime {
         const frame = await run.results.next();
         observe();
         if (frame === null) break;
+        // One that is refused later may need more than it came to.
+        entry.estimatedBytes = Math.max(entry.estimatedBytes, place.observed);
         try {
           const durable = this.engine.durable(frame.requiresLsn);
           if (durable !== null) await durable;
@@ -1658,9 +1681,8 @@ export class LiveRuntime {
           frame.release();
         }
       }
+      entry.learn(place.observed);
       const over = size.least > alone();
-      // Without its result it takes much less from here on.
-      if (over !== entry.over) entry.estimatedBytes = 0;
       entry.over = over;
       if (left !== undefined) {
         // It is more than there was room for, whatever the count says, unless its frames could have
