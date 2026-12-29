@@ -7337,3 +7337,29 @@ export const STEPDOWN_COMPUTE_FIRST_REACH = [
   "materialized CTE self-join with subquery",
   "large ARRAY subquery at 80..100 MiB",
 ] as const;
+
+/**
+ * What wide-list-pglite.test.ts must reach: deferred wide JSON sort projections, columnar wide
+ * sorts, exact result packing, scratch buffer reuse, and live updates across all table states.
+ */
+export const WIDE_LIST_DEFERRED_SORT_REACH = [
+  "state: recent",
+  "state: stored",
+  "state: mixed",
+  "deferred JSON projection above sort",
+  "order ties and NULLS FIRST/LAST",
+  "JSON key order, numbers and UTF-8",
+  "CASE NULL and non-NULL JSON branch",
+  "throwing JSON expression stays below sort LIMIT",
+  "volatile JSON expression stays below sort",
+  "stable JSON expression stays below sort",
+  "LIMIT and OFFSET",
+  "FETCH WITH TIES",
+  "DISTINCT",
+  "window function",
+  "partially read cursor",
+  "wide >16-column sort with decimal/uuid/interval/json",
+  "TIER_WIDE decimal fallback",
+  "live query single-row update (joined + base)",
+  "32 MiB cap wide result",
+] as const;

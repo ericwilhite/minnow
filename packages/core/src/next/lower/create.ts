@@ -259,7 +259,13 @@ function physicalPlan(
     let query = rel;
     if (repeatable) {
       query = markKeyEnds(orderedPages(query, plan.builder), plan.builder);
-      query = deferWideProjectAboveSort(query, nextId, main ? lazySlots : initSlots);
+      const blocked =
+        plan.builder.clockSlot === null
+          ? main
+            ? lazySlots
+            : initSlots
+          : new Set([...(main ? lazySlots : initSlots), plan.builder.clockSlot]);
+      query = deferWideProjectAboveSort(query, nextId, blocked);
     }
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
