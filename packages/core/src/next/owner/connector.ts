@@ -157,9 +157,10 @@ export interface OwnerHandle {
   progress?(listener: (phase: string) => void): void;
   /**
    * Fetches the worker's file too, as a worker tells nothing about its download. True: the file is
-   * there. False: no byte came for `quietMs`, or this page cannot fetch it. `enough` ends it.
+   * there. False: no more came for `quietMs`, or this page cannot fetch it. Null: not even a first
+   * byte came for `firstMs`. `enough` ends it.
    */
-  file?(enough: AbortSignal, quietMs: number): Promise<boolean>;
+  file?(enough: AbortSignal, quietMs: number, firstMs: number): Promise<boolean | null>;
   /** Connects `port` to the running owner: how its own page reaches it again without a broker. */
   attachClient?(port: MessagePort): void;
   /** Sends a fresh broker port to the running owner worker (WebKit 26.6 SharedWorker replacement). */
@@ -451,6 +452,10 @@ export class OwnerConnector {
     null;
   /** How long the next own worker has for its first word, once one was silent (`#firstWordMs`). */
   #patienceMs = 0;
+  /** `#loads` runs. */
+  #loading = false;
+  /** This attempt waited for a first byte of the worker file, and none came. */
+  #noByte = false;
   /** The next `#host` takes the lock from that one. */
   #steals = false;
   #connecting: Promise<void> | null = null;
@@ -589,7 +594,7 @@ export class OwnerConnector {
     this.#attemptSince = performance.now();
     this.#attemptBudget = { remaining: this.#boundMs, armedAt: null };
     this.#startupFailure = null;
-    this.#terminalStartup = false;
+    this.#terminalStartup = this.#noByte = false;
     this.#resumeAttemptClock();
     const previousHosting = this.#hosting;
     this.#connecting = this.#connect()
@@ -718,9 +723,10 @@ export class OwnerConnector {
   /**
    * This context starts its own owner: the wall clock pauses until the page has connected to it,
    * and meanwhile the owner must report progress at least every bound, and first within
-   * `#firstWordMs`, or as long as its file still comes (`OwnerHandle.file`). Returns the progress listener to give the handle, what rejects if it says no
-   * first word, and `failed`, which charges a failed startup's whole time to the wall budget (a
-   * startup that fails the same way each time must not be retried for minutes).
+   * `#firstWordMs`, or as long as its file still comes (`OwnerHandle.file`). Returns the progress
+   * listener to give the handle, what rejects if it says no first word, and `failed`, which charges
+   * a failed startup's whole time to the wall budget (a startup that fails the same way each time
+   * must not be retried for minutes).
    */
   #awaitOwnStartup(started: () => OwnerHandle | null): {
     progressed: (phase: string) => void;
@@ -745,10 +751,18 @@ export class OwnerConnector {
       const ms = this.#firstWordMs();
       arm(ms, () => {
         void (async () => {
+          // A browser may hold this request back until the worker has its file. That long wait comes
+          // once in an attempt: a server that never answers must not have it for every worker.
+          const bound = this.#boundMs;
+          const firstMs = (LONGEST_FIRST_WORD + 1) * bound - ms;
+          const there = this.#noByte
+            ? false
+            : await started()?.file?.(enough.signal, bound, firstMs);
           // A file that just came must still be read and run.
-          if (await started()?.file?.(enough.signal, this.#boundMs))
-            await this.#nextRegistration(ms / 3);
-          if (!enough.signal.aborted) reject(new SilentWorkerError(ms));
+          if (there === true) await this.#nextRegistration(ms / 3);
+          if (enough.signal.aborted) return;
+          this.#noByte ||= there === null;
+          reject(new SilentWorkerError(ms));
         })();
       });
     });
@@ -876,7 +890,7 @@ export class OwnerConnector {
       // pending election synchronously, then let that worker release before terminating it.
       const starting = this.#starting;
       this.#starting = null;
-      if (starting !== null)
+      if (starting !== null || this.#loading)
         this.#attempt?.abort(new OwnerUnreachableError(`owner startup interrupted by ${event}`));
       let hosting: Hosting | null = this.#hosting;
       if (hosting === null && starting !== null) {
@@ -1343,6 +1357,7 @@ export class OwnerConnector {
       const own = this.#awaitOwnStartup(() => handle);
       let loaded = false;
       again = false;
+      this.#loading = true;
       try {
         const ports = { clientPort: port2, brokerPort: null };
         const probe = { database: "", build: "", settings: {}, ...ports };
@@ -1353,6 +1368,7 @@ export class OwnerConnector {
         if (error instanceof SilentWorkerError) again = this.#doublePatience(this.#firstWordMs());
         else loaded = handle !== null && !(error instanceof WorkerLoadError);
       } finally {
+        this.#loading = false;
         handle?.terminate();
         port1.close();
         own.failed(performance.now());
@@ -2598,18 +2614,24 @@ export class OwnerConnector {
 
 /**
  * The worker that `create` makes, and the URL of its file, which `arrives` fetches: a `Worker` does
- * not tell it. So the class is another one for this call, which must be plain to put back.
+ * not tell it. So the class is another one for this call, which must be plain to put back. The URL
+ * is resolved here, as the page may have another address later.
  */
 function created(create: () => Worker): [Worker, string | null] {
   const own = Object.getOwnPropertyDescriptor(globalThis, "Worker");
   if (typeof own?.value !== "function" || !own.writable || !own.configurable)
     return [create(), null];
   let made = null as Worker | null;
-  let url = "";
+  let url = null as string | null;
   const value = new Proxy(own.value as typeof Worker, {
     construct(target, args: ConstructorParameters<typeof Worker>, self) {
       made = Reflect.construct(target, args, self === value ? target : self) as Worker;
-      url = String(args[0]);
+      url = null;
+      try {
+        url = new URL(args[0], "document" in globalThis ? document.baseURI : location.href).href;
+      } catch {
+        // Not a browser's `Worker`, then.
+      }
       return made;
     },
   });
@@ -2623,25 +2645,31 @@ function created(create: () => Worker): [Worker, string | null] {
 }
 
 /** `OwnerHandle.file` */
-async function arrives(url: string | null, enough: AbortSignal, quietMs: number): Promise<boolean> {
+async function arrives(
+  url: string | null,
+  enough: AbortSignal,
+  quietMs: number,
+  firstMs: number,
+): Promise<boolean | null> {
   if (url === null || /^(blob|data):/iu.test(url)) return false;
   const quiet = new AbortController();
   const end = () => {
     quiet.abort();
   };
   enough.addEventListener("abort", end);
-  // A browser may let this request wait for the end of the worker's own.
-  let timer = setTimeout(end, LONGEST_FIRST_WORD * quietMs);
+  let late: false | null = null;
+  let timer = setTimeout(end, firstMs);
   try {
     // In the default cache mode: it frees a new worker from a download that hangs, in WebKit too.
     const body = (await fetch(url, { signal: quiet.signal })).body?.getReader();
     for (;;) {
+      late = false;
       clearTimeout(timer);
       timer = setTimeout(end, quietMs);
       if ((await body?.read())?.done !== false) return true;
     }
   } catch {
-    return false;
+    return quiet.signal.aborted && !enough.aborted ? late : false;
   } finally {
     clearTimeout(timer);
   }
@@ -2789,7 +2817,7 @@ export function workerOwner(
       progress: (listener) => {
         progressListeners.push(listener);
       },
-      file: (enough, quietMs) => arrives(url, enough, quietMs),
+      file: (enough, quietMs, firstMs) => arrives(url, enough, quietMs, firstMs),
       attachClient: (clientPort) => {
         if (finished) {
           clientPort.close();
