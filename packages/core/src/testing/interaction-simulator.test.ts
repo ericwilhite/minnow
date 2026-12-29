@@ -19,6 +19,7 @@ import {
   type InteractionReachState,
   type SimulatedConnection,
 } from "./interaction-simulator.js";
+import { OwnerUnreachableError } from "../next/owner/errors.js";
 import { createNextInteractionDriver } from "./next-driver.js";
 import { createReach } from "./reach.js";
 import { seedsFor } from "./seeds.js";
@@ -103,6 +104,27 @@ describe("interaction plans", () => {
     expect(
       [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
     ).toBe("8d289aca9f86156e4f8768d50c249e89bfe2fa2256b414c5577beaa96a1578bc");
+  });
+
+  it("adds faults during a compaction at the end, leaving the steps before them unchanged", () => {
+    const options = { length: 40, connections: 3 } as const;
+    const plain = generateInteractionPlan(0x5c4e, options);
+    const extended = generateInteractionPlan(0x5c4e, { ...options, faultsDuringCompaction: true });
+    expect(parseInteractionPlan(JSON.stringify(extended))).toEqual(extended);
+    const added = extended.interactions.slice(plain.interactions.length - 1, -1);
+    expect(extended.interactions.filter((step) => !added.includes(step))).toEqual(
+      plain.interactions,
+    );
+    expect(
+      added.map((step) => (step.kind === "fault" ? [step.point, step.during?.send] : step.kind)),
+    ).toEqual([
+      ["beforeBlockWrite", "fault"],
+      ["afterBlockWrite", "fault"],
+      ["beforeTransactionCommit", "fault"],
+      ["beforeTransactionCommit", "stop"],
+      ["afterTransactionCommit", "fault"],
+      ["afterTransactionCommit", "stop"],
+    ]);
   });
 
   it("adds constraints, schema changes, full text, and bursts from their own streams", () => {
@@ -685,6 +707,7 @@ describe("fault outcome oracle", () => {
     error: Error,
     point: "beforeBlockWrite" | "crash",
     recoveryError?: Error,
+    answer: { readonly ownerStopped?: boolean; readonly stored?: boolean } = {},
   ) => {
     const driver = await createNextInteractionDriver("memory", { faults: false });
     let crashed = false;
@@ -696,6 +719,8 @@ describe("fault outcome oracle", () => {
               arm: () => undefined,
               disarm: () => undefined,
               fired: () => true,
+              whenFired: () => Promise.resolve(),
+              ownerStopped: () => answer.ownerStopped === true,
             },
           }
         : {}),
@@ -703,8 +728,14 @@ describe("fault outcome oracle", () => {
         const connection = await driver.open(index);
         return {
           ...connection,
-          execute: (sql: string, params?: ReadonlyArray<number | string | boolean | null>) =>
-            sql.startsWith("INSERT INTO") ? Promise.reject(error) : connection.execute(sql, params),
+          execute: async (
+            sql: string,
+            params?: ReadonlyArray<number | string | boolean | null>,
+          ) => {
+            if (!sql.startsWith("INSERT INTO")) return connection.execute(sql, params);
+            if (answer.stored === true) await connection.execute(sql, params);
+            throw error;
+          },
           query: (sql: string, params?: ReadonlyArray<number | string | boolean | null>) =>
             crashed && recoveryError !== undefined
               ? Promise.reject(recoveryError)
@@ -758,6 +789,58 @@ describe("fault outcome oracle", () => {
       await driver.close();
     }
   });
+
+  const unreachable = (effect: "none" | "unknown") =>
+    new OwnerUnreachableError("The local native owner stopped (closing)", { sequence: 1, effect });
+
+  it("accepts a write refused as without effect once the fault stopped the owner", async () => {
+    const driver = await rejectingDriver(unreachable("none"), "beforeBlockWrite", undefined, {
+      ownerStopped: true,
+    });
+    try {
+      const result = await runInteractionPlan(faultPlan("beforeBlockWrite"), driver);
+      expect(result.interactions).toBe(2);
+      expect(result.reached).toContain("fault-no-effect");
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it.each([
+    ["while the owner still runs", unreachable("none"), false],
+    ["of unknown effect", unreachable("unknown"), true],
+    [
+      "that only a cause calls without effect",
+      new Error("internal failure", { cause: unreachable("none") }),
+      true,
+    ],
+  ])("rejects an unreachable owner %s", async (_, error, ownerStopped) => {
+    const driver = await rejectingDriver(error, "beforeBlockWrite", undefined, { ownerStopped });
+    try {
+      await expect(runInteractionPlan(faultPlan("beforeBlockWrite"), driver)).rejects.toThrow(
+        /beforeBlockWrite surfaced an unexpected error/,
+      );
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it.each(["beforeBlockWrite", "crash"] as const)(
+    "rejects a stored write that was refused as without effect (%s)",
+    async (point) => {
+      const driver = await rejectingDriver(unreachable("none"), point, undefined, {
+        ownerStopped: true,
+        stored: true,
+      });
+      try {
+        await expect(runInteractionPlan(faultPlan(point), driver)).rejects.toThrow(
+          /fault-honesty: after .* the mutation is stored/,
+        );
+      } finally {
+        await driver.close();
+      }
+    },
+  );
 
   it("accepts the explicit unknown-outcome identity for a crashed publishing call", async () => {
     const error = new Error("The worker ended before the commit reply");
