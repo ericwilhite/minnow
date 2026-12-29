@@ -9,7 +9,7 @@ import { ColumnStore } from "./column-store.js";
 import { SORT_ROW_VIEW_BYTES, sortRowView } from "./sort-row.js";
 import { noRoom } from "./errors.js";
 
-const TAPE_FIXED_BYTES = 2048;
+export const TAPE_FIXED_BYTES = 2048;
 const INDEX_TYPES = [
   { kind: "int64" },
   { kind: "int32", bits: 32 },

@@ -172,6 +172,9 @@ describe("scans of wide text under a small memory cap", () => {
         const sql = `SELECT ${projected} FROM t WHERE ${predicate}${tail}`;
         const mebibytes = h.of([6, 8, 12, 16, 24, 32]);
         const wanted = await expected(sql);
+        // A scan reads several intervals at once only while they come fast. Without a clock they do
+        // on any machine.
+        const clock = n % 2 === 0 ? vi.spyOn(performance, "now").mockReturnValue(0) : null;
         for (const ends of [false, true]) {
           h.core.endsByItself = ends;
           expectRows(
@@ -189,6 +192,7 @@ describe("scans of wide text under a small memory cap", () => {
           if (tail.includes("BY b")) reach.reach("refused under a sort");
           if (tail.includes("LIMIT")) reach.reach("refused under a LIMIT");
         }
+        clock?.mockRestore();
       }
       await h.core.close();
     },

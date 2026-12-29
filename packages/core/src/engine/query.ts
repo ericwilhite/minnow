@@ -14009,30 +14009,11 @@ function sourceWildcardColumns(
   // A column list that waits for the select list of its query to be known.
   const listed = source.derived?.pendingOutputAliases;
   if (listed !== undefined) return listed.columns;
-  if (
-    source.derived?.base.union !== undefined &&
-    source.derived.select[0]?.expression.kind === "wildcard"
-  ) {
-    const firstSelect = source.derived.base.union.blocks[0]?.select;
-    if (
-      firstSelect === undefined ||
-      firstSelect.some((item) => item.expression.kind === "wildcard")
-    )
-      return undefined;
-    return firstSelect.map((item) => item.alias).filter((name) => !isMinted(name));
-  }
-  if (source.derived !== undefined) {
-    if (source.derived.select.some((item) => item.expression.kind === "wildcard")) return undefined;
-    return source.derived.select.map((item) => item.alias).filter((name) => !isMinted(name));
-  }
-  if (source.union !== undefined) {
-    const firstSelect = source.union.blocks[0]?.select;
-    if (
-      firstSelect === undefined ||
-      firstSelect.some((item) => item.expression.kind === "wildcard")
-    )
-      return undefined;
-    return firstSelect.map((item) => item.alias).filter((name) => !isMinted(name));
+  const query = source.derived ?? source.union?.blocks[0];
+  if (query !== undefined) {
+    const select = setOutputSelect(query);
+    if (select.some((item) => item.expression.kind === "wildcard")) return undefined;
+    return select.map((item) => item.alias).filter((name) => !isMinted(name));
   }
   if (source.windowed !== undefined) {
     if (source.windowed.block.select.some((item) => item.expression.kind === "wildcard"))
@@ -14099,17 +14080,10 @@ function sourceRowOutputNames(
     return (source.columnAliases ?? sourceWildcardColumns(source, columnsOf))?.map(ownName);
   const listed = source.columnAliases ?? source.derived?.pendingOutputAliases?.columns;
   if (listed !== undefined) return listed;
-  const unionProjection =
-    source.derived?.base.union !== undefined &&
-    source.derived.select[0]?.expression.kind === "wildcard";
-  const block = unionProjection
-    ? source.derived?.base.union?.blocks[0]
-    : (source.derived ??
-      source.union?.blocks[0] ??
-      source.windowed?.block ??
-      source.recursive?.base);
+  const block =
+    source.derived ?? source.union?.blocks[0] ?? source.windowed?.block ?? source.recursive?.base;
   if (block === undefined) return sourceWildcardColumns(source, columnsOf);
-  const names = block.select
+  const names = setOutputSelect(block)
     .filter((item) => !isMinted(item.alias))
     .map((item) => rowOutputName(item) ?? rowOutputName(item.expression) ?? item.alias);
   return source.windowed === undefined

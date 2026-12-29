@@ -6112,6 +6112,9 @@ export const PAGE_SUBQUERIES_REACH = [
   "tried and too few",
 ] as const;
 
+/** Attempts at a page that find no memory for a scan (next/testing/page-joins-pglite.test.ts). */
+export const PAGE_REFUSED_SCANS_REACH = ["no scan", "a small part looked up", "ended"] as const;
+
 /** The first rows of each key, read from an index's ends (next/testing/key-ends-pglite.test.ts). */
 export const KEY_ENDS_REACH = [
   "left lateral",
@@ -7308,6 +7311,17 @@ export const TOPN_SCAN_EDGES_REACH = [
   "multi-page-pruned",
   "fat-dense-batch-fallback",
   "fat-dense-filtered",
+] as const;
+
+/** Tight-budget Top-N sparse coalescing with wide text keys (`next/testing/topn-coalesce-memory.test.ts`). */
+export const TOPN_COALESCE_MEMORY_REACH = [
+  "wide-text-key-unpruned",
+  "parallel-1-to-2",
+  "parallel-3-to-6",
+  "empty-key-pages-released",
+  "one-interval-entered",
+  "one-interval-reused",
+  "refused read taken again in parts",
 ] as const;
 
 /** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */

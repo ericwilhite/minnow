@@ -18,12 +18,16 @@
  * only, and a circle in none. Minnow has to end as PostgreSQL does in one of the orders it accepts, and
  * after a circle as PostgreSQL does through free keys.
  *
- * Limits: an action that only asks (NO ACTION, RESTRICT) may find a child before its other key has moved
- * it, and a UNIQUE t may be written by two rows for a while. Where a key is passed along, that can refuse
- * a statement that PostgreSQL accepts in one order of the rows, with the error of that rule. And a key
- * of d without a clause moves the rows of d for all rows of r at once: where a key above it has CASCADE
- * and acts row by row, the parent in c of a later row has not moved yet (23503). PostgreSQL has the same
- * with one row, where c is three steps below r: Minnow checks references later and may accept it.
+ * Limits: an action that only asks (NO ACTION, RESTRICT) may find a child before or after its other key
+ * has moved it, and a UNIQUE t may be written by two rows for a while. So where several rows change, and
+ * a key is passed along or only some of the keys have a clause (one without moves its rows for all rows
+ * of r at once), such an action can refuse a statement that PostgreSQL accepts in one order of the rows,
+ * with the error of that rule, or accept one that PostgreSQL refuses. Then the rows are those that
+ * PostgreSQL has without that key, and its references hold.
+ * And a key of d without a clause moves the rows of d for all rows of r at once: where a key above it has
+ * CASCADE and acts row by row, the parent in c of a later row has not moved yet (23503). The same goes
+ * for c where b is below a. PostgreSQL has it with one row, where c is three steps below r: Minnow checks
+ * references later and may accept it.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -38,6 +42,7 @@ import {
   trigger,
   WAYS,
   withoutClause,
+  type Rows,
   type Text,
 } from "./referential-ways.test-support.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -81,6 +86,31 @@ const tuple = (row: ReadonlyArray<number | null>): string =>
 
 const isMoving = ({ action }: Key): boolean => action === null || action === "CASCADE";
 const isAsking = ({ action }: Key): boolean => action === "NO ACTION" || action === "RESTRICT";
+
+/** Whether each reference by a key holds, and a child that did not change has the parent row it had. */
+function referencesHold(
+  key: Key,
+  before: readonly Rows[],
+  after: readonly Rows[],
+  tables: readonly string[],
+) {
+  const at = (column: string): number =>
+    column === "k" ? 1 : column === "u" ? 2 : ["id", "t", "m", "n"].indexOf(column);
+  const own = key.columns.split(", ").map(at);
+  const theirs = [at(key.column), at(key.parent === "c" ? "id" : "m")];
+  const parentOf = (child: readonly unknown[], rows: readonly Rows[]): unknown =>
+    rows[tables.indexOf(key.parent)]?.find((parent) =>
+      own.every((column, n) => child[column] === parent[theirs[n] ?? 0]),
+    )?.[0];
+  const table = tables.indexOf(key.table);
+  return after[table]?.every((child) => {
+    if (own.some((column) => child[column] === null)) return true;
+    const parent = parentOf(child, after);
+    const was = before[table]?.find(([id]) => id === child[0]) ?? [];
+    const isMoved = own.some((column) => child[column] !== was[column]);
+    return parent !== undefined && (isMoved || parent === parentOf(was, before));
+  });
+}
 
 /** A path from a changed column of r to the column t of a table: the keys on it. */
 interface Path {
@@ -288,8 +318,27 @@ describe.each(seedsFor("next-crossed-keys", [0x6d01, 0x6d02, 0x6d03]))("seed %i"
           const holds = d.every(([, t]) => t === null || parents.some(([, key]) => key === t));
           if (ended.state === "ok" && holds) expected.push(ended);
         }
+      const moving = keys.filter(acts);
+      const isMixed =
+        moving.some(({ action }) => action === null) &&
+        moving.some(({ action }) => action !== null);
+      /** Whether an action that only asks may find the children at another time than in PostgreSQL. */
+      const asksApart = several && asks && (isMixed || passed.length > 0);
+      if (asksApart && expected.every((each) => each.state.startsWith("23"))) {
+        const { rows: before } = await postgresRuns(pg, setup(ids), "SELECT 1", tables);
+        for (const order of passed.length > 0 ? possible : [ids]) {
+          const without = setup(order, (key) => !isAsking(key));
+          const ended = await postgresRuns(pg, without, update, tables);
+          const isHeld = keys.every(
+            (key) => !isAsking(key) || referencesHold(key, before, ended.rows, tables),
+          );
+          if (ended.state === "ok" && isHeld) expected.push(ended);
+        }
+      }
+      // The table that r can reach by three keys: d by c, and c where b is below a.
+      const late = keys.some((key) => key.table === "b" && key.parent === "a") ? "c" : "d";
       const runsAhead =
-        keys.some(({ table: of, action }) => of === "d" && action === null) &&
+        keys.some(({ table: of, action }) => action === null && (of === "d" || of === late)) &&
         keys.some(({ action }) => action === "CASCADE");
       for (const way of WAYS) {
         const { state, before, rows: found } = await minnowRuns(way, setup(ids), sql, tables);
@@ -299,12 +348,8 @@ describe.each(seedsFor("next-crossed-keys", [0x6d01, 0x6d02, 0x6d03]))("seed %i"
         if (isRefused) continue;
         const same = expected.filter((each) => each.state === state);
         if (several && runsAhead && state === "23503") continue;
-        if (
-          passed.length > 0 &&
-          state.startsWith("23") &&
-          (asks || (isUnique && state === "23505"))
-        )
-          continue;
+        if (asksApart && (state === "23503" || state === "23001")) continue;
+        if (passed.length > 0 && (asks || isUnique) && state === "23505") continue;
         expect(same.length, about).toBeGreaterThan(0);
         if (state !== "ok") continue;
         const ended = isCircle ? found.slice(0, -1) : found;
@@ -326,6 +371,58 @@ describe.each(seedsFor("next-crossed-keys", [0x6d01, 0x6d02, 0x6d03]))("seed %i"
       else reach.reach("refused: an action that writes something else");
       if (isDeep) reach.reach("a grandchild");
       if (isUnique) reach.reach("a UNIQUE column");
+    }
+  });
+});
+
+/**
+ * The key without a clause moves its rows for both rows of r at once, before the CASCADE reaches the
+ * second one. The action of c that only asks then finds the parents of its child in the other order.
+ */
+describe.each([
+  ["a", "b"],
+  ["b", "a"],
+])("%s has CASCADE, and %s no clause", (cascades, follows) => {
+  const TABLES = ["r", "a", "b", "c"];
+  const setup = (parents: readonly string[], moves: string, asks: string): Text[] => [
+    "CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE)",
+    ...parents.map((name) =>
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE ${name} (id INT PRIMARY KEY, t INT REFERENCES r (k)${name === cascades ? " ON UPDATE CASCADE" : clause}, m INT, UNIQUE (t, m))`,
+      ),
+    ),
+    `CREATE TABLE c (id INT PRIMARY KEY, t INT, m INT, FOREIGN KEY (t, m) REFERENCES ${moves} (t, m) ON UPDATE CASCADE, FOREIGN KEY (t, m) REFERENCES ${asks} (t, m) ON UPDATE NO ACTION)`,
+    "INSERT INTO r VALUES (1, 10), (2, 20)",
+    ...parents.map((name) => `INSERT INTO ${name} SELECT id, k, 1 FROM r`),
+    "INSERT INTO c VALUES (1, 20, 1)",
+  ];
+  const asDeclared = [cascades, follows] as const;
+  const turned = [follows, cascades] as const;
+
+  it.each([
+    ["accepted, where PostgreSQL refuses it", follows, cascades, "ok"],
+    ["refused, where PostgreSQL accepts it", cascades, follows, "23503"],
+  ])("two rows of r: %s", async (_, moves, asks, state) => {
+    const sql = "UPDATE r SET k = k + 100";
+    const other = await postgresRuns(pg, setup(turned, moves, asks), sql, TABLES);
+    expect(other.state).toBe(state);
+    const own = await postgresRuns(pg, setup(asDeclared, moves, asks), sql, TABLES);
+    expect(own.state).toBe(state === "ok" ? "23503" : "ok");
+    for (const way of WAYS)
+      expect(await minnowRuns(way, setup(asDeclared, moves, asks), sql, TABLES), way).toMatchObject(
+        other,
+      );
+  });
+  it("one row of r: as in PostgreSQL", async () => {
+    for (const [moves, asks] of [asDeclared, turned] as const) {
+      const sql = "UPDATE r SET k = k + 100 WHERE id = 2";
+      const expected = await postgresRuns(pg, setup(asDeclared, moves, asks), sql, TABLES);
+      for (const way of WAYS)
+        expect(
+          await minnowRuns(way, setup(asDeclared, moves, asks), sql, TABLES),
+          way,
+        ).toMatchObject(expected);
     }
   });
 });
