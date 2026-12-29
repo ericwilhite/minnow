@@ -65,6 +65,8 @@ export interface Tab {
   kill: () => void;
   /** The server has this tab's worker file no more: each start from now on fails to load it. */
   unloaded: boolean;
+  /** For each of those starts, whether the last worker did not get its file (`StartOwner`). */
+  readonly fileHangs: boolean[];
   /** How long the browser loads the worker file of this tab's next starts. */
   loadMs: number;
   /** How many workers of this tab the browser runs, or loads. */
@@ -144,6 +146,7 @@ export class FullStorageWorld {
       db: null as never,
       hosts: [],
       starts: 0,
+      fileHangs: [],
       kill: () => undefined,
       unloaded: false,
       loadMs: 0,
@@ -166,10 +169,11 @@ export class FullStorageWorld {
       database: this.name,
       locks,
       openBroker: () => pagePort?.(openBroker()) ?? openBroker(),
-      startOwner: (init) => {
-        if (pagePort === undefined) return start(init);
+      startOwner: (init, fileHangs) => {
+        if (pagePort === undefined) return start(init, fileHangs);
         const { brokerPort } = init;
-        const handle = start({ ...init, brokerPort: brokerPort && ownPort(brokerPort) });
+        const own = { ...init, brokerPort: brokerPort && ownPort(brokerPort) };
+        const handle = start(own, fileHangs);
         return { ...handle, reattachBroker: (port) => handle.reattachBroker?.(ownPort(port)) };
       },
       announcements: false,
@@ -188,11 +192,12 @@ export class FullStorageWorld {
   /** The page's side of an owner worker, as in a browser; the worker's side in this process. */
   #host(tab: Tab, context: WebLockManager): StartOwner {
     const start = workerOwner(() => this.#worker(tab, context), { mobile: false });
-    return (init) => {
+    return (init, fileHangs = false) => {
       tab.starts++;
+      tab.fileHangs.push(fileHangs);
       // Tests relay lifecycle events to `Tab.hosts` themselves.
       const { file } = tab;
-      return { ...start(init), lifecycle: () => undefined, ...(file && { file }) };
+      return { ...start(init, fileHangs), lifecycle: () => undefined, ...(file && { file }) };
     };
   }
 
