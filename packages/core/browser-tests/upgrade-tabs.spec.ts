@@ -372,7 +372,7 @@ for (const [store, how] of [
         const page = await app.open("new");
         await app.answers("new", next());
         if (store !== "memory") {
-          await page.evaluate(() => (window as TabWindow).minnowTab?.replace());
+          await page.evaluate(() => (window as TabWindow).minnowTab?.replace(true));
           const took = Date.now() - busySince;
           test.info().annotations.push({ type: "replaced after, ms", description: String(took) });
           expect(took, "the busy tabs were still busy").toBeLessThan(BUSY_MS);

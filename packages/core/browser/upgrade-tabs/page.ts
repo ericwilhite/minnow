@@ -48,8 +48,11 @@ export interface Driver {
   ids(): Promise<string[]>;
   /** Opens a live query, as a component that appears now does; what it throws or shows. */
   openLive?(): Promise<string>;
-  /** Imports a snapshot of the database over itself, which replaces it for every tab. */
-  replace?(): Promise<void>;
+  /**
+   * Imports a snapshot of the database over itself, which replaces it for every tab, this one too.
+   * `reopen`: then goes on with a new client, as the snapshots guide says.
+   */
+  replace?(reopen: boolean): Promise<void>;
   close?(): Promise<void>;
 }
 
@@ -57,7 +60,7 @@ export interface TabHandle {
   stop(): void;
   ids(): Promise<string[]>;
   openLive(): Promise<string>;
-  replace(): Promise<void>;
+  replace(reopen?: boolean): Promise<void>;
   /** Closes the client; the page stays open. */
   close(): Promise<void>;
 }
@@ -136,8 +139,8 @@ export function runTab(driver: Driver): void {
     },
     ids: () => driver.ids(),
     openLive: async () => (await driver.openLive?.()) ?? "not supported",
-    replace: async () => {
-      await driver.replace?.();
+    replace: async (reopen = false) => {
+      await driver.replace?.(reopen);
     },
     close: async () => {
       await driver.close?.();

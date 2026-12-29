@@ -9,6 +9,7 @@ declare const WORKER_URL: string;
 declare const BROKER_URL: string;
 declare const APP_VERSION: { readonly appVersion?: number; readonly minAppVersion?: number };
 let db: MinnowDatabaseClient | null = null;
+let connect: () => MinnowDatabaseClient;
 const client = () => {
   if (db === null) throw new Error("the database is not open");
   return db;
@@ -22,23 +23,25 @@ runTab({
       await deleteLegacyDatabase(config.db, globalThis, { openTabs: config.legacy });
       emit("deleted", { ms: Math.round(performance.now() - started) });
     }
-    db ??= connectWorkerClient({
-      database: config.db,
-      build: BUILD,
-      ...APP_VERSION,
-      locks: navigator.locks,
-      platform: { mobile: false },
-      createOwnerWorker: () => new Worker(WORKER_URL, { type: "module", name: config.store }),
-      openBroker: () => new SharedWorker(BROKER_URL, { type: "module" }).port,
-      context: () => ({
-        kind: "page",
-        visible: document.visibilityState === "visible",
+    connect = () =>
+      connectWorkerClient({
+        database: config.db,
+        build: BUILD,
+        ...APP_VERSION,
+        locks: navigator.locks,
         platform: { mobile: false },
-        superseded: false,
-      }),
-      whenSuperseded: config.whenSuperseded ?? "reload",
-      onSuperseded: ({ reloading }) => emit("superseded", { reloading }),
-    });
+        createOwnerWorker: () => new Worker(WORKER_URL, { type: "module", name: config.store }),
+        openBroker: () => new SharedWorker(BROKER_URL, { type: "module" }).port,
+        context: () => ({
+          kind: "page",
+          visible: document.visibilityState === "visible",
+          platform: { mobile: false },
+          superseded: false,
+        }),
+        whenSuperseded: config.whenSuperseded ?? "reload",
+        onSuperseded: ({ reloading }) => emit("superseded", { reloading }),
+      });
+    db ??= connect();
     await db.ready();
     await db.execute("CREATE TABLE IF NOT EXISTS log (id TEXT NOT NULL)");
   },
@@ -51,8 +54,13 @@ runTab({
       await tx.execute("INSERT INTO log (id) VALUES ($1)", [second]);
     }),
   ids: async () => (await client().query("SELECT id FROM log")).rows().map((row) => String(row.id)),
-  replace: async () => {
-    await client().importSnapshot(await client().exportSnapshot());
+  replace: async (reopen) => {
+    const before = client();
+    await before.importSnapshot(await before.exportSnapshot());
+    if (!reopen) return;
+    await before.close();
+    db = connect();
+    await db.ready();
   },
   close: () => client().close(),
   openLive: () =>
