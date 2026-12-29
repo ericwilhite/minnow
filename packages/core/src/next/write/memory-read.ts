@@ -547,6 +547,22 @@ export class MemoryReads {
     return this.#during(context, (ctx, check) => this.#hint(request, ctx, check));
   }
 
+  #syncColumnType(cols: readonly number[], index: number, seen: Set<number> | null): PhysicalType {
+    const id = cols[index];
+    if (id === undefined) throw new RangeError("Invalid memory read columns");
+    if (seen !== null) {
+      if (seen.has(id)) throw new RangeError("Invalid memory read columns");
+      seen.add(id);
+    } else {
+      for (let j = 0; j < index; j++) {
+        if (cols[j] === id) throw new RangeError("Invalid memory read columns");
+      }
+    }
+    const type = this.source.column(id)?.type;
+    if (type === undefined) throw new RangeError("Invalid memory read columns");
+    return type;
+  }
+
   /**
    * Synchronous resident fast path for `hint`: avoids allocating a per-call `AbortController`,
    * snapshot watch, `SpaceReader` wrapper, generator, and `Object.freeze` transitions when every
@@ -574,28 +590,17 @@ export class MemoryReads {
         targetBytes: input.targetBytes,
       };
       const colShapes = new Array<MemoryOutputLayout>(colCount);
-      let colIsVarlen: Uint8Array | null = null;
-      let colVarlenBytes: Float64Array | null = null;
-      let colVectors: Array<FlatVector | null> | null = null;
-      let colMissing: Array<FlatVector | null> | null = null;
+      let varlen:
+        | readonly [Uint8Array, Float64Array, Array<FlatVector | null>, Array<FlatVector | null>]
+        | null = null;
       const seenSet: Set<number> | null = colCount > 8 ? new Set<number>() : null;
       let allFastVarlen = true;
       let totalFastVarlen = 0;
       let rowBytes = 0;
       let offsetBytes = 0;
       for (let c = 0; c < colCount; c++) {
-        const id = cols[c];
-        if (id === undefined) throw new RangeError("Invalid memory read columns");
-        if (seenSet !== null) {
-          if (seenSet.has(id)) throw new RangeError("Invalid memory read columns");
-          seenSet.add(id);
-        } else {
-          for (let j = 0; j < c; j++) {
-            if (cols[j] === id) throw new RangeError("Invalid memory read columns");
-          }
-        }
-        const type = this.source.column(id)?.type;
-        if (type === undefined) throw new RangeError("Invalid memory read columns");
+        const type = this.#syncColumnType(cols, c, seenSet);
+        const id = cols[c] ?? 0;
         const layout = layoutOf(type);
         const isVarlen = layout === "varlen";
         colShapes[c] = frozenLayoutOf(type);
@@ -605,23 +610,18 @@ export class MemoryReads {
         if (missing === null && vector === null) return null;
         if (isVarlen) {
           offsetBytes += 4;
-          if (
-            colIsVarlen === null ||
-            colVarlenBytes === null ||
-            colVectors === null ||
-            colMissing === null
-          ) {
-            colIsVarlen = new Uint8Array(colCount);
-            colVarlenBytes = new Float64Array(colCount);
-            colVectors = new Array<FlatVector | null>(colCount).fill(null);
-            colMissing = new Array<FlatVector | null>(colCount).fill(null);
-          }
-          colIsVarlen[c] = 1;
-          colMissing[c] = missing;
-          colVectors[c] = vector;
+          varlen ??= [
+            new Uint8Array(colCount),
+            new Float64Array(colCount),
+            new Array<FlatVector | null>(colCount).fill(null),
+            new Array<FlatVector | null>(colCount).fill(null),
+          ];
+          varlen[0][c] = 1;
+          varlen[3][c] = missing;
+          varlen[2][c] = vector;
           if (missing !== null) {
             const bytes = memoryValueBytes(missing, 0) * rows;
-            colVarlenBytes[c] = bytes;
+            varlen[1][c] = bytes;
             totalFastVarlen += bytes;
           } else if (
             vector !== null &&
@@ -630,7 +630,7 @@ export class MemoryReads {
           ) {
             const sOff = vector.data.offsets;
             const bytes = (sOff[input.startRow + rows] ?? 0) - (sOff[input.startRow] ?? 0);
-            colVarlenBytes[c] = bytes;
+            varlen[1][c] = bytes;
             totalFastVarlen += bytes;
           } else {
             allFastVarlen = false;
@@ -652,24 +652,19 @@ export class MemoryReads {
         outputBytes = fullFastBytes;
         exactColumnTotals = true;
       } else {
-        const widths = colIsVarlen !== null ? new Float64Array(rows) : null;
-        if (
-          colIsVarlen !== null &&
-          colVarlenBytes !== null &&
-          colVectors !== null &&
-          colMissing !== null &&
-          widths !== null
-        ) {
+        const widths = varlen !== null ? new Float64Array(rows) : null;
+        if (varlen !== null && widths !== null) {
+          const [isV, vBytes, vVecs, vMissing] = varlen;
           for (let c = 0; c < colCount; c++) {
-            if (colIsVarlen[c] === 0) continue;
+            if (isV[c] === 0) continue;
             let colSum = 0;
-            const missing = colMissing[c];
+            const missing = vMissing[c];
             if (missing !== null && missing !== undefined) {
               const bytes = memoryValueBytes(missing, 0);
               for (let r = 0; r < rows; r++) widths[r] = (widths[r] ?? 0) + bytes;
               colSum = bytes * rows;
             } else {
-              const vector = colVectors[c];
+              const vector = vVecs[c];
               if (vector === null || vector === undefined) return null;
               for (let r = 0; r < rows; r++) {
                 const b = memoryValueBytes(vector, input.startRow + r);
@@ -677,7 +672,7 @@ export class MemoryReads {
                 colSum += b;
               }
             }
-            colVarlenBytes[c] = colSum;
+            vBytes[c] = colSum;
           }
         }
         let payload = 0;
@@ -699,21 +694,15 @@ export class MemoryReads {
         const shape = colShapes[c];
         if (id === undefined || shape === undefined) throw new RangeError("Missing memory column");
         let bytes = 0;
-        if (
-          colIsVarlen !== null &&
-          colVarlenBytes !== null &&
-          colVectors !== null &&
-          colMissing !== null &&
-          colIsVarlen[c] === 1
-        ) {
+        if (varlen !== null && varlen[0][c] === 1) {
           if (exactColumnTotals) {
-            bytes = colVarlenBytes[c] ?? 0;
+            bytes = varlen[1][c] ?? 0;
           } else {
-            const missing = colMissing[c];
+            const missing = varlen[3][c];
             if (missing !== null && missing !== undefined) {
               bytes = memoryValueBytes(missing, 0) * count;
             } else {
-              const vector = colVectors[c];
+              const vector = varlen[2][c];
               if (vector === null || vector === undefined) return null;
               for (let r = 0; r < count; r++) bytes += memoryValueBytes(vector, input.startRow + r);
             }
@@ -759,7 +748,96 @@ export class MemoryReads {
     )
       throw new RangeError("Invalid memory summary rows");
     if (this.source.summary === undefined) return null;
+    this.#checkContext(context);
+    if (!context.budget.allocate(1024)) throw new PageBudgetError(1024);
+    try {
+      const fast = this.#summarySync(request, context);
+      if (fast !== null) return fast;
+    } finally {
+      context.budget.free(1024);
+    }
     return this.#during(context, (ctx, check) => this.#summary(request, ctx, check));
+  }
+
+  #allRetained(firstChunk: number, endChunk: number): boolean {
+    for (let chunk = firstChunk; chunk < endChunk; chunk++)
+      if (this.source.retained?.(chunk) !== true) return false;
+    return true;
+  }
+
+  #finishSummary(
+    fixedBytes: number,
+    largest: number,
+    values: number,
+    rows: number,
+    colCount: number,
+    retained: boolean,
+    gzip: number,
+  ): MemoryReadSummary {
+    const perRow = fixedBytes + colCount * 4;
+    const rowBytes = largest + perRow;
+    const totalBytes = values + rows * perRow;
+    if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(totalBytes))
+      throw new RangeError("Memory read size exceeds safe accounting units");
+    return Object.freeze({
+      rowBytes,
+      totalBytes,
+      residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES + gzip,
+      scratchBytes: 1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + 8 + 256 + colCount * 256,
+      ioBytes: retained ? 0 : MAX_READ_BYTES,
+    });
+  }
+
+  /**
+   * Synchronous resident fast path for `summary`: avoids allocating a per-call `AbortController`,
+   * snapshot watch, `SpaceReader` wrapper, and generator when every requested column is currently
+   * resident (or schema-missing) with summaries already present and the task clock is not due.
+   */
+  #summarySync(input: MemorySummaryRequest, context: MemoryReadContext): MemoryReadSummary | null {
+    if (taskClock.due()) return null;
+    const firstChunk = input.chunk;
+    const endChunk = firstChunk + Math.ceil(input.rows / MEMORY_CHUNK_ROWS);
+    const retained = this.#allRetained(firstChunk, endChunk);
+    const colCount = input.columns.length;
+    const charge = (retained ? 4096 : WORK) + 8 + 256 + colCount * 256;
+    if (!context.budget.allocate(charge)) throw new PageBudgetError(charge);
+    try {
+      const cols = input.columns;
+      const seenSet: Set<number> | null = colCount > 8 ? new Set<number>() : null;
+      let fixedBytes = 0;
+      let largest = 0;
+      let values = 0;
+      for (let c = 0; c < colCount; c++) {
+        const type = this.#syncColumnType(cols, c, seenSet);
+        const id = cols[c] ?? 0;
+        const layout = layoutOf(type);
+        const isVarlen = layout === "varlen";
+        fixedBytes += fixedRowBytesOf(type) + (isVarlen ? 4 : 0);
+        const missing = this.source.missing?.(id);
+        if (missing) {
+          const bytes = memoryValueBytes(missing, 0);
+          largest += bytes;
+          values += bytes * input.rows;
+          continue;
+        }
+        let max = 0;
+        for (let chunk = firstChunk; chunk < endChunk; chunk++) {
+          if (this.source.resident(id, chunk) === null) return null;
+          if (isVarlen) {
+            const summary = this.source.summary?.(id, chunk);
+            if (summary === null || summary === undefined) return null;
+            if (summary.max > max) max = summary.max;
+            values += summary.sum;
+          }
+        }
+        largest += max;
+      }
+      context.signal.throwIfAborted();
+      this.source.check();
+      return this.#finishSummary(fixedBytes, largest, values, input.rows, colCount, retained, 0);
+    } finally {
+      context.budget.free(charge);
+    }
   }
   /**
    * One row, sized and filled under one routed read (`MemorySegment.readRow`): `#hint`, the
@@ -1427,9 +1505,7 @@ export class MemoryReads {
   ): Generator<Promise<unknown>, MemoryReadSummary | null, unknown> {
     const firstChunk = input.chunk,
       endChunk = firstChunk + Math.ceil(input.rows / MEMORY_CHUNK_ROWS);
-    let retained = true;
-    for (let chunk = firstChunk; chunk < endChunk; chunk++)
-      if (this.source.retained?.(chunk) !== true) retained = false;
+    const retained = this.#allRetained(firstChunk, endChunk);
     // The same charge as one one-row hint.
     const charge = (retained ? 4096 : WORK) + 8 + 256 + input.columns.length * 256;
     if (!context.budget.allocate(charge)) throw new PageBudgetError(charge);
@@ -1488,19 +1564,15 @@ export class MemoryReads {
         values += envelope.bytes * input.rows;
       }
       // One row: value bytes, then per column its fixed lanes, offsets and one validity word.
-      const perRow = fixedBytes + columns.length * 4;
-      const rowBytes = largest + perRow,
-        totalBytes = values + input.rows * perRow;
-      if (!Number.isSafeInteger(rowBytes) || !Number.isSafeInteger(totalBytes))
-        throw new RangeError("Memory read size exceeds safe accounting units");
-      return Object.freeze({
-        rowBytes,
-        totalBytes,
-        residentBytes: retained ? 0 : MEMORY_READ_RESIDENT_BYTES + gzip,
-        scratchBytes:
-          1024 + (retained ? 4096 : WORK + DECODER_SCRATCH) + 8 + 256 + columns.length * 256,
-        ioBytes: retained ? 0 : MAX_READ_BYTES,
-      });
+      return this.#finishSummary(
+        fixedBytes,
+        largest,
+        values,
+        input.rows,
+        columns.length,
+        retained,
+        gzip,
+      );
     } finally {
       context.budget.free(charge);
     }

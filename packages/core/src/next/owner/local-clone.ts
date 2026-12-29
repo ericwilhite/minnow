@@ -196,9 +196,9 @@ function plainBuffer(buffer: unknown): buffer is ArrayBuffer {
   return state !== undefined && !state.resizable && !state.detached;
 }
 
-/** Sets an own data property: plain assignment to `"__proto__"` would set the prototype. */
+/** Sets an own data property: plain assignment would trigger prototype setters or read-only props. */
 function put(target: Target, key: string | number, value: unknown): void {
-  if (key === "__proto__")
+  if (key in target)
     Object.defineProperty(target, key, {
       value,
       writable: true,
@@ -210,8 +210,8 @@ function put(target: Target, key: string | number, value: unknown): void {
 
 class Walk {
   readonly #seen = new Map<object, unknown>();
-  /** Copies of buffers not moving, by original. */
-  readonly #buffers = new Map<ArrayBuffer, ArrayBuffer | View>();
+  /** Copies of buffers not moving, by original; allocated only when a buffer/view is seen. */
+  #buffers: Map<ArrayBuffer, ArrayBuffer | View> | null = null;
   readonly #moving: ReadonlySet<ArrayBuffer>;
   readonly pending: Moving[] = [];
   constructor(moving: ReadonlySet<ArrayBuffer>) {
@@ -265,20 +265,36 @@ class Walk {
       const item = source[i];
       const t = typeof item;
       if (t === "number" || t === "string" || t === "boolean" || item === null) {
-        copy[i] = item;
+        if (i in copy) put(copy, i, item);
+        else copy[i] = item;
         continue;
       }
       if (item === undefined && !(i in source)) throw BAIL;
-      copy[i] = this.value(item, copy, i);
+      put(copy, i, this.value(item, copy, i));
     }
     return copy;
   }
 
   #object(source: Record<string, unknown>): Record<string, unknown> {
-    const keys = Object.keys(source);
     const copy: Record<string, unknown> = {};
     this.#seen.set(source, copy);
-    for (const key of keys) put(copy, key, this.value(source[key], copy, key));
+    for (const key in source) {
+      if (!Object.hasOwn(source, key)) continue;
+      const item = source[key];
+      const t = typeof item;
+      if (
+        t === "string" ||
+        t === "number" ||
+        t === "boolean" ||
+        item === null ||
+        item === undefined
+      ) {
+        if (key in copy) put(copy, key, item);
+        else copy[key] = item;
+        continue;
+      }
+      put(copy, key, this.value(item, copy, key));
+    }
     return copy;
   }
 
@@ -291,10 +307,11 @@ class Walk {
 
   /** The copy of a buffer not moving: an ArrayBuffer, or a whole-buffer view made over one. */
   #copied(buffer: ArrayBuffer): ArrayBuffer {
-    const copy = this.#buffers.get(buffer);
+    const buffers = (this.#buffers ??= new Map<ArrayBuffer, ArrayBuffer | View>());
+    const copy = buffers.get(buffer);
     if (copy !== undefined) return ArrayBuffer.isView(copy) ? (copy.buffer as ArrayBuffer) : copy;
     const made = intrinsicSlice.call(buffer, 0);
-    this.#buffers.set(buffer, made);
+    buffers.set(buffer, made);
     return made;
   }
 
@@ -326,12 +343,12 @@ class Walk {
     } else if (
       geometry.byteOffset === 0 &&
       geometry.byteLength === bufferBytes &&
-      !this.#buffers.has(buffer)
+      (this.#buffers === null || !this.#buffers.has(buffer))
     ) {
       // A view of its whole buffer (every result frame's): copied element-wise, far cheaper than
       // copying the buffer and viewing it again. A later view of the same buffer views this copy.
       copy = new (ctor as unknown as new (source: View) => View)(source);
-      this.#buffers.set(buffer, copy);
+      (this.#buffers ??= new Map<ArrayBuffer, ArrayBuffer | View>()).set(buffer, copy);
     } else copy = new ctor(this.#copied(buffer), geometry.byteOffset, geometry.length);
     this.#seen.set(source, copy);
     return copy;
@@ -362,6 +379,9 @@ export function localClone<T>(value: T, transfer?: readonly Transferable[]): T {
       listed.add(item);
     }
     moving = listed;
+  } else if (typeof value !== "object" || value === null) {
+    if (typeof value === "function" || typeof value === "symbol") return fallback(value, transfer);
+    return value;
   }
   const walk = new Walk(moving);
   const root: unknown[] = [undefined];

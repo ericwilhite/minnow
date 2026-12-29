@@ -434,6 +434,9 @@ export class QueryRuntime {
       (this.#parentInitRuntime?.hasPendingInitPlans ?? false)
     );
   }
+  get hasParentPendingInitPlans(): boolean {
+    return this.#parentInitRuntime?.hasPendingInitPlans ?? false;
+  }
   isPendingInitPlan(slot: number): boolean {
     if (this.#pendingInitSlotSet?.has(slot) === true) return true;
     const parent = this.#parentInitRuntime;
@@ -2350,15 +2353,28 @@ export class QueryRuntime {
           pool.close();
         });
         const unopened = (this.#unopened = new Map<string, () => void>());
-        for (const { entry } of operators) {
+        const byRel = new Map<number, typeof operators>();
+        for (const operator of operators) {
+          const id = operator.entry.rel.id;
+          let group = byRel.get(id);
+          if (group === undefined) {
+            group = [];
+            byRel.set(id, group);
+          }
+          group.push(operator);
+        }
+        for (const [id, group] of byRel) {
           // The operators that run are listed in the plan's order, not in that of their turns.
-          this.profile(entry.rel);
+          const first = group[0];
+          if (first === undefined) continue;
+          this.profile(first.entry.rel);
+          const node = turns.nodeOf(id);
           // An operator's loans may share a lane, so they open with it.
-          unopened.set(key(entry), () => {
-            for (const operator of operators)
-              if (operator.entry.rel.id === entry.rel.id && unopened.delete(key(operator.entry)))
-                pool.opened(turns.nodeOf(entry.rel.id), open(operator));
-          });
+          const openGroup = () => {
+            for (const operator of group)
+              if (unopened.delete(key(operator.entry))) pool.opened(node, open(operator));
+          };
+          for (const operator of group) unopened.set(key(operator.entry), openGroup);
         }
       };
       // The reservation is installed: preparation ends, and its unused credit returns.
@@ -4193,6 +4209,8 @@ export interface InnerPlan {
   readonly plan: PhysicalPlan;
   readonly program: Program;
   readonly referencedSlots: readonly number[];
+  /** Optional synchronous fast-path evaluator for simple scalar initPlans. */
+  readonly tryFastScalar?: (parent: QueryRuntime) => MaybePromise<"ok" | "bail">;
 }
 
 /** Where the rows of an inner plan go. */
@@ -4539,6 +4557,9 @@ const SCALAR_BYTES = 512;
 export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promise<void> {
   const { slot } = inner;
   parent.signal.throwIfAborted();
+  const fast = inner.tryFastScalar?.(parent);
+  if (fast === "ok") return;
+  if (fast !== undefined && fast !== "bail" && (await fast) === "ok") return;
   const type = parent.plan.parameters[slot];
   if (type === undefined) throw new TypeError("Missing initPlan parameter slot type");
   const label = `query#${String(parent.request.queryId)}/init#${String(slot)}`;

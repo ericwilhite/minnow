@@ -3621,7 +3621,6 @@ export const FILTERED_SCAN_MEMORY_REACH = [
   "smaller batches",
   "a long result under a small cap",
 ] as const;
-
 /** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
 export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "stored rows, then rows in memory",
@@ -7242,6 +7241,30 @@ export const GROUPING_SET_VIEW_REACH = [
   ...GROUPING_SET_VIEW_CONDITIONS,
   ...GROUPING_SET_VIEW_READERS,
   "a view of the view",
+] as const;
+
+/** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */
+export const FAST_POINT_SUBQUERY_REACH = [
+  "same-table subquery",
+  "other-table subquery",
+  "cold index",
+  "warm index",
+  "memory rows",
+  "stored rows",
+  "rolled-back DDL",
+  "inside transaction",
+  "IN",
+  "ANY",
+  "join",
+  "LATERAL",
+  "nested subquery",
+  "CTE",
+  "UNION",
+  "write",
+  "fast path rows",
+  "fast path count",
+  "fast path initPlan",
+  "cardinality 21000",
 ] as const;
 
 /** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
