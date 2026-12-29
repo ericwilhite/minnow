@@ -36,6 +36,7 @@ import { ChunkReader } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteBudget, SpaceReader } from "../access/space.js";
+import { blobAddress } from "../storage/extents.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   F64,
@@ -629,11 +630,13 @@ describe("table scan: pushdown, gather and late materialization never change the
     };
     const stored = space.view({ cache: false });
     let reads = 0;
+    let duplicateRefs = 0;
     const pages: SpaceReader = {
       transactionalReads: true,
       peek: () => null,
       read(refs, options) {
         reads++;
+        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
         return stored.read(refs, options);
       },
     };
@@ -655,9 +658,79 @@ describe("table scan: pushdown, gather and late materialization never change the
     const rows = await collect(scan);
     scan.close();
     expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
     expect(rows).toEqual(source.filter(({ i }) => i === 7).map((row) => expectedRow(row, false)));
     // Not one for each of the 29 rows.
     expect(reads).toBeLessThanOrEqual(12);
+  });
+
+  it("coalesces dense and sparse Top-N late reads under a tight scan budget", async () => {
+    const raw = rowsOf(mulberry32(19), 6000, true);
+    // First 512 rows match densely; the rest match sparsely (~1.5%) across 6,000 rows.
+    const source = raw.map((row, idx) => (idx < 512 ? { ...row, i: -100 } : row));
+    const space = new MemoryExtentSpace();
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: source.length,
+      segments: [await groupSegment(0, source, new Set(), false, space)],
+    };
+    const stored = space.view({ cache: false });
+    let reads = 0;
+    let duplicateRefs = 0;
+    const pages: SpaceReader = {
+      transactionalReads: true,
+      peek: () => null,
+      read(refs, options) {
+        reads++;
+        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
+        return stored.read(refs, options);
+      },
+    };
+    let held = 0;
+    const scan = scanOf(table, space, null, {
+      pages,
+      reads: directChunkReads,
+      intervalRows: 64,
+      yieldIntervalMs: Infinity,
+      budget: {
+        // One interval fits; all sparse survivors' pages do not fit at once.
+        allocate: (bytes) => held + bytes <= 500_000 && ((held += bytes), true),
+        free: (bytes) => {
+          held -= bytes;
+        },
+      },
+      admitAhead: () => ({ allocate: () => true, free: () => undefined, close: () => undefined }),
+      topN: {
+        column: 0,
+        gate: {
+          ready: true,
+          direction: "asc",
+          nulls: "last",
+          mayMatchStats: () => true,
+          filter(vector, ids, count, out) {
+            let kept = 0;
+            for (let k = 0; k < count; k++) {
+              const row = ids === null ? k : (ids[k] ?? 0);
+              const v = valueAt(vector, row);
+              if (typeof v === "number" && v <= -97) out[kept++] = row;
+            }
+            return kept;
+          },
+        },
+      },
+    });
+    const rows = await collect(scan);
+    scan.close();
+    expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
+    expect(rows).toEqual(
+      source.filter(({ i }) => i !== null && i <= -97).map((row) => expectedRow(row, false)),
+    );
+    // Dense prefix plus sparse survivors across 6,000 rows coalesce into a few slab reads
+    // rather than one read per interval or survivor page.
+    expect(reads).toBeLessThanOrEqual(8);
   });
 
   it.each(seedsFor("next-scan-windows", [0xb2a1, 0xb2a2]))(
