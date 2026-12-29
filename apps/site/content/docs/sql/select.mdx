@@ -154,7 +154,7 @@ Compare several columns at once with a row on the left: `(store_id, status) IN (
 
 A subquery can read the row around it, whatever its form. Minnow runs it once for all rows and joins
 the result, so it does not run again for each row. Three of these can fail with `0A000`: a subquery
-that also calls a volatile function such as `random()`, one with a `FULL JOIN` of its own, and one in
+that also calls a volatile function such as `random()`, itself or in a view it reads, one with a `FULL JOIN` of its own, and one in
 the `ON` of an outer join that reads both sides of the join.
 
 A statement can have thousands of `OR`, `AND`, `+` or `||` terms, or `UNION ALL` parts. One nested

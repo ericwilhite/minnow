@@ -12054,9 +12054,10 @@ function groupsVolatileRows(parts: SelectBlockParts): boolean {
   );
 }
 
-/** Whether a query with grouping sets reads a view with a volatile function. */
+/** Whether a query with several grouping sets reads a view with a volatile function. */
 function groupsVolatileViews(parts: SelectBlockParts): boolean {
   if (volatileRelations === undefined || volatileRelations.size === 0) return false;
+  if ((parts.groupingSets?.length ?? 0) < 2) return false;
   const names = new Set([...volatileRelations].map((name) => name.toLowerCase()));
   const reads = (block: CompiledQuery): boolean => {
     let found = [block.base, ...block.joins].some(({ table }) => names.has(table.toLowerCase()));

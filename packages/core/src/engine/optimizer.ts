@@ -66,6 +66,7 @@ import {
   statementDatetimeNames,
   syntheticProbeBlockKind,
   volatileScalarFunctionNames,
+  columnExprParts,
   type ComparisonOperator,
   type CompiledQuery,
   expressionColumns,
@@ -3185,6 +3186,13 @@ export function expressionHasVolatileOrSequenceCall(
   return found;
 }
 
+/** Whether `expression` calls a function that is not only random: it reads or moves a sequence. */
+const hasSequenceCall = (expression: Expression): boolean =>
+  expression.kind === "subquery" || expression.kind === "exists"
+    ? blockHasVolatileOrSequenceCall(expression.block)
+    : (expression.kind === "call" && EXTRA_VOLATILE_OR_SEQUENCE_NAMES.has(expression.name)) ||
+      someChildExpression(expression, hasSequenceCall);
+
 export function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
   const state = { found: false };
   const visitExpr = (expression: Expression): void => {
@@ -3197,6 +3205,68 @@ export function blockHasVolatileOrSequenceCall(block: CompiledQuery): boolean {
   };
   visitBlock(block);
   return state.found;
+}
+
+/**
+ * Whether a volatile function can change what the subquery `block` gives. A random column of a
+ * derived table or a view that `block` does not read cannot. `isRead` tells which outputs of
+ * `block` are read.
+ */
+function resultIsVolatile(
+  block: CompiledQuery,
+  isRead: (output: string) => boolean = () => true,
+): boolean {
+  if (!blockHasVolatileOrSequenceCall(block)) return false;
+  const names = new Set<string>();
+  const sources = [block.base, ...block.joins];
+  let everything = sources.some((source) => source.lateral === true);
+  const read = (expression: Expression): void => {
+    if (expression.kind === "wildcard") everything = true;
+    else if (expression.kind === "column")
+      names.add(columnExprParts(expression)?.column ?? expression.reference);
+    else if (expression.kind === "subquery" || expression.kind === "exists")
+      readBlock(expression.block);
+    // COUNT(*) counts rows and reads no column.
+    else if (expression.kind !== "call" || expression.name !== "COUNT")
+      forEachChildExpression(expression, read);
+    else
+      for (const child of childExpressions(expression))
+        if (child.kind !== "wildcard" || child.table !== undefined) read(child);
+  };
+  const readBlock = (nested: CompiledQuery): void => {
+    forEachBlockExpression(nested, read);
+    forEachNestedBlock(nested, readBlock);
+  };
+  forEachBlockExpression({ ...block, select: [] }, read);
+  for (const join of block.joins) {
+    if (join.natural === true) everything = true;
+    join.using?.forEach((name) => names.add(name));
+  }
+  const kept = block.select.filter(
+    ({ alias, expression }) =>
+      block.pendingSelectShape !== undefined ||
+      isRead(alias) ||
+      names.has(alias) ||
+      hasSequenceCall(expression),
+  );
+  for (const { expression } of kept) read(expression);
+  const computed: Expression[] = [];
+  forEachBlockExpression({ ...block, select: kept }, (expression) => computed.push(expression));
+  return (
+    computed.some((expression) => expressionHasVolatileOrSequenceCall(expression)) ||
+    sources.some((source) => {
+      const { derived, columnAliases, alias } = source;
+      // The name of a source by itself is its whole row.
+      const whole = everything || names.has(alias);
+      if (derived !== undefined && columnAliases === undefined)
+        return resultIsVolatile(derived, (output) => whole || names.has(output));
+      let volatile = false;
+      forEachNestedBlock({ ...block, base: source, joins: [] }, (nested) => {
+        volatile ||= blockHasVolatileOrSequenceCall(nested);
+      });
+      return volatile;
+    })
+  );
 }
 
 function blockHasStatementScopedCall(block: CompiledQuery): boolean {
@@ -4303,7 +4373,7 @@ function decorrelatePredicate(
     const rawInner = node.block;
     if (deferUnresolvedQuotedDotted(rawInner, nextAlias) || !blockReferencesOutside(rawInner))
       return undefined;
-    if (blockHasVolatileOrSequenceCall(rawInner)) {
+    if (resultIsVolatile(rawInner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
@@ -4414,7 +4484,7 @@ function decorrelatePredicate(
         ? rewriteUncorrelatedIn(block, predicate, inner, nextAlias)
         : undefined;
     }
-    if (blockHasVolatileOrSequenceCall(inner)) {
+    if (resultIsVolatile(inner)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
@@ -4491,7 +4561,7 @@ function decorrelatePredicate(
     const raw = predicate.right.block;
     if (deferUnresolvedQuotedDotted(raw, nextAlias) || !blockReferencesOutside(raw))
       return undefined;
-    if (blockHasVolatileOrSequenceCall(raw)) {
+    if (resultIsVolatile(raw)) {
       throw new TypeError(
         "Correlated subqueries with volatile or sequence expressions are not supported",
       );
@@ -4874,7 +4944,7 @@ function decorrelateQuantifiedExpression(
   nextAlias: NextAlias,
   label: "IN" | "ANY/ALL",
 ): Expression | undefined {
-  if (blockHasVolatileOrSequenceCall(subquery)) {
+  if (resultIsVolatile(subquery)) {
     throw new TypeError(
       "Correlated subqueries with volatile or sequence expressions are not supported",
     );
@@ -5064,7 +5134,7 @@ function decorrelateScalarSubquery(
   // subqueries cannot preserve volatile side effects under set-based decorrelation and refuse 0A000.
   const passthrough = scalarPassthrough(raw);
   if (passthrough !== undefined) return passthrough;
-  if (blockHasVolatileOrSequenceCall(raw)) {
+  if (resultIsVolatile(raw)) {
     throw new TypeError(
       "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     );
@@ -5549,10 +5619,7 @@ function decorrelateGeneralScalar(
   ) {
     throw new TypeError("Correlated subqueries with OFFSET and WITH TIES are not supported");
   }
-  if (
-    blockHasVolatileOrSequenceCall(rows) ||
-    expressionHasVolatileOrSequenceCall(shape.expression)
-  ) {
+  if (resultIsVolatile(rows) || expressionHasVolatileOrSequenceCall(shape.expression)) {
     throw new TypeError(
       "Correlated scalar subqueries with volatile or sequence expressions are not supported",
     );
@@ -7499,7 +7566,7 @@ function decorrelateExistsExpression(
   nextAlias: NextAlias,
 ): Expression | undefined {
   const rawInner = exists.block;
-  if (blockHasVolatileOrSequenceCall(rawInner)) {
+  if (resultIsVolatile(rawInner)) {
     throw new TypeError(
       "Correlated subqueries with volatile or sequence expressions are not supported",
     );

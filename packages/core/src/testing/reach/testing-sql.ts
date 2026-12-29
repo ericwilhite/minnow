@@ -6973,6 +6973,35 @@ export const GROUPING_SET_KEY_REACH = [
   "a set that leaves out a selected key",
 ] as const;
 
+/**
+ * What grouping-set-rows-pglite.test.ts must reach with a correlated subquery over a view that has
+ * a random column, which the subquery does not read.
+ */
+export const GROUPING_SET_VIEW_CONDITIONS = [
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY",
+  "a count",
+  "a maximum",
+  "EXISTS beside an OR",
+] as const;
+
+export const GROUPING_SET_VIEW_READERS = [
+  "plain rows",
+  "GROUP BY",
+  "one set",
+  "several sets",
+  "a CTE",
+] as const;
+
+export const GROUPING_SET_VIEW_REACH = [
+  ...GROUPING_SET_VIEW_CONDITIONS,
+  ...GROUPING_SET_VIEW_READERS,
+  "a view of the view",
+] as const;
+
 /** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
 export const GROUPING_SET_SUBQUERY_CONDITIONS = [
   "a count",

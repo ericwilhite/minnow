@@ -19,6 +19,9 @@ import {
   GROUPING_SET_ROW_REACH,
   GROUPING_SET_ROW_READERS,
   GROUPING_SET_ROW_SOURCES,
+  GROUPING_SET_VIEW_CONDITIONS,
+  GROUPING_SET_VIEW_REACH,
+  GROUPING_SET_VIEW_READERS,
 } from "../../testing/reach/testing-sql.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -52,7 +55,7 @@ const SOURCES: Readonly<Record<Source, { readonly from: string; readonly v: stri
   },
   "a view": { from: "numbered x", v: "x.v" },
   "a set operation": {
-    from: `(${NUMBERED} UNION ALL SELECT id, n, k, 0 FROM u) x`,
+    from: `(${NUMBERED} UNION ALL SELECT id, n, k, -id FROM u) x`,
     v: "x.v",
   },
   "a derived table in a join": {
@@ -269,6 +272,102 @@ it("refuses a column that no key of every set determines (42803)", async () => {
       await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "42803" });
     }
 });
+
+const VIEWS = [
+  "CREATE VIEW drawn AS SELECT id, n, random() AS r FROM u WHERE id % 2 = 0",
+  "CREATE VIEW outerdrawn AS SELECT id, n, r FROM drawn",
+];
+const VIEW_CONDITIONS: Readonly<Record<(typeof GROUPING_SET_VIEW_CONDITIONS)[number], string>> = {
+  EXISTS: "EXISTS (SELECT 1 FROM $view y WHERE y.id = x.id)",
+  "NOT EXISTS": "NOT EXISTS (SELECT 1 FROM $view y WHERE y.id = x.id AND y.n > 0)",
+  IN: "x.id IN (SELECT y.id FROM $view y WHERE y.n <> x.n)",
+  "NOT IN": "x.id NOT IN (SELECT y.id FROM $view y WHERE y.n = x.n)",
+  ANY: "x.id > ANY (SELECT y.id FROM $view y WHERE y.n = x.n)",
+  "a count": "(SELECT count(*) FROM $view y WHERE y.id <= x.id) > 2",
+  "a maximum": "(SELECT max(y.id) FROM $view y WHERE y.n = x.n) > x.id",
+  "EXISTS beside an OR": "(x.k = 1 OR EXISTS (SELECT 1 FROM $view y WHERE y.id = x.id))",
+};
+const VIEW_READERS: Readonly<Record<(typeof GROUPING_SET_VIEW_READERS)[number], string>> = {
+  "plain rows": "SELECT x.id FROM t x WHERE $where",
+  "GROUP BY": "SELECT x.n, count(*) FROM t x WHERE $where GROUP BY x.n",
+  "one set": "SELECT x.n, count(*) FROM t x WHERE $where GROUP BY GROUPING SETS ((x.n))",
+  "several sets": "SELECT x.n, count(*) FROM t x WHERE $where GROUP BY ROLLUP (x.n)",
+  "a CTE":
+    "WITH c AS (SELECT x.n, x.k FROM t x WHERE $where) SELECT c.n, count(*) FROM c GROUP BY CUBE (c.n, c.k)",
+};
+const viewStatements = fc.record({
+  conditions: fc.uniqueArray(fc.constantFrom(...GROUPING_SET_VIEW_CONDITIONS), {
+    minLength: 1,
+    maxLength: 2,
+  }),
+  reader: fc.constantFrom(...GROUPING_SET_VIEW_READERS),
+  view: fc.constantFrom("drawn", "outerdrawn"),
+});
+
+it.each(seedsFor("next-grouping-set-views", [0x9c21, 0x9c22]))(
+  "runs a correlated subquery that does not read the random column of a view (seed %i)",
+  async (seed) => {
+    const reach = createReach<(typeof GROUPING_SET_VIEW_REACH)[number]>(
+      "subqueries over a view with a random column",
+      GROUPING_SET_VIEW_REACH,
+    );
+    for (const sql of VIEWS) await both(sql);
+    try {
+      const property = fc.asyncProperty(viewStatements, async ({ conditions, reader, view }) => {
+        reach.beginHistory();
+        const where = conditions.map((condition) => VIEW_CONDITIONS[condition]).join(" AND ");
+        const sql = VIEW_READERS[reader].replace("$where", where).replaceAll("$view", view);
+        expect(await actual(sql), sql).toEqual(await expected(sql));
+        for (const condition of conditions) reach.reach(condition);
+        reach.reach(reader);
+        if (view === "outerdrawn") reach.reach("a view of the view");
+      });
+      await fc.assert(property, { seed, numRuns: 150 });
+    } finally {
+      for (const view of ["outerdrawn", "drawn"]) await both(`DROP VIEW ${view}`);
+    }
+    reach.assertReached();
+  },
+  120_000,
+);
+
+it("runs one set with a correlated subquery over a view that filters by random()", async () => {
+  await both("CREATE VIEW filtered AS SELECT id FROM u WHERE random() >= 0 AND id % 2 = 0");
+  try {
+    for (const group of ["x.n", "GROUPING SETS ((x.n))"]) {
+      const sql = `SELECT x.n, count(*) FROM t x WHERE EXISTS (SELECT 1 FROM filtered y WHERE y.id = x.id) GROUP BY ${group}`;
+      expect(await actual(sql), sql).toEqual(await expected(sql));
+    }
+  } finally {
+    await both("DROP VIEW filtered");
+  }
+});
+
+it.each([
+  ["WHERE", "SELECT id, n FROM u WHERE random() < 0.5", "y.id = x.id"],
+  ["a column that is read", "SELECT id, random() AS r FROM u", "y.id = x.id AND y.r < 0.5"],
+  [
+    "a row that is read",
+    "SELECT id, random() AS r FROM u",
+    "y.id = x.id AND to_jsonb(y)->>'r' < '0.5'",
+  ],
+  ["DISTINCT", "SELECT DISTINCT n, random() AS r FROM u", "y.n = x.n"],
+  ["ORDER BY and LIMIT", "SELECT id, random() AS r FROM u ORDER BY r LIMIT 3", "y.id = x.id"],
+  ["a sequence", "SELECT id, nextval('s') AS r FROM u", "y.id = x.id"],
+])(
+  "refuses several sets with a correlated subquery over volatile rows: %s (0A000)",
+  async (_, view, condition) => {
+    await both("DROP SEQUENCE IF EXISTS s");
+    await both("CREATE SEQUENCE s");
+    await db.execute(`CREATE VIEW volatile AS ${view}`);
+    try {
+      const sql = `SELECT x.n, count(*) FROM t x WHERE EXISTS (SELECT 1 FROM volatile y WHERE ${condition}) GROUP BY ROLLUP (x.n)`;
+      await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "0A000" });
+    } finally {
+      await db.execute("DROP VIEW volatile");
+    }
+  },
+);
 
 // PostgreSQL may sort the rows again for a set, and then computes what an aggregate reads again.
 it.each([
