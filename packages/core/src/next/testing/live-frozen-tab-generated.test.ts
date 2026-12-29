@@ -283,6 +283,10 @@ async function world(capBytes: number, rows: number, padBytes: number) {
         await this.pass(1_000);
       }
     },
+    /** Time passes before the owner can look at its clock. */
+    skip: (ms: number) => {
+      clock.pass(ms);
+    },
     /** Lets time pass, and the owner look at its clock, which it does once a second. */
     async pass(ms: number) {
       clock.pass(ms);
@@ -573,6 +577,50 @@ for (const [grows, computes] of [
       await w.close([here]);
     }
   });
+
+it("a result that is on its way to its page counts as moving", async () => {
+  reach.beginHistory();
+  const capBytes = 32 * MIB,
+    rows = 600;
+  // Two such results have no room at once.
+  const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * 0.6));
+  const here = await openTab(w.owner);
+  try {
+    const large = [w.watch(here, rows), w.watch(here, rows - 1)];
+    await w.within(20_000, w.watched, "loading");
+    // Long after its last frame the first one is ready and sent. Its page has not answered yet.
+    const { engine } = w.owner;
+    const openSession = engine.openSession.bind(engine);
+    let late = 0;
+    vi.spyOn(engine, "openSession").mockImplementation((...of) => {
+      const session = openSession(...of);
+      const last = session.lastKeyChange?.bind(session);
+      if (of[0] === "live" && last !== undefined && late++ === 0) {
+        here.stop("its answers do not arrive");
+        session.lastKeyChange = async () => {
+          const key = await last();
+          w.skip(8_000);
+          return key;
+        };
+      }
+      return session;
+    });
+    const { results } = w.live.stats;
+    await w.update(1, rows);
+    await vi.waitFor(() => expect(w.live.stats.results).toBe(results + 1), 10_000);
+    // One look at the clock.
+    await w.pass(0);
+    expect(w.live.stats.waiting).toBe(1);
+    expect(large.map(({ store }) => store.getSnapshot().status)).toEqual(["ready", "ready"]);
+    here.resume();
+    await w.within(5_000, large, "the page answers");
+    w.right();
+    for (const { store } of w.watched) await store.close();
+  } finally {
+    vi.restoreAllMocks();
+    await w.close([here]);
+  }
+});
 
 it("a query that others pass again and again says so, however fast their results are taken", async () => {
   reach.beginHistory();

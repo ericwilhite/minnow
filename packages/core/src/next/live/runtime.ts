@@ -532,7 +532,7 @@ export class LiveRuntime {
   #turns = 0;
   #ran = 0;
   #sent = 0;
-  /** When a run last made a frame, or a result or a run gave its room back. */
+  /** When a run last made a frame or ended, or a result was sent or gave its room back. */
   #movedAt = 0;
   /** Until then no query that rests tries whether the memory it lacks came back. */
   #triesAt = 0;
@@ -1832,7 +1832,7 @@ export class LiveRuntime {
     entry.sentLsn = result.lsn;
     entry.waiting = result.version;
     entry.waitingResult = true;
-    entry.sentAt = performance.now();
+    this.#movedAt = entry.sentAt = performance.now();
     this.#sent++;
     try {
       entry.deliver(result, more);
@@ -1872,6 +1872,7 @@ export class LiveRuntime {
       this.#prepareFailure(entry, error, place);
     } finally {
       this.#giveBack(place);
+      this.#movedAt = performance.now();
       entry.session?.close();
       entry.session = null;
       entry.plan = null;
@@ -1927,7 +1928,6 @@ export class LiveRuntime {
   /** Gives back what the result in `place` holds and what was set aside for it. */
   #giveBack(place: Place): void {
     const { grant, room, charged } = place;
-    if (room > 0) this.#movedAt = performance.now();
     place.grant = null;
     place.room = place.bytes = place.charged = 0;
     this.#used -= room;
