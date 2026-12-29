@@ -51,8 +51,6 @@ const term = fc.oneof(
   })),
   fc.constant({ kind: "shared" as const, shown: "3", where: "x.k IN (SELECT k FROM m)" }),
 );
-/** Bytes of the statement's parameter. */
-const PARAMETERS = [1, 100_000, 900_000, 3_000_000] as const;
 export const startingOverStatement = fc
   .record({
     joins: fc.array(fc.record({ of: table, computed: fc.boolean() }), { maxLength: 6 }),
@@ -64,7 +62,8 @@ export const startingOverStatement = fc
       "SELECT k,string_agg(w,'' ORDER BY id) v FROM a GROUP BY k",
     ),
     joined: fc.boolean(),
-    parameter: fc.constantFrom(...PARAMETERS),
+    /** Bytes of the statement's parameter. */
+    parameter: fc.constantFrom(1, 100_000, 900_000, 3_000_000),
     order: fc.boolean(),
     /** The room its caller wants, and which fourth of the caps it is tried at. */
     roomMib: fc.constantFrom(1, 4, 12, 40),

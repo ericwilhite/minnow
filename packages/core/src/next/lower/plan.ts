@@ -144,6 +144,8 @@ export class PlanBuilder {
     readonly state: ExpressionState,
     readonly statistics: PlanningStatistics,
     readonly costs: ExecutorCosts,
+    /** `LoweringContext.capBytes`. */
+    readonly capBytes = 256 * 1024 * 1024,
   ) {}
   get parameters(): ParameterTypes {
     return this.state.parameters;
@@ -278,8 +280,21 @@ export class PlanBuilder {
 /** Rows assumed for a table with no statistics (lower/statistics.ts). */
 export const DEFAULT_TABLE_ROWS = 1_000;
 
+const outputColumnCache = new WeakMap<RelColumn, OutputColumn>();
+
 export function outputColumns(columns: readonly RelColumn[]): OutputColumn[] {
-  return columns.map(({ name, type, nullable }) => ({ name, type, nullable }));
+  const out = new Array<OutputColumn>(columns.length);
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    if (col === undefined) continue;
+    let cached = outputColumnCache.get(col);
+    if (cached === undefined) {
+      cached = { name: col.name, type: col.type, nullable: col.nullable };
+      outputColumnCache.set(col, cached);
+    }
+    out[i] = cached;
+  }
+  return out;
 }
 
 export const column = (index: number, type: PhysicalType): ScalarExpr => ({

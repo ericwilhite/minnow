@@ -523,6 +523,86 @@ describe("spill batch funding and bounded OPFS scratch cache", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
+  it("keeps single-chunk ModifySpool batches in memory without opening spill files", async () => {
+    let creates = 0;
+    const base = new ScratchSpillService(
+      new FileScratch(freshMemoryFile(), () => undefined, freshMemoryFile()),
+      { budget: makeBudget(Infinity) },
+    );
+    const service = {
+      create: (queryId: number, budget: Parameters<typeof base.create>[1]) => {
+        creates++;
+        return base.create(queryId, budget);
+      },
+      sweep: () => base.sweep(),
+      get bytesInUse() {
+        return base.bytesInUse;
+      },
+    };
+    const governor = new Governor(8 * 1024 * 1024);
+    const types = [{ kind: "int32", bits: 32 }] as const;
+    const grant = await governor.admit({
+      label: "modify-small",
+      minimumBytes: modifySpoolBytes(types.length),
+      spillable: true,
+    });
+    const controller = new AbortController();
+    const spool = new ModifySpool(types, grant, service, 1, controller.signal);
+    try {
+      let released = 0;
+      const values = new Int32Array([10, 20, 30]);
+      const state = spool.push(
+        {
+          length: 3,
+          selection: null,
+          columns: [
+            {
+              form: "flat",
+              type: types[0],
+              length: 3,
+              validity: null,
+              data: { layout: "i32", values },
+            },
+          ],
+        },
+        {
+          reclassify: () => 0,
+          release: () => {
+            released++;
+            return 0;
+          },
+        },
+      );
+      expect(state).toBe("ready");
+      expect(released).toBe(1);
+      await spool.finish();
+      const drained: number[] = [];
+      await spool.drain(
+        {
+          push(batch, transfer) {
+            const col = batch.columns[0];
+            if (col?.form === "flat" && col.data.layout === "i32") {
+              for (let i = 0; i < batch.length; i++) drained.push(col.data.values[i] ?? -1);
+            }
+            transfer?.release();
+            return "ready";
+          },
+          ready: () => Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        },
+        true,
+      );
+      expect(drained).toEqual([10, 20, 30]);
+      expect(creates).toBe(0);
+    } finally {
+      await spool.close();
+      grant.close();
+      await base.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  });
+
   it("evicts dirty OPFS scratch cache entries cleanly on multi-MiB spill under tight cap", async () => {
     // 48 MiB cap gives a 4 MiB OPFS scratch cache; upserting ~6 MiB of text forces cache eviction
     // onto the real OPFS `spill` SyncFile and verifies exact read-back + reclamation.

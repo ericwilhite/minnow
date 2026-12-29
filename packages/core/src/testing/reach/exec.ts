@@ -41,6 +41,24 @@ export const AGG_GROWTH_REACH = [
   "one group copied many values",
 ] as const;
 
+/** Batches of a SUM or AVG of NUMERIC against the bytes that it said they may add. */
+export const DECIMAL_SUM_GROWTH_REACH = [
+  "declared precision",
+  "no precision",
+  "flat",
+  "dictionary",
+  "constant",
+  "selected rows",
+  "special values",
+  "many groups of small values",
+  "a first sum past 128 bits",
+  "a sum past 128 bits that grows",
+  "a sum past 128 bits at a larger scale",
+  "a sum that a larger scale alone takes past 128 bits",
+  "thousands of digits",
+  "saved and restored",
+] as const;
+
 /** next/exec/agg/state-transitions.test.ts: float8_accum's state, one update at a time. */
 export const AGG_TRANSITION_REACH = [
   "flat",
@@ -2170,4 +2188,26 @@ export const TURNS_REACH = [
   "a turn ended",
   "memory went back before the plan ended",
   "stopped in the middle",
+] as const;
+
+/** next/testing/direct-unique-join-pglite.test.ts: direct unique-index join probe-and-emit. */
+export const DIRECT_UNIQUE_JOIN_REACH = [
+  "left unique direct",
+  "inner unique direct",
+  "null probe keys",
+  "all-null probe batch",
+  "duplicate probe keys",
+  "unmatched probe keys",
+  "empty right table",
+  "recent update and delete",
+  "delete and reinsert same key",
+  "stored and memory mixed",
+  "residual condition",
+  "composite unique key",
+  "fallback over probe budget",
+  "mid-stream fallback",
+  "tight cap 22-32 MiB",
+  "added column default fallback",
+  "duplicate locator fallback",
+  "empty right inner skip probe",
 ] as const;

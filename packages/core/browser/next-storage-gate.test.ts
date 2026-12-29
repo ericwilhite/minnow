@@ -133,4 +133,27 @@ for (const seed of seedsFor("storage-park-termination", [1701, 1702, 1703, 1704]
     }
   });
 
+it("parks a selected data write at the transaction that it shares with a log write", async () => {
+  const control = new Int32Array(new SharedArrayBuffer(16));
+  let parks = 0;
+  const gate = new ChaosRequestGate(control, true, () => {
+    parks++;
+  });
+  const post = gatedChaosPoster({ postMessage: () => undefined }, null, gate);
+  const batch = (id: number, target: string) => {
+    post({ chaos: "request", id, phase: "begin", target, op: "readwrite/relaxed" });
+    return Promise.resolve();
+  };
+  post({ chaos: "began", sequence: 1 });
+  armRequestGate(control, 1, "data");
+  await batch(1, "log+log-index");
+  expect(parks).toBe(0);
+  await batch(2, "log+log-index+data+data-index");
+  expect(parks).toBe(1);
+  // Without a selected call the kind of a transaction is the one that the campaign counts it as.
+  armRequestGate(control, 0, "data");
+  await batch(3, "log+log-index+data+data-index");
+  expect(parks).toBe(1);
+});
+
 afterAll(() => reach.assertReached());
