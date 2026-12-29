@@ -13,7 +13,7 @@
  * database is deterministic (`overCap` true). engine/transactions.mdx and PostgreSQL: statements
  * issued while a cursor is open run without changing what it returns.
  *
- * Scenarios on the production owner (`openOwner`) at the default 256 MiB cap:
+ * Scenarios on the production owner (`openOwner`) at a 256 MiB cap:
  * - 21 rows of 5 MiB, `SELECT id, body FROM t` with `frameRows: 1`, and inside the first frame
  *   `UPDATE t SET n = n + 1`: the UPDATE must not wait 45 s for the cursor's grants until the
  *   abandoned-stream sweep fails the cursor with `SessionLostError` (or wait forever when a client

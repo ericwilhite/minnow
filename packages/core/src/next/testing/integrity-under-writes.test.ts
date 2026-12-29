@@ -5,10 +5,11 @@
  * Law: the storage guide's "Checking integrity": it may run "at any time, even while other tabs are
  * reading and writing", and "names only damage the check has found in stored data".
  *
- * The writer starts each transaction when the one before is durable, from before the check until
- * after it. A memtable holds 256 rows, so the store publishes a root, merges runs and frees
- * extents every few transactions. A check that starts over when the store changes never ends here;
- * how long this one may take is counted in the writer's transactions, not in time.
+ * The writer starts each transaction on the next event-loop turn after the one before is durable,
+ * from before the check until after it. A memtable holds 256 rows, so the store publishes a root,
+ * merges runs and frees extents every few transactions. A check that starts over when the store
+ * changes never ends here; how long this one may take is bounded by its own audit/pin/read steps,
+ * not by wall-clock time or writer commit throughput.
  *
  * Limits: simulated files and IndexedDB, one owner.
  */
@@ -39,8 +40,8 @@ import {
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 const reach = createReach("next-integrity-under-writes", INTEGRITY_UNDER_WRITES_REACH);
 
-/** Transactions the writer may commit while one check runs. */
-const LIMIT = 2_000;
+/** Storage read steps one check may take before aborting a restart/livelock loop. */
+const MAX_CHECK_READS = 16_000;
 const STORES = ["file", "indexeddb"] as const;
 
 afterEach(() => {
@@ -117,7 +118,7 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
         .map(({ locator }) => locator);
       if (doomed.length > 0) await s.table(busy).delete(batch(locators(doomed, busy)), null);
     });
-  /** Commits without a pause until `stop`. */
+  /** Commits continuously (one event-loop turn per transaction) until `stop`. */
   const start = () => {
     writer.stopped = false;
     writer.run = (async () => {
@@ -126,6 +127,7 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
           ? deleteSome()
           : insert(busy, 1 + Math.floor(random() * 60)));
         writer.commits++;
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
     })().catch((error: unknown) => {
       writer.failure = error instanceof Error ? error : new Error(String(error));
@@ -142,17 +144,38 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     const before = writer.commits,
       generation = harness.space.generation;
-    const abort = new AbortController(),
-      state = { ended: false };
-    const checking = harness.path.checkIntegrity({ signal: abort.signal });
-    const watching = (async () => {
-      while (!state.ended && writer.commits - before < LIMIT)
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      if (!state.ended)
-        abort.abort(new Error(`The check still ran after ${String(LIMIT)} transactions`));
-    })();
+    const abort = new AbortController();
+    let checkPins = 0,
+      auditCalls = 0,
+      readSteps = 0;
+    const realPin = harness.path.pin.bind(harness.path);
+    const pinSpy = vi.spyOn(harness.path, "pin").mockImplementation((options) => {
+      if (options?.label === "checkIntegrity") {
+        checkPins++;
+        if (checkPins > 1)
+          abort.abort(new Error(`The check restarted its snapshot (${String(checkPins)} pins)`));
+      }
+      return realPin(options);
+    });
+    const realAudit = harness.space.audit.bind(harness.space);
+    const auditSpy = vi.spyOn(harness.space, "audit").mockImplementation((signal) => {
+      auditCalls++;
+      return realAudit(signal);
+    });
+    const realRead = harness.space.read.bind(harness.space);
+    const readSpy = vi.spyOn(harness.space, "read").mockImplementation((refs, options) => {
+      readSteps++;
+      if (readSteps > MAX_CHECK_READS)
+        abort.abort(
+          new Error(`The check still ran after ${String(MAX_CHECK_READS)} storage reads`),
+        );
+      return realRead(refs, options);
+    });
     try {
-      const report = await checking;
+      const report = await harness.path.checkIntegrity({ signal: abort.signal });
+      expect(auditCalls).toBeLessThanOrEqual(1);
+      if (!mayFail) expect(auditCalls).toBe(1);
+      expect(checkPins).toBeLessThanOrEqual(1);
       const during = {
         commits: writer.commits - before,
         roots: harness.space.generation - generation,
@@ -162,8 +185,9 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
       if (writer.failure !== null && !mayFail) throw writer.failure;
       return report;
     } finally {
-      state.ended = true;
-      await watching;
+      pinSpy.mockRestore();
+      auditSpy.mockRestore();
+      readSpy.mockRestore();
     }
   };
   return { harness, disk, quiet, start, stop, check };
@@ -220,8 +244,9 @@ const DAMAGE: Record<
         { offset, length: Math.ceil(length / DATA_ALIGN) * DATA_ALIGN },
       ]);
     },
-    // (Free, or given to the writer: for its data, or for a page of the root's extent list.)
-    says: /extent at \d+ is free|accounted twice|overlaps|refused a publication|names its own list-page/u,
+    // (Free, or given to the writer: for its data, for another length at that offset, or for a
+    // page of the root's extent list.)
+    says: /extent at \d+ is free|accounted twice|overlaps|refused a publication|names its own list-page|Roots disagree on private extent length/u,
     endsWriter: true,
   },
   "a stored record that is gone": {

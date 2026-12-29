@@ -6878,3 +6878,56 @@ export const FAST_POINT_SUBQUERY_REACH = [
   "fast path initPlan",
   "cardinality 21000",
 ] as const;
+
+/** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
+export const GROUPING_SET_SUBQUERY_CONDITIONS = [
+  "a count",
+  "a maximum by key",
+  "a scalar of no outer row",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY",
+  "ALL",
+  "a subquery beside an OR",
+  "a subquery in a CASE",
+  "a subquery in a subquery",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_PLACES = [
+  "in WHERE",
+  "in WHERE over a join",
+  "in the ON of an inner join",
+  "in the ON of an outer join",
+  "in WHERE beside a full join",
+  "in a derived table",
+  "in a view",
+  "in a CTE",
+  "in a LATERAL subquery",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_READERS = [
+  "a query",
+  "a set operation",
+  "a derived table with a filter",
+  "an IN",
+  "INSERT",
+  "CREATE TABLE AS",
+  "a live query",
+] as const;
+
+export const GROUPING_SET_SUBQUERY_REACH = [
+  ...GROUPING_SET_SUBQUERY_CONDITIONS,
+  ...GROUPING_SET_SUBQUERY_PLACES,
+  ...GROUPING_SET_SUBQUERY_READERS,
+  "two conditions",
+  "HAVING",
+  "HAVING with a subquery",
+  "ORDER BY and LIMIT",
+  "FILTER",
+  "a DISTINCT aggregate",
+  "DISTINCT",
+  "a window",
+  "a scalar subquery in the SELECT list",
+] as const;

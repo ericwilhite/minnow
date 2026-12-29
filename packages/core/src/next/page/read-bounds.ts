@@ -48,7 +48,7 @@ const BATCH_ROWS = SHARED_BATCH_ROWS;
  * (an aggregate's output after a spill, say) are admitted after the scan and are not sized
  * beside it, and that headroom is what has kept them inside the cap. Only a source the planner
  * would otherwise refuse is sized with `compactValues` (exec/plan.ts), at the two copies a scan
- * really holds: a legal 64 MiB value at the default 256 MiB cap asked 275-342 MB with four.
+ * really holds: a legal 64 MiB value at a 256 MiB cap asked 275-342 MB with four.
  */
 const LARGE_VALUE_COPIES = 2;
 const ENVELOPE_VALUE_COPIES = 4;
