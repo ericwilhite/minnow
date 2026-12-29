@@ -295,6 +295,18 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         }),
       );
       const twice = unique && passed.length > 0 && sources.size > 1;
+      /**
+       * A reference that only checks shares a column with one that moves: its check can come earlier or
+       * later than in PostgreSQL (docs, sql/dml.mdx). So of two reasons to refuse the other one is found.
+       */
+      const timed = groups.some((group) => {
+        const checks = (key: Key) =>
+          key.enforced && (key.action === "NO ACTION" || key.action === "RESTRICT");
+        const acting = group.filter(({ to }) => to !== "q (k)");
+        return acting.some(
+          (key) => checks(key) && acting.some((other) => !checks(other) && share(key, other)),
+        );
+      });
       if (twice && loose)
         reach.reach("a key is passed along to a column of two sources, referenced by a loose key");
       /** Each enforced reference to p has its parent row. */
@@ -332,6 +344,11 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
           continue;
         }
         if (twice && state === "23505") continue;
+        if (timed && changed.length > 1 && !accepted && !found && state !== "ok") {
+          expect(["23001", "23503"], about).toContain(state);
+          reach.reach("refused in both, for another reason");
+          continue;
+        }
         expect(same.length, about).toBeGreaterThan(0);
         if (state !== "ok") continue;
         if (!found) expect(rows, about).toEqual(same[0]?.rows);

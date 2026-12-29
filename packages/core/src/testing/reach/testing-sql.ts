@@ -742,6 +742,7 @@ export const LINKED_KEYS_REACH = [
   "refused with 23001",
   "refused with 23503",
   "refused with 23505",
+  "refused in both, for another reason",
   "a trigger, as it chooses",
   "a trigger, row by row",
   "a trigger, native commands",

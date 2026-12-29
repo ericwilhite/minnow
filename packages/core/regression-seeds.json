@@ -94,7 +94,7 @@
     "next-merge-rekey-pglite": [],
     "next-upsert-unique-pglite": [],
     "next-shared-column": [],
-    "next-linked-keys": [],
+    "next-linked-keys": [765019410],
     "next-trigger-key-shift": [],
     "next-trigger-rounds": [],
     "next-crossed-keys": [],
