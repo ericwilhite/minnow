@@ -1655,27 +1655,30 @@ function compileExpansion(
     }
   }
   if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
-  let cachedSpooled: Program | null | undefined;
-  const resolveSpooled = (): Program | null => {
+  let cachedSpooled:
+    { readonly program: Program | null; readonly error: UnsupportedPlanError | null } | undefined;
+  const resolveSpooledResult = () => {
     if (cachedSpooled === undefined) {
       try {
-        cachedSpooled = compile("spooled");
+        cachedSpooled = { program: compile("spooled"), error: null };
       } catch (error) {
-        if (error instanceof UnsupportedPlanError) cachedSpooled = null;
+        if (error instanceof UnsupportedPlanError) cachedSpooled = { program: null, error };
         else throw error;
       }
     }
     return cachedSpooled;
   };
+  const resolveSpooled = (): Program | null => resolveSpooledResult().program;
   let direct: Program;
   try {
     direct = compile("direct", { spooled: resolveSpooled });
   } catch (error) {
     if (!(error instanceof UnsupportedPlanError)) throw error;
-    // Some kernels exist only as a resumable phase.
-    const spooled = resolveSpooled();
-    if (spooled !== null) return spooled;
-    throw error;
+    // Some kernels exist only as a resumable phase; when both direct and spooled are
+    // unsupported, preserve the spooled plan's refusal message.
+    const spooled = resolveSpooledResult();
+    if (spooled.program !== null) return spooled.program;
+    throw spooled.error ?? error;
   }
   const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
   if (inner.length === 0) return chooseExpansion(plan, sites, direct, resolveSpooled);

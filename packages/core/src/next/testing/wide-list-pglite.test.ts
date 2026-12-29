@@ -224,6 +224,7 @@ function buildDataset(seed: number) {
     day: string;
     weight: string | null;
     varDec: string | null;
+    dec18: string | null;
     wideDec: string | null;
     worker: string | null;
     castTxt: string;
@@ -264,6 +265,14 @@ function buildDataset(seed: number) {
           : `${rand() < 0.2 ? "-" : ""}${String(int(50000))}.${String(1 + int(999999))
               .padStart(varScale, "0")
               .slice(0, varScale)}`;
+    // Fixed-scale 64-bit NUMERIC(18,3) with >2^53 scaled coefficients (no NaN) to exercise
+    // ColumnarSortOperator's int64 decimal gather upper/lower word copy.
+    const dec18 =
+      id % 17 === 0
+        ? null
+        : `${id % 2 === 0 ? "-" : ""}${String(123_456_789_012_000n + BigInt(id * 7919))}.${String(
+            (id * 137) % 1000,
+          ).padStart(3, "0")}`;
     // Unconstrained int128-tier NUMERIC with varying scales (1..5), plus row 18 >25 digits for
     // `wide_dec * wide_dec` TIER_WIDE promotion.
     const wideScale = 1 + (id % 5);
@@ -291,6 +300,7 @@ function buildDataset(seed: number) {
           ? null
           : `${rand() < 0.2 ? "-" : ""}${String(int(50000))}.${String(int(10000)).padStart(4, "0")}`,
       varDec,
+      dec18,
       wideDec,
       worker: rand() < 0.3 ? null : pick(WORDS),
       // Row 5 (day = '2026-12-20', dropped by ORDER BY day DESC, id DESC LIMIT 3) has invalid
@@ -367,6 +377,7 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
           day TEXT NOT NULL,
           weight NUMERIC(12, 4),
           var_dec NUMERIC,
+          dec18 NUMERIC(18, 3),
           wide_dec NUMERIC,
           worker TEXT,
           cast_txt TEXT NOT NULL,
@@ -407,7 +418,7 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
         const vals = rows
           .map(
             (e) =>
-              `(${String(e.id)}, ${String(e.d1)}, ${e.d2 === null ? "NULL" : String(e.d2)}, ${e.d3 === null ? "NULL" : String(e.d3)}, ${e.d4 === null ? "NULL" : String(e.d4)}, ${e.d5 === null ? "NULL" : String(e.d5)}, ${e.d6 === null ? "NULL" : String(e.d6)}, ${e.at === null ? "NULL" : `'${e.at}'::timestamptz`}, ${e.cancelled ? "true" : "false"}, ${sqlText(e.day)}, ${e.weight ?? "NULL"}, ${e.varDec ?? "NULL"}, ${e.wideDec ?? "NULL"}, ${sqlText(e.worker)}, ${sqlText(e.castTxt)}, ${sqlText(e.optKey)}, ${e.tagUuid === null ? "NULL" : `'${e.tagUuid}'::uuid`}, ${e.noteJson === null ? "NULL" : `${sqlText(e.noteJson)}::json`}, ${String(e.div)}, ${sqlText(e.extra1)}, ${e.extra2 === null ? "NULL" : String(e.extra2)}, ${sqlText(e.extra3)}, ${e.extra4 === null ? "NULL" : String(e.extra4)}, ${sqlText(e.extra5)}, ${e.extra6 === null ? "NULL" : String(e.extra6)}, ${sqlText(e.extra7)}, ${e.extra8 === null ? "NULL" : String(e.extra8)})`,
+              `(${String(e.id)}, ${String(e.d1)}, ${e.d2 === null ? "NULL" : String(e.d2)}, ${e.d3 === null ? "NULL" : String(e.d3)}, ${e.d4 === null ? "NULL" : String(e.d4)}, ${e.d5 === null ? "NULL" : String(e.d5)}, ${e.d6 === null ? "NULL" : String(e.d6)}, ${e.at === null ? "NULL" : `'${e.at}'::timestamptz`}, ${e.cancelled ? "true" : "false"}, ${sqlText(e.day)}, ${e.weight ?? "NULL"}, ${e.varDec ?? "NULL"}, ${e.dec18 ?? "NULL"}, ${e.wideDec ?? "NULL"}, ${sqlText(e.worker)}, ${sqlText(e.castTxt)}, ${sqlText(e.optKey)}, ${e.tagUuid === null ? "NULL" : `'${e.tagUuid}'::uuid`}, ${e.noteJson === null ? "NULL" : `${sqlText(e.noteJson)}::json`}, ${String(e.div)}, ${sqlText(e.extra1)}, ${e.extra2 === null ? "NULL" : String(e.extra2)}, ${sqlText(e.extra3)}, ${e.extra4 === null ? "NULL" : String(e.extra4)}, ${sqlText(e.extra5)}, ${e.extra6 === null ? "NULL" : String(e.extra6)}, ${sqlText(e.extra7)}, ${e.extra8 === null ? "NULL" : String(e.extra8)})`,
           )
           .join(", ");
         const sql = `INSERT INTO entry VALUES ${vals}`;
@@ -477,6 +488,22 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
       expect(hasProjectAboveSort((await db.explain(carriedWideSql)).text)).toBe(true);
       reach.reach("carried wide input defers above sort");
 
+      // Columnar sort (14 <= 16 columns, no json/TIER_WIDE payload so ColumnarSortOperator runs):
+      // carries fixed-scale weight, varying-scale var_dec (safe), large 64-bit dec18
+      // (NUMERIC(18,3) > 2^53 -> TIER_INT64 in stored state), varying-scale int128 wide_dec,
+      // uuid, and wide int64 (>2^53 µs) interval; verified verbatim against PGlite in every state.
+      const wideColumnarSql = `
+        SELECT
+          entry.id, entry.at, entry.weight, entry.var_dec, entry.dec18, entry.wide_dec,
+          entry.tag_uuid,
+          INTERVAL '3000000 hours' + (entry.id * INTERVAL '1 second') AS big_iv,
+          entry.worker, entry.day, entry.cancelled, entry.extra1,
+          d1.code AS d1_code, d1.title AS d1_title
+        FROM entry
+        INNER JOIN d1 ON d1.id = entry.d1
+        ORDER BY entry.at DESC NULLS LAST, entry.id ASC
+      `;
+
       const allTables = ["entry", ...dims];
       const pgQuery = async (sql: string) =>
         (await pg.query<Record<string, unknown>>(sql, [], { parsers: PG_PARSERS })).rows;
@@ -511,7 +538,14 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
         await runParity(nonDirectCaseSql, `${state}: nonDirectCase`);
         await runParity(carriedWideSql, `${state}: carriedWide`);
 
-        // 3. Ties + NULLS FIRST / NULLS LAST without tiebreaker
+        // 3. Columnar sort (14 <= 16 cols) across all states: exercises safe, int64 (stored
+        //    NUMERIC(18,3) > 2^53), and int128 decimal gather, uuid, and wide int64 interval.
+        await runParity(wideColumnarSql, `${state}: columnar sort with decimal/uuid/interval`);
+        reach.reach(
+          "columnar sort with varying-scale decimal, int64 decimal, uuid, and wide int64 interval",
+        );
+
+        // 4. Ties + NULLS FIRST / NULLS LAST without tiebreaker
         const tiesFirst = wideListSql.replace(
           "ORDER BY entry.at DESC NULLS LAST, entry.id ASC",
           "ORDER BY entry.at ASC NULLS FIRST",
@@ -617,28 +651,7 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
       expect((await db.query(stableSql)).rows().length).toBeGreaterThan(0);
       reach.reach("stable JSON expression stays below sort");
 
-      // 5. Wide >16-column COLUMNAR sort (no json/TIER_WIDE payload so ColumnarSortOperator runs):
-      //    carries fixed-scale weight, varying-scale var_dec (safe/int64), varying-scale int128
-      //    wide_dec, uuid, and wide int64 (>2^53 µs) interval; verified verbatim against PGlite.
-      const wideColumnarSql = `
-        SELECT
-          entry.id, entry.at, entry.weight, entry.var_dec, entry.wide_dec,
-          entry.tag_uuid,
-          INTERVAL '3000000 hours' + (entry.id * INTERVAL '1 second') AS big_iv,
-          entry.worker, entry.day, entry.cancelled,
-          entry.extra1, entry.extra2, entry.extra3, entry.extra4,
-          entry.extra5, entry.extra6, entry.extra7, entry.extra8,
-          d1.code AS d1_code, d1.title AS d1_title
-        FROM entry
-        INNER JOIN d1 ON d1.id = entry.d1
-        ORDER BY entry.at DESC NULLS LAST, entry.id ASC
-      `;
-      await runParity(wideColumnarSql, "wide >16-col columnar sort");
-      reach.reach(
-        "wide >16-column columnar sort with varying-scale decimal, uuid, and wide int64 interval",
-      );
-
-      // 6. TIER_WIDE (>38-digit decimal) fallback on wide >16-column sort.
+      // 5. TIER_WIDE (>38-digit decimal) fallback on wide >16-column sort.
       const wideTierWideSql = `
         SELECT
           entry.id, entry.at, entry.weight, entry.wide_dec,

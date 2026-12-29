@@ -96,7 +96,7 @@ export function columnarSort(spec: SortSpec): boolean {
     !spec.withTies &&
     spec.keys.length > 0 &&
     spec.keys.length <= 4 &&
-    spec.types.length <= 64 &&
+    spec.types.length <= 16 &&
     spec.types.every(payloadType) &&
     spec.keys.every((key) => {
       const type = spec.types[key.column];

@@ -7623,7 +7623,7 @@ export const WIDE_LIST_DEFERRED_SORT_REACH = [
   "DISTINCT",
   "window function",
   "partially read cursor",
-  "wide >16-column columnar sort with varying-scale decimal, uuid, and wide int64 interval",
+  "columnar sort with varying-scale decimal, int64 decimal, uuid, and wide int64 interval",
   "TIER_WIDE decimal fallback",
   "live query single-row update (joined + base)",
   "32 MiB cap wide result",
