@@ -466,7 +466,6 @@ describe("the stream of key changes", () => {
     const stream = new KeyStream(
       {
         view: () => ({
-          lsn: 1,
           last: () => 1,
           after: (ordinal) =>
             Promise.resolve({
@@ -478,7 +477,7 @@ describe("the stream of key changes", () => {
           release: () => undefined,
         }),
         started: () => undefined,
-        durable: () => null,
+        stored: () => null,
         charge: (n) => {
           bytes += n;
           return true;

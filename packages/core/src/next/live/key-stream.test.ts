@@ -9,7 +9,6 @@ function stream(after = 0) {
   const view = (): KeyChangeView => {
     const { last } = store;
     return {
-      lsn: 1,
       last: () => last,
       after: async (ordinal) => {
         store.reads++;
@@ -24,7 +23,7 @@ function stream(after = 0) {
   const keys = new KeyStream(
     {
       view,
-      durable: () => null,
+      stored: () => null,
       charge: () => store.room,
       free: () => undefined,
       started: () => undefined,

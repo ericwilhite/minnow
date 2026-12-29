@@ -20,7 +20,6 @@ import { LIVE_UNACKED_DROP_MS } from "./constants.js";
 
 /** Recorded key changes at one committed state. */
 export interface KeyChangeView {
-  readonly lsn: number;
   last(): MaybePromise<number>;
   after(ordinal: number, options?: KeyChangeOptions): Promise<KeyChangePage>;
   release(): void;
@@ -36,9 +35,10 @@ export interface KeyChangePart {
 
 /** What the stream needs of the live runtime. */
 export interface KeyStreamHost {
-  /** Reads of the newest commit. */
+  /** Reads of the newest commit that is stored. */
   view(): KeyChangeView;
-  durable(lsn: number): Promise<void> | null;
+  /** Resolves when every commit made so far is stored; null when they are. */
+  stored(): Promise<void> | null;
   /** Counts memory of parts on their way; false when there is none now. */
   charge(bytes: number): boolean;
   free(bytes: number): void;
@@ -164,13 +164,14 @@ export class KeyStream {
     try {
       while (this.#again && !this.#isClosed()) {
         this.#again = false;
+        // Before the view: it does not show a commit that is not stored yet, and nobody pokes again
+        // for that one. Full storage refuses it: what does exist stays readable.
+        await this.#host.stored()?.catch((error: unknown) => {
+          if (!(error instanceof StoreQuotaError)) throw error;
+        });
+        if (this.#isClosed()) return;
         const view = this.#host.view();
         try {
-          const stored = this.#host.durable(view.lsn);
-          // Full storage refused that commit: what does exist stays readable.
-          await stored?.catch((error: unknown) => {
-            if (!(error instanceof StoreQuotaError)) throw error;
-          });
           await this.#send(view);
         } finally {
           view.release();

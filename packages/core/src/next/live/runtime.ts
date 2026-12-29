@@ -123,6 +123,8 @@ class Entry {
   retired = false;
   ready: Promise<void> | null = null;
   dirty = true;
+  /** The newest commit the runtime had heard of when something last marked it out of date. */
+  changedLsn = 0;
   /** Since when (`performance.now()`) its subscriber's rows may be out of date. */
   since = performance.now();
   closed = false;
@@ -1023,7 +1025,7 @@ export class LiveRuntime {
     const stream = new KeyStream(
       {
         view,
-        durable: (lsn) => engine.durable(lsn),
+        stored: () => engine.durable(this.feed.probe()),
         charge: (bytes) => {
           if (this.#used + bytes > this.#limit || !this.#cache.charge(bytes)) return false;
           this.#used += bytes;
@@ -1321,6 +1323,7 @@ export class LiveRuntime {
     entry.queued = true;
   }
   #dirty(entry: Entry): void {
+    entry.changedLsn = this.#seen;
     entry.invalidate();
     if (entry.restsUntil > 0) this.#endRest(entry, performance.now());
     this.#enqueue(entry);
@@ -1863,13 +1866,15 @@ export class LiveRuntime {
     place.started = this.#shared;
     try {
       const durable = this.engine.durable(this.feed.probe());
+      let full = false;
       if (durable !== null)
         await this.#storedFor(place, durable).catch((error: unknown) => {
           // Full storage refused that commit: it does not exist, and what does stays readable
           // (access/write-path.ts "Full storage"). The pin below takes the committed state.
           if (!(error instanceof StoreQuotaError)) throw error;
+          full = true;
         });
-      if (this.#plan(place)) await this.#execute(place);
+      if (this.#plan(place, full)) await this.#execute(place);
       const cost = this.#share() - place.started;
       // The first run also plans, and reads what is not in memory yet: it does not make a query dear.
       entry.cost = entry.cost === null ? Math.min(cost, DEAR_MS) : cost;
@@ -1954,11 +1959,14 @@ export class LiveRuntime {
     place.room = bytes;
     this.#used -= room - bytes;
   }
-  /** Pins the committed state and plans the query for it; false when there is nothing to run. */
-  #plan(place: Place): boolean {
+  /**
+   * Pins the committed state and plans the query for it; false when there is nothing to run.
+   * `full`: storage refused the commits it does not have yet, so it never gets them.
+   */
+  #plan(place: Place, full: boolean): boolean {
     const { entry } = place;
     if (entry.closed || this.#closed) return false;
-    // A commit from here on is not in this run: it marks the query again.
+    // A commit that is told of from here on marks the query again.
     entry.dirty = false;
     try {
       const session = this.engine.openSession("live", 0, `live:${String(++this.#id)}`);
@@ -1970,6 +1978,9 @@ export class LiveRuntime {
       // plan through the engine's governor-accounted PlanCache (never retain an unbudgeted plan on
       // Entry).
       session.pinSnapshot();
+      // Under strict durability it shows only what is stored. A commit is told of before that: one
+      // that came while this run waited for storage has marked the query, and is not in this run.
+      if (!full && entry.changedLsn > (session.snapshotLsn ?? Infinity)) entry.invalidate();
       entry.dependenciesKnown = false;
       entry.plan = session.plan(entry.sql);
       if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
