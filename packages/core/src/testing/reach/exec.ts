@@ -2191,4 +2191,5 @@ export const DIRECT_UNIQUE_JOIN_REACH = [
   "tight cap 22-32 MiB",
   "added column default fallback",
   "duplicate locator fallback",
+  "empty right inner skip probe",
 ] as const;

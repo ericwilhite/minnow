@@ -1088,6 +1088,13 @@ export class DirectUniqueJoin {
     return this.#fallbackJoin;
   }
 
+  get emptyRight(): boolean {
+    if (this.#fallbackJoin !== null) {
+      return this.#fallbackJoin.buildComplete && this.#fallbackJoin.profile.buildRows === 0;
+    }
+    return this.#liveRows === 0;
+  }
+
   get closed(): MaybePromise<void> {
     return this.#fallbackJoin?.closed;
   }

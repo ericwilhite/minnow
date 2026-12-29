@@ -5179,7 +5179,16 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   try {
                     await directUnique.open();
                     if (runtime.handingOff) return;
-                    await left(runtime, probe, stops);
+                    if (
+                      rel.skipEmptyProbe === true &&
+                      rel.kind === "inner" &&
+                      directUnique.emptyRight
+                    ) {
+                      checkEmptyProbeConstants(rel, runtime, resolveCall);
+                      await probe.finish();
+                    } else {
+                      await left(runtime, probe, stops);
+                    }
                     const fallback = directUnique.fallbackJoin;
                     if (fallback !== null) {
                       const p = fallback.profile,

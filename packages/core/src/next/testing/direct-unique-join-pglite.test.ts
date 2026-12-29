@@ -449,4 +449,80 @@ describe("DirectUniqueJoin differential against PostgreSQL", () => {
       expect(tightCore.harness.governor.usedBytes).toBe(0);
     });
   }
+
+  it("skips probe evaluation for INNER JOIN on an empty right table (never filled and emptied) matching PostgreSQL", async () => {
+    reach.beginHistory();
+    const core = await new StorageCore(4096).open();
+    const lTbl = "duj_empty_l";
+    const rTbl = "duj_empty_r";
+    const outcome = async (run: () => Promise<Array<Record<string, unknown>>>) => {
+      try {
+        return { kind: "rows" as const, rows: bag(await run()) };
+      } catch (error) {
+        const rawCode =
+          error !== null && typeof error === "object"
+            ? ((error as { sqlState?: unknown; code?: unknown }).sqlState ??
+              (error as { code?: unknown }).code)
+            : undefined;
+        return {
+          kind: "error" as const,
+          sqlState: typeof rawCode === "string" ? rawCode : "ERROR",
+        };
+      }
+    };
+    try {
+      await execBoth(core, `CREATE TABLE ${lTbl} (id INT PRIMARY KEY, a INT, s TEXT)`);
+      await execBoth(
+        core,
+        `INSERT INTO ${lTbl} SELECT g, g % 5, 'x' || g::text FROM generate_series(1, 50) x(g)`,
+      );
+      await execBoth(core, `CREATE TABLE ${rTbl} (id INT PRIMARY KEY, w TEXT)`);
+
+      const queries = [
+        `SELECT count(*) AS n FROM (SELECT id, 10 / a AS q FROM ${lTbl}) x JOIN ${rTbl} y ON y.id = x.q`,
+        `SELECT x.id, y.w FROM (SELECT id, s::int AS q FROM ${lTbl}) x JOIN ${rTbl} y ON y.id = x.q`,
+        `SELECT x.id, y.w FROM ${lTbl} x LEFT JOIN ${rTbl} y ON y.id = x.a WHERE 10 / x.a > 0`,
+      ];
+
+      for (const stage of ["never filled", "all deleted", "one row"] as const) {
+        if (stage === "all deleted") {
+          await execBoth(
+            core,
+            `INSERT INTO ${rTbl} SELECT g, 'w' FROM generate_series(1, 300) x(g)`,
+          );
+          await core.harness.path.recycleLog();
+          await core.harness.path.quiesce();
+          await execBoth(core, `DELETE FROM ${rTbl}`);
+          await pg.exec(`ANALYZE ${rTbl}`);
+        } else if (stage === "one row") {
+          await execBoth(core, `INSERT INTO ${rTbl} VALUES (1000, 'z')`);
+        }
+        for (const useStats of [false, true]) {
+          if (useStats) core.useStoredStatistics();
+          else core.statistics = { table: () => null };
+          const hashProbeSpy = vi.spyOn(HashJoin.prototype, "probe");
+          for (let q = 0; q < queries.length; q++) {
+            const sql = queries[q] ?? "";
+            hashProbeSpy.mockClear();
+            const want = await outcome(() => pgRows(sql));
+            const got = await outcome(async () => rowsOf(await core.execute(sql)));
+            expect(got, `[${stage}, stats=${String(useStats)}] ${sql}`).toEqual(want);
+            if (stage !== "one row" && q <= 1) {
+              expect(
+                hashProbeSpy,
+                `[${stage}, stats=${String(useStats)}] empty-right INNER JOIN should run via DirectUniqueJoin`,
+              ).toHaveBeenCalledTimes(0);
+              reach.reach("empty right inner skip probe");
+            }
+          }
+          hashProbeSpy.mockRestore();
+        }
+      }
+    } finally {
+      vi.restoreAllMocks();
+      await core.close();
+      await pg.exec(`DROP TABLE IF EXISTS ${lTbl}, ${rTbl}`);
+    }
+    expect(core.harness.governor.usedBytes).toBe(0);
+  });
 });
