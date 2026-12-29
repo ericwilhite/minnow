@@ -20,6 +20,7 @@ const reach = createReach("live queries that need all the memory", [
   "rows of many columns",
   "sorted by a column without an index",
   "a refresh that was refused and then delivered",
+  "a plan without room beside an open cursor",
   "a result without room beside an open cursor",
   "a write beside an open cursor",
   "a result too large for the live share",
@@ -39,7 +40,9 @@ for (const seed of seedsFor("next-live-refresh-generated", [
   ...Array.from({ length: 10 }, (_, at) => 0x2a001 + at),
   0x2a018,
   0x2a01c,
+  0x2a022,
   0x2a024,
+  0x2a029,
   980004,
   980006,
 ]))
@@ -50,7 +53,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
     const capBytes = (CAPS[seed % CAPS.length] ?? 24) << 20;
     const sorted = random() < 0.4;
     // With less memory an ordinary query of 75 columns has no room either.
-    const columns = random() < 0.75 ? (capBytes < 28 << 20 ? 60 : 75) : 3;
+    const columns = random() < 0.75 ? (capBytes < 24 << 20 ? 60 : 75) : 3;
     const width = columns === 3 ? 500 : 7,
       bytes = columns === 3 ? 1_600 : 1_000;
     // From half of the live share to more than all of it.
@@ -92,7 +95,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
     const stats = () => live().stats;
     let cursor: (() => void) | null = null;
     /** Keeps a part of what is free now; returns what ends it. */
-    const openCursor = async () => {
+    const openCursor = async (part: (free: number) => number) => {
       const { governor } = owner.core.harness;
       const free =
         governor.capBytes -
@@ -101,10 +104,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
         governor.evictableCacheBytes;
       const grant = await governor.admit({
         label: "an open cursor",
-        // The commits here take some as well.
-        minimumBytes: Math.floor(
-          Math.max(1 << 20, Math.min(free * (0.2 + random() * 0.6), free - 10 * (1 << 20))),
-        ),
+        minimumBytes: Math.floor(Math.max(1 << 20, part(free))),
         spillable: false,
       });
       const ended = governor.waitForCaller(() => ({ grants: [grant] }));
@@ -113,6 +113,11 @@ for (const seed of seedsFor("next-live-refresh-generated", [
         grant.close();
       };
     };
+    // The commits need some of it as well.
+    const besideCommits = (free: number) =>
+      Math.min(free * (0.2 + random() * 0.6), free - 10 * (1 << 20));
+    /** Leaves room for a plan of three columns, but not for the whole result. */
+    const besidePlan = (free: number) => free - (3 + 2 * random()) * (1 << 20);
     try {
       await db.execute(
         `CREATE TABLE t (id INTEGER PRIMARY KEY, ${names.map((name) => `${name} TEXT`).join(", ")})`,
@@ -124,7 +129,13 @@ for (const seed of seedsFor("next-live-refresh-generated", [
       write("v", 1, rows);
       // Before the first results, once they are shown, or not at all.
       const opens = int(3);
-      if (opens === 0) cursor = await openCursor();
+      if (opens === 0 && columns === 3) {
+        // What the writes keep for the next ones comes back first, not while the cursor is open.
+        const { path } = owner.core.harness;
+        await path.quiesce();
+        await path.reclaimIdleForRetry();
+        cursor = await openCursor(besidePlan);
+      } else if (opens === 0) cursor = await openCursor(besideCommits);
       const watched = Array.from({ length: count }, (_, at) => {
         const limit = rows - 10 * at;
         const sql = `SELECT * FROM t ORDER BY ${sorted ? "c1, id" : "id"} LIMIT ${String(limit)}`;
@@ -164,9 +175,15 @@ for (const seed of seedsFor("next-live-refresh-generated", [
           const others =
             message.includes("other live queries hold") && bytes - capacity < stats().bytes;
           expect(overCap || cursor !== null || others, message).toBe(true);
-          if (/other statements hold|live queries and cursors keep/u.test(message) || others)
-            reach.reach("a result without room beside an open cursor");
-          else if (message.includes("/fixed-buffers"))
+          if (
+            /other statements hold|live queries and cursors (?:waiting for their caller )?keep/u.test(
+              message,
+            ) ||
+            others
+          ) {
+            const what = message.includes("/fixed-buffers") ? "plan" : "result";
+            if (cursor !== null) reach.reach(`a ${what} without room beside an open cursor`);
+          } else if (message.includes("/fixed-buffers"))
             reach.reach("a plan that does not fit alone");
           else if (!message.includes("does not fit with nothing else running")) {
             expect(message).toContain("more than the database worker keeps for live queries");
@@ -175,31 +192,36 @@ for (const seed of seedsFor("next-live-refresh-generated", [
           if (now.rows.length > 0) reach.reach("an error beside rows that were shown");
         }
       };
+      /** Ends the cursor: what found no room beside it runs again without a commit. */
+      const closeCursor = async () => {
+        if (cursor === null) return;
+        const short = inError().filter(
+          ({ store }) => !(store.getSnapshot() as { error: MemoryAdmissionError }).error.overCap,
+        );
+        const { runs } = stats();
+        cursor();
+        cursor = null;
+        await vi.waitFor(
+          () => {
+            for (const { store } of short) {
+              const now = store.getSnapshot();
+              if (now.status === "error")
+                expect((now.error as MemoryAdmissionError).overCap).toBe(true);
+              else expect(now.status).toBe("ready");
+            }
+          },
+          { timeout: 60_000, interval: 5 },
+        );
+        await ends(runs);
+        if (short.some(({ store }) => store.getSnapshot().status === "ready"))
+          reach.reach("recovered from an error without a commit once memory came back");
+      };
       await ends(0);
+      // The commits need more than a plan of few columns.
+      if (columns === 3) await closeCursor();
       for (let step = 0; step < 3; step++) {
-        if (step === 2 && cursor !== null) {
-          const short = inError().filter(
-            ({ store }) => !(store.getSnapshot() as { error: MemoryAdmissionError }).error.overCap,
-          );
-          const { runs } = stats();
-          cursor();
-          cursor = null;
-          await vi.waitFor(
-            () => {
-              for (const { store } of short) {
-                const now = store.getSnapshot();
-                if (now.status === "error")
-                  expect((now.error as MemoryAdmissionError).overCap).toBe(true);
-                else expect(now.status).toBe("ready");
-              }
-            },
-            { timeout: 60_000, interval: 5 },
-          );
-          await ends(runs);
-          if (short.some(({ store }) => store.getSnapshot().status === "ready"))
-            reach.reach("recovered from an error without a commit once memory came back");
-        }
-        if (step === 1 && opens === 1) cursor = await openCursor();
+        if (step === 2) await closeCursor();
+        if (step === 1 && opens === 1) cursor = await openCursor(besideCommits);
         const failed = inError();
         const { runs, results } = stats();
         // The last commit leaves few rows: whatever was too large fits now.

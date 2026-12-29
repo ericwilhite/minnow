@@ -151,8 +151,8 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
 
   it("falls back to the ordinary plan when late-sort admission is refused beside an open cursor", async () => {
     const reach = createReach("late-sort-cursor-fallback", [
-      "wide-18x300-cap32",
-      "wide-60x20-cap32",
+      "wide-18x300",
+      "wide-60x20",
       "fallback-pipeline-1",
     ]);
 
@@ -180,11 +180,12 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
       return { load };
     };
 
-    // 1. Real owner + open cursor: 18x300 @ 32 MiB (beside the cursor, late admission falls back
-    //    to the ordinary plan cleanly across all 5 rounds).
+    // 1. Real owner + open cursor: 18x300 @ 31 MiB (tightened from 32 MiB to match exact-packed
+    //    result frames; `prefetchBytes: MiB` keeps the 2.5 MiB exact-packed cursor paused
+    //    mid-sort beside the Top-N query across all 5 rounds).
     for (const { label, width, len, capMiB } of [
-      { label: "wide-18x300-cap32", width: 18, len: 300, capMiB: 32 },
-      { label: "wide-60x20-cap32", width: 60, len: 20, capMiB: 32 },
+      { label: "wide-18x300", width: 18, len: 300, capMiB: 31 },
+      { label: "wide-60x20", width: 60, len: 20, capMiB: 32 },
     ] as const) {
       reach.beginHistory();
       const { load } = makeLoader(width, len);
@@ -226,7 +227,7 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
         };
         try {
           for (let round = 0; round < 5; round++) {
-            const cur = db.cursor("SELECT * FROM t ORDER BY id");
+            const cur = db.cursor("SELECT * FROM t ORDER BY id", [], { prefetchBytes: MiB });
             try {
               const first = await cur.next();
               expect(first.done).toBe(false);
@@ -255,12 +256,12 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
         } finally {
           QueryRuntime.onReservationFallback = null;
         }
-        // At 32 MiB (18x300), late-sort fallback matches ordinary sort (<= 1/5 first-query refusals)
-        // and directly triggers the reservation fallback hook; at 32 MiB (60x20), 0 refusals.
+        // 18x300: late-sort fallback matches ordinary sort (<= 1/5 first-query refusals) and directly
+        // triggers the reservation fallback hook. 60x20: 0 refusals.
         expect(firstRefusals, `${label} first-query refusals out of 5`).toBeLessThanOrEqual(
-          label === "wide-18x300-cap32" ? 1 : 0,
+          label === "wide-18x300" ? 1 : 0,
         );
-        if (label === "wide-18x300-cap32") {
+        if (label === "wide-18x300") {
           expect(fallbackEvents, `${label} must invoke reservation fallback`).toBeGreaterThan(0);
         }
         reach.reach(label);

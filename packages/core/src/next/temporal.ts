@@ -176,10 +176,99 @@ export function formatSafeTimestamp(micros: number, zoned: boolean): string {
 
 const pad2 = (value: number): string => (value < 10 ? `0${String(value)}` : String(value));
 
+let cachedDays = Number.NaN;
+let cachedYear = 0;
+let cachedMonth = 0;
+let cachedDayOfMonth = 0;
+
 function timestampText(days: number, time: number, zoned: boolean): string {
-  const [year, month, day] = civilFromDays(days);
+  let year: number, month: number, day: number;
+  if (days === cachedDays) {
+    year = cachedYear;
+    month = cachedMonth;
+    day = cachedDayOfMonth;
+  } else {
+    [year, month, day] = civilFromDays(days);
+    cachedDays = days;
+    cachedYear = year;
+    cachedMonth = month;
+    cachedDayOfMonth = day;
+  }
   const fraction = time % 1_000_000;
-  const seconds = Math.floor(time / 1_000_000);
+  const seconds = (time - fraction) / 1_000_000;
+  if (year >= 1 && year <= 9999) {
+    const y0 = (year / 1000) | 0;
+    const y1 = ((year / 100) | 0) % 10;
+    const y2 = ((year / 10) | 0) % 10;
+    const y3 = year % 10;
+    const hour = (seconds / 3600) | 0;
+    const rem = seconds - hour * 3600;
+    const minute = (rem / 60) | 0;
+    const second = rem - minute * 60;
+    const fHi = (fraction / 10000) | 0;
+    const fRem = fraction - fHi * 10000;
+    const fMid = (fRem / 100) | 0;
+    const fLo = fRem - fMid * 100;
+    // Flat one-byte string directly without temporary array or ConsString tree.
+    return zoned
+      ? String.fromCharCode(
+          48 + y0,
+          48 + y1,
+          48 + y2,
+          48 + y3,
+          45,
+          48 + ((month / 10) | 0),
+          48 + (month % 10),
+          45,
+          48 + ((day / 10) | 0),
+          48 + (day % 10),
+          84,
+          48 + ((hour / 10) | 0),
+          48 + (hour % 10),
+          58,
+          48 + ((minute / 10) | 0),
+          48 + (minute % 10),
+          58,
+          48 + ((second / 10) | 0),
+          48 + (second % 10),
+          46,
+          48 + ((fHi / 10) | 0),
+          48 + (fHi % 10),
+          48 + ((fMid / 10) | 0),
+          48 + (fMid % 10),
+          48 + ((fLo / 10) | 0),
+          48 + (fLo % 10),
+          90,
+        )
+      : String.fromCharCode(
+          48 + y0,
+          48 + y1,
+          48 + y2,
+          48 + y3,
+          45,
+          48 + ((month / 10) | 0),
+          48 + (month % 10),
+          45,
+          48 + ((day / 10) | 0),
+          48 + (day % 10),
+          84,
+          48 + ((hour / 10) | 0),
+          48 + (hour % 10),
+          58,
+          48 + ((minute / 10) | 0),
+          48 + (minute % 10),
+          58,
+          48 + ((second / 10) | 0),
+          48 + (second % 10),
+          46,
+          48 + ((fHi / 10) | 0),
+          48 + (fHi % 10),
+          48 + ((fMid / 10) | 0),
+          48 + (fMid % 10),
+          48 + ((fLo / 10) | 0),
+          48 + (fLo % 10),
+        );
+  }
   // Joined at once: V8 keeps a longer template as a tree of its pieces, three times the size.
   return [
     isoYear(year),

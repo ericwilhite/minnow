@@ -101,7 +101,7 @@ describe("unified reservation fallback for wide Top-N plans", () => {
         try {
           await load(db);
           for (const [name, sql, params] of capForms) {
-            const cur = db.cursor("SELECT * FROM t ORDER BY id");
+            const cur = db.cursor("SELECT * FROM t ORDER BY id", [], { prefetchBytes: MiB });
             try {
               const first = await cur.next();
               expect(first.done).toBe(false);

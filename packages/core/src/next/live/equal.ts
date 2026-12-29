@@ -5,7 +5,7 @@
  * "different" for equal decimals when one of them needed wider storage beside its neighbours: at
  * worst a result is shown once more.
  */
-import type { FramePayload, WireFlat } from "../owner/frame.js";
+import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
 import type { WireColumnMeta } from "../owner/protocol.js";
 import { sameLiveValue } from "./rows.js";
 
@@ -17,6 +17,121 @@ type DecimalData = Extract<Data, { layout: "decimal" }>;
 export interface EncodedLiveResult {
   readonly columns: readonly WireColumnMeta[];
   readonly frames: readonly FramePayload[];
+}
+
+function bytesEqual(left: ArrayBufferView, right: ArrayBufferView): boolean {
+  if (left.constructor !== right.constructor || left.byteLength !== right.byteLength) return false;
+  const len = left.byteLength;
+  if (len === 0) return true;
+  if (len >= 16 && (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0) {
+    const words = len >>> 2;
+    const la = new Uint32Array(left.buffer, left.byteOffset, words);
+    const rb = new Uint32Array(right.buffer, right.byteOffset, words);
+    for (let i = 0; i < words; i++) if (la[i] !== rb[i]) return false;
+    const tail = words << 2;
+    if (tail === len) return true;
+    const a = new Uint8Array(left.buffer, left.byteOffset + tail, len - tail);
+    const b = new Uint8Array(right.buffer, right.byteOffset + tail, len - tail);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  const a =
+    left instanceof Uint8Array
+      ? left
+      : new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
+  const b =
+    right instanceof Uint8Array
+      ? right
+      : new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameInt64Array(a: Int64Values, b: Int64Values): boolean {
+  return a.repr === b.repr && bytesEqual(a.values, b.values);
+}
+
+function sameWireFlat(a: WireFlat, b: WireFlat): boolean {
+  if (a.length !== b.length) return false;
+  if (a.validity === null || b.validity === null) {
+    if (a.validity !== b.validity) return false;
+  } else if (!bytesEqual(a.validity, b.validity)) {
+    return false;
+  }
+  const ad = a.data;
+  const bd = b.data;
+  if (ad.layout !== bd.layout) return false;
+  switch (ad.layout) {
+    case "bool":
+    case "i32":
+    case "f32":
+    case "f64":
+      return bytesEqual(ad.values, (bd as typeof ad).values);
+    case "int64":
+      return sameInt64Array(ad.values, (bd as typeof ad).values);
+    case "fixed16":
+      return bytesEqual(ad.bytes, (bd as typeof ad).bytes);
+    case "varlen": {
+      const bv = bd as typeof ad;
+      return bytesEqual(ad.offsets, bv.offsets) && bytesEqual(ad.bytes, bv.bytes);
+    }
+    case "interval": {
+      const bi = bd as typeof ad;
+      return (
+        bytesEqual(ad.months, bi.months) &&
+        bytesEqual(ad.days, bi.days) &&
+        sameInt64Array(ad.micros, bi.micros)
+      );
+    }
+    case "decimal": {
+      const bdec = bd as typeof ad;
+      if (ad.scale !== bdec.scale) return false;
+      if (ad.scales === null || bdec.scales === null) {
+        if (ad.scales !== bdec.scales) return false;
+      } else if (!bytesEqual(ad.scales, bdec.scales)) {
+        return false;
+      }
+      if (ad.specials === null || bdec.specials === null) {
+        if (ad.specials !== bdec.specials) return false;
+      } else if (!bytesEqual(ad.specials, bdec.specials)) {
+        return false;
+      }
+      const ac = ad.coefficients;
+      const bc = bdec.coefficients;
+      if (ac.repr !== bc.repr) return false;
+      if (ac.repr === "wide") {
+        const bv = (bc as typeof ac).values;
+        if (ac.values.length !== bv.length) return false;
+        for (let i = 0; i < ac.values.length; i++) if (ac.values[i] !== bv[i]) return false;
+        return true;
+      }
+      if (ac.repr === "int128") return bytesEqual(ac.limbs, (bc as typeof ac).limbs);
+      return bytesEqual(ac.values, (bc as typeof ac).values);
+    }
+  }
+}
+
+function sameSelfContainedVector(a: WireVector, b: WireVector): boolean {
+  if (a.form !== b.form || a.form === "dictionary") return false;
+  if (a.form === "constant") return sameWireFlat(a.value, (b as typeof a).value);
+  return sameWireFlat(a, b as typeof a);
+}
+
+/** Whether two self-contained (non-dictionary) frames hold byte-identical values. */
+function sameSelfContainedFrame(left: FramePayload, right: FramePayload): boolean {
+  if (
+    left.rowCount !== right.rowCount ||
+    left.dictionaries.length !== 0 ||
+    right.dictionaries.length !== 0 ||
+    left.columns.length !== right.columns.length
+  )
+    return false;
+  for (let c = 0; c < left.columns.length; c++) {
+    const a = left.columns[c];
+    const b = right.columns[c];
+    if (a === undefined || b === undefined || !sameSelfContainedVector(a, b)) return false;
+  }
+  return true;
 }
 
 const isValid = (validity: Validity | null, row: number): boolean =>
@@ -39,17 +154,23 @@ class CellReader {
         else chunks.push(values);
       }
   }
-  /** `row` counts over all frames. */
-  seek(column: number, row: number): void {
+  /** Positions the cursor at the frame containing `row` and returns that frame. */
+  seekFrame(row: number): FramePayload {
     while (row < this.#start) this.#start -= this.frames[--this.#frame]?.rowCount ?? 0;
     let frame = this.frames[this.#frame];
     while (frame !== undefined && row - this.#start >= frame.rowCount) {
       this.#start += frame.rowCount;
       frame = this.frames[++this.#frame];
     }
-    const vector = frame?.columns[column];
-    if (vector === undefined) throw new RangeError("Missing live result cell");
+    if (frame === undefined) throw new RangeError("Missing live result cell");
     this.row = row - this.#start;
+    return frame;
+  }
+  /** Reads `column` at the current frame/row positioned by `seekFrame`. */
+  readInFrame(frame: FramePayload, column: number, rowInFrame: number): void {
+    const vector = frame.columns[column];
+    if (vector === undefined) throw new RangeError("Missing live result cell");
+    this.row = rowInFrame;
     if (vector.form === "constant") {
       this.flat = vector.value;
       this.row = 0;
@@ -69,6 +190,17 @@ class CellReader {
     } else this.flat = null;
     if (this.flat !== null && !isValid(this.flat.validity, this.row)) this.flat = null;
   }
+  /** `row` counts over all frames. */
+  seek(column: number, row: number): void {
+    const frame = this.seekFrame(row);
+    this.readInFrame(frame, column, this.row);
+  }
+  get frameIndex(): number {
+    return this.#frame;
+  }
+  get frameStart(): number {
+    return this.#start;
+  }
 }
 
 const int64At = (values: Int64Values, row: number): number | bigint => {
@@ -86,9 +218,19 @@ function sameRange(
   from: number,
   to: number,
 ): boolean {
-  if (end - start !== to - from) return false;
-  for (let at = start, other = from; at < end; at++, other++)
-    if (left[at] !== right[other]) return false;
+  const len = end - start;
+  if (len !== to - from) return false;
+  let i = 0;
+  for (; i + 4 <= len; i += 4) {
+    if (
+      left[start + i] !== right[from + i] ||
+      left[start + i + 1] !== right[from + i + 1] ||
+      left[start + i + 2] !== right[from + i + 2] ||
+      left[start + i + 3] !== right[from + i + 3]
+    )
+      return false;
+  }
+  for (; i < len; i++) if (left[start + i] !== right[from + i]) return false;
   return true;
 }
 function sameDecimal(left: DecimalData, at: number, right: DecimalData, to: number): boolean {
@@ -154,17 +296,48 @@ function sameCell(left: CellReader, right: CellReader): boolean {
 export class LiveRowComparer {
   readonly #left: CellReader;
   readonly #right: CellReader;
+  /** Lazily cached frame-pair equality for aligned non-dictionary frames: 0 unknown, 1 same, -1 diff. */
+  readonly #frameMatch: Int8Array;
   constructor(left: EncodedLiveResult, right: EncodedLiveResult) {
     this.#left = new CellReader(left.frames);
     this.#right = new CellReader(right.frames);
+    this.#frameMatch = new Int8Array(Math.min(left.frames.length, right.frames.length));
+  }
+  #alignedFramesEqual(leftFrame: FramePayload, rightFrame: FramePayload): boolean {
+    const fi = this.#left.frameIndex;
+    if (
+      fi !== this.#right.frameIndex ||
+      this.#left.frameStart !== this.#right.frameStart ||
+      fi >= this.#frameMatch.length
+    )
+      return false;
+    const cached = this.#frameMatch[fi] ?? 0;
+    if (cached !== 0) return cached === 1;
+    const same = sameSelfContainedFrame(leftFrame, rightFrame);
+    this.#frameMatch[fi] = same ? 1 : -1;
+    return same;
   }
   sameCell(column: number, left: number, right: number): boolean {
-    this.#left.seek(column, left);
-    this.#right.seek(column, right);
+    const lf = this.#left.seekFrame(left);
+    const lRow = this.#left.row;
+    const rf = this.#right.seekFrame(right);
+    const rRow = this.#right.row;
+    if (left === right && this.#alignedFramesEqual(lf, rf)) return true;
+    this.#left.readInFrame(lf, column, lRow);
+    this.#right.readInFrame(rf, column, rRow);
     return sameCell(this.#left, this.#right);
   }
   sameRow(columns: readonly number[], left: number, right: number): boolean {
-    for (const column of columns) if (!this.sameCell(column, left, right)) return false;
+    const lf = this.#left.seekFrame(left);
+    const lRow = this.#left.row;
+    const rf = this.#right.seekFrame(right);
+    const rRow = this.#right.row;
+    if (left === right && this.#alignedFramesEqual(lf, rf)) return true;
+    for (const column of columns) {
+      this.#left.readInFrame(lf, column, lRow);
+      this.#right.readInFrame(rf, column, rRow);
+      if (!sameCell(this.#left, this.#right)) return false;
+    }
     return true;
   }
 }
@@ -178,8 +351,28 @@ export function sameLiveResult(left: EncodedLiveResult, right: EncodedLiveResult
     frames.reduce((rows, frame) => rows + frame.rowCount, 0);
   const rows = count(left.frames);
   if (rows !== count(right.frames)) return false;
+  // Skip aligned self-contained frames whose bytes match identically before cell comparison.
+  let rowStart = 0;
+  const minFrames = Math.min(left.frames.length, right.frames.length);
+  let matchedFrames = 0;
+  for (let f = 0; f < minFrames; f++) {
+    const lf = left.frames[f];
+    const rf = right.frames[f];
+    if (lf === undefined || rf === undefined || !sameSelfContainedFrame(lf, rf)) break;
+    rowStart += lf.rowCount;
+    matchedFrames++;
+  }
+  if (
+    matchedFrames === left.frames.length &&
+    matchedFrames === right.frames.length &&
+    rowStart === rows
+  )
+    return true;
+  const width = left.columns.length;
+  const columns = Array.from({ length: width }, (_, i) => i);
   const cells = new LiveRowComparer(left, right);
-  for (let column = 0; column < left.columns.length; column++)
-    for (let row = 0; row < rows; row++) if (!cells.sameCell(column, row, row)) return false;
+  for (let row = rowStart; row < rows; row++) {
+    if (!cells.sameRow(columns, row, row)) return false;
+  }
   return true;
 }

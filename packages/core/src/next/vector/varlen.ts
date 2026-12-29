@@ -14,6 +14,12 @@ import { BATCH_TARGET_BYTES, type VectorData } from "./vector.js";
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
 export { utf8Length } from "../utf8.js";
 
+/**
+ * Maximum byte length copied with a JS byte loop instead of `Uint8Array.set(subarray)`.
+ * Below this threshold, avoiding a per-value `subarray` view wins; above it, native `set` wins.
+ */
+export const SHORT_COPY_BYTES = 64;
+
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
 /** Compare a UTF-8 slot with an existing label without allocating either representation. */

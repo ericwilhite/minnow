@@ -1483,8 +1483,8 @@ export interface CompileOptions {
 interface RecipeOptions extends CompileOptions {
   /** The controls as given: each init plan chooses for itself. */
   readonly controls: CompileOptions;
-  /** A direct plan's other plan, for an execution whose cap cannot hold the direct one. */
-  readonly spooled?: Program;
+  /** A direct plan's other plan, for an execution whose cap cannot hold the direct one (resolved lazily). */
+  readonly spooled?: () => Program | null;
   /** The sites a spooled plan still runs as batches (exec/expansion.ts `sitesUnderAggregates`). */
   readonly directSites?: ReadonlySet<number>;
 }
@@ -1639,7 +1639,10 @@ function compileExpansion(
   const recipe = { ...options, controls: options };
   const compile = (
     expansion: "direct" | "spooled",
-    other: { readonly spooled?: Program; readonly directSites?: ReadonlySet<number> } = {},
+    other: {
+      readonly spooled?: () => Program | null;
+      readonly directSites?: ReadonlySet<number>;
+    } = {},
   ) => compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
   // A phase's memory is sized from stored values, and a recursion's values grow with its levels.
   if (options.expansion === undefined && !plan.volatile && recursesOverWideValues(plan.root)) {
@@ -1652,31 +1655,50 @@ function compileExpansion(
     }
   }
   if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
-  let spooled: Program;
+  let cachedSpooled:
+    { readonly program: Program | null; readonly error: UnsupportedPlanError | null } | undefined;
+  const resolveSpooledResult = () => {
+    if (cachedSpooled === undefined) {
+      try {
+        cachedSpooled = { program: compile("spooled"), error: null };
+      } catch (error) {
+        if (error instanceof UnsupportedPlanError) cachedSpooled = { program: null, error };
+        else throw error;
+      }
+    }
+    return cachedSpooled;
+  };
+  const resolveSpooled = (): Program | null => resolveSpooledResult().program;
+  let direct: Program;
   try {
-    spooled = compile("spooled");
+    direct = compile("direct", { spooled: resolveSpooled });
   } catch (error) {
     if (!(error instanceof UnsupportedPlanError)) throw error;
-    // A phase must bound a JSON document before it parses it, so it refuses a computed one
-    // (`('{"a":' || x || '}')::jsonb`). The batch operators grow for the document they get.
-    try {
-      return chooseExpansion(plan, sites, compile("direct"), null);
-    } catch (refusal) {
-      throw refusal instanceof UnsupportedPlanError ? error : refusal;
+    // Some kernels exist only as a resumable phase; when both direct and spooled are
+    // unsupported, preserve the spooled plan's refusal message.
+    const spooled = resolveSpooledResult();
+    if (spooled.program !== null) return spooled.program;
+    throw spooled.error ?? error;
+  }
+  const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
+  if (inner.length === 0) return chooseExpansion(plan, sites, direct, resolveSpooled);
+  const directSites = new Set(inner.map((site) => site.id));
+  let cachedMixed: Program | null | undefined;
+  const resolveMixed = (): Program | null => {
+    if (cachedMixed === undefined) {
+      try {
+        cachedMixed = compile("spooled", { spooled: resolveSpooled, directSites });
+      } catch (error) {
+        if (error instanceof UnsupportedPlanError) cachedMixed = null;
+        else throw error;
+      }
     }
-  }
-  try {
-    const direct = compile("direct", { spooled });
-    const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
-    if (inner.length === 0) return chooseExpansion(plan, sites, direct, spooled);
-    const directSites = new Set(inner.map((site) => site.id));
-    const mixed = compile("spooled", { spooled, directSites });
-    return chooseExpansion(plan, sites, direct, spooled, { sites: inner, program: mixed });
-  } catch (error) {
-    // Some kernels exist only as a resumable phase.
-    if (error instanceof UnsupportedPlanError) return spooled;
-    throw error;
-  }
+    return cachedMixed;
+  };
+  return chooseExpansion(plan, sites, direct, resolveSpooled, {
+    sites: inner,
+    program: resolveMixed,
+  });
 }
 interface FastConstantPlan {
   readonly batch: Batch;
@@ -7364,10 +7386,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       });
     /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
     const smallerProgram = (least: () => number, other: Program | null): Program | null => {
-      const smaller = options.spooled ?? other;
+      const hasFallback = options.spooled !== undefined || other !== null;
       // Most statements have neither, and `servableBytes` is not cheap.
-      if (smaller === null && !expansionTightens(runtime)) return null;
+      if (!hasFallback && !expansionTightens(runtime)) return null;
       if (least() <= runtime.servableBytes()) return null;
+      const smaller = options.spooled?.() ?? other;
       if (smaller === null) tightenExpansion(runtime);
       return smaller ?? genericProgram;
     };

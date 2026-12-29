@@ -23,8 +23,8 @@ const HOLDERS = ["a running statement", "an open cursor", "several statements"] 
 const reach = createReach("live queries when memory comes back", [
   ...HOLDERS,
   "nearly all memory held",
-  "a little memory held",
-  "refused beside a little",
+  "a part of the memory held",
+  "refused beside a part",
   "held for ten minutes",
   "small statements come and go",
   "several queries",
@@ -42,7 +42,7 @@ const { setInterval: everyReal, clearInterval: endReal } = globalThis;
 const MIB = 1 << 20;
 const TEXT = 340;
 /** What a row of three such texts takes in the owner, about. */
-const ROW_BYTES = 1_130;
+const ROW_BYTES = 1_100;
 interface Row extends Record<string, unknown> {
   readonly id: number;
 }
@@ -60,7 +60,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
     let ahead = 0;
     const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    // Nearly the largest result there is, beside work that leaves enough for small frames only.
+    // Nearly the largest result there is, beside work that keeps about half of the memory.
     const close = random() < 0.3;
     const capBytes = close ? 32 : ([28, 32, 40][seed % 3] ?? 28);
     const owner = await publicOwner({ capBytes: capBytes * MIB });
@@ -152,19 +152,18 @@ for (const seed of seedsFor("next-live-memory-returns", [
         }
 
       // Beside statements that run, a live query waits in line; beside a cursor it is refused.
-      const holder =
-        !close && random() < 0.7 ? "an open cursor" : (HOLDERS[int(2) * 2] ?? HOLDERS[0]);
+      const holder = random() < 0.7 ? "an open cursor" : (HOLDERS[int(2) * 2] ?? HOLDERS[0]);
       reach.reach(holder);
       const free =
         governor.capBytes -
         governor.reserveBytes -
         governor.usedBytes +
         governor.evictableCacheBytes;
-      const little = close || random() < 0.3;
-      reach.reach(little ? "a little memory held" : "nearly all memory held");
+      const some = close || random() < 0.3;
+      reach.reach(some ? "a part of the memory held" : "nearly all memory held");
       const held = Math.floor(
-        little
-          ? (close ? 4.2 + 1.3 * random() : 1 + 3 * random()) * MIB
+        some
+          ? (close ? 15 + 2 * random() : 1 + 3 * random()) * MIB
           : free - (2 + 3 * random()) * MIB,
       );
       const hold = async (bytes: number) => {
@@ -183,7 +182,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
         });
       };
       // The write that changes the shown rows needs some memory of its own, and then gives it back.
-      const last = shown && !little ? 6 * MIB : 0;
+      const last = shown && !some ? 6 * MIB : 0;
       const parts = holder === "several statements" ? 3 : 1;
       for (let part = 0; part < parts; part++) await hold((held - last) / parts);
       // Small statements come and go meanwhile.
@@ -223,7 +222,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
         const { overCap, message } = now.error as MemoryAdmissionError;
         if (fits[at] !== true) continue;
         expect(overCap, message).toBe(false);
-        if (little) reach.reach("refused beside a little");
+        if (some) reach.reach("refused beside a part");
       }
       // While nothing changes each tries once in two seconds, and one of them at a time. What small
       // work gives back may add a try: each time it takes twice as much.

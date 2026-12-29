@@ -42,7 +42,7 @@ import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
-import { compareBytes, type ByteCharge } from "../../vector/varlen.js";
+import { SHORT_COPY_BYTES, compareBytes, type ByteCharge } from "../../vector/varlen.js";
 import type { RankColumn } from "./group-top-n.js";
 import {
   BATCH_ROWS as IMPORTED_BATCH_ROWS,
@@ -2363,7 +2363,7 @@ export class ByteArena {
       this.view = new DataView(next.buffer);
     }
     const bytes = this.bytes;
-    if (length > 64) bytes.set(source.subarray(start, end), at);
+    if (length > SHORT_COPY_BYTES) bytes.set(source.subarray(start, end), at);
     else if (view === undefined)
       for (let b = 0; b < length; b++) bytes[at + b] = source[start + b] ?? 0;
     else {

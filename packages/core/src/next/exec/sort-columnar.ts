@@ -11,7 +11,7 @@ import {
   type FlatVector,
   type DictionaryVector,
 } from "../vector/vector.js";
-import { ColumnStore, type ChunkTransfer } from "./column-store.js";
+import { ColumnStore, TIER_WIDE, type ChunkTransfer } from "./column-store.js";
 import {
   isPromise,
   YIELD_INTERVAL_MS,
@@ -69,7 +69,14 @@ const SMALL_SORT = 2_048;
 const COLUMNAR_WINDOW_MIN = 4_096;
 
 function payloadType(type: PhysicalType): boolean {
-  return numericWordCount(type) > 0 || type.kind === "text" || type.kind === "bytes";
+  return (
+    numericWordCount(type) > 0 ||
+    type.kind === "text" ||
+    type.kind === "bytes" ||
+    type.kind === "decimal" ||
+    type.kind === "uuid" ||
+    type.kind === "interval"
+  );
 }
 
 function copyTupleIds(
@@ -623,6 +630,9 @@ export class ColumnarSortOperator implements Operator {
     if (this.spec.offset >= n || this.spec.limit === 0) {
       this.#ids = new Int32Array(0);
       return true;
+    }
+    for (let c = 0; c < this.spec.types.length; c++) {
+      if (this.#store.tier(c) === TIER_WIDE) return false;
     }
     const allFixedKeys = this.spec.keys.every((key) => {
       const type = this.spec.types[key.column];

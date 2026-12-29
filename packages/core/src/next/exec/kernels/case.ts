@@ -14,6 +14,7 @@
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
+import { SHORT_COPY_BYTES } from "../../vector/varlen.js";
 import { truthAt } from "./logic.js";
 import { TextColumn } from "./json-parts.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
@@ -175,10 +176,18 @@ class Assembler {
       this.#arena.borrowVarlen &&
       this.#layout === "varlen" &&
       parts.length === 1 &&
-      part !== undefined &&
-      (missing === null || missing.count === 0)
-    )
-      return { ...part.vector, type: this.type, length };
+      part !== undefined
+    ) {
+      if (missing === null || missing.count === 0)
+        return { ...part.vector, type: this.type, length };
+      if (
+        part.vector.form === "dictionary" ||
+        (part.vector.form === "flat" && part.rows.count > 1)
+      ) {
+        const validity = this.#validityOf(parts, missing, partsAlreadyValid);
+        return { ...part.vector, type: this.type, length, validity };
+      }
+    }
     const validity = this.#validityOf(parts, missing, partsAlreadyValid);
     switch (this.#layout) {
       case "varlen":
@@ -335,8 +344,9 @@ class Assembler {
       if (source !== undefined) {
         source.read(i);
         const { start, end } = source;
-        // A short copy costs less in place than a view and a call.
-        if (end - start <= 48) for (let k = start; k < end; k++) bytes[at++] = source.bytes[k] ?? 0;
+        // A short copy costs less in place than allocating a subarray view per row.
+        if (end - start <= SHORT_COPY_BYTES)
+          for (let k = start; k < end; k++) bytes[at++] = source.bytes[k] ?? 0;
         else {
           bytes.set(source.bytes.subarray(start, end), at);
           at += end - start;

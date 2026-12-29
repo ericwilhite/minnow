@@ -10,6 +10,44 @@ import { formatSqlInterval, formatSqlTime } from "../temporal-text.js";
 import type { Value } from "./api.js";
 import { ProtocolError, type WireColumnMeta } from "./protocol.js";
 const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+const utf8Fatal = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function safeDecimalText(value: number, scale: number): string {
+  const neg = value < 0;
+  const digits = String(neg ? -value : value);
+  if (scale === 0) return neg ? `-${digits}` : digits;
+  const padded = digits.length <= scale ? digits.padStart(scale + 1, "0") : digits;
+  const cut = padded.length - scale;
+  return `${neg ? "-" : ""}${padded.slice(0, cut)}.${padded.slice(cut)}`;
+}
+
+/** First byte offset in `[from, end)` with bit 7 set, or `end` if the whole range is 7-bit ASCII. */
+function findNonAscii(bytes: Uint8Array, from: number, end: number): number {
+  let p = from;
+  const byteOff = bytes.byteOffset + from;
+  const align = (4 - (byteOff & 3)) & 3;
+  const headEnd = Math.min(end, from + align);
+  for (; p < headEnd; p++) {
+    if (((bytes[p] ?? 0) & 0x80) !== 0) return p;
+  }
+  if (end - p >= 4) {
+    const words = (end - p) >>> 2;
+    const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset + p, words);
+    for (let w = 0; w < words; w++) {
+      if (((u32[w] ?? 0) & 0x80808080) !== 0) {
+        const at = p + w * 4;
+        for (let b = 0; b < 4; b++) {
+          if (((bytes[at + b] ?? 0) & 0x80) !== 0) return at + b;
+        }
+      }
+    }
+    p += words * 4;
+  }
+  for (; p < end; p++) {
+    if (((bytes[p] ?? 0) & 0x80) !== 0) return p;
+  }
+  return end;
+}
 
 /** The owner's frame holds fewer values than its own counts say. */
 export const missingField = (): ProtocolError => new ProtocolError("A result field is missing");
@@ -202,26 +240,90 @@ export function decodeFlat(
       break;
     case "int64": {
       const values = data.values;
-      if (
-        values.repr === "safe" &&
-        meta.type.kind !== "timestamp" &&
-        meta.type.kind !== "time" &&
-        meta.render === "number"
-      ) {
+      if (values.repr === "safe") {
         const raw = values.values;
         if (length > raw.length) throw missingField();
+        if (meta.type.kind === "timestamp") {
+          const zoned = meta.type.zoned;
+          if (validity === null) {
+            for (let row = 0; row < length; row++) {
+              const v = raw[row] ?? 0;
+              out[offset + row] = Number.isSafeInteger(v)
+                ? formatSafeTimestamp(v, zoned)
+                : scalarValue(meta, data, row);
+            }
+          } else {
+            for (let row = 0; row < length; row++) {
+              if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+                out[offset + row] = null;
+              } else {
+                const v = raw[row] ?? 0;
+                out[offset + row] = Number.isSafeInteger(v)
+                  ? formatSafeTimestamp(v, zoned)
+                  : scalarValue(meta, data, row);
+              }
+            }
+          }
+          return;
+        }
+        if (meta.type.kind !== "time" && meta.render === "number") {
+          if (validity === null) {
+            for (let row = 0; row < length; row++) {
+              const v = raw[row] ?? 0;
+              out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+            }
+          } else {
+            for (let row = 0; row < length; row++) {
+              if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+                out[offset + row] = null;
+              } else {
+                const v = raw[row] ?? 0;
+                out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+              }
+            }
+          }
+          return;
+        }
+      }
+      break;
+    }
+    case "decimal": {
+      if (data.coefficients.repr === "safe" && meta.render !== "bigint") {
+        const vals = data.coefficients.values;
+        const fixedScale = data.scale;
+        const scales = data.scales;
+        const specials = data.specials;
+        if (length > vals.length) throw missingField();
+        if (fixedScale === null && (scales === null || length > scales.length))
+          throw missingField();
         if (validity === null) {
           for (let row = 0; row < length; row++) {
-            const v = raw[row] ?? 0;
-            out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+            const sp = specials?.[row] ?? 0;
+            if (sp !== 0) {
+              out[offset + row] = sp === 1 ? "NaN" : sp === 2 ? "Infinity" : "-Infinity";
+            } else {
+              const v = vals[row] ?? 0;
+              const sc = fixedScale ?? scales?.[row] ?? 0;
+              out[offset + row] = Number.isSafeInteger(v)
+                ? safeDecimalText(v, sc)
+                : decimalText(BigInt(v), sc);
+            }
           }
         } else {
           for (let row = 0; row < length; row++) {
             if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
               out[offset + row] = null;
             } else {
-              const v = raw[row] ?? 0;
-              out[offset + row] = Number.isSafeInteger(v) ? v : scalarValue(meta, data, row);
+              const sp = specials?.[row] ?? 0;
+              if (sp !== 0) {
+                out[offset + row] = sp === 1 ? "NaN" : sp === 2 ? "Infinity" : "-Infinity";
+              } else {
+                const v = vals[row] ?? 0;
+                const sc = fixedScale ?? scales?.[row] ?? 0;
+                out[offset + row] = Number.isSafeInteger(v)
+                  ? safeDecimalText(v, sc)
+                  : decimalText(BigInt(v), sc);
+              }
             }
           }
         }
@@ -262,37 +364,8 @@ export function decodeFlat(
               prev = cur;
             }
             if (monotonic) {
-              let ascii = true;
-              let p = base;
-              const byteOff = bytes.byteOffset + base;
-              const align = (4 - (byteOff & 3)) & 3;
-              const headEnd = Math.min(end, base + align);
-              for (; p < headEnd; p++) {
-                if (((bytes[p] ?? 0) & 0x80) !== 0) {
-                  ascii = false;
-                  break;
-                }
-              }
-              if (ascii && end - p >= 4) {
-                const words = (end - p) >>> 2;
-                const u32 = new Uint32Array(bytes.buffer, bytes.byteOffset + p, words);
-                for (let w = 0; w < words; w++) {
-                  if (((u32[w] ?? 0) & 0x80808080) !== 0) {
-                    ascii = false;
-                    break;
-                  }
-                }
-                p += words * 4;
-              }
-              if (ascii) {
-                for (; p < end; p++) {
-                  if (((bytes[p] ?? 0) & 0x80) !== 0) {
-                    ascii = false;
-                    break;
-                  }
-                }
-              }
-              if (ascii) {
+              const firstNonAscii = findNonAscii(bytes, base, end);
+              if (firstNonAscii === end) {
                 const whole = utf8.decode(bytes.subarray(base, end));
                 if (validity === null) {
                   for (let row = 0; row < length; row++) {
@@ -308,6 +381,60 @@ export function decodeFlat(
                         ? whole.slice((offsets[row] ?? 0) - base, (offsets[row + 1] ?? 0) - base)
                         : null;
                   }
+                }
+                return;
+              }
+              // Bulk UTF-8 decode for valid mixed ASCII + multi-byte UTF-8 columns: one
+              // TextDecoder call per frame instead of one subarray + decoder call per row.
+              let whole: string | null = null;
+              try {
+                whole = utf8Fatal.decode(bytes.subarray(base, end));
+              } catch {
+                // Invalid UTF-8 falls back to per-row decoding below.
+              }
+              if (whole !== null) {
+                let charPos = 0;
+                let nextNonAscii = firstNonAscii;
+                let failedRow = -1;
+                for (let row = 0; row < length; row++) {
+                  const s = offsets[row] ?? 0;
+                  const e = offsets[row + 1] ?? 0;
+                  let nextChar: number;
+                  if (e <= nextNonAscii) {
+                    nextChar = charPos + (e - s);
+                  } else {
+                    if (
+                      ((bytes[s] ?? 0) & 0xc0) === 0x80 ||
+                      (e < end && ((bytes[e] ?? 0) & 0xc0) === 0x80)
+                    ) {
+                      failedRow = row;
+                      break;
+                    }
+                    let units = nextNonAscii - s;
+                    for (let p = nextNonAscii; p < e; p++) {
+                      const b = bytes[p] ?? 0;
+                      if (b < 0x80) units++;
+                      else if (b >= 0xc0) units += b >= 0xf0 ? 2 : 1;
+                    }
+                    nextChar = charPos + units;
+                    nextNonAscii = findNonAscii(bytes, e, end);
+                  }
+                  if (
+                    validity === null ||
+                    (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0
+                  ) {
+                    out[offset + row] = whole.slice(charPos, nextChar);
+                  } else {
+                    out[offset + row] = null;
+                  }
+                  charPos = nextChar;
+                }
+                if (failedRow < 0) return;
+                for (let row = failedRow; row < length; row++) {
+                  out[offset + row] =
+                    validity === null || (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0
+                      ? utf8.decode(bytes.subarray(offsets[row], offsets[row + 1]))
+                      : null;
                 }
                 return;
               }
