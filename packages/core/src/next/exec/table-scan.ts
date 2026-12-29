@@ -2309,7 +2309,8 @@ export class TableScan implements BatchSource {
       // (`group.from`), however far that has grown.
       if (!stepRefused(error) || group.taken !== taken || group.pendingCount === 0) throw error;
       // A consumer may have counted some of the rows, a sequence has gone on, and a row that was
-      // refused with a loan has no better chance.
+      // refused beside the loan it had been given has no better chance. A loan that `borrow` itself
+      // refused leaves none here (`#prepay`): that step is taken again, and asks for it once more.
       const again =
         this.#options.pageConsumer === undefined &&
         this.#sequenceAttempt === null &&

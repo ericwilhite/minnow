@@ -7330,6 +7330,17 @@ export const TOPN_COALESCE_MEMORY_REACH = [
   "refused beside joined intervals",
 ] as const;
 
+/** Steps of a scan without Top-N that were refused memory (`next/testing/scan-step-retry.test.ts`). */
+export const SCAN_STEP_RETRY_REACH = [
+  "taken again: none",
+  "taken again: pushed",
+  "taken again: residual, most rows",
+  "taken again: residual, few rows",
+  "taken again after other batches",
+  "refused again",
+  "refused with rows left after some were taken",
+] as const;
+
 /** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
 export const LATE_SORT_FALLBACK_REACH = [
   "outer-reserve",
