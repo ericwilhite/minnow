@@ -337,6 +337,8 @@ interface Place {
   readonly at: number;
   /** What was free then (`#unused`). */
   readonly free: number;
+  /** The rows of its tables as it began: those lost meanwhile are lost for its result too. */
+  rows: readonly number[] | null;
   /** Since when its subscriber's rows may have been out of date. */
   readonly since: number;
   /** No other live query runs beside it. */
@@ -1115,6 +1117,7 @@ export class LiveRuntime {
           started: 0,
           at: now,
           free: this.#unused(),
+          rows: null,
           room,
           bytes: 0,
           // One that was refused also asks for the room that sending and joining take.
@@ -1242,7 +1245,7 @@ export class LiveRuntime {
       again,
       waits,
       least: now + REST_MS,
-      rows: waits ? [] : this.#rowsOf(entry),
+      rows: waits ? [] : (place?.rows ?? this.#rowsOf(entry)),
     });
     this.#watchFreed();
     return false;
@@ -1596,6 +1599,7 @@ export class LiveRuntime {
     const { entry } = place;
     const { session, plan } = entry;
     if (session === null || plan === null) return;
+    place.rows = this.#rowsOf(entry);
     await entry.ready;
     const usedBefore = this.#inUse(),
       // Then it has all the memory that a run can ever have, or about that: small statements beside

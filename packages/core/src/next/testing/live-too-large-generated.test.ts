@@ -40,6 +40,7 @@ const reach = createReach("live queries that are too large", [
   "rested while its table changed",
   "went on after a rest",
   "went on when rows were deleted",
+  "rows were deleted while it ran",
   "long before its rest was over",
   "stopped before the sort",
   "went on by refresh()",
@@ -102,7 +103,8 @@ for (const seed of seedsFor(
     // Every run of the large one: how long it took, and the rows it made.
     const attempts: Attempt[] = [];
     const refusals: string[] = [];
-    let beside: (() => Promise<void>) | null = null;
+    let beside: (() => Promise<void>) | null = null,
+      meanwhile: (() => Promise<unknown>) | null = null;
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
       const session = openSession(...args);
@@ -125,6 +127,9 @@ for (const seed of seedsFor(
         });
         const next = execution.results.next.bind(execution.results);
         vi.spyOn(execution.results, "next").mockImplementation(async () => {
+          const change = meanwhile;
+          meanwhile = null;
+          await change?.();
           const frame = await next();
           if (mine.rows === 0) {
             ahead += COSTS[cost];
@@ -260,10 +265,14 @@ for (const seed of seedsFor(
       expect(attempts.length).toBe(now2);
 
       // It starts at once now, and is too large: from here on it rests.
+      const lessRows = () => db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      const ranThen = way === 1 && seed % 2 === 0;
+      if (ranThen) meanwhile = lessRows;
       await write();
       await until(() => attempts.length === now2 + 1);
       await until(idle);
-      if (way < 2) await db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      if (ranThen) reach.reach("rows were deleted while it ran");
+      else if (way < 2) await lessRows();
       else await db.execute("UPDATE t SET v = '' WHERE id > $1", [fitting]);
       await until(idle);
       expect(attempts.length).toBe(now2 + 1);
