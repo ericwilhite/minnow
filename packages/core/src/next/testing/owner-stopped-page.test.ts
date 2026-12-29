@@ -975,3 +975,66 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
   },
   240_000,
 );
+
+/** No timer of the page runs meanwhile, and those that are due run once it is back. */
+const frozen = (ms: number): void => {
+  const until = performance.now() + ms;
+  while (performance.now() < until);
+};
+
+it.each(
+  (["pagehide", "freeze"] as const).flatMap((event) =>
+    (["alone", "beside an older tab", "while it waits for another tab's worker"] as const).flatMap(
+      (where) => [50, 1_500].map((awayMs) => [event, where, awayMs] as const),
+    ),
+  ),
+)(
+  "%s as a worker file loads, %s: a page that is back after %i ms has the whole time for its calls",
+  async (event, where, awayMs) => {
+    const older = where === "beside an older tab" ? open({ appVersion: 1 }) : null;
+    await older?.db.ready();
+    const first = where === "while it waits for another tab's worker" ? open() : null;
+    if (first !== null) {
+      first.loadMs = awayMs + 1_500;
+      void first.db.ready().catch(() => undefined);
+      await until(() => first.starts === 1);
+    }
+    const window = new Window(world);
+    const tab = open({
+      ...(older === null ? {} : { appVersion: 2, minAppVersion: 2 }),
+      ...{ brokerBoundMs: 1_000, unresponsiveAfterMs: 300, lifecycleTarget: window.target },
+    });
+    tab.loadMs = 60_000;
+    const before = tab.db.query("SELECT 1").then(
+      () => null,
+      (error: unknown) => error,
+    );
+    if (first === null) await until(() => tab.starts === 1);
+    else await sleep(100);
+    const target = event === "freeze" ? window.document : window;
+    target.dispatchEvent(new Event(event));
+    await sleep(20);
+    frozen(awayMs);
+    // The file still needs longer than the time without an owner may last.
+    tab.loadMs = 700;
+    target.dispatchEvent(new Event(event === "freeze" ? "resume" : "pageshow"));
+    expect((await within(5_000, tab.db.query("SELECT 1 AS one"))).rows()).toEqual([{ one: 1 }]);
+    expect(await before).toBe(null);
+  },
+);
+
+it("a page that leaves after a failed start: the time without an owner counts again from its return", async () => {
+  const window = new Window(world);
+  const options = { brokerBoundMs: 200, unresponsiveAfterMs: 1_000 };
+  const tab = open({ ...options, lifecycleTarget: window.target });
+  tab.fails = new Error("no storage yet");
+  const call = tab.db.query("SELECT 1 AS one");
+  await until(() => tab.starts === 1);
+  await sleep(300);
+  window.dispatchEvent(new Event("pagehide"));
+  frozen(1_200);
+  tab.fails = null;
+  tab.loadMs = 150;
+  window.dispatchEvent(new Event("pageshow"));
+  expect((await within(2_000, call)).rows()).toEqual([{ one: 1 }]);
+});

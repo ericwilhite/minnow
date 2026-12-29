@@ -658,7 +658,7 @@ export class OwnerConnector {
                 );
           this.#status = "unreachable";
           this.#lastFailure = failure;
-          this.#armUnresponsive();
+          if (!this.#suspended) this.#armUnresponsive();
           this.#retryForLive();
           this.#notifyState();
           this.#options.onUnreachable?.(failure);
@@ -796,7 +796,8 @@ export class OwnerConnector {
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
    * retries in between do not restart it. When silence probing already proved the sole held owner
    * hung, elapsed silence (since its termination, if its page terminated it) is deducted so waiting requests do not stack another full grace period.
-   * A connection clears it (`#attach`), and so does close.
+   * A connection clears it (`#attach`), and so does close. So do `freeze` and `pagehide`: the page is
+   * away then, and counts anew once it is back.
    */
   #armUnresponsive(): void {
     if (this.#unresponsiveTimer !== null || this.#client.gaveUp) return;
@@ -886,6 +887,7 @@ export class OwnerConnector {
       this.#suspendedLive = this.#client.liveCount;
       this.#stopWatch();
       this.#clearLiveRetryTimer();
+      this.#disarmUnresponsive();
       if (this.#silenceTimer !== null) {
         clearTimeout(this.#silenceTimer);
         this.#silenceTimer = null;
