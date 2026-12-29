@@ -458,6 +458,7 @@ export class QueryRuntime {
     this.#writeParamSlot(slot, vector);
   }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
+    if (this.#initPlanSlots?.has(slot) === true) return;
     (this.#pendingInitPlans ??= new Map()).set(slot, runner);
     const pendingSet = (this.#pendingInitSlotSet ??= new Set());
     pendingSet.add(slot);
@@ -482,6 +483,7 @@ export class QueryRuntime {
   /** An attempt at a page, or the plan of a CTE: `run` computes it once an operator asks for its
    * rows (`pageRows`, `cteRows`). */
   registerRowsPlan(slot: number, run: () => Promise<void>): void {
+    if (this.#initPlanSlots?.has(slot) === true) return;
     (this.#pendingInitPlans ??= new Map()).set(slot, run);
   }
   /** The rows of page attempt `slot`, computed on the first call; null when they are not kept. */
@@ -516,7 +518,14 @@ export class QueryRuntime {
     return parentSlot === undefined ? undefined : parent.initPlanValue(parentSlot);
   }
   resolveInitPlan(slot: number): Promise<void> {
-    if (this.#initPlanSlots?.has(slot) === true) return Promise.resolve();
+    if (this.#initPlanSlots?.has(slot) === true) {
+      if (this.#pendingInitSlotSet?.has(slot) === true) {
+        return Promise.reject(
+          new Error(`InitPlan slot ${String(slot)} is still marked pending after resolution`),
+        );
+      }
+      return Promise.resolve();
+    }
     const existing = this.#initPlanInFlight?.get(slot);
     if (existing !== undefined) return existing;
     const runner = this.#pendingInitPlans?.get(slot);
@@ -562,6 +571,7 @@ export class QueryRuntime {
     const first = [...slots];
     if (first.length === 0) return;
     this.beforeSizing = async () => {
+      this.beforeSizing = null;
       this.startsOver = false;
       for (const slot of first) await this.resolveInitPlan(slot);
       this.startsOver = true;

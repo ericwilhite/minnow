@@ -6987,7 +6987,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
       const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
-      if (smaller !== null) return smaller(runtime, sink);
+      if (smaller !== null) {
+        runtime.resetSizing();
+        return smaller(runtime, sink);
+      }
       runtime.compactJoins.clear();
       if (!hasJson) {
         if (!needsChoices) fitJoins();
