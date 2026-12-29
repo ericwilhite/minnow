@@ -34,8 +34,8 @@
  * Where a statement has several subqueries that filter, the rows of each are computed once, whole,
  * for all that read them (engine/optimizer.ts `shareRows`). A page needs few of them, so an inner
  * side that reads such rows gets a copy of their query (`#withQueries`). What reads all rows still
- * shares them. With many such subqueries no side gets copies: one that computes the rows whole is
- * enough to make the others' copies more work.
+ * shares them. Where the copies would be too large for the memory cap (`fewCopies`), no side gets any:
+ * one that computes the rows whole is enough to make the others' copies more work.
  *
  * A right join emits in `R`'s order, so the page rows carry their position (`row_number`) and one
  * sort by it above the joins restores the order the statement had.
@@ -100,10 +100,13 @@ const ATTEMPT_ROWS = 5000;
 const MANY_TIES = 1024;
 
 /**
- * Copies of shared subqueries that the copy of one may hold, itself included. Each reads the rows
- * of those before it, so the number doubles with every one: the fourth has 8.
+ * The memory for each operator that copies of shared subqueries add to a plan. An operator has
+ * buffers of up to about this size, and copies must not take the memory that the plan runs in: two
+ * or three subqueries that filter a page add 30 to 50 operators, four add 100 to 140.
  */
-const MAX_COPIES = 8;
+const BYTES_PER_COPIED_OPERATOR = 1024 * 1024;
+/** The operators that copies may add under any cap: each takes time to plan and to start too. */
+const MAX_COPIED_OPERATORS = 256;
 
 /** Types the key slot can hold and `= ANY` compares exactly as the join's `=` does. */
 function slotKeyType(type: PhysicalType): boolean {
@@ -262,16 +265,17 @@ class PageFirst {
   readonly #settled = new WeakSet<Rel>();
   /** Windows that number rows for their order alone: it stays when some of the rows are left out. */
   readonly #positions = new WeakSet<Rel>();
-  /** The queries of the shared subqueries by slot; none if their copies would be many. */
+  /** The queries of the shared subqueries by slot; none if their copies would be large. */
   readonly #queries: ReadonlyMap<number, Rel>;
   readonly attempts: Attempt[] = [];
   constructor(
+    root: Rel,
     builder: PlanBuilder,
     initSlots: ReadonlySet<number>,
     keySlots: Set<number>,
     sharedQueries: ReadonlyMap<number, Rel>,
   ) {
-    this.#queries = fewCopies(sharedQueries) ? sharedQueries : new Map();
+    this.#queries = fewCopies(root, sharedQueries, builder.capBytes) ? sharedQueries : new Map();
     this.#builder = builder;
     this.#initSlots = initSlots;
     this.#keySlots = keySlots;
@@ -1157,24 +1161,25 @@ class PageFirst {
 
 const NO_SLOTS: ReadonlySet<number> = new Set();
 
-/** Whether a copy of each of `queries`, with copies of those it reads, stays below `MAX_COPIES`. */
-function fewCopies(queries: ReadonlyMap<number, Rel>): boolean {
+/** Whether `capBytes` has room for a copy of each of `queries` where `root` reads it. */
+function fewCopies(root: Rel, queries: ReadonlyMap<number, Rel>, capBytes: number): boolean {
   const known = new Map<number, number>();
-  const copiesOf = (rel: Rel): number => {
+  /** The operators of the copies under `rel`; with its own, if it is in a copy itself. */
+  const copied = (rel: Rel, own: 0 | 1): number => {
     const query = rel.op === "cteScan" ? queries.get(rel.slot) : undefined;
     if (rel.op === "cteScan" && query !== undefined) {
-      const copies = known.get(rel.slot) ?? 1 + copiesOf(query);
-      known.set(rel.slot, copies);
-      return copies;
+      const operators = known.get(rel.slot) ?? copied(query, 1);
+      known.set(rel.slot, operators);
+      return operators;
     }
-    let copies = 0;
+    let operators: number = own;
     mapInputs(rel, (input) => {
-      copies += copiesOf(input);
+      operators += copied(input, own);
       return input;
     });
-    return copies;
+    return operators;
   };
-  return [...queries.values()].every((query) => 1 + copiesOf(query) <= MAX_COPIES);
+  return copied(root, 0) <= Math.min(MAX_COPIED_OPERATORS, capBytes / BYTES_PER_COPIED_OPERATOR);
 }
 
 const ordinalKey = (ordinal: number): SortKey => ({
@@ -1334,6 +1339,6 @@ export function pageFirst(
   keySlots: Set<number>,
   sharedQueries: ReadonlyMap<number, Rel>,
 ): { readonly root: Rel; readonly attempts: readonly Attempt[] } {
-  const pages = new PageFirst(builder, initSlots, keySlots, sharedQueries);
+  const pages = new PageFirst(root, builder, initSlots, keySlots, sharedQueries);
   return { root: pages.rewrite(root), attempts: pages.attempts };
 }

@@ -57,6 +57,8 @@ export interface LoweringContext {
   readonly catalog: CatalogView;
   readonly statistics: PlanningStatistics;
   readonly costs: ExecutorCosts;
+  /** The memory cap of the database: a plan with more operators needs more (lower/page-first.ts). */
+  readonly capBytes?: number;
   /**
    * Placeholder types fixed by the client (a typed prepare), `$1` first; a null or missing entry
    * is inferred from the placeholder's position, as PostgreSQL infers it. A placeholder whose

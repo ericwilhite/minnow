@@ -412,6 +412,10 @@ written by 0.x or a beta are refused and left unchanged.
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
   table of a million rows, from 50 to 70 ms before.
+- **Pages with subqueries under a small memory cap (`@minnowdb/core`).** A page with subqueries in its
+  `WHERE` and its columns computes them for the rows of the page even when the query fills the cap.
+  Before, it could compute them for the whole table: a page of 20,000 rows with four such conditions
+  took seconds at 64 MiB, and now takes a quarter of that or less.
 - **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
   stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed

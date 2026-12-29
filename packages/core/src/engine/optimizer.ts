@@ -4865,7 +4865,13 @@ function decorrelateRangeNotIn(
   exactMatch.kind = "anti";
   block.joins.push(exactMatch);
 
-  const probes = outerProbeBlock(block, keys, nextAlias.resolvedNames, nextAlias.activeSubqueries);
+  const probes = outerProbeBlock(
+    block,
+    keys,
+    nextAlias.resolvedNames,
+    nextAlias.activeSubqueries,
+    raisesOnlyCardinality(inner, keys, item),
+  );
   const probesAlias = nextAlias();
   const innerRowsAlias = nextAlias();
   const innerRows: CompiledQuery = {
@@ -4981,6 +4987,7 @@ function decorrelateQuantifiedExpression(
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
     nextAlias.extraProbePredicates,
+    raisesOnlyCardinality(inner, keys),
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
@@ -5547,6 +5554,7 @@ function decorrelateGeneralScalar(
       );
     }
   }
+  const plain = raisesOnlyCardinality(inner);
   const shape = scalarShape(inner, nextAlias.resolvedNames);
   const rows = shape.rows;
   // A synthetic minted `ordered` wrapper (already unwrapped by `scalarShape`) around a `windowed`
@@ -5865,13 +5873,14 @@ function decorrelateGeneralScalar(
       })
     : keys.map((key) => clonePlanTree(key.outer));
   const originalExpression = clonePlanTree(inlinedShapeExpression);
-  const { probes, skippedVolatileFilter } = outerProbeBlockWithMeta(
+  const { probes, skippedFilter } = outerProbeBlockWithMeta(
     block,
     outerExpressions,
     nextAlias.resolvedNames,
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
     nextAlias.extraProbePredicates,
+    plain,
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, outerExpressions);
@@ -7012,7 +7021,7 @@ function decorrelateGeneralScalar(
     !grouped &&
     (rows.limit !== 1 || rows.limitWithTies === true) &&
     (postWindowEval ||
-      skippedVolatileFilter ||
+      skippedFilter ||
       nextAlias.inConditional === true ||
       block.predicates.length !== probes.predicates.length ||
       blockHasRowWindow(block));
@@ -7493,7 +7502,13 @@ function decorrelateNonEqualityScalar(
     throw new TypeError("A correlated scalar aggregate must have exactly one argument");
   }
 
-  const probes = outerProbeBlock(block, keys, nextAlias.resolvedNames, nextAlias.activeSubqueries);
+  const probes = outerProbeBlock(
+    block,
+    keys,
+    nextAlias.resolvedNames,
+    nextAlias.activeSubqueries,
+    raisesOnlyCardinality(inner, keys, aggregate),
+  );
   const probesAlias = nextAlias();
   const innerRowsAlias = nextAlias();
   const innerRows: CompiledQuery = {
@@ -7632,7 +7647,13 @@ function existsAmongRows(
       right: { kind: "literal", value: null },
     };
   }
-  const probes = outerProbeBlock(block, keys, nextAlias.resolvedNames, nextAlias.activeSubqueries);
+  const probes = outerProbeBlock(
+    block,
+    keys,
+    nextAlias.resolvedNames,
+    nextAlias.activeSubqueries,
+    raisesOnlyCardinality(inner, keys),
+  );
   const probesAlias = nextAlias();
   const innerRowsAlias = nextAlias();
   const innerRows: CompiledQuery = {
@@ -7712,6 +7733,7 @@ function decorrelateExistsWithProbes(
     nextAlias.probeJoinFloor,
     nextAlias.activeSubqueries,
     nextAlias.extraProbePredicates,
+    raisesOnlyCardinality(inner),
   );
   const probesAlias = nextAlias();
   const probeReferences = correlationProbeColumns(probesAlias, references);
@@ -7975,7 +7997,8 @@ function outerProbeBlock(
   block: CompiledQuery,
   keys: CorrelationKey[],
   resolvedNames: boolean,
-  activeSubqueries?: ReadonlySet<CompiledQuery>,
+  activeSubqueries: ReadonlySet<CompiledQuery> | undefined,
+  plain: boolean,
 ): CompiledQuery {
   return outerProbeBlockForExpressions(
     block,
@@ -7983,6 +8006,8 @@ function outerProbeBlock(
     resolvedNames,
     0,
     activeSubqueries,
+    [],
+    plain,
   );
 }
 
@@ -9210,6 +9235,40 @@ export function isFallibleFreePredicate(predicate: Predicate): boolean {
   );
 }
 
+/**
+ * Whether a correlated subquery raises no error but the one for a second row, whatever outer rows
+ * it is computed for. `keys` are the conditions already taken out of it.
+ */
+function raisesOnlyCardinality(
+  block: CompiledQuery,
+  keys: readonly CorrelationKey[] = [],
+  ...expressions: readonly Expression[]
+): boolean {
+  const cannotRaise = (expression: Expression): boolean =>
+    expression.kind === "wildcard" ||
+    isFallibleFreeExpression(expression) ||
+    (expression.kind === "call" &&
+      ["COUNT", "MIN", "MAX"].includes(expression.name) &&
+      childExpressions(expression).every(cannotRaise));
+  if (block.pendingSelectShape !== undefined) return false;
+  for (const { derived, union, windowed, recursive, cte } of [block.base, ...block.joins]) {
+    if ((union ?? windowed ?? recursive ?? cte) !== undefined) return false;
+    if (derived !== undefined && !raisesOnlyCardinality(derived)) return false;
+  }
+  const all: Expression[] = [...expressions, ...keys.map((key) => key.inner)];
+  forEachBlockExpression(block, (expression) => all.push(expression));
+  return (
+    all.every(cannotRaise) &&
+    [...block.predicates, ...block.having].every((predicate) => !patternMayBeRefused(predicate))
+  );
+}
+
+/**
+ * The distinct outer rows a subquery is computed for. `plain`: the subquery raises at most the
+ * error for a second row (`raisesOnlyCardinality`). Then the last joins of the block that are an
+ * EXISTS or IN before it stay out: they cost each subquery a join and a grouping of their own, and
+ * the caller holds that error back (`skippedFilter`).
+ */
 export function outerProbeBlockWithMeta(
   block: CompiledQuery,
   outerExpressions: readonly Expression[],
@@ -9217,7 +9276,8 @@ export function outerProbeBlockWithMeta(
   minLastSource = 0,
   activeSubqueries?: ReadonlySet<CompiledQuery>,
   extraPredicates: readonly Predicate[] = [],
-): { probes: CompiledQuery; skippedVolatileFilter: boolean } {
+  plain = false,
+): { probes: CompiledQuery; skippedFilter: boolean } {
   const prefix = outerProbePrefix(
     block,
     outerExpressions,
@@ -9225,6 +9285,9 @@ export function outerProbeBlockWithMeta(
     minLastSource,
     extraPredicates,
     shareRows,
+    plain &&
+      outerExpressions.every(isFallibleFreeExpression) &&
+      extraPredicates.every(isFallibleFreePredicate),
   );
   const retainedJoins = block.joins.slice(0, prefix.lastSource);
   if (
@@ -9255,7 +9318,7 @@ export function outerProbeBlockWithMeta(
     for (const alias of expressionAliases(predicate.right)) blockPredicateAliases.add(alias);
   }
   const allOuterKept =
-    !prefix.skippedVolatileFilter &&
+    !prefix.skippedFilter &&
     baseProbes.length === block.predicates.length &&
     block.joins
       .slice(prefix.lastSource)
@@ -9331,7 +9394,7 @@ export function outerProbeBlockWithMeta(
         },
         "correlation-probes",
       ),
-      skippedVolatileFilter: prefix.skippedVolatileFilter,
+      skippedFilter: prefix.skippedFilter,
     };
   }
   return {
@@ -9351,7 +9414,7 @@ export function outerProbeBlockWithMeta(
       },
       "correlation-probes",
     ),
-    skippedVolatileFilter: prefix.skippedVolatileFilter,
+    skippedFilter: prefix.skippedFilter,
   };
 }
 
@@ -9393,6 +9456,7 @@ function outerProbeBlockForExpressions(
   minLastSource = 0,
   activeSubqueries?: ReadonlySet<CompiledQuery>,
   extraPredicates: readonly Predicate[] = [],
+  plain = false,
 ): CompiledQuery {
   return outerProbeBlockWithMeta(
     block,
@@ -9401,6 +9465,7 @@ function outerProbeBlockForExpressions(
     minLastSource,
     activeSubqueries,
     extraPredicates,
+    plain,
   ).probes;
 }
 
@@ -9434,13 +9499,15 @@ function outerProbePrefix(
   extraPredicates: readonly Predicate[] = [],
   /** Called for the rows of an earlier subquery that no copy may compute again. */
   share?: (join: JoinPlan) => void,
+  /** Whether an earlier EXISTS or IN may stay out (`outerProbeBlockWithMeta`). */
+  plain = false,
 ): {
   lastSource: number;
   /** The joins from here to `lastSource` are earlier subqueries, kept only to filter. */
   filtersFrom: number;
   retained: ReadonlySet<string>;
   retainsAll: boolean;
-  skippedVolatileFilter: boolean;
+  skippedFilter: boolean;
 } {
   const sources: TableSource[] = [block.base, ...block.joins];
   // Synthetic correlation joins appended by earlier subqueries in the same block cannot resolve
@@ -9499,7 +9566,7 @@ function outerProbePrefix(
   let lastFullJoin = -1;
   let lastFilteringJoin = -1;
   let seenStatementScopedJoin = false;
-  let skippedVolatileFilter = false;
+  let skippedFilter = false;
   for (let k = 0; k < block.joins.length; k++) {
     const join = block.joins[k];
     if (join === undefined) continue;
@@ -9511,11 +9578,12 @@ function outerProbePrefix(
           join.kind === "anti" ||
           blockPredicateAliases.has(join.alias) ||
           extraPredicateAliases.has(join.alias)
-        : join.kind !== "left" || blockPredicateAliases.has(join.alias);
+        : (join.kind !== "left" && !(plain && join.kind === "inner")) ||
+          blockPredicateAliases.has(join.alias);
     if (k >= userSourceCount - 1 && joinHasStatementScoped(join)) share?.(join);
     if (joinHasStatementScoped(join)) {
       seenStatementScopedJoin = true;
-      if (isFiltering) skippedVolatileFilter = true;
+      if (isFiltering) skippedFilter = true;
       continue;
     }
     // Never clone a volatile/sequence join (or anything past it) into `probes`, which would
@@ -9523,7 +9591,7 @@ function outerProbePrefix(
     // ANTI or a LEFT JOIN referenced by outer WHERE) so eliminated rows do not trigger 21000.
     if (isFiltering) {
       if (seenStatementScopedJoin) {
-        skippedVolatileFilter = true;
+        skippedFilter = true;
       } else {
         lastFilteringJoin = k + 1;
       }
@@ -9535,12 +9603,14 @@ function outerProbePrefix(
     Math.min(minLastSource, sources.length - 1),
   );
   const lastSource = Math.max(needed, lastFilteringJoin);
+  if (plain && block.joins.slice(lastSource).some((join) => join.kind === "inner"))
+    skippedFilter = true;
   const retained = new Set(sources.slice(0, lastSource + 1).map((source) => source.alias));
   // An unqualified name resolves the same way only if the probe keeps every user FROM source —
   // and only once names are resolved, since before that it might belong to an enclosing query.
   const retainsAll = resolvedNames && lastSource >= userSourceCount - 1;
   const filtersFrom = Math.max(needed, userSourceCount - 1);
-  return { lastSource, filtersFrom, retained, retainsAll, skippedVolatileFilter };
+  return { lastSource, filtersFrom, retained, retainsAll, skippedFilter };
 }
 
 /**

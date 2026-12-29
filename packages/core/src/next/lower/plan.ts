@@ -144,6 +144,8 @@ export class PlanBuilder {
     readonly state: ExpressionState,
     readonly statistics: PlanningStatistics,
     readonly costs: ExecutorCosts,
+    /** `LoweringContext.capBytes`. */
+    readonly capBytes = 256 * 1024 * 1024,
   ) {}
   get parameters(): ParameterTypes {
     return this.state.parameters;

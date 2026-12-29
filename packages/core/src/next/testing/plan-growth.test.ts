@@ -266,4 +266,16 @@ describe("correlated subqueries beside each other", () => {
       expect(found, String(count)).toBe(count * reads);
     }
   });
+
+  // Kept, it costs a join and a grouping, which only an error of the rows it leaves out is worth.
+  it("leave out an EXISTS before them where they raise no error but the one for a second row", () => {
+    const page = (column: string): number =>
+      planOf(
+        `SELECT t.id, ${["<", ">", "<>"].map((of) => `(SELECT ${column} FROM l WHERE l.t_id = t.id AND l.id ${of} d.g)`).join(", ")} FROM t JOIN d ON d.id = t.a WHERE EXISTS (SELECT 1 FROM l WHERE l.t_id = t.id AND l.q > 1)`,
+      ).operators;
+    const plain = page("max(l.q)");
+    expect(page("count(*)")).toBe(plain);
+    expect(page("max(12 / l.q)")).toBeGreaterThan(plain);
+    expect(page("sum(l.q)")).toBeGreaterThan(plain);
+  });
 });

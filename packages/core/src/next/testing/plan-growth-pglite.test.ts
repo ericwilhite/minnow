@@ -390,6 +390,14 @@ it("computes the SELECT list only for the rows that a condition with now() keeps
       await db.execute(sql);
     }
     const of = (y: string): string => `${y}.a <= o.day AND ${y}.b > o.day`;
+    const agree = async (sql: string): Promise<void> => {
+      const actual = await outcome(async () => [...(await db.execute(sql)).tuples()]);
+      const expected = await outcome(
+        async () => (await pg.query(sql, [], { rowMode: "array" })).rows as unknown[][],
+      );
+      expect("rows" in expected && expected.rows, sql).toHaveLength(2);
+      expect(actual, sql).toEqual(expected);
+    };
     for (const condition of [
       `NOT EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND z.rate = 0 AND z.ts <= now())`,
       `EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND z.rate > 0 AND z.ts <= now())`,
@@ -401,14 +409,19 @@ it("computes the SELECT list only for the rows that a condition with now() keeps
         `sum(100 / r.rate) FROM r WHERE ${of("r")}`,
         `r.id FROM r WHERE ${of("r")}`,
       ]) {
-        const sql = `SELECT o.id, (SELECT ${value})::integer AS v FROM o WHERE ${condition} ORDER BY o.id`;
-        const actual = await outcome(async () => [...(await db.execute(sql)).tuples()]);
-        const expected = await outcome(
-          async () => (await pg.query(sql, [], { rowMode: "array" })).rows as unknown[][],
+        await agree(
+          `SELECT o.id, (SELECT ${value})::integer AS v FROM o WHERE ${condition} ORDER BY o.id`,
         );
-        expect("rows" in expected && expected.rows, sql).toHaveLength(2);
-        expect(actual, sql).toEqual(expected);
       }
+    // The condition reads no clock, but a join before it does.
+    for (const condition of [
+      "EXISTS (SELECT 1 FROM o z WHERE z.day = o.day AND z.day <> 15)",
+      "o.day IN (SELECT z.day FROM o z WHERE z.day <> 15)",
+      `EXISTS (SELECT 1 FROM r z WHERE ${of("z")} AND z.rate > 0)`,
+    ])
+      await agree(
+        `SELECT o.id, (SELECT r.id FROM r WHERE ${of("r")}) AS v FROM o LEFT JOIN o p ON p.id = o.id AND now() > p.at WHERE ${condition} ORDER BY o.id`,
+      );
   } finally {
     await db.close();
     await owner.close();

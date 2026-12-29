@@ -27,6 +27,15 @@ const ARRAY_HEADER = 32;
 /** Accounted beside the encoded elements while they are collected: a Set entry and its value. */
 const ENTRY_BYTES = 96;
 
+/**
+ * What every reader of a slot holds for its keys at the least, whatever their number: an index
+ * lookup its metadata (`indexMetadata`), a filter or a scan the lookup table of a slot of the
+ * largest size.
+ */
+function readerBytes(capBytes: number): number {
+  return Math.min(32 * 1024, 4 * keySlotBytes(capBytes));
+}
+
 /** One character per byte: an identity, never text. */
 const decoder = new TextDecoder("latin1", { ignoreBOM: true });
 
@@ -41,6 +50,10 @@ export class KeySet {
   /** Bytes to charge for collecting the keys and encoding them once. */
   get heldBytes(): number {
     return this.#keys === null ? 0 : 2 * this.#bytes + ENTRY_BYTES * this.#keys.size;
+  }
+  /** `heldBytes` and the lookup table that a filter makes of the encoded keys. */
+  get bytesWithTable(): number {
+    return this.#keys === null ? 0 : this.heldBytes + 4 * this.#bytes;
   }
   add(value: ArrayElement): void {
     if (this.#keys === null) return;
@@ -146,7 +159,13 @@ function arrayVector(element: PhysicalType, bytes: Uint8Array): FlatVector {
   };
 }
 
-/** Fills the slots of a join whose build side is complete; a refused array leaves its slot NULL. */
+/**
+ * Fills the slots of a join whose build side is complete; a refused array leaves its slot NULL.
+ *
+ * A few keys take the room that the slot's readers hold for them. They ask for none, because a
+ * statement that fills the cap gets none, and without the keys of a small page the probe side
+ * computes every row.
+ */
 export function fillKeySlots(
   runtime: QueryRuntime,
   sources: readonly KeySlotSource[],
@@ -155,15 +174,19 @@ export function fillKeySlots(
   for (const [index, { slot, type }] of sources.entries()) {
     if (runtime.initPlanValue(slot) !== undefined) continue;
     const set = sets[index];
+    const paid =
+      set !== undefined &&
+      !set.overflowed &&
+      set.bytesWithTable <= readerBytes(runtime.governor.capBytes);
     const grant =
-      set === undefined || set.overflowed
+      set === undefined || set.overflowed || paid
         ? null
         : runtime.governor.tryAdmit({
             label: `query#${String(runtime.request.queryId)}/key-slot#${String(slot)}`,
             minimumBytes: set.heldBytes,
             spillable: false,
           });
-    const bytes = grant === null ? null : (set?.encode(type) ?? null);
+    const bytes = grant === null && !paid ? null : (set?.encode(type) ?? null);
     // `bytes: 0`: the scans that read the slot reserved its lookup table already
     // (`keySlotBytes`); it is no input of the statement that would widen other operators.
     runtime.setInitPlanValue(

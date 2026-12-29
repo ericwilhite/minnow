@@ -11,7 +11,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, PAGE_JOINS_REACH, PAGE_SUBQUERIES_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { observeIndexReads } from "../exec/index-access.js";
@@ -443,8 +443,8 @@ describe("pages whose rows several subqueries choose", () => {
 
 describe("the work of a page over joins", () => {
   /** The most rows an operator gave for `sql`. */
-  async function most(sql: string): Promise<number> {
-    await stored.execute(sql);
+  async function most(sql: string, governor?: Governor): Promise<number> {
+    await stored.execute(sql, [], undefined, governor);
     return Math.max(...(stored.lastProfile?.operators.map(({ rowsOut }) => rowsOut) ?? [Infinity]));
   }
 
@@ -460,6 +460,24 @@ describe("the work of a page over joins", () => {
   ])("reads the page's rows only: %s", async (_, sql) => {
     // All 600 chats; every message would be 9,000.
     expect(await most(sql)).toBeLessThanOrEqual(CHATS);
+  });
+
+  // The keys of a page are a few kilobytes. A statement that fills its cap is given no more memory,
+  // and without them each of its columns reads every message.
+  it("hands the keys of a page to its subqueries when no memory is left", async () => {
+    const sql = `SELECT c.id, (SELECT max(mi.at) FROM mi WHERE mi.chat = c.id AND mi.n <= c.updated) AS at
+      FROM c ORDER BY c.updated DESC, c.id LIMIT 20`;
+    const governor = new Governor(TIGHT_CAP);
+    vi.spyOn(governor, "tryAdmit").mockReturnValue(null);
+    expect(await most(sql, governor)).toBeLessThanOrEqual(CHATS);
+    // More keys than their readers have room for are left out, and the rows are the same.
+    const all = sql.replace("LIMIT 20", "LIMIT 300");
+    expect(await most(all)).toBeLessThan(MESSAGES * 0.7);
+    expect(await most(all, governor)).toBeGreaterThan(MESSAGES * 0.9);
+    const refused = await stored.execute(all, [], undefined, governor);
+    const given = await stored.execute(all);
+    if (!("batches" in refused) || !("batches" in given)) throw new Error("no rows");
+    expect(text(oracleRows(refused))).toEqual(text(oracleRows(given)));
   });
 
   // The conditions after it and the column read the rows of a condition, so the page's own plan
@@ -513,6 +531,42 @@ describe("the work of a page over joins", () => {
     });
     const [six = 0, nine = 0, twelve = 0] = sizes;
     expect(twelve - nine).toBeLessThanOrEqual((nine - six) * 1.5);
+  });
+
+  // Every operator has buffers, so copies that fit a large cap leave a small one no room to run in.
+  it("copies the rows of conditions within the memory cap", () => {
+    const operatorsOf = (conditions: number, mebibytes: number): number => {
+      const sql = `SELECT o.id, ${String(VALUES[0])} FROM mi AS o WHERE ${Array.from(
+        { length: conditions },
+        (_, k) =>
+          `(SELECT count(*) FROM mi AS l WHERE l.chat = o.chat AND l.at <= o.at + ${String(k)}) > 1`,
+      ).join(" AND ")} ORDER BY o.id LIMIT 5`;
+      const lowered = stored.lowerer.lower(sql, {
+        ...stored.context(),
+        capBytes: mebibytes * 1024 * 1024,
+      });
+      if (lowered.kind !== "query") throw new Error(sql);
+      const { root, pageAttempts = [] } = lowered.plan;
+      return Math.max(
+        ...[root, ...pageAttempts.map((attempt) => attempt.plan)].map(
+          (plan) => operators(plan).length,
+        ),
+      );
+    };
+    for (const conditions of [2, 3, 4, 5]) {
+      const caps = [16, 64, 128, 256, 1024];
+      const sizes = caps.map((cap) => operatorsOf(conditions, cap));
+      const [least = 0] = sizes;
+      // A larger cap never copies less. What is copied stays below an operator for each MiB and
+      // below 256, beside the filters by key that a page adds.
+      expect(sizes).toEqual([...sizes].sort((a, b) => a - b));
+      for (const [at, cap] of caps.entries())
+        expect(
+          (sizes[at] ?? 0) - least,
+          `${String(conditions)} at ${String(cap)}`,
+        ).toBeLessThanOrEqual(1.25 * Math.min(cap, 256));
+    }
+    expect(operatorsOf(3, 128)).toBeGreaterThan(operatorsOf(3, 64));
   });
 
   /** The scans of all messages below `rel`, without the page's own plan if `rel` tries another. */

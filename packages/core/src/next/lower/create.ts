@@ -183,7 +183,13 @@ function planning(
     volatile: false,
     sequences: false,
   };
-  builder = new PlanBuilder(context.catalog, state, context.statistics, context.costs);
+  builder = new PlanBuilder(
+    context.catalog,
+    state,
+    context.statistics,
+    context.costs,
+    context.capBytes,
+  );
   builder.ctes = new SharedCtes(builder, lowerBlock);
   installSubqueries(builder);
   return { builder, state, placeholders };
