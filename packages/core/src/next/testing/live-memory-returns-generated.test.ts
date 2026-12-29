@@ -160,7 +160,9 @@ for (const seed of seedsFor("next-live-memory-returns", [
       const little = close || random() < 0.3;
       reach.reach(little ? "a little memory held" : "nearly all memory held");
       const held = Math.floor(
-        little ? (close ? 4 + random() : 1 + 3 * random()) * MIB : free - (2 + 3 * random()) * MIB,
+        little
+          ? (close ? 4.5 + 2.5 * random() : 1 + 3 * random()) * MIB
+          : free - (2 + 3 * random()) * MIB,
       );
       const hold = async (bytes: number) => {
         const grant = await governor.admit({
