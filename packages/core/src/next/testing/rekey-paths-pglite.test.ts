@@ -485,7 +485,9 @@ class History {
     if (rows.length === 0) return null;
     const moves = draw.chance(0.3);
     const tenant = sure(draw.one(this.#rows("r").filter(({ t }) => t !== DEFAULT)).t);
-    const m = this.#fresh++;
+    // Every row gets a value that no row has had: PostgreSQL would refuse to pass one along.
+    const m = this.#fresh;
+    this.#fresh += 1 + Math.max(...rows.map(({ n }) => sure(n)));
     const where = `WHERE n IN (${rows.map(({ n }) => String(n)).join(", ")})`;
     const text = (t: number): string =>
       `UPDATE ${table.name} SET ${moves ? `t = ${String(t)}, ` : ""}m = ${String(m)} + n ${where}`;
