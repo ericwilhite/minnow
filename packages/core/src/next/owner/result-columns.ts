@@ -80,9 +80,10 @@ export function columnView(type: PhysicalType, flat: WireFlat): ColumnView {
       };
   }
 }
+type Int64Values = Extract<VectorData, { layout: "int64" }>["values"];
 type ValueArray = Uint8Array | Int32Array | Float32Array | Float64Array | BigInt64Array;
 /** The one array of a fixed-width column that parts of it can be copied into whole, and its
- * entries per row. Null for a column of several arrays, and for int64 stored as safe doubles. */
+ * entries per row. Null for a column of several arrays. */
 function fixedWidth(data: VectorData): { values: ValueArray; perRow: number } | null {
   switch (data.layout) {
     case "bool":
@@ -91,7 +92,7 @@ function fixedWidth(data: VectorData): { values: ValueArray; perRow: number } | 
     case "f64":
       return { values: data.values, perRow: 1 };
     case "int64":
-      return data.values.repr === "int64" ? { values: data.values.values, perRow: 1 } : null;
+      return { values: data.values.values, perRow: 1 };
     case "fixed16":
       return { values: data.bytes, perRow: 16 };
     default:
@@ -113,6 +114,8 @@ export function concatFlatColumns(
   let hasValidity = false;
   let totalVarlenBytes = 0;
   let totalRows = 0;
+  const first = flats[0]?.flat.data;
+  const repr = first?.layout === "int64" ? first.values.repr : "safe";
   for (const { flat, rows } of flats) {
     const src = flat.data;
     if (!Number.isInteger(rows) || rows < 0 || rows > flat.length || src.layout !== layout)
@@ -137,10 +140,17 @@ export function concatFlatColumns(
     } else {
       const from = fixedWidth(src);
       if (from === null || from.values.length < rows * from.perRow) return null;
+      // Numbers beside bigints, or a part whose bigint may be in a row left out: `materialize`
+      // finds out whether the column needs bigints.
+      if (
+        src.layout === "int64" &&
+        (src.values.repr !== repr || (repr === "int64" && rows < flat.length))
+      )
+        return null;
     }
   }
   if (totalRows !== totalLength) return null;
-  const data = allocateData(type, totalLength, totalVarlenBytes, "int64");
+  const data = allocateData(type, totalLength, totalVarlenBytes, repr);
   const to = fixedWidth(data);
   const validity = hasValidity ? new Uint32Array(Math.ceil(totalLength / 32)) : null;
   let allValid = true;
@@ -173,6 +183,31 @@ export function concatFlatColumns(
   return { form: "flat", length: totalLength, validity: allValid ? null : validity, data };
 }
 
+/** 64-bit values as numbers until one needs a bigint, and from then on all as bigints. */
+class Int64Column {
+  #numbers: Float64Array | null;
+  #bigints: BigInt64Array | null = null;
+  constructor(length: number) {
+    this.#numbers = new Float64Array(length);
+  }
+  set(at: number, source: Int64Values, row: number): void {
+    if (this.#numbers !== null) {
+      const value = Number(required(source.values[row]));
+      if (Number.isSafeInteger(value)) {
+        this.#numbers[at] = value;
+        return;
+      }
+      this.#bigints = BigInt64Array.from(this.#numbers, BigInt);
+      this.#numbers = null;
+    }
+    if (this.#bigints !== null) this.#bigints[at] = bigAt(source, row);
+  }
+  get values(): Int64Values {
+    if (this.#numbers !== null) return { repr: "safe", values: this.#numbers };
+    return { repr: "int64", values: this.#bigints ?? new BigInt64Array(0) };
+  }
+}
+
 /** Materialization belongs to the consuming client, outside the owner's execution grant.
  * NULL storage is uninterpreted, including unsafe int64/decimal garbage. */
 export function materialize(
@@ -195,7 +230,8 @@ export function materialize(
   const data: VectorData =
     layout === "decimal"
       ? { layout, scale: null, scales, coefficients: { repr: "wide", values: wide }, specials }
-      : allocateData(type, length, bytes, "int64");
+      : allocateData(type, layout === "int64" ? 0 : length, bytes, "safe");
+  const int64 = new Int64Column(layout === "int64" || layout === "interval" ? length : 0);
   // One number or byte a row, whichever array holds them.
   const plain = "values" in data && data.layout !== "int64" ? (data.values as Float64Array) : null;
   const validity = new Uint32Array(Math.ceil(length / 32));
@@ -221,16 +257,22 @@ export function materialize(
         data.bytes.set(value, offset);
         offset += value.length;
       } else if (data.layout === "int64" && source.layout === "int64")
-        data.values.values[i] = bigAt(source.values, row);
+        int64.set(i, source.values, row);
       else if (data.layout === "fixed16" && source.layout === "fixed16")
         data.bytes.set(source.bytes.subarray(row * 16, (row + 1) * 16), i * 16);
       else if (data.layout === "interval" && source.layout === "interval") {
         data.months[i] = required(source.months[row]);
         data.days[i] = required(source.days[row]);
-        data.micros.values[i] = bigAt(source.micros, row);
+        int64.set(i, source.micros, row);
       } else throw new TypeError("Result column layout changed between frames");
     }
     if (data.layout === "varlen") data.offsets[i + 1] = offset;
   }
-  return { form: "flat", length, data, validity: allValid ? null : validity };
+  const filled: VectorData =
+    data.layout === "int64"
+      ? { layout: "int64", values: int64.values }
+      : data.layout === "interval"
+        ? { ...data, micros: int64.values }
+        : data;
+  return { form: "flat", length, data: filled, validity: allValid ? null : validity };
 }

@@ -6,12 +6,14 @@
  * power-of-two varlen slack onto the wire or into live caches.
  */
 import type { FlatVector, Validity, Vector, VectorData } from "../vector/vector.js";
+import { safeFromWords, wordsOf } from "./column-store.js";
 import type { WireFlat } from "./result.js";
 
 const LOOP_COPY_BYTES = 4096;
 const SMALL_COPY = 16;
 
 type Varlen = Extract<VectorData, { layout: "varlen" }>;
+type Int64Values = Extract<VectorData, { layout: "int64" }>["values"];
 
 interface ResolvedColumn {
   /** 0 flat, 1 constant, 2 dictionary. */
@@ -392,6 +394,36 @@ function packSlot(
   return col.form === 0 ? row : (col.codes?.[row] ?? 0);
 }
 
+/**
+ * 64-bit values as numbers if every one is a safe integer (a NULL row is 0), else all as bigints.
+ * Column views promise this whatever the executor computed them in: a sum over updated rows is
+ * a bigint there although its value is small.
+ */
+function packInt64(
+  col: ResolvedColumn,
+  src: BigInt64Array,
+  selection: Uint16Array | null,
+  at: number,
+  n: number,
+  validity: Uint32Array | null,
+): Int64Values {
+  const words = wordsOf(src);
+  const safe = new Float64Array(n);
+  let done = 0;
+  for (; done < n; done++) {
+    if (validity !== null && !isValidBit(validity, done)) continue;
+    const slot = packSlot(col, selection, at, done) * 2;
+    const value = safeFromWords(words[slot] ?? 0, words[slot + 1] ?? 0);
+    if (Number.isNaN(value)) break;
+    safe[done] = value;
+  }
+  if (done === n) return { repr: "safe", values: safe };
+  const exact = new BigInt64Array(safe.buffer);
+  if (col.form === 0 && selection === null) exact.set(src.subarray(at, at + n), 0);
+  else for (let i = 0; i < n; i++) exact[i] = src[packSlot(col, selection, at, i)] ?? 0n;
+  return { repr: "int64", values: exact };
+}
+
 /** Allocates exact-sized buffers and copies `plan.rows` rows into wire-ready `WireFlat` columns. */
 export function materializePackedFrame(
   plan: PackedFramePlan,
@@ -482,16 +514,8 @@ export function materializePackedFrame(
           }
           data = { layout: "int64", values: { repr: "safe", values: dst } };
         } else {
-          const dst = new BigInt64Array(n);
-          const src = srcData.values.values;
-          if (col.form === 1) {
-            if (!hasNulls) dst.fill(src[0] ?? 0n);
-          } else if (flatDense) {
-            dst.set(src.subarray(at, at + n), 0);
-          } else {
-            for (let i = 0; i < n; i++) dst[i] = src[packSlot(col, selection, at, i)] ?? 0n;
-          }
-          data = { layout: "int64", values: { repr: "int64", values: dst } };
+          const values = packInt64(col, srcData.values.values, selection, at, n, validity);
+          data = { layout: "int64", values };
         }
         break;
       }
@@ -540,26 +564,23 @@ export function materializePackedFrame(
           }
           data = { layout: "interval", months, days, micros: { repr: "safe", values: micros } };
         } else {
-          const micros = new BigInt64Array(n);
           if (col.form === 1) {
             if (!hasNulls) {
               months.fill(srcData.months[0] ?? 0);
               days.fill(srcData.days[0] ?? 0);
-              micros.fill(srcData.micros.values[0] ?? 0n);
             }
           } else if (flatDense) {
             months.set(srcData.months.subarray(at, at + n), 0);
             days.set(srcData.days.subarray(at, at + n), 0);
-            micros.set(srcData.micros.values.subarray(at, at + n), 0);
           } else {
             for (let i = 0; i < n; i++) {
               const s = packSlot(col, selection, at, i);
               months[i] = srcData.months[s] ?? 0;
               days[i] = srcData.days[s] ?? 0;
-              micros[i] = srcData.micros.values[s] ?? 0n;
             }
           }
-          data = { layout: "interval", months, days, micros: { repr: "int64", values: micros } };
+          const micros = packInt64(col, srcData.micros.values, selection, at, n, validity);
+          data = { layout: "interval", months, days, micros };
         }
         break;
       }
@@ -603,17 +624,11 @@ export function materializePackedFrame(
             specials,
           };
         } else if (srcC.repr === "int64") {
-          const dst = new BigInt64Array(n);
-          const src = srcC.values;
-          if (col.form === 1) {
-            if (!hasNulls) dst.fill(src[0] ?? 0n);
-          } else if (flatDense) dst.set(src.subarray(at, at + n), 0);
-          else for (let i = 0; i < n; i++) dst[i] = src[packSlot(col, selection, at, i)] ?? 0n;
           data = {
             layout: "decimal",
             scale: srcDec.scale,
             scales,
-            coefficients: { repr: "int64", values: dst },
+            coefficients: packInt64(col, srcC.values, selection, at, n, validity),
             specials,
           };
         } else if (srcC.repr === "int128") {

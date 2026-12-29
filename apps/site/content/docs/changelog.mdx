@@ -567,6 +567,9 @@ written by 0.x or a beta are refused and left unchanged.
 
 ### Fixed
 
+- **Numbers in column views (`@minnowdb/core`).** `result.column()` gives numbers for a `BIGINT`,
+  timestamp or interval column unless a value needs a `bigint`, as documented. It gave a
+  `BigInt64Array` for results that came in several parts, and after an `UPDATE`.
 - **A query that never ended (`@minnowdb/core`).** A query that built several `JSON_OBJECT` values
   beside about 70 or more text columns could hang the database, even on empty tables. It now returns.
 - **Two tabs at the same moment (`@minnowdb/core`).** With strict durability, a statement that met

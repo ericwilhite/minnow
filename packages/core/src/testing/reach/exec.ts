@@ -1783,6 +1783,32 @@ export const PROJECTION_ARRAY_STEP_REACH = [
   "element NULL",
 ] as const;
 
+export const RESULT_PACK_INT64_REACH = [
+  "BIGINT",
+  "INTERVAL",
+  "NUMERIC",
+  "flat",
+  "constant",
+  "dictionary",
+  "sparse",
+  "part of a batch",
+  "all numbers",
+  "a value needs a bigint",
+  "only a NULL row's leftover needs a bigint",
+] as const;
+
+export const RESULT_JOIN_INT64_REACH = [
+  "TIMESTAMPTZ",
+  "INTERVAL",
+  "parts of numbers",
+  "parts of bigints",
+  "numbers beside bigints",
+  "a part's last rows left out",
+  "copied whole",
+  "all numbers",
+  "a value needs a bigint",
+] as const;
+
 export const PIPELINE_ABORT_WAIT_REACH = [
   "already aborted",
   "abort during wait",
