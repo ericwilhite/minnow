@@ -45,6 +45,7 @@ import type {
 } from "../access/snapshot.js";
 import { MEMORY_CHUNK_ROWS, resumeRow } from "../access/snapshot.js";
 import type { MaybePromise } from "../access/key-index.js";
+import type { PhysicalType } from "../types.js";
 import { allocateSelection } from "../vector/validity.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
@@ -58,10 +59,79 @@ function endMemoryBorrow(segment: MemorySegment): void {
   (segment as MemorySegment & { endBorrow?: () => void }).endBorrow?.();
 }
 
+function fixedLayoutWidth(layout: string): number {
+  switch (layout) {
+    case "bool":
+      return 1;
+    case "i32":
+    case "f32":
+      return 4;
+    case "f64":
+    case "int64":
+      return 8;
+    case "fixed16":
+    case "interval":
+    case "decimal":
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Checks whether the rows referenced by `selection` (or all `length` rows when `selection === null`)
+ * in resident `vectors` fit within `targetBytes` without allocating. Always allows 1 row.
+ */
+function residentFitsTarget(
+  vectors: readonly Vector[],
+  length: number,
+  selection: Selection | null,
+  targetBytes: number,
+): boolean {
+  const rowCount = selection === null ? length : selection.count;
+  if (rowCount <= 1) return true;
+  // Fast O(columns) upper bound using total chunk varlen span.
+  let upperBytes = 0;
+  let hasVarlen = false;
+  for (const v of vectors) {
+    if (v.form !== "flat") continue;
+    const d = v.data;
+    if (d.layout === "varlen") {
+      hasVarlen = true;
+      upperBytes += rowCount * 4 + ((d.offsets[length] ?? 0) - (d.offsets[0] ?? 0));
+    } else {
+      upperBytes += rowCount * fixedLayoutWidth(d.layout);
+    }
+  }
+  if (upperBytes <= targetBytes) return true;
+  if (selection === null || !hasVarlen) return false;
+  // Tight per-selected-row varlen sum for sparse selections over wide-string chunks.
+  let exactBytes = 0;
+  const rows = selection.rows;
+  for (const v of vectors) {
+    if (v.form !== "flat") continue;
+    const d = v.data;
+    if (d.layout === "varlen") {
+      exactBytes += rowCount * 4;
+      const offsets = d.offsets;
+      for (let i = 0; i < rowCount; i++) {
+        const r = rows[i] ?? 0;
+        exactBytes += (offsets[r + 1] ?? 0) - (offsets[r] ?? 0);
+        if (exactBytes > targetBytes) return false;
+      }
+    } else {
+      exactBytes += rowCount * fixedLayoutWidth(d.layout);
+      if (exactBytes > targetBytes) return false;
+    }
+  }
+  return exactBytes <= targetBytes;
+}
+
 export class MemorySegmentScan implements BatchSource {
   #maxRows = MEMORY_CHUNK_ROWS;
   readonly #segments: readonly MemorySegment[];
   readonly #columnIds: readonly number[];
+  readonly #types: readonly PhysicalType[];
   #out: readonly ChunkOutput[];
   readonly #owned: MemoryOutputs | null;
   #hint: MemoryReadHint | null = null;
@@ -78,6 +148,8 @@ export class MemorySegmentScan implements BatchSource {
   /** The current segment's deletions; undefined until read. */
   #deletions: DeletionVector | null | undefined = undefined;
   #aborted = false;
+  /** Segment currently holding a zero-copy resident borrow for the last emitted batch. */
+  #borrowed: MemorySegment | null = null;
   /** Where the last batch came from: its segment and the position of its slot 0. */
   #lastSegment = -1;
   #lastStart = 0;
@@ -85,6 +157,7 @@ export class MemorySegmentScan implements BatchSource {
   /** Chunk index already pre-filtered via zero-copy resident borrow, so we never run it twice. */
   #prefilteredChunk = -1;
   readonly #filterColumns: readonly number[] | undefined;
+  readonly #filterColMask: Uint8Array | null;
   readonly #probeVectors: Vector[] | null;
   readonly #compactSparse: boolean;
   readonly #sparseVectors: Vector[] | null;
@@ -94,13 +167,14 @@ export class MemorySegmentScan implements BatchSource {
 
   /**
    * `columnIds` are declared columns of the table snapshot; `out[c]` are the scan's own buffers
-   * (from its grant) that a re-pointed chunk decodes into, one per column; `selection`, of at
-   * least `MEMORY_CHUNK_ROWS` rows, is the scan's own too when given (else made here).
+   * (from its grant) that a re-pointed chunk decodes into, one per column (or just `PhysicalType`s
+   * when `bounded` is supplied and `MemoryOutputs` allocates lazily); `selection`, of at least
+   * `MEMORY_CHUNK_ROWS` rows, is the scan's own too when given (else made here).
    */
   constructor(
     segments: readonly MemorySegment[],
     columnIds: readonly number[],
-    out: readonly ChunkOutput[],
+    out: readonly ChunkOutput[] | readonly PhysicalType[],
     selection?: Selection,
     /** Select active rows in input order before bounding the returned interval. */
     readonly selectRows?: (batch: Batch) => Selection,
@@ -116,14 +190,10 @@ export class MemorySegmentScan implements BatchSource {
     this.#selection = selection ?? allocateSelection(MEMORY_CHUNK_ROWS);
     this.#segments = segments;
     this.#columnIds = columnIds;
-    this.#out = out;
+    this.#types = out.map((item) => ("flat" in item ? item.flat.type : item));
+    this.#out = bounded === undefined ? (out as readonly ChunkOutput[]) : [];
     this.#owned =
-      bounded === undefined
-        ? null
-        : new MemoryOutputs(
-            out.map((o) => o.flat.type),
-            bounded.context.budget,
-          );
+      bounded === undefined ? null : new MemoryOutputs(this.#types, bounded.context.budget);
     this.#vectors = new Array<Vector>(columnIds.length);
     this.#results = new Array<ChunkResult | undefined>(columnIds.length);
     this.#filterColumns =
@@ -133,16 +203,32 @@ export class MemorySegmentScan implements BatchSource {
       filterColumns.length <= columnIds.length
         ? filterColumns
         : undefined;
-    this.#probeVectors =
-      this.#filterColumns !== undefined ? new Array<Vector>(columnIds.length) : null;
+    if (this.#filterColumns !== undefined) {
+      this.#probeVectors = new Array<Vector>(columnIds.length);
+      const mask = new Uint8Array(columnIds.length);
+      for (const pos of this.#filterColumns) mask[pos] = 1;
+      this.#filterColMask = mask;
+    } else {
+      this.#probeVectors = null;
+      this.#filterColMask = null;
+    }
     this.#compactSparse = compactSparse && bounded !== undefined;
     this.#sparseVectors = this.#compactSparse ? new Array<Vector>(columnIds.length) : null;
+  }
+
+  #releaseBorrow(): void {
+    if (this.#borrowed !== null) {
+      endMemoryBorrow(this.#borrowed);
+      this.#borrowed = null;
+    }
   }
 
   /** Cap active rows after selection, keeping the unconsumed suffix of the borrowed chunk. */
   next(maxRows = MEMORY_CHUNK_ROWS): MaybePromise<SourceItem | null> {
     if (!Number.isSafeInteger(maxRows) || maxRows <= 0)
       throw new RangeError("positive memory-scan row bound required");
+    // The previous batch's borrow has ended.
+    this.#releaseBorrow();
     this.#maxRows = maxRows;
     for (;;) {
       if (this.#aborted) return null;
@@ -232,11 +318,10 @@ export class MemorySegmentScan implements BatchSource {
               let store = this.#sparseStore;
               if (store === null || store.chunkRows < liveCount) {
                 store?.close();
-                store = new ColumnStore(
-                  this.#out.map((o) => o.flat.type),
-                  this.bounded.context.budget,
-                  { chunkRows, varlenBytes: 256 },
-                );
+                store = new ColumnStore(this.#types, this.bounded.context.budget, {
+                  chunkRows,
+                  varlenBytes: 256,
+                });
                 this.#sparseStore = store;
               } else {
                 store.reset();
@@ -262,9 +347,11 @@ export class MemorySegmentScan implements BatchSource {
           }
         }
       }
-      // Zero-copy resident chunk pre-filter: evaluate `selectRows` on only the filter columns
-      // while the memtable chunk is resident. Skips non-matching chunks with zero copies and
-      // narrows bounded reads to `[firstMatch, lastMatch + 1)` on matching chunks.
+      // Zero-copy resident chunk pre-filter + direct borrow: evaluate `selectRows` once on only
+      // the filter columns while the memtable chunk is resident. Skips non-matching chunks without
+      // touching other columns; on matching chunks borrows remaining resident columns directly for
+      // the duration of this batch (no `copyMemoryRun`, no second filter pass) when the selected
+      // rows fit `targetBytes`, falling back to narrowed bounded reads otherwise.
       // Disabled whenever `maxRows` is bounded (< MEMORY_CHUNK_ROWS) so a predicate that can
       // throw (e.g. `WHERE 100 / x = 10 LIMIT 1`) is never evaluated past LIMIT.
       if (
@@ -273,6 +360,7 @@ export class MemorySegmentScan implements BatchSource {
         this.bounded !== undefined &&
         this.selectRows !== undefined &&
         this.#filterColumns !== undefined &&
+        this.#filterColMask !== null &&
         this.#probeVectors !== null &&
         segment.portableChunk !== undefined
       ) {
@@ -280,6 +368,7 @@ export class MemorySegmentScan implements BatchSource {
         const alreadyBorrowing =
           (segment as MemorySegment & { readonly borrowing?: boolean }).borrowing === true;
         let borrowed = false;
+        let keptBorrow = false;
         let allResident = true;
         try {
           for (const colPos of this.#filterColumns) {
@@ -298,15 +387,12 @@ export class MemorySegmentScan implements BatchSource {
           }
           if (allResident) {
             this.#prefilteredChunk = this.#chunk;
-            const liveSel = this.#select(
-              this.#start,
-              Math.min(length, this.#liveEnd) - this.#start,
-              length,
-            );
+            const liveLimit = Math.min(length, this.#liveEnd);
+            const liveSel = this.#select(this.#start, liveLimit - this.#start, length);
             let matched: Selection | null = null;
             try {
               matched = this.selectRows({
-                length,
+                length: liveLimit,
                 columns: this.#probeVectors,
                 selection: liveSel,
               });
@@ -321,14 +407,143 @@ export class MemorySegmentScan implements BatchSource {
                 this.#liveEnd = MEMORY_CHUNK_ROWS;
                 continue;
               }
+              // Borrow remaining projected columns in place so matching rows need no copyMemoryRun
+              // or duplicate filter pass.
+              let allProjectedResident = true;
+              for (let c = 0; c < this.#columnIds.length; c++) {
+                if (this.#filterColMask[c] === 1) {
+                  const vec = this.#probeVectors[c];
+                  if (vec === undefined) {
+                    allProjectedResident = false;
+                    break;
+                  }
+                  this.#vectors[c] = vec;
+                  continue;
+                }
+                const pChunk = segment.portableChunk(this.#columnIds[c] ?? -1, this.#chunk);
+                if (isPromise(pChunk)) {
+                  pChunk.catch(() => undefined);
+                  allProjectedResident = false;
+                  break;
+                }
+                if (pChunk.kind !== "resident" || pChunk.firstRow !== chunkFirst) {
+                  allProjectedResident = false;
+                  break;
+                }
+                borrowed = true;
+                this.#vectors[c] = pChunk.vector;
+              }
+              if (
+                allProjectedResident &&
+                residentFitsTarget(this.#vectors, liveLimit, matched, this.bounded.targetBytes)
+              ) {
+                if (matched !== this.#selection) {
+                  this.#selection.rows.set(matched.rows.subarray(0, matched.count));
+                  this.#selection.count = matched.count;
+                }
+                const denseAll =
+                  this.#selection.count === liveLimit &&
+                  this.#selection.rows[0] === 0 &&
+                  this.#selection.rows[liveLimit - 1] === liveLimit - 1;
+                this.#lastSegment = segment.index;
+                this.#lastStart = chunkFirst;
+                this.#chunk += 1;
+                this.#start = 0;
+                this.#liveEnd = MEMORY_CHUNK_ROWS;
+                this.#prefilteredChunk = -1;
+                if (borrowed && !alreadyBorrowing) {
+                  this.#borrowed = segment;
+                  keptBorrow = true;
+                }
+                return {
+                  batch: {
+                    length: liveLimit,
+                    columns: this.#vectors,
+                    selection: denseAll ? null : this.#selection,
+                  },
+                };
+              }
               this.#start = matched.rows[0] ?? this.#start;
-              this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+              this.#liveEnd = (matched.rows[matched.count - 1] ?? liveLimit - 1) + 1;
             }
           } else {
             this.#prefilteredChunk = this.#chunk;
           }
         } finally {
-          if (borrowed && !alreadyBorrowing) endMemoryBorrow(segment);
+          if (borrowed && !alreadyBorrowing && !keptBorrow) endMemoryBorrow(segment);
+        }
+      }
+      // Zero-copy resident borrow for unfiltered dense chunks (excluding sparse deletion masks
+      // handled by compactSparse/readHint above).
+      const sparseDeletions =
+        this.#deletions !== null &&
+        this.#selection.count > 0 &&
+        this.#selection.count * 4 < this.#liveEnd - this.#start;
+      if (
+        this.selectRows === undefined &&
+        !sparseDeletions &&
+        this.bounded !== undefined &&
+        this.#columnIds.length > 0 &&
+        segment.portableChunk !== undefined
+      ) {
+        const chunkFirst = this.#chunk * MEMORY_CHUNK_ROWS;
+        const alreadyBorrowing =
+          (segment as MemorySegment & { readonly borrowing?: boolean }).borrowing === true;
+        let borrowed = false;
+        let keptBorrow = false;
+        let allResident = true;
+        try {
+          for (let c = 0; c < this.#columnIds.length; c++) {
+            const pChunk = segment.portableChunk(this.#columnIds[c] ?? -1, this.#chunk);
+            if (isPromise(pChunk)) {
+              pChunk.catch(() => undefined);
+              allResident = false;
+              break;
+            }
+            if (pChunk.kind !== "resident" || pChunk.firstRow !== chunkFirst) {
+              allResident = false;
+              break;
+            }
+            borrowed = true;
+            this.#vectors[c] = pChunk.vector;
+          }
+          if (allResident) {
+            const limitEnd = Math.min(length, this.#liveEnd);
+            const spanCount = limitEnd - this.#start;
+            let sel = this.#select(this.#start, spanCount, length);
+            let nextEnd = limitEnd;
+            if (sel === null) {
+              if (limitEnd < length || spanCount > maxRows) {
+                const take = Math.min(spanCount, maxRows);
+                for (let k = 0; k < take; k++) this.#selection.rows[k] = this.#start + k;
+                this.#selection.count = take;
+                sel = this.#selection;
+                nextEnd = this.#start + take;
+              }
+            } else if (sel.count > maxRows) {
+              nextEnd = (sel.rows[maxRows - 1] ?? maxRows - 1) + 1;
+              sel.count = maxRows;
+            }
+            if (residentFitsTarget(this.#vectors, length, sel, this.bounded.targetBytes)) {
+              this.#lastSegment = segment.index;
+              this.#lastStart = chunkFirst;
+              if (nextEnd >= limitEnd) {
+                this.#chunk += 1;
+                this.#start = 0;
+                this.#liveEnd = MEMORY_CHUNK_ROWS;
+                this.#prefilteredChunk = -1;
+              } else {
+                this.#start = nextEnd;
+              }
+              if (borrowed && !alreadyBorrowing) {
+                this.#borrowed = segment;
+                keptBorrow = true;
+              }
+              return { batch: { length, columns: this.#vectors, selection: sel } };
+            }
+          }
+        } finally {
+          if (borrowed && !alreadyBorrowing && !keptBorrow) endMemoryBorrow(segment);
         }
       }
       // The previous batch's borrow has ended: its varlen bytes may be reused.
@@ -537,6 +752,7 @@ export class MemorySegmentScan implements BatchSource {
   /** The enclosing source calls after its pending read drained and the borrow ended. */
   close(): void {
     this.#aborted = true;
+    this.#releaseBorrow();
     this.#out = [];
     this.#vectors.length = 0;
     this.#results.fill(undefined);

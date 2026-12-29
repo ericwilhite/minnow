@@ -795,3 +795,233 @@ it("compact-copies sparse resident MemorySegment selections without full-span re
   }
   expect(allocated).toBe(0);
 });
+
+it("borrows resident chunks zero-copy for filtered and unfiltered scans, ends borrow on next/close, and falls back when targetBytes is exceeded", async () => {
+  const rows = 256;
+  const colG = allocateFlat(INT, rows);
+  const colV = allocateFlat(INT, rows);
+  if (colG.data.layout !== "i32" || colV.data.layout !== "i32")
+    throw new Error("unexpected layouts");
+  colG.length = rows;
+  colV.length = rows;
+  const enc = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const offsets = new Int32Array(rows + 1);
+  let off = 0;
+  offsets[0] = 0;
+  for (let i = 0; i < rows; i++) {
+    colG.data.values[i] = i % 16;
+    colV.data.values[i] = i * 3;
+    // Non-matching rows (g !== 5) carry wide 4 KiB strings; matching rows carry short strings.
+    const payload = enc.encode(i % 16 === 5 ? `hit-${String(i)}` : "x".repeat(4096));
+    chunks.push(payload);
+    off += payload.byteLength;
+    offsets[i + 1] = off;
+  }
+  const bigArena = new Uint8Array(off);
+  let pos = 0;
+  for (const part of chunks) {
+    bigArena.set(part, pos);
+    pos += part.byteLength;
+  }
+  const colText: Vector = {
+    form: "flat",
+    type: { kind: "text" },
+    length: rows,
+    validity: null,
+    data: { layout: "varlen", offsets, bytes: bigArena },
+  };
+
+  let borrowing = false;
+  let endBorrowCalls = 0;
+  let readHintCalls = 0;
+  let portableCalls = 0;
+  let selectCalls = 0;
+
+  const vectors = [colG, colV, colText];
+  const segment: MemorySegment & { readonly borrowing: boolean; endBorrow(): void } = {
+    kind: "memory",
+    index: 0,
+    rowCount: rows,
+    liveRowCount: rows,
+    get borrowing() {
+      return borrowing;
+    },
+    endBorrow() {
+      endBorrowCalls++;
+      borrowing = false;
+    },
+    deletions: () => null,
+    statistics: () => null,
+    pages: () => [],
+    portableChunk(columnId, chunk) {
+      portableCalls++;
+      borrowing = true;
+      const vector = vectors[columnId - 1];
+      if (vector === undefined) throw new RangeError("missing column");
+      return {
+        kind: "resident",
+        vector,
+        firstRow: chunk * MEMORY_CHUNK_ROWS,
+      };
+    },
+    readHint(request) {
+      readHintCalls++;
+      const count = Math.min(request.maxRows, rows - request.startRow);
+      return {
+        request,
+        rowCount: count,
+        outputBytes: count * 16,
+        outputs: request.columns.map((columnId) => ({
+          columnId,
+          row: request.startRow,
+          rows: count,
+          varlenBytes: columnId === 3 ? 64 * 1024 : 0,
+          bytes: columnId === 3 ? 64 * 1024 : count * 4,
+          shape: {
+            layout: columnId === 3 ? ("varlen" as const) : ("i32" as const),
+            validity: false,
+            integer: null,
+            scales: false,
+            scale: null,
+            specials: false,
+          },
+        })),
+        residentBytes: 0,
+        scratchBytes: 0,
+        ioBytes: 0,
+        oversized: false,
+        token: {},
+      };
+    },
+    chunk(columnId, _chunk, out, startRow = 0) {
+      const src = vectors[columnId - 1];
+      if (src === undefined) throw new RangeError("missing column");
+      const count = rows - startRow;
+      out.flat.length = count;
+      if (src.data.layout === "i32" && out.flat.data.layout === "i32") {
+        for (let i = 0; i < count; i++)
+          out.flat.data.values[i] = src.data.values[startRow + i] ?? 0;
+      }
+      return {
+        vector: out.flat,
+        firstRow: startRow,
+        rowCount: count,
+        complete: true,
+        reason: null,
+      };
+    },
+  };
+
+  const budget: ByteCharge = { allocate: () => true, free: () => undefined };
+  const makeBounded = (targetBytes: number) => ({
+    context: {
+      pages: {
+        peek: () => null,
+        read: () => Promise.resolve({ bytes: [], release: () => undefined }),
+      },
+      budget,
+      signal: new AbortController().signal,
+    },
+    targetBytes,
+  });
+
+  // 1. Filtered zero-copy borrow: non-matching rows exceed 64 KiB, but the 16 matching rows
+  //    total < 1 KiB, so exact selected-row check borrows directly with 0 readHint and 1 filter pass.
+  const outSel: Selection = { rows: new Uint16Array(MEMORY_CHUNK_ROWS), count: 0 };
+  const filtered = new MemorySegmentScan(
+    [segment],
+    [1, 2, 3],
+    [INT, INT, { kind: "text" }],
+    undefined,
+    (batch) => {
+      selectCalls++;
+      const g = batch.columns[0];
+      let n = 0;
+      if (g?.form === "flat" && g.data.layout === "i32") {
+        for (let i = 0; i < batch.length; i++) {
+          if (g.data.values[i] === 5) outSel.rows[n++] = i;
+        }
+      }
+      outSel.count = n;
+      return outSel;
+    },
+    makeBounded(64 * 1024),
+    [0],
+    true,
+  );
+  try {
+    const item = await filtered.next(MEMORY_CHUNK_ROWS);
+    expect(readHintCalls).toBe(0);
+    expect(selectCalls).toBe(1);
+    expect(portableCalls).toBe(3); // 1 filter col + 2 remaining cols, no re-borrow of col 0
+    expect(borrowing).toBe(true);
+    expect(item?.batch.selection?.count).toBe(16);
+    expect(item?.batch.columns[0]).toBe(colG);
+    expect(item?.batch.columns[2]).toBe(colText);
+    expect(await filtered.next(MEMORY_CHUNK_ROWS)).toBeNull();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+  } finally {
+    filtered.close();
+  }
+
+  // 2. Unfiltered dense zero-copy borrow with maxRows continuation (256 rows in steps of 100).
+  readHintCalls = 0;
+  endBorrowCalls = 0;
+  portableCalls = 0;
+  const unfiltered = new MemorySegmentScan(
+    [segment],
+    [1, 2],
+    [INT, INT],
+    undefined,
+    undefined,
+    makeBounded(64 * 1024),
+    undefined,
+    true,
+  );
+  try {
+    const seen: number[] = [];
+    for (let item = await unfiltered.next(100); item !== null; item = await unfiltered.next(100)) {
+      const sel = item.batch.selection;
+      const col = item.batch.columns[0];
+      expect(col).toBe(colG);
+      if (col?.form === "flat" && col.data.layout === "i32") {
+        const count = sel === null ? item.batch.length : sel.count;
+        for (let k = 0; k < count; k++) {
+          const r = sel === null ? k : (sel.rows[k] ?? 0);
+          seen.push(col.data.values[r] ?? 0);
+        }
+      }
+    }
+    expect(seen.length).toBe(rows);
+    expect(readHintCalls).toBe(0);
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBeGreaterThanOrEqual(3);
+  } finally {
+    unfiltered.close();
+  }
+
+  // 3. Unfiltered oversized chunk (colText ~1 MiB > 64 KiB targetBytes) falls back cleanly.
+  readHintCalls = 0;
+  endBorrowCalls = 0;
+  const oversized = new MemorySegmentScan(
+    [segment],
+    [1, 2, 3],
+    [INT, INT, { kind: "text" }],
+    undefined,
+    undefined,
+    makeBounded(64 * 1024),
+    undefined,
+    true,
+  );
+  try {
+    const item = await oversized.next(MEMORY_CHUNK_ROWS);
+    expect(item).not.toBeNull();
+    expect(readHintCalls).toBe(1);
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+  } finally {
+    oversized.close();
+  }
+});

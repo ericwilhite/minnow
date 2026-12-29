@@ -2160,3 +2160,25 @@ export const JOIN_WIDE_PRESSURE_REACH = [
   "RIGHT JOIN",
   "FULL JOIN",
 ] as const;
+
+/** next/testing/resident-scan-pglite.test.ts: zero-copy resident memtable scans against PGlite. */
+export const RESIDENT_SCAN_REACH = [
+  "filtered-sparse",
+  "filtered-dense",
+  "filtered-empty",
+  "filtered-all-match",
+  "unfiltered-full",
+  "unfiltered-limit",
+  "with-deletions",
+  "with-trailing-deletions",
+  "with-added-column",
+  "with-wide-strings",
+  "error-limit-prefix",
+  "error-raised",
+  "concurrent-writer-append",
+  "concurrent-writer-rollback",
+  "concurrent-flush-during-cursor",
+  "cap-32m",
+  "cap-64m",
+  "cap-128m",
+] as const;

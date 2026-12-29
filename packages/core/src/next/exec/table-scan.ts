@@ -706,7 +706,7 @@ export class TableScan implements BatchSource {
   #memoryScan: MemorySegmentScan | null = null;
   #memoryFilterRetired = 0;
   /** Memory segments' staging (re-pointed chunks decode into it) and selection, charged. */
-  #memoryOut: { out: ChunkOutput[]; selection: Selection; bytes: number } | null = null;
+  #memoryOut: { out: ChunkOutput[] | null; selection: Selection; bytes: number } | null = null;
   #memColumns: Vector[] | null = null;
   #loan: Loan | null = null;
   readonly #readAbort = ownedController();
@@ -1243,8 +1243,25 @@ export class TableScan implements BatchSource {
 
   // ── Memory segments ──
 
-  #memoryBuffers(): { out: ChunkOutput[]; selection: Selection } {
+  #memoryBuffers(): { out: ChunkOutput[] | null; selection: Selection } {
     if (this.#memoryOut !== null) return this.#memoryOut;
+    if (this.#options.boundedMemory === true) {
+      // Bounded memory scans allocate output buffers lazily via `MemoryOutputs` only when falling
+      // back from zero-copy resident borrowing; avoid upfront per-column 2,048-row flat staging.
+      const bytes = MEMORY_CHUNK_ROWS * 2;
+      this.#memory.take(bytes);
+      try {
+        this.#memoryOut = {
+          out: null,
+          selection: allocateSelection(MEMORY_CHUNK_ROWS),
+          bytes,
+        };
+      } catch (error) {
+        this.#memory.give(bytes);
+        throw error;
+      }
+      return this.#memoryOut;
+    }
     const bytes = memoryScanBufferBytes(this.#types);
     this.#memory.take(bytes);
     try {
@@ -1305,7 +1322,7 @@ export class TableScan implements BatchSource {
       this.#memoryScan = new MemorySegmentScan(
         [segment],
         this.#options.columns,
-        out,
+        out ?? this.#types,
         selection,
         this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
