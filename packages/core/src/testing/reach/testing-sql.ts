@@ -7249,6 +7249,17 @@ export const GROUPING_SET_VIEW_REACH = [
   "a view of the view",
 ] as const;
 
+/** The forms of concurrent-reads-generated.test.ts that must return rows beside other statements. */
+export const CONCURRENT_READS_REACH = [
+  "one key",
+  "several keys",
+  "a range of keys",
+  "a second index",
+  "a scan",
+  "a join",
+  "beside another",
+] as const;
+
 /** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */
 export const FAST_POINT_SUBQUERY_REACH = [
   "same-table subquery",
