@@ -44,6 +44,11 @@ class Native {
     Object.assign(this, silent());
   }
 }
+/** A page at `baseURI`. */
+const at = (baseURI: string) => {
+  vi.stubGlobal("document", { baseURI });
+};
+const FIRST_MS = 480;
 const plain: PropertyDescriptor = {
   value: Native,
   configurable: true,
@@ -56,6 +61,7 @@ const started = (
   response: (signal: AbortSignal) => Promise<Response>,
   own: PropertyDescriptor = plain,
 ) => {
+  at("https://app.example/");
   vi.stubGlobal("Worker", Native);
   Object.defineProperty(globalThis, "Worker", own);
   const asked: string[] = [];
@@ -70,7 +76,7 @@ const started = (
   return {
     asked,
     modes,
-    file: (enough = new AbortController().signal) => handle.file?.(enough, 60),
+    file: (enough = new AbortController().signal) => handle.file?.(enough, 60, FIRST_MS),
   };
 };
 const URL_OF_FILE = "https://app.example/worker.js";
@@ -99,6 +105,31 @@ it("is fetched in the default cache mode: in WebKit no-store leaves a download t
   const { modes, file } = started(create, loads);
   await file();
   expect(modes).toEqual([undefined]);
+});
+
+it("never came if there was no first byte in time", async () => {
+  const { file } = started(create, () => sleep(2_000).then(() => new Response("")));
+  // A `fetch` that was aborted rejects.
+  const { fetch } = globalThis;
+  vi.stubGlobal("fetch", (url: string, init: { signal: AbortSignal }) =>
+    Promise.race([
+      fetch(url, init),
+      new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason as Error));
+      }),
+    ]),
+  );
+  expect(await Promise.race([file(), sleep(1_500)])).toBe(null);
+});
+
+it("is the one that the page's address named when the worker was made", async () => {
+  const { asked, file } = started(() => {
+    at("https://app.example/orders/");
+    return new Worker("./worker.js");
+  }, loads);
+  at("https://app.example/customers/7/");
+  await file();
+  expect(asked).toEqual(["https://app.example/orders/worker.js"]);
 });
 
 it("is not fetched any longer once that is enough", async () => {
@@ -212,7 +243,7 @@ it("is the right one for two databases, also if one opens while the other is mad
   const start = (make: () => Worker) => workerOwner(make, { mobile: false })(init());
   const { asked } = started(create, loads);
   const enough = new AbortController().signal;
-  for (const handle of [start(make(0)), start(make(1))]) await handle.file?.(enough, 60);
+  for (const handle of [start(make(0)), start(make(1))]) await handle.file?.(enough, 60, FIRST_MS);
   expect(asked).toEqual(urls);
   let inner: ReturnType<typeof start> | null = null;
   const outer = start(() => {
@@ -221,7 +252,7 @@ it("is the right one for two databases, also if one opens while the other is mad
   });
   expect(globalThis.Worker).toBe(Native);
   for (const handle of [inner as ReturnType<typeof start> | null, outer])
-    await handle?.file?.(enough, 60);
+    await handle?.file?.(enough, 60, FIRST_MS);
   expect(asked).toEqual([...urls, ...urls]);
 });
 

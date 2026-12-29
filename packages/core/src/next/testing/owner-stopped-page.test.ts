@@ -454,6 +454,26 @@ it.each(
   },
 );
 
+it("a server never answers: only one worker of a call gets the long wait for a first byte", async () => {
+  const waits: number[] = [];
+  const tab = open({ brokerBoundMs: 200, unresponsiveAfterMs: 50 });
+  tab.loadMs = 60_000;
+  tab.file = async (_, __, firstMs) => {
+    waits.push(firstMs);
+    await sleep(firstMs);
+    return null;
+  };
+  const call = () => expect(tab.db.query("SELECT 1")).rejects.toBeInstanceOf(OwnerUnreachableError);
+  const began = performance.now();
+  await call();
+  // A first word within 200, 400, 800 and 1,600 ms, and once 1,600 ms for a byte.
+  expect(performance.now() - began).toBeGreaterThan(4_500);
+  expect(performance.now() - began).toBeLessThan(5_800);
+  expect([waits, tab.starts]).toEqual([[1_600], 4]);
+  await call();
+  await until(() => waits.length === 2, 5_000);
+});
+
 it("a page closes while its worker file loads, with no broker: those that waited for it go on", async () => {
   stoppedHostTiming.ms = 500;
   const options = { openBroker: null, noBrokerHostWaitMs: 1_000, retryMs: 50 };

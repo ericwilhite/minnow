@@ -67,6 +67,8 @@ export interface Tab {
   unloaded: boolean;
   /** How long the browser loads the worker file of this tab's next starts. */
   loadMs: number;
+  /** How many workers of this tab the browser runs, or loads. */
+  running: number;
   /** What this tab learns when it fetches that file itself. */
   file: OwnerHandle["file"];
   /** Why the worker of this tab, which runs, says from now on that it cannot start. */
@@ -145,6 +147,7 @@ export class FullStorageWorld {
       kill: () => undefined,
       unloaded: false,
       loadMs: 0,
+      running: 0,
       file: undefined,
       fails: null,
     };
@@ -216,9 +219,11 @@ export class FullStorageWorld {
       else void loaded.then(post);
     };
     let left = false;
+    tab.running++;
     const end = () => {
       if (life.signal.aborted) return;
       life.abort();
+      tab.running--;
       void host.then((owner) => owner.stop("closing", false)).catch(() => undefined);
     };
     const scope: OwnerWorkerScope = {

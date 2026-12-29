@@ -31,8 +31,9 @@ A tab waits for a worker file as long as it sees data arrive. Until it has loade
 A worker tells its tab nothing about its download. So if it has not run after 15 seconds, the tab requests the same file too, only to see whether data still arrives:
 
 - **Data arrives:** the tab waits. If the file is complete and the worker still does not run a few seconds later, the tab starts another one.
-- **No data for 15 seconds**, or none at all in the first 2 minutes: the tab starts another worker.
-- **The tab may not request the file**, for example because `connect-src` of your Content Security Policy forbids it: the tab starts another worker, which gets 30 seconds, then one with 60 and one with 120. So a file that needs more than two minutes does not load. After the last try, about 4 minutes in all, calls fail with `OwnerUnreachableError`. In a tab that waited for another tab's worker and then tries its own, that can take up to about 6 minutes. A later call tries again.
+- **No data for 15 seconds:** the tab starts another worker.
+- **No first byte within about 2 minutes:** the tab starts another worker. It waits that long only once per call. So if the server never answers, a call fails with `OwnerUnreachableError` after about 6 minutes.
+- **The tab may not request the file**, for example because `connect-src` of your Content Security Policy forbids it: the tab starts another worker, which gets 30 seconds, then one with 60 and one with 120. So a file that needs more than two minutes does not load. After the last try, about 4 minutes in all, calls fail with `OwnerUnreachableError`. In a tab that waited for another tab's worker and then tries its own, that can take up to about 6 and a half minutes. A later call tries again.
 
 Serve the worker file so that the browser may cache it. Then Chromium takes both requests from one download. Without that, and in Safari, the second request downloads the file a second time until the worker runs. Also allow the file in `connect-src`: in Safari, only this request frees a download that hangs. Firefox can hold the second request back until the first download is almost complete. So there, a file that may not be cached and needs much longer than 2 minutes can be started again.
 
