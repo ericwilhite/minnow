@@ -443,6 +443,16 @@ export class PreparationGovernor implements MemoryGovernor {
   }
 
   /**
+   * The attempt ended: its credit goes back at once when something else runs before the next
+   * `regrow`, which could wait for it.
+   */
+  returnCredit(): void {
+    this.#credit?.close();
+    this.#credit = null;
+    this.#forget();
+  }
+
+  /**
    * After the attempt released everything it held: waits, holding nothing, for the next credit.
    * The credit is twice the previous one when that is admissible at once (at most the usable
    * capacity), else the attempt's peak need: it never waits for more than it needs. `beside` is
@@ -457,9 +467,7 @@ export class PreparationGovernor implements MemoryGovernor {
     beside?: () => WaitingHoldings,
   ): Promise<void> {
     if (!this.#preparing) throw new TypeError("Preparation already reserved");
-    this.#credit?.close();
-    this.#credit = null;
-    this.#forget();
+    this.returnCredit();
     this.#peak = 0;
     const progress = wait.includesProgress || this.#progress;
     const usable = this.usableCapacity(progress);
@@ -499,15 +507,21 @@ export class PreparationGovernor implements MemoryGovernor {
     this.#credit = credit;
   }
 
+  /** Resets preparation state after a refused regrow so a smaller fallback plan can prepare fresh. */
+  resetForFallback(): void {
+    this.returnCredit();
+    this.#peak = 0;
+    this.#progress = false;
+    this.#need = 0;
+  }
+
   /** The reservation is installed: release the unused credit and pass admissions through. */
   finish(): void {
     this.#preparing = false;
     // Never read again (a finished facade passes every request through): drop the reference so
     // the execution is not retained by whatever still holds the facade.
     this.#beside = null;
-    this.#forget();
-    this.#credit?.close();
-    this.#credit = null;
+    this.returnCredit();
   }
   /** Execution end or failure: no credit outlives the query. */
   close(): void {

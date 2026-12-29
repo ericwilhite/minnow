@@ -1,7 +1,6 @@
 /** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import { ownedController } from "../signals.js";
 import { MemoryAdmissionError } from "../memory-values.js";
-import { DeferredGrant } from "./deferred-grant.js";
 import { allocatableFree } from "./row-expr-host.js";
 import type { MaybePromise } from "../access/key-index.js";
 import {
@@ -141,12 +140,17 @@ export class ResultSink implements Operator {
   }
 
   /** This phase's complete admission already funds the requested result allocation.
-   * Only consumer-owned frames can postpone it: wait for their credit, never self-admit. */
+   * Only consumer-owned frames can postpone it: wait for their credit, never self-admit. With none
+   * left there is nothing to wait for: a retryable refusal (53200). */
   async allocateOwnedResult(bytes: number): Promise<ResultBuffers> {
     for (;;) {
       this.#check();
       if (this.#budgetSuspended) throw new TypeError("Result allocation between phases");
-      if (this.grant.held - this.grant.allocated - this.grant.loaned >= bytes) {
+      const free = () => this.grant.held - this.grant.allocated - this.grant.loaned;
+      // What names the dictionaries sent before lies in the same room, admitted for this row alone.
+      // They are sent once more if they come again.
+      if (free() < bytes && this.#frames.size === 0) this.#dictionaries.close();
+      if (free() >= bytes) {
         const owned = new ResultBuffers(this.grant, bytes, () =>
           this.#ownedAllocations.delete(owned),
         );
@@ -154,7 +158,12 @@ export class ResultSink implements Operator {
         return owned;
       }
       if (this.#frames.size === 0)
-        throw new Error("Result-owned allocation exceeds its admitted delivery minimum");
+        throw new MemoryAdmissionError(
+          `${this.grant.label} result-owned buffers`,
+          bytes,
+          Math.max(0, free()),
+          "needs room that its delivery has in use: retry",
+        );
       await abortable(this.#credit(), this.#abortSignal());
     }
   }
@@ -452,25 +461,6 @@ export class ResultSink implements Operator {
           dictionaries: frame.dictionaries,
         },
         requiresLsn: this.requiresLsn,
-        adopt: (take) => {
-          if (frame.freed || frame.loan !== null) return null;
-          const bytes =
-            (frame.store?.retainedBytes ?? 0) +
-            frame.extraBytes +
-            (frame.metadata ? this.#metadataBytes : 0);
-          if (
-            !(this.grant instanceof DeferredGrant
-              ? this.grant.adopt(take, bytes)
-              : take(this.grant, bytes))
-          )
-            return null;
-          // Cache now owns the ordinary allocation and its spare capacities. Freeing the frame
-          // still retires wrappers/credit, but must not refund the adopted payload a second time.
-          if (frame.store !== null) frame.store.retainedBytes = 0;
-          frame.extraBytes = 0;
-          frame.metadata = false;
-          return bytes;
-        },
         free: () => this.#free(frame),
       });
     } catch (error) {

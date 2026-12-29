@@ -40,7 +40,7 @@ import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
-import { layoutOf, type PhysicalType } from "../types.js";
+import { layoutOf, type PhysicalType, type StatValue } from "../types.js";
 import {
   BATCH_ROWS,
   BATCH_TARGET_BYTES,
@@ -86,6 +86,7 @@ import {
   sortMode,
   type Operands,
   type SortColumn,
+  type TopNScanGate,
 } from "./sort-keys.js";
 import { Slice, SLICE_ROWS, runSliced, runToEnd, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
@@ -508,17 +509,48 @@ type Range =
  * first value proves the whole key worse; equal values (ties) reach the full comparator. The
  * copied value is charged while held; refused room turns the gate off (no row is lost).
  */
-class TextFirstGate {
+class TextFirstGate implements TopNScanGate {
   ready = false;
   #null = false;
   #value: Uint8Array = new Uint8Array(0);
   #held = 0;
   #off = false;
+  #version = 0;
+  #dict: FlatVector | null = null;
+  #dictVersion = -1;
+  #dictMask: Uint8Array | null = null;
+  #dictBytes = 0;
   readonly rows = new Uint16Array(BATCH_ROWS);
   constructor(
     readonly key: SortColumn,
     readonly charge: Charge,
   ) {}
+  get direction(): "asc" | "desc" {
+    return this.key.direction;
+  }
+  get nulls(): "first" | "last" {
+    return this.key.nulls;
+  }
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean {
+    if (!this.ready) return true;
+    if (rowCount <= 0) return false;
+    const nullsFirst = this.key.nulls === "first";
+    if (nullCount > 0) {
+      if (this.#null || nullsFirst) return true;
+      if (nullCount >= rowCount) return false;
+    }
+    if (this.#null) return !nullsFirst;
+    if (!(min instanceof Uint8Array) || !(max instanceof Uint8Array)) return true;
+    if (this.key.direction === "desc") {
+      return compareRanges(max, 0, max.length, this.#value, 0, this.#value.length) >= 0;
+    }
+    return compareRanges(min, 0, min.length, this.#value, 0, this.#value.length) <= 0;
+  }
   /** Charge for `rows`, taken by the sorter before the gate exists. */
   static readonly SCRATCH_BYTES = 2 * BATCH_ROWS;
   /** Takes the k-th row's value (slot `row` of the store's chunk `vector`). */
@@ -527,6 +559,7 @@ class TextFirstGate {
     if (!validAt(vector.validity, row)) {
       this.#release();
       this.#null = true;
+      this.#version++;
       this.ready = true;
       return;
     }
@@ -543,44 +576,101 @@ class TextFirstGate {
     this.#held = end - start;
     this.#value = data.bytes.slice(start, end);
     this.#null = false;
+    this.#version++;
     this.ready = true;
   }
-  /** The rows of `ids` (or 0 … count) that may still beat the threshold, into `rows`. */
-  filter(vector: Vector, ids: Uint16Array | null, count: number): number {
+  /** The rows of `ids` (or 0 … count) that may still beat the threshold, into `out`. */
+  filter(
+    vector: Vector,
+    ids: Uint16Array | null,
+    count: number,
+    out: Uint16Array = this.rows,
+  ): number {
     const nullsFirst = this.key.nulls === "first",
       desc = this.key.direction === "desc";
     const thresholdNull = this.#null,
       value = this.#value;
     // Output order of a NULL against a non-NULL value: first or last whatever the direction.
     const nullOrder = nullsFirst ? -1 : 1;
+    if (vector.form === "constant") {
+      const flat = vector.value;
+      const data = flat.data;
+      if (data.layout !== "varlen") throw new TypeError("TextFirstGate expects varlen data");
+      const isNull = !validAt(flat.validity, 0);
+      let order: number;
+      if (isNull) order = thresholdNull ? 0 : nullOrder;
+      else if (thresholdNull) order = -nullOrder;
+      else {
+        order = compareRanges(
+          data.bytes,
+          data.offsets[0] ?? 0,
+          data.offsets[1] ?? 0,
+          value,
+          0,
+          value.length,
+        );
+        if (desc) order = -order;
+      }
+      if (order > 0) return 0;
+      if (out !== this.rows) {
+        if (ids === null) {
+          for (let k = 0; k < count; k++) out[k] = k;
+        } else {
+          for (let k = 0; k < count; k++) out[k] = ids[k] ?? 0;
+        }
+      }
+      return count;
+    }
+    if (vector.form === "dictionary") {
+      const flat = vector.dictionary;
+      const data = flat.data;
+      if (data.layout !== "varlen") throw new TypeError("TextFirstGate expects varlen data");
+      const dictLen = flat.length;
+      const mask = dictLen <= 4096 ? this.#dictionaryMask(flat, data.bytes, data.offsets) : null;
+      if (mask !== null) {
+        const codes = vector.codes;
+        const validity = vector.validity;
+        let m = 0;
+        if (validity === null) {
+          for (let k = 0; k < count; k++) {
+            const row = ids === null ? k : (ids[k] ?? 0);
+            if ((mask[codes[row] ?? 0] ?? 0) !== 0) out[m++] = row;
+          }
+        } else {
+          const nullPasses = thresholdNull || nullsFirst;
+          for (let k = 0; k < count; k++) {
+            const row = ids === null ? k : (ids[k] ?? 0);
+            if (!validAt(validity, row)) {
+              if (nullPasses) out[m++] = row;
+              continue;
+            }
+            if ((mask[codes[row] ?? 0] ?? 0) !== 0) out[m++] = row;
+          }
+        }
+        return m;
+      }
+    }
     let flat: FlatVector, codes: Uint16Array | Int32Array | null, validity: Uint32Array | null;
     if (vector.form === "flat") {
       flat = vector;
       codes = null;
       validity = vector.validity;
-    } else if (vector.form === "dictionary") {
+    } else {
       flat = vector.dictionary;
       codes = vector.codes;
       validity = vector.validity;
-    } else {
-      flat = vector.value;
-      codes = null;
-      validity = null;
     }
     const data = flat.data;
     if (data.layout !== "varlen") throw new TypeError("TextFirstGate expects varlen data");
     const bytes = data.bytes,
       offsets = data.offsets,
       slotValidity = flat.validity;
-    const constant = vector.form === "constant";
     let m = 0;
     for (let k = 0; k < count; k++) {
       const row = ids === null ? k : (ids[k] ?? 0);
-      const slot = constant ? 0 : codes === null ? row : (codes[row] ?? 0);
-      // A row's own NULL, or (dictionary, constant) a NULL entry.
-      const isNull =
-        (!constant && !validAt(validity, row)) ||
-        ((codes !== null || constant) && !validAt(slotValidity, slot));
+      const slot = codes === null ? row : (codes[row] ?? 0);
+      // A row's own NULL, or (dictionary) a NULL entry.
+      const isNull = !validAt(validity, row) || (codes !== null && !validAt(slotValidity, slot));
       let order: number;
       if (isNull) order = thresholdNull ? 0 : nullOrder;
       else if (thresholdNull) order = -nullOrder;
@@ -595,9 +685,53 @@ class TextFirstGate {
         );
         if (desc) order = -order;
       }
-      if (order <= 0) this.rows[m++] = row;
+      if (order <= 0) out[m++] = row;
     }
     return m;
+  }
+  #dictionaryMask(flat: FlatVector, bytes: Uint8Array, offsets: Int32Array): Uint8Array | null {
+    if (this.#dict === flat && this.#dictVersion === this.#version) return this.#dictMask;
+    this.#dict = null;
+    this.#dictVersion = -1;
+    const len = flat.length;
+    if (this.#dictMask === null || this.#dictMask.length < len) {
+      if (this.#dictBytes > 0) {
+        this.charge.free(this.#dictBytes);
+        this.#dictBytes = 0;
+        this.#dictMask = null;
+      }
+      if (!this.charge.allocate(len)) return null;
+      this.#dictBytes = len;
+      this.#dictMask = new Uint8Array(len);
+    }
+    const mask = this.#dictMask;
+    const nullsFirst = this.key.nulls === "first";
+    const desc = this.key.direction === "desc";
+    const thresholdNull = this.#null;
+    const value = this.#value;
+    const nullOrder = nullsFirst ? -1 : 1;
+    const slotValidity = flat.validity;
+    for (let slot = 0; slot < len; slot++) {
+      const isNull = slotValidity !== null && !validAt(slotValidity, slot);
+      let order: number;
+      if (isNull) order = thresholdNull ? 0 : nullOrder;
+      else if (thresholdNull) order = -nullOrder;
+      else {
+        order = compareRanges(
+          bytes,
+          offsets[slot] ?? 0,
+          offsets[slot + 1] ?? 0,
+          value,
+          0,
+          value.length,
+        );
+        if (desc) order = -order;
+      }
+      mask[slot] = order <= 0 ? 1 : 0;
+    }
+    this.#dict = flat;
+    this.#dictVersion = this.#version;
+    return mask;
   }
   #release(): void {
     if (this.#held > 0) this.charge.free(this.#held);
@@ -606,6 +740,11 @@ class TextFirstGate {
   }
   close(): void {
     this.#release();
+    if (this.#dictBytes > 0) this.charge.free(this.#dictBytes);
+    this.#dictBytes = 0;
+    this.#dictMask = null;
+    this.#dict = null;
+    this.#dictVersion = -1;
     this.ready = false;
   }
 }
@@ -938,6 +1077,12 @@ class Sorter {
     return this.width + (this.direct ? 0 : 1);
   }
 
+  /** Conservative leading-key gate exposed read-only to an upstream TableScan for Top-N pruning. */
+  get topNScanGate(): TopNScanGate | null {
+    if (this.mode !== "keys" || this.spec.partition !== 0 || this.spec.keep === null) return null;
+    return this.#firstThreshold ?? this.#textGate;
+  }
+
   checkAborted(): void {
     if (this.#aborted !== undefined)
       throw this.#aborted instanceof Error
@@ -972,6 +1117,19 @@ class Sorter {
             }
             preFiltered = true;
           }
+        }
+      } else if (this.#textGate?.ready === true) {
+        const text = this.#textGate;
+        const vector = batch.columns[text.key.column];
+        if (vector !== undefined) {
+          const n = text.filter(vector, ids, count);
+          this.profile.rejected += count - n;
+          if (n === 0) return;
+          if (n < count) {
+            ids = text.rows.subarray(0, n);
+            count = n;
+          }
+          preFiltered = true;
         }
       } else if (
         this.spec.partition === 1 &&
@@ -1089,7 +1247,17 @@ class Sorter {
             const n = gate.filter(vector, ids, count, this.groupKept);
             this.profile.rejected += count - n;
             if (n === 0) return;
-            if (n !== count) return this.#addKeyed(columns, this.groupKept.subarray(0, n), n);
+            if (n !== count) return this.#addKeyed(columns, this.groupKept.subarray(0, n), n, true);
+          }
+        } else if (this.#textGate?.ready === true) {
+          const text = this.#textGate;
+          const vector = columns[text.key.column];
+          if (vector !== undefined) {
+            const n = text.filter(vector, ids, count);
+            this.profile.rejected += count - n;
+            if (n === 0) return;
+            if (n < count) return this.#addKeyed(columns, text.rows.subarray(0, n), n, true);
+            preFiltered = true;
           }
         }
         const groups = this.#groups,
@@ -1111,11 +1279,11 @@ class Sorter {
             this.profile.rejected += count - kept;
             if (kept === 0) return;
             if (kept < count)
-              return this.#addKeyed(columns, this.groupKept.subarray(0, kept), kept);
+              return this.#addKeyed(columns, this.groupKept.subarray(0, kept), kept, true);
           }
         }
       }
-      return this.#addKeyed(columns, ids, count);
+      return this.#addKeyed(columns, ids, count, preFiltered);
     }
     if (this.mode === "ranks" && !this.#collect(columns, ids, count)) this.#toCompare();
     return this.#append(columns, ids, count, [], 0);
@@ -1133,8 +1301,11 @@ class Sorter {
     first: number,
     preFiltered = false,
   ): Promise<void> {
+    const textRows = this.#textGate?.rows;
     const owned =
-      rows === this.groupKept || rows.buffer === this.groupKept.buffer
+      rows === this.groupKept ||
+      rows.buffer === this.groupKept.buffer ||
+      (textRows !== undefined && (rows === textRows || rows.buffer === textRows.buffer))
         ? rows.slice(0, count)
         : rows;
     let at = 0;
@@ -1154,6 +1325,7 @@ class Sorter {
     columns: readonly Vector[],
     ids: Uint16Array | null,
     count: number,
+    preFiltered = false,
   ): MaybePromise<void> {
     if (this.mode !== "keys") return this.#append(columns, ids, count, [], 0);
     if (this.directEncoder !== null) return this.#addDirect(columns, ids, count);
@@ -1162,9 +1334,10 @@ class Sorter {
     let rows: Uint16Array | null = ids;
     let n = count;
     const threshold = this.#threshold;
+    let alreadyEncoded = false;
     if (threshold !== null && this.spec.partition === 0) {
       // A leading TEXT value strictly worse than the k-th row's decides without the full key.
-      const text = this.#textGate;
+      const text = preFiltered ? null : this.#textGate;
       if (text?.ready === true) {
         const vector = columns[text.key.column];
         if (vector !== undefined) {
@@ -1196,11 +1369,19 @@ class Sorter {
       }
       this.profile.rejected += count - m;
       if (m === 0) return;
-      rows = this.keptRows.subarray(0, m);
-      n = m;
+      if (m === count) {
+        rows = ids;
+        n = count;
+        alreadyEncoded = true;
+      } else {
+        rows = this.keptRows.subarray(0, m);
+        n = m;
+      }
     }
-    const encoded = encoder.encode(columns, rows, 0, n);
-    if (encoded.done < n) return this.#split(columns, rows, n, encoded);
+    if (!alreadyEncoded) {
+      const encoded = encoder.encode(columns, rows, 0, n);
+      if (encoded.done < n) return this.#split(columns, rows, n, encoded);
+    }
     const tail = encoder.tail;
     const offsets = encoder.keys.offsets;
     for (let k = 0; k < n; k++) {
@@ -1477,10 +1658,12 @@ class Sorter {
           ? Math.max(2 * keep, 8192)
           : 65_536;
     } else {
-      floor =
-        this.#firstThreshold !== null
+      const hasFirstGate = this.#firstThreshold !== null || this.#textGate !== null;
+      floor = hasFirstGate
+        ? this.profile.compactions === 0
           ? Math.min(keep + 4096, Math.max(2 * keep, 256))
-          : keep + 4096;
+          : Math.min(keep + 4096, Math.max(4 * keep, 2048))
+        : keep + 4096;
     }
     if (this.store.rows < Math.max(2 * keep, floor, 4 * this.#lastSurvivors)) return;
     const done = this.sliced(this.compactJob());
@@ -4143,6 +4326,10 @@ class GeneralSortOperator implements Operator {
     return this.#draining ?? this.#sorter.closed;
   }
 
+  get topNScanGate(): TopNScanGate | null {
+    return this.#sorter.topNScanGate;
+  }
+
   push(batch: Batch, transfer?: Transfer): PushResult {
     let result: MaybePromise<void>;
     try {
@@ -4379,6 +4566,9 @@ export class SortOperator implements Operator {
   }
   get closed(): Promise<void> {
     return this.#operator.closed;
+  }
+  get topNScanGate(): TopNScanGate | null {
+    return this.#operator instanceof GeneralSortOperator ? this.#operator.topNScanGate : null;
   }
   push(batch: Batch, transfer?: Transfer): PushResult {
     return this.#operator.push(batch, transfer);

@@ -1,6 +1,6 @@
 import { sharedSignal } from "../signals.js";
 import { captureRekey, LIVE_REKEY_TRANSACTION_BYTES, rekeyBytes } from "./live-rekeys.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { RekeyEffect, RekeyReset } from "../access/changes.js";
 import { ftsMutationScan } from "./fts-undo.js";
 import type { FtsClaimSeal } from "./fts-renderer.js";
 import { pauseIfDue, sortInSlices, taskClock, yieldTask } from "../task.js";
@@ -156,6 +156,7 @@ import {
   reusedKeyRefusal,
   type ActionPlan,
 } from "./referential-order.js";
+import { crossedKeys, crossedKeysRefusal, doKeysShare } from "./crossed-keys.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
@@ -492,6 +493,8 @@ export class TransactionImpl implements WriteTransaction {
   readonly #touchedMarks = new Set<MarkTable>();
   readonly #touchedBuilds = new Set<IndexBuild>();
   readonly #deltaUndoRange = new WeakMap<KeyDelta, { first: number; last: number }>();
+  /** Latest `"rows"` (`count > 0`) or `"deletes"` undo index per tableId; `-2` means stale after pop. */
+  readonly #lastFtsUndo = new Map<number, number>();
 
   /** Appends an undo entry and updates O(1) commit/restamp/remap/preflight trackers. */
   pushUndo(entry: Undo): void {
@@ -501,6 +504,7 @@ export class TransactionImpl implements WriteTransaction {
     switch (entry.kind) {
       case "rows":
         this.#touchedMemtables.add(entry.memtable);
+        if (entry.count > 0) this.#lastFtsUndo.set(entry.tableId, index);
         break;
       case "delta": {
         this.#touchedDeltas.add(entry.delta);
@@ -512,6 +516,7 @@ export class TransactionImpl implements WriteTransaction {
       }
       case "deletes":
         this.#deleteUndos++;
+        this.#lastFtsUndo.set(entry.tableId, index);
         break;
       case "freeze":
         if (entry.created.built !== null) this.#touchedBuilds.add(entry.created.built);
@@ -723,16 +728,58 @@ export class TransactionImpl implements WriteTransaction {
       if (statement >= savepoint.statement) this.#savepoints.delete(statement);
   }
 
+  /**
+   * Index of the latest `"rows"` (`count > 0`) or `"deletes"` undo entry for `tableId` at or
+   * after `from`, or -1 when none exists. O(1) while all undo mutations go through
+   * `pushUndo`/`undoTo`, with an exact scan fallback after a pop or direct test mutation.
+   */
+  lastFtsUndoIndex(tableId: number, from: number): number {
+    if (this.#trackedUndoLen === this.undo.length) {
+      const tracked = this.#lastFtsUndo.get(tableId);
+      if (tracked === undefined) return -1;
+      if (tracked >= 0) return tracked >= from ? tracked : -1;
+      for (let i = this.undo.length - 1; i >= 0; i--) {
+        const e = this.undo[i];
+        if (
+          (e?.kind === "rows" && e.tableId === tableId && e.count > 0) ||
+          (e?.kind === "deletes" && e.tableId === tableId)
+        ) {
+          this.#lastFtsUndo.set(tableId, i);
+          return i >= from ? i : -1;
+        }
+      }
+      this.#lastFtsUndo.delete(tableId);
+      return -1;
+    }
+    for (let i = this.undo.length - 1; i >= from; i--) {
+      const e = this.undo[i];
+      if (
+        (e?.kind === "rows" && e.tableId === tableId && e.count > 0) ||
+        (e?.kind === "deletes" && e.tableId === tableId)
+      )
+        return i;
+    }
+    return -1;
+  }
+
   #undoPopped(entry: Undo): void {
     if (this.#trackedUndoLen === this.undo.length + 1) this.#trackedUndoLen = this.undo.length;
+    if (entry.kind === "rows" || entry.kind === "deletes") {
+      if (this.undo.length === 0) this.#lastFtsUndo.clear();
+      else {
+        const tracked = this.#lastFtsUndo.get(entry.tableId);
+        if (tracked !== undefined && tracked >= this.undo.length)
+          this.#lastFtsUndo.set(entry.tableId, -2);
+      }
+    }
     if (entry.kind === "truncate") this.#truncateUndos--;
     else if (entry.kind === "deletes") this.#deleteUndos--;
     else if (entry.kind === "catalog") this.#catalogUndos--;
     else if (entry.kind === "freeze" && entry.created.built !== null)
       this.#touchedBuilds.delete(entry.created.built);
     if (entry.kind === "deletes" && Array.isArray(entry.liveRekeys))
-      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | "reset" | null>) {
-        if (effect === null || effect === "reset") continue;
+      for (const effect of entry.liveRekeys as ReadonlyArray<RekeyEffect | RekeyReset | null>) {
+        if (effect === null || typeof effect === "string") continue;
         this.hooks.shared.budget.free(effect.bytes);
         this.liveRekeyBytes -= effect.bytes;
       }
@@ -1335,6 +1382,8 @@ interface ParentCheck {
   readonly next: {
     readonly vectors: readonly Vector[];
     readonly row: number;
+    /** Whether the UPDATE assigned a column, to this row and the others written with it. */
+    readonly assigns: (columnId: number) => boolean;
   } | null;
 }
 
@@ -1823,16 +1872,17 @@ export class StatementImpl implements Statement {
     );
   }
 
-  /** As `readRows`, only the columns in `read`; every other is its missing value, a constant. */
+  /** As `readRows`, only the columns in `read`; every other slot is `undefined` (unreadable). */
   readRowColumns(
     table: TableSnapshotImpl,
     rowIds: readonly number[],
     read: ReadonlySet<number>,
-  ): MaybePromise<Vector[]> {
+    unchanged?: ReadonlySet<number>,
+  ): MaybePromise<Array<FlatVector | undefined>> {
     const known = new KnownReadBytes();
     return this.readWithBudget(
-      (checkKnown) => readRowColumns(table, rowIds, read, undefined, true, known, checkKnown),
-      () => known.total,
+      (checkKnown) => readRowColumns(table, rowIds, read, undefined, true, known, checkKnown, true),
+      () => (unchanged === undefined ? known.total : known.totalFor(unchanged)),
     );
   }
 
@@ -1863,14 +1913,10 @@ export class StatementImpl implements Statement {
         throw new TypeError("Unknown FTS mutation kind");
     }
     if (!this.catalog.table(tableId)) throw new RangeError("Unknown FTS mutation table");
-    for (let i = this.tx.undo.length - 1; i >= this.#start; i--) {
-      const e = this.tx.undo[i];
-      if (e?.kind === "rows" && e.tableId === tableId && e.count > 0) {
-        e.ftsKeyed = true;
-        return;
-      }
-      if (e?.kind === "deletes" && e.tableId === tableId) return;
-    }
+    const index = this.tx.lastFtsUndoIndex(tableId, this.#start);
+    if (index < 0) return;
+    const e = this.tx.undo[index];
+    if (e?.kind === "rows" && e.tableId === tableId && e.count > 0) e.ftsKeyed = true;
     // No accepted row in this statement (including DO NOTHING): no history or allocation.
   }
 
@@ -2748,6 +2794,7 @@ export class StatementImpl implements Statement {
     };
     if (this.parentChecks.length === 0 && this.triggers?.pending !== true) return verify();
     await this.#refuseCircles();
+    if (this.refusal === null) await this.#refuseCrossed(this.parentChecks);
     const deletes = this.parentChecks.some(({ next }) => next === null);
     const known = deletes ? plan() : null;
     if (this.triggers !== undefined) {
@@ -2901,10 +2948,49 @@ export class StatementImpl implements Statement {
     );
   }
 
+  /**
+   * Refuses the statement if its actions may write one column of a child row over two paths
+   * (crossed-keys.ts). `written`: the rows it wrote itself, before the first action has run.
+   */
+  refuseCrossed(written: readonly References[]): MaybePromise<void> {
+    return this.guard(() => this.#refuseCrossed(written.flatMap(({ parents }) => parents)));
+  }
+
+  async #refuseCrossed(checks: readonly ParentCheck[]): Promise<void> {
+    const first = checks.find(({ next }) => next !== null);
+    if (first === undefined) return;
+    // (A single row has one order.)
+    if (checks.every(({ next, place }) => next === null || place === first.place)) return;
+    if (!doKeysShare(this.tx.catalog)) return;
+    /** By the changed key. */
+    const rows = new Map<number, ParentCheck[]>();
+    const writes = new Set<(columnId: number) => boolean>();
+    for (const check of checks) {
+      if (check.next === null) continue;
+      writes.add(check.next.assigns);
+      const same = rows.get(check.indexId);
+      if (same === undefined) rows.set(check.indexId, [check]);
+      else same.push(check);
+    }
+    const table = need(this.tx.catalog.table(first.parentTableId));
+    const changed = new Set(
+      table.indexes.flatMap(({ id, columnIds }) =>
+        rows.has(id) ? columnIds.filter((one) => [...writes].some((assigns) => assigns(one))) : [],
+      ),
+    );
+    for (const keys of crossedKeys(this.tx.catalog, table, changed)) {
+      const isTaken = keys.row !== null && (await this.#heldKey(rows.get(keys.row) ?? [])) !== null;
+      if (keys.row !== null && !isTaken) continue;
+      // A row that breaks a unique key is refused for that.
+      await this.#verify(this.suspects, []).catch(this.#checkRefusal);
+      throw crossedKeysRefusal(table, keys, isTaken);
+    }
+  }
+
   /** The first changed key that another row holds now. */
-  async #heldKey(): Promise<ParentCheck | null> {
+  async #heldKey(checks: readonly ParentCheck[] = this.parentChecks): Promise<ParentCheck | null> {
     const view = this.current();
-    for (const check of this.parentChecks) {
+    for (const check of checks) {
       if (check.next === null) continue;
       const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
       if (pause !== undefined) await pause;
@@ -4553,7 +4639,7 @@ const WRITE_SLICE_MS = 2;
 /** The old versions of rows an update writes again. */
 interface ReplacedRows {
   readonly rowIds: readonly number[];
-  readonly old: readonly Vector[];
+  readonly old: ReadonlyArray<Vector | undefined>;
   /** Unique indexes whose keys the new versions keep. */
   readonly sameKeys: ReadonlySet<number> | undefined;
   /** Whether the update writes this column. */
@@ -4766,6 +4852,7 @@ export class TableWriterImpl implements TableWriter {
             [need<number>(inserted)],
             "update",
             credit,
+            changed === null || this.#movesKey(changed, true),
           );
         if (event === "delete")
           this.#captureLiveRekeys(
@@ -4786,13 +4873,15 @@ export class TableWriterImpl implements TableWriter {
   }
 
   #captureLiveRekeys(
-    old: readonly Vector[],
-    next: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
+    next: ReadonlyArray<Vector | undefined>,
     rowIds: readonly number[],
     start: number,
     nextRowIds: readonly number[] | null,
     kind: "update" | "delete",
     credit: RekeyCredit | null,
+    /** Whether the statement may give a row another key. */
+    moves = false,
   ): void {
     const tx = this.statement.tx;
     if (!tx.hooks.liveRekeys) return;
@@ -4817,17 +4906,17 @@ export class TableWriterImpl implements TableWriter {
       const record = tx.undo[at];
       if (record?.kind !== "deletes" || record.tableId !== this.tableId) continue;
       if (nextRowIds === null || credit === null) {
-        record.liveRekeys = "reset";
+        record.liveRekeys = moves ? "moved" : "reset";
         row += record.rowIds.length;
         continue;
       }
-      const effects: Array<RekeyEffect | "reset" | null> = [];
+      const effects: Array<RekeyEffect | RekeyReset | null> = [];
       record.liveRekeys = effects;
       // One row past the bound resets the whole transaction's history (access/changes.ts), so no
       // row after it is worth its two encoded keys.
-      let last: RekeyEffect | "reset" | null = null;
+      let last: RekeyEffect | RekeyReset | null = null;
       for (let k = 0; k < record.rowIds.length; k++, row++) {
-        if (last !== "reset")
+        if (typeof last !== "string") {
           last = captureRekey(
             this.def,
             old,
@@ -4839,6 +4928,8 @@ export class TableWriterImpl implements TableWriter {
             budget,
             kind,
           );
+          if (last === "reset" && moves) last = "moved";
+        }
         effects.push(last);
       }
     }
@@ -5021,6 +5112,10 @@ export class TableWriterImpl implements TableWriter {
         batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
+      if (written !== null && count > written.rows.length)
+        throw new RangeError(
+          `Insert count ${String(count)} exceeds written selection capacity ${String(written.rows.length)}`,
+        );
       const done = (): MaybePromise<number> =>
         this.#writeSliceDue(count) ? yieldTask().then(() => count) : count;
       return this.statement.after(this.#validate(batch.columns, rows, batch.length, null), () => {
@@ -5334,7 +5429,7 @@ export class TableWriterImpl implements TableWriter {
     return next();
   }
 
-  #keyColumns(index: IndexDef, columns: readonly Vector[]): KeyColumn[] {
+  #keyColumns(index: IndexDef, columns: ReadonlyArray<Vector | undefined>): KeyColumn[] {
     return index.columnIds.map((columnId) => ({
       vector: need(columns[this.#columnIndex(columnId)]),
       direction: "asc",
@@ -5348,7 +5443,7 @@ export class TableWriterImpl implements TableWriter {
    * Allocation refusal is distinct from a full batch and never silently drops a completed tail. */
   *#encode(
     index: IndexDef,
-    columns: readonly Vector[],
+    columns: ReadonlyArray<Vector | undefined>,
     rows: Uint16Array | null,
     count: number,
     from = 0,
@@ -5450,7 +5545,7 @@ export class TableWriterImpl implements TableWriter {
     }
   }
 
-  #hasNullKey(index: IndexDef, columns: readonly Vector[], row: number): boolean {
+  #hasNullKey(index: IndexDef, columns: ReadonlyArray<Vector | undefined>, row: number): boolean {
     for (const columnId of index.columnIds)
       if (isNullAt(need(columns[this.#columnIndex(columnId)]), row)) return true;
     return false;
@@ -6077,12 +6172,16 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
-  read(locators: readonly number[]): MaybePromise<FlatVector[]> {
+  read(
+    locators: readonly number[],
+    columns?: ReadonlySet<number>,
+  ): MaybePromise<Array<FlatVector | undefined>> {
     const table = (this.#inputView ?? this.statement.view).internalTable(this.tableId);
-    return this.statement.readRows(
-      table,
-      locators.map((locator) => table.rowId(locator)),
-    );
+    const rowIds = locators.map((locator) => table.rowId(locator));
+    if (columns === undefined || columns.size >= this.def.columns.length) {
+      return this.statement.readRows(table, rowIds);
+    }
+    return this.statement.readRowColumns(table, rowIds, columns);
   }
 
   update(
@@ -6109,7 +6208,12 @@ export class TableWriterImpl implements TableWriter {
           vector: need(batch.columns[k + 1]),
           rows,
         }));
-        const old = this.#prefetchedOld(batch, rows, prefetched);
+        const old = this.#prefetchedOld(
+          batch,
+          rows,
+          prefetched,
+          this.#updateOldColumnIds(this.#assigned, false),
+        );
         const update = (from: number, to: number) =>
           to - from === rowIds.length
             ? this.#update(rowIds, this.#assigned, sources, false)
@@ -6149,18 +6253,27 @@ export class TableWriterImpl implements TableWriter {
     batch: Batch,
     rows: Uint16Array,
     prefetched: PrefetchedRows | undefined,
-  ): FlatVector[] | undefined {
+    neededIds: ReadonlySet<number>,
+  ): Array<Vector | undefined> | undefined {
     if (prefetched === undefined) return undefined;
     const locators = batch.columns[0];
     if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
     const { columns } = this.def;
-    const { columnIds, values } = prefetched;
+    const { columnIds, values, readColumns } = prefetched;
     if (
       columnIds.length !== columns.length ||
       values.length !== columns.length ||
       columns.some((column, c) => columnIds[c] !== column.id)
     )
       return undefined;
+    if (readColumns !== undefined) {
+      for (const id of neededIds) if (!readColumns.has(id)) return undefined;
+    }
+    for (let c = 0; c < columns.length; c++) {
+      const column = need(columns[c]);
+      if (readColumns !== undefined && !neededIds.has(column.id)) continue;
+      if (values[c] === undefined) return undefined;
+    }
     const found = new Uint16Array(rows.length);
     let at = -1;
     for (const [k, row] of rows.entries()) {
@@ -6175,14 +6288,45 @@ export class TableWriterImpl implements TableWriter {
     if (
       this.#handedOn(this.#assigned, false).size === 0 &&
       found.length === prefetched.locators.length &&
-      values.every((vector) => vector.form === "flat")
+      columns.every(
+        (column, c) =>
+          (readColumns !== undefined && !neededIds.has(column.id)) || values[c]?.form === "flat",
+      )
     )
-      return values as FlatVector[];
+      return columns.map((column, c) =>
+        readColumns !== undefined && !neededIds.has(column.id) ? undefined : values[c],
+      );
     return columns.map((column, c) => {
+      if (readColumns !== undefined && !neededIds.has(column.id)) return undefined;
       const chunk = new ColumnChunk(column.type);
       chunk.append(need(values[c]), found, 0, found.length);
       return chunk.view();
     });
+  }
+
+  /**
+   * Old-row columns an update actually needs: unassigned columns (carried forward into the new
+   * row), every index's key columns (tombstones, parent-key checks, unique-swap checks, live
+   * rekeys, and enforced foreign keys — every enforced FK has a supporting index in `table.indexes`
+   * per access/catalog.ts), trigger-read OLD columns, and generated targets when `generate` runs
+   * inside `#update`.
+   */
+  #updateOldColumnIds(columnIds: readonly number[], generate: boolean): Set<number> {
+    const assignedIds = new Set(columnIds);
+    const needed = new Set<number>();
+    for (const column of this.def.columns) {
+      if (!assignedIds.has(column.id) || (generate && column.generatedSql !== null)) {
+        needed.add(column.id);
+      }
+    }
+    for (const index of this.def.indexes) {
+      for (const id of index.columnIds) needed.add(id);
+    }
+    const triggerOld = this.statement.triggers?.oldColumns(this.tableId, "update");
+    if (triggerOld != null) {
+      for (const id of triggerOld) needed.add(id);
+    }
+    return needed;
   }
 
   /**
@@ -6282,7 +6426,7 @@ export class TableWriterImpl implements TableWriter {
     sources: ReadonlyArray<{ readonly vector: Vector; readonly rows: Uint16Array }>,
     generate: boolean,
     /** The old rows when the caller read them already (`#prefetchedOld`). */
-    prefetched?: FlatVector[],
+    prefetched?: Array<Vector | undefined>,
   ): MaybePromise<void> {
     const halves = (from: number, to: number) =>
       this.#update(
@@ -6300,9 +6444,14 @@ export class TableWriterImpl implements TableWriter {
         unchangedIds.add(column.id);
       }
     }
+    const readIds = this.#updateOldColumnIds(columnIds, generate);
     return this.#readStep(
       rowIds.length,
-      () => prefetched ?? this.statement.readRows(table, rowIds, unchangedIds),
+      () =>
+        prefetched ??
+        (readIds.size >= this.def.columns.length
+          ? this.statement.readRows(table, rowIds, unchangedIds)
+          : this.statement.readRowColumns(table, rowIds, readIds, unchangedIds)),
       halves,
       (old) => {
         const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
@@ -6312,6 +6461,7 @@ export class TableWriterImpl implements TableWriter {
           // for deletion, parent-key comparisons and rollback; underlying bytes stay borrowed.
           if (k === undefined) {
             const previous = need(old[c]);
+            if (previous.form !== "flat") throw new TypeError("Missing flat old column");
             return generate && column.generatedSql !== null ? { ...previous } : previous;
           }
           const source = need(sources[k]);
@@ -6345,6 +6495,8 @@ export class TableWriterImpl implements TableWriter {
               referenced: this.#handedOn(columnIds, generate),
               kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
             };
+            const assigns = (columnId: number): boolean =>
+              this.#assigns(columnIds, generate, columnId);
             // Every old version is tombstoned before any new version is inserted (unique-key swaps,
             // trigger and change-feed order, arbiters against old versions rely on it). A delete half
             // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
@@ -6362,7 +6514,14 @@ export class TableWriterImpl implements TableWriter {
                   plan.count,
                 ),
                 () => {
-                  this.#parentChecksForChange(removal, columns, rowIds, plan.from, plan.count);
+                  this.#parentChecksForChange(
+                    removal,
+                    columns,
+                    assigns,
+                    rowIds,
+                    plan.from,
+                    plan.count,
+                  );
                 },
               );
             const combined: stepCharges.DeleteStep = { ...removal, combined: true };
@@ -6377,7 +6536,7 @@ export class TableWriterImpl implements TableWriter {
                   rowIds,
                   old,
                   sameKeys: this.#sameKeys(columnIds, generate),
-                  assigns: (columnId) => this.#assigns(columnIds, generate, columnId),
+                  assigns,
                   acts: generate,
                 },
                 slices.length > 1
@@ -6420,6 +6579,7 @@ export class TableWriterImpl implements TableWriter {
                           nextRowIds,
                           "update",
                           credit,
+                          this.#movesKey(columnIds, generate),
                         );
                       } finally {
                         this.#retireRekeys(credit);
@@ -6495,6 +6655,12 @@ export class TableWriterImpl implements TableWriter {
     return this.def.indexes.filter(
       (index) => !index.columnIds.some((id) => this.#assigns(columnIds, generate, id)),
     );
+  }
+
+  /** Whether an UPDATE of these columns assigns a part of the primary key. */
+  #movesKey(columnIds: readonly number[], generate: boolean): boolean {
+    const key = this.def.indexes.find((index) => index.id === this.def.primaryKey);
+    return key?.columnIds.some((id) => this.#assigns(columnIds, generate, id)) === true;
   }
 
   #assigns(columnIds: readonly number[], generate: boolean, columnId: number): boolean {
@@ -6578,7 +6744,7 @@ export class TableWriterImpl implements TableWriter {
    * before the read, and a statement's steps may be cut anywhere (its unique, foreign-key and
    * FTS checks wait for its end).
    */
-  #readStep<T extends readonly Vector[]>(
+  #readStep<T extends ReadonlyArray<Vector | undefined>>(
     count: number,
     read: () => MaybePromise<T>,
     half: (from: number, to: number) => MaybePromise<void>,
@@ -6588,7 +6754,7 @@ export class TableWriterImpl implements TableWriter {
     const use = (old: T): MaybePromise<void> => {
       let bytes = 0;
       for (const vector of old)
-        if (vector.form === "flat")
+        if (vector?.form === "flat")
           bytes += dataBytes(
             vector.type,
             count,
@@ -6798,6 +6964,7 @@ export class TableWriterImpl implements TableWriter {
   #parentChecksForChange(
     { old, referenced, kept }: stepCharges.DeleteStep,
     next: readonly Vector[],
+    assigns: (columnId: number) => boolean,
     rowIds: readonly number[],
     from = 0,
     take = rowIds.length - from,
@@ -6828,7 +6995,7 @@ export class TableWriterImpl implements TableWriter {
               indexId: index.id,
               key,
               place: need(rowIds[at]),
-              next: { vectors: next, row: at },
+              next: { vectors: next, row: at, assigns },
             });
         }
     }
@@ -6839,7 +7006,7 @@ export class TableWriterImpl implements TableWriter {
   #deleteRows(
     table: TableSnapshotImpl,
     rowIds: readonly number[],
-    old: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
     from = 0,
     count = rowIds.length,
   ): MaybePromise<void> {
@@ -6868,7 +7035,7 @@ export class TableWriterImpl implements TableWriter {
     table: TableSnapshotImpl,
     live: Memtable,
     ids: readonly number[],
-    old: readonly Vector[],
+    old: ReadonlyArray<Vector | undefined>,
     from: number,
     end: number,
     keys: PackedKeys[],
@@ -6897,8 +7064,8 @@ export class TableWriterImpl implements TableWriter {
         cursor = from;
       }
       const noNulls = index.columnIds.every((id) => {
-        const vector = old[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
+        const vector = need(old[this.#columnIndex(id)]);
+        return vector.form === "flat" && vector.validity === null;
       });
       const delta = live.deltas.get(index.id);
       const keyCols = this.#keyColumns(index, old);
@@ -7021,6 +7188,15 @@ export class TableWriterImpl implements TableWriter {
 
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void> {
     checkBatchRows(batch);
+    if (
+      batch.length > out.kinds.length ||
+      batch.length > out.locators.length ||
+      batch.length > out.earlier.length ||
+      batch.length > out.indexIds.length
+    )
+      throw new RangeError(
+        `Conflict batch length ${String(batch.length)} exceeds ConflictOutput capacity`,
+      );
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
       this.#checkShape(
@@ -7045,8 +7221,14 @@ export class TableWriterImpl implements TableWriter {
           if (failure) throw failure;
         }
         const plan: RowPlan = { rows, from: 0, count: rows.length };
+        const noNulls = indexes.map((index) =>
+          index.columnIds.every((id) => {
+            const vector = batch.columns[this.#columnIndex(id)];
+            return vector?.form === "flat" && vector.validity === null;
+          }),
+        );
         const step = {};
-        let keyed: Uint8Array[][] = [];
+        let keyed: EncodedArbiterKeys[] = [];
         // The arbiters' keys are encoded and copied in a step of their own, admitted before the
         // first (LIVE_KEY_WRITER_UNSTEPPED): the key batch grew on the row account on demand, and
         // was refused 53200 beside a finite holder instead of waiting for it.
@@ -7060,14 +7242,31 @@ export class TableWriterImpl implements TableWriter {
           ),
           () =>
             this.#stored(step, () => {
-              keyed = indexes.map(() => []);
+              keyed = indexes.map((): EncodedArbiterKeys => ({
+                slabs: [],
+                slabOf: new Uint16Array(rows.length),
+                starts: new Int32Array(rows.length),
+                ends: new Int32Array(rows.length),
+                minSlab: 0,
+                minStart: 0,
+                minEnd: 0,
+                maxSlab: 0,
+                maxStart: 0,
+                maxEnd: 0,
+                hasKey: false,
+                strictlyAscending: true,
+                prevSlab: 0,
+                prevStart: 0,
+                prevEnd: 0,
+              }));
               let idx = 0;
               let iter: Iterator<{ keys: KeyBatch; offset: number; count: number }> | null = null;
               const encodeMore = (): MaybePromise<void> =>
                 this.statement.guard(() => {
                   while (idx < indexes.length) {
                     const index = need(indexes[idx]);
-                    const copied = need(keyed[idx]);
+                    const enc = need(keyed[idx]);
+                    const indexNoNulls = noNulls[idx] === true;
                     iter ??= this.#encode(index, batch.columns, rows, batch.length)[
                       Symbol.iterator
                     ]();
@@ -7078,12 +7277,97 @@ export class TableWriterImpl implements TableWriter {
                         idx++;
                         break;
                       }
-                      const { keys, count } = nextChunk.value;
+                      const { keys, offset, count } = nextChunk.value;
                       const offsets = keys.offsets;
                       const totalBytes = offsets[count] ?? 0;
                       const slab = keys.writer.bytes.subarray(0, totalBytes).slice();
-                      for (let k = 0; k < count; k++)
-                        copied.push(slab.subarray(offsets[k] ?? 0, offsets[k + 1] ?? 0));
+                      const slabIdx = enc.slabs.length;
+                      enc.slabs.push(slab);
+                      const slabOf = enc.slabOf;
+                      const starts = enc.starts;
+                      const ends = enc.ends;
+                      for (let k = 0; k < count; k++) {
+                        const at = offset + k;
+                        const row = rows[at] ?? 0;
+                        if (!indexNoNulls && this.#hasNullKey(index, batch.columns, row)) {
+                          ends[at] = -1;
+                          continue;
+                        }
+                        const s = offsets[k] ?? 0;
+                        const e = offsets[k + 1] ?? 0;
+                        slabOf[at] = slabIdx;
+                        starts[at] = s;
+                        ends[at] = e;
+                        if (!enc.hasKey) {
+                          enc.hasKey = true;
+                          enc.minSlab = enc.maxSlab = enc.prevSlab = slabIdx;
+                          enc.minStart = enc.maxStart = enc.prevStart = s;
+                          enc.minEnd = enc.maxEnd = enc.prevEnd = e;
+                        } else {
+                          const prevSlab = need(enc.slabs[enc.prevSlab]);
+                          const cmpPrev = compareBytes(
+                            prevSlab,
+                            enc.prevStart,
+                            enc.prevEnd,
+                            slab,
+                            s,
+                            e,
+                          );
+                          if (cmpPrev < 0) {
+                            if (enc.strictlyAscending) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            } else if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.maxSlab]),
+                                enc.maxStart,
+                                enc.maxEnd,
+                              ) > 0
+                            ) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            }
+                          } else {
+                            enc.strictlyAscending = false;
+                            if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.minSlab]),
+                                enc.minStart,
+                                enc.minEnd,
+                              ) < 0
+                            ) {
+                              enc.minSlab = slabIdx;
+                              enc.minStart = s;
+                              enc.minEnd = e;
+                            }
+                            if (
+                              compareBytes(
+                                slab,
+                                s,
+                                e,
+                                need(enc.slabs[enc.maxSlab]),
+                                enc.maxStart,
+                                enc.maxEnd,
+                              ) > 0
+                            ) {
+                              enc.maxSlab = slabIdx;
+                              enc.maxStart = s;
+                              enc.maxEnd = e;
+                            }
+                          }
+                          enc.prevSlab = slabIdx;
+                          enc.prevStart = s;
+                          enc.prevEnd = e;
+                        }
+                      }
                       if (taskClock.due(WRITE_SLICE_MS)) return yieldTask().then(encodeMore);
                     }
                   }
@@ -7093,7 +7377,7 @@ export class TableWriterImpl implements TableWriter {
             }),
         );
         return this.statement.after(encoded, () =>
-          settle(this.#decideConflicts(batch, indexes, rows, keyed, out), () =>
+          settle(this.#decideConflicts(indexes, rows, keyed, out), () =>
             this.#writeSliceDue(rows.length) ? yieldTask() : undefined,
           ),
         );
@@ -7103,62 +7387,92 @@ export class TableWriterImpl implements TableWriter {
 
   /** `conflicts`' decisions over the arbiter keys its step encoded (`keyed`). */
   #decideConflicts(
-    batch: Batch,
     indexes: readonly IndexDef[],
     rows: Uint16Array,
-    keyed: readonly Uint8Array[][],
+    keyed: readonly EncodedArbiterKeys[],
     out: ConflictOutput,
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
     const view = this.statement.view.internalTable(this.tableId);
     const viewIndexes = indexes.map((index) => this.statement.keyIndex(index, table));
-    const noNulls = indexes.map((index) =>
-      index.columnIds.every((id) => {
-        const vector = batch.columns[this.#columnIndex(id)];
-        return vector?.form === "flat" && vector.validity === null;
-      }),
-    );
     const multiRow = rows.length > 1;
-    const seen = multiRow ? indexes.map(() => new Map<number | string, number>()) : null;
-    const rowKeys = multiRow ? new Array<number | string | undefined>(indexes.length) : null;
-    const found: number[] = [];
     const indexCount = indexes.length;
+    const overlaps = new Array<boolean>(indexCount);
+    const needsDupCheck = new Array<boolean>(indexCount);
+    let anyOverlap = false;
+    let anyDupCheck = false;
+    for (let i = 0; i < indexCount; i++) {
+      const enc = need(keyed[i]);
+      if (!enc.hasKey) {
+        overlaps[i] = false;
+        needsDupCheck[i] = false;
+        continue;
+      }
+      const minKey = need(enc.slabs[enc.minSlab]).subarray(enc.minStart, enc.minEnd);
+      const maxKey = need(enc.slabs[enc.maxSlab]).subarray(enc.maxStart, enc.maxEnd);
+      const reader = need(viewIndexes[i]);
+      const ov = reader.othersOverlap(minKey, maxKey, null);
+      const dup = multiRow && !enc.strictlyAscending;
+      overlaps[i] = ov;
+      needsDupCheck[i] = dup;
+      if (ov) {
+        anyOverlap = true;
+        reader.skipRunsOutside(minKey, maxKey);
+      }
+      if (dup) anyDupCheck = true;
+    }
+    // Fast path: when no arbiter key range overlaps any stored/in-memory layer and every arbiter
+    // is strictly ascending within the batch, no row can conflict with stored or earlier batch rows.
+    if (!anyOverlap && !anyDupCheck) {
+      for (const row of rows) out.kinds[row] = ConflictKind.none;
+      return undefined;
+    }
+    const seen = anyDupCheck
+      ? needsDupCheck.map((needed) => (needed ? new Map<number | string, number>() : null))
+      : null;
+    const rowKeys = anyDupCheck ? new Array<number | string | undefined>(indexCount) : null;
+    const found: number[] = [];
     const decide = (k: number, from = 0, resolved = false): MaybePromise<void> => {
       for (; k < rows.length; k++) {
         const row = rows[k] ?? 0;
         if (from === 0) out.kinds[row] = ConflictKind.none;
         for (let i = from; i < indexCount; i++) {
-          const index = need(indexes[i]);
-          if (!noNulls[i] && this.#hasNullKey(index, batch.columns, row)) {
+          const enc = need(keyed[i]);
+          const end = enc.ends[k] ?? -1;
+          if (end < 0) {
             if (rowKeys !== null) rowKeys[i] = undefined;
             continue;
           }
-          const key = need(keyed[i]?.[k]);
-          if (!resolved) {
-            const result = need(viewIndexes[i]).resolve(key, found);
-            // Completion already filled `found`, even when optional cache admission failed.
-            if (result instanceof Promise) return result.then(() => decide(k, i, true));
+          const slab = need(enc.slabs[enc.slabOf[k] ?? 0]);
+          const start = enc.starts[k] ?? 0;
+          if (overlaps[i] === true) {
+            if (!resolved) {
+              const result = need(viewIndexes[i]).resolveRange(slab, start, end, found);
+              // Completion already filled `found`, even when optional cache admission failed.
+              if (result instanceof Promise) return result.then(() => decide(k, i, true));
+            }
+            resolved = false;
+            if (found.length > 0) {
+              const rowId = need(found[0]);
+              // A row this statement wrote is not in the statement's view (it may lie in a
+              // memtable the view never had): it has no locator, and its kind decides alone.
+              const statement = this.statement.inserted(this.tableId, rowId);
+              out.kinds[row] = statement ? ConflictKind.statement : ConflictKind.existing;
+              out.locators[row] = statement ? -1 : view.locator(rowId);
+              out.indexIds[row] = need(indexes[i]).id;
+              break;
+            }
           }
-          resolved = false;
-          if (found.length > 0) {
-            const rowId = need(found[0]);
-            // A row this statement wrote is not in the statement's view (it may lie in a
-            // memtable the view never had): it has no locator, and its kind decides alone.
-            const statement = this.statement.inserted(this.tableId, rowId);
-            out.kinds[row] = statement ? ConflictKind.statement : ConflictKind.existing;
-            out.locators[row] = statement ? -1 : view.locator(rowId);
-            out.indexIds[row] = index.id;
-            break;
-          }
-          if (seen !== null && rowKeys !== null) {
-            const mapKey = shortKeyOrString(key);
+          const map = seen?.[i] ?? null;
+          if (map !== null && rowKeys !== null) {
+            const mapKey = shortKeyOrStringRange(slab, start, end);
             rowKeys[i] = mapKey;
-            const earlier = seen[i]?.get(mapKey);
+            const earlier = map.get(mapKey);
             if (earlier !== undefined) {
               out.kinds[row] = ConflictKind.batch;
               out.earlier[row] = earlier;
-              out.indexIds[row] = index.id;
+              out.indexIds[row] = need(indexes[i]).id;
               break;
             }
           }
@@ -7167,7 +7481,8 @@ export class TableWriterImpl implements TableWriter {
           for (let i = 0; i < indexCount; i++) {
             const mapKey = rowKeys[i];
             const map = seen[i];
-            if (mapKey !== undefined && map !== undefined && !map.has(mapKey)) map.set(mapKey, row);
+            if (mapKey !== undefined && map !== null && map !== undefined && !map.has(mapKey))
+              map.set(mapKey, row);
           }
         }
         from = 0;
@@ -7176,19 +7491,51 @@ export class TableWriterImpl implements TableWriter {
       }
       return undefined;
     };
-    return decide(0);
+    const clearSkips = (): void => {
+      if (!anyOverlap) return;
+      for (let i = 0; i < indexCount; i++) {
+        if (overlaps[i] === true) viewIndexes[i]?.skipRunsOutside(null, null);
+      }
+    };
+    try {
+      const done = decide(0);
+      if (done instanceof Promise) return done.finally(clearSkips);
+      clearSkips();
+      return done;
+    } catch (error) {
+      clearSkips();
+      throw error;
+    }
   }
 }
 
+interface EncodedArbiterKeys {
+  readonly slabs: Uint8Array[];
+  readonly slabOf: Uint16Array;
+  readonly starts: Int32Array;
+  readonly ends: Int32Array;
+  minSlab: number;
+  minStart: number;
+  minEnd: number;
+  maxSlab: number;
+  maxStart: number;
+  maxEnd: number;
+  hasKey: boolean;
+  strictlyAscending: boolean;
+  prevSlab: number;
+  prevStart: number;
+  prevEnd: number;
+}
+
 /** Packs keys of <= 6 bytes into a unique safe integer (length + bytes <= 51 bits) to avoid string allocs. */
-function shortKeyOrString(key: Uint8Array): number | string {
-  const len = key.length;
+function shortKeyOrStringRange(slab: Uint8Array, start: number, end: number): number | string {
+  const len = end - start;
   if (len <= 6) {
     let acc = len;
-    for (let b = 0; b < len; b++) acc = acc * 256 + (key[b] ?? 0);
+    for (let b = start; b < end; b++) acc = acc * 256 + (slab[b] ?? 0);
     return acc;
   }
-  return byteString(key);
+  return byteString(slab.subarray(start, end));
 }
 
 /** A one-row vector of `type` whose only value is NULL. */

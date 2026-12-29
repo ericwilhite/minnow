@@ -66,6 +66,16 @@ it("values are stored ones up to the operator that makes others", () => {
   expect([1, 2, 3, 4].map((id) => found.get(id)?.stored)).toEqual([true, false, true, false]);
 });
 
+it("a value that a condition or a join key makes stays where it is made", () => {
+  const filter = rel("filter", 2, { input: scan(1) }),
+    keyed = join(4, filter, scan(3));
+  const found = operatorInputs(
+    join(6, keyed, scan(5)),
+    plan({ 1: 10, 3: 20, 5: 30 }, { makes: (of) => of.id === 2 || of.id === 4 }),
+  );
+  expect([2, 4, 6].map((id) => found.get(id)?.stored)).toEqual([false, false, true]);
+});
+
 it("a lookup's rows are those of the operator that reads them", () => {
   const found = widthOf(
     join(3, scan(1), scan(2)),

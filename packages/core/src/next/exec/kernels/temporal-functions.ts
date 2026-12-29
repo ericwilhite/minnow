@@ -7,6 +7,11 @@
  * - TO_DATE, TO_TIMESTAMP (template and Unix epoch)
  */
 import type { PhysicalType } from "../../types.js";
+import {
+  EXTRACT_TOKENS,
+  resolveTemporalExtractField,
+  type TemporalField,
+} from "../../ir/temporal-fields.js";
 import { int64At } from "../../vector/int64.js";
 import { setInt128 } from "../../vector/int128.js";
 import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vector/vector.js";
@@ -83,59 +88,18 @@ function pgMillennium(pgYear: number): number {
 
 // --- EXTRACT / DATE_PART over date, time, timestamp, timestamptz -------------------------
 
-type TemporalField =
-  | "epoch"
-  | "year"
-  | "month"
-  | "day"
-  | "hour"
-  | "minute"
-  | "second"
-  | "milliseconds"
-  | "microseconds"
-  | "dow"
-  | "isodow"
-  | "doy"
-  | "week"
-  | "isoyear"
-  | "quarter"
-  | "decade"
-  | "century"
-  | "millennium"
-  | "julian"
-  | "timezone"
-  | "timezone_hour"
-  | "timezone_minute";
-
-const EXTRACT_TOKENS: ReadonlyMap<string, TemporalField> = new Map(
-  "epoch:epoch year:year,years,y,yr,yrs month:month,months,mon,mons day:day,days,d hour:hour,hours,h,hr,hrs minute:minute,minutes,m,min,mins second:second,seconds,s,sec,secs milliseconds:millisecon,ms,msec,msecond,mseconds,msecs microseconds:microsecon,us,usec,useconds,usecs dow:dow isodow:isodow doy:doy week:week,weeks,w isoyear:isoyear quarter:quarter,qtr decade:decade,decades,dec,decs century:century,centuries,cent,c millennium:millennium,millennia,mil,mils julian:julian timezone:timezone timezone_hour:timezone_h timezone_minute:timezone_m"
-    .split(" ")
-    .flatMap((entry) => {
-      const [field, names] = entry.split(":");
-      return (names ?? "").split(",").map((name) => [name, field as TemporalField] as const);
-    }),
-);
-
 const MONOTONIC_FIELDS: ReadonlySet<TemporalField> = new Set(
   "epoch year decade century millennium isoyear julian".split(" ") as TemporalField[],
 );
-const TIME_ONLY_FIELDS: ReadonlySet<TemporalField> = new Set(
-  "hour minute second milliseconds microseconds epoch".split(" ") as TemporalField[],
-);
-const TZ_FIELDS: ReadonlySet<TemporalField> = new Set(
-  "timezone timezone_hour timezone_minute".split(" ") as TemporalField[],
-);
 
 function parseExtractField(data: VarlenData, slot: number, inputType: PhysicalType): TemporalField {
-  const start = data.offsets[slot] ?? 0;
-  const end = Math.min(data.offsets[slot + 1] ?? 0, start + 10);
-  let token = "";
-  for (let at = start; at < end; at++) {
-    const b = data.bytes[at] ?? 0;
-    if (b === 0) break;
-    token += String.fromCharCode(b >= 65 && b <= 90 ? b + 32 : b);
-  }
-  const field = EXTRACT_TOKENS.get(token);
+  const match = resolveTemporalExtractField(
+    data.bytes,
+    data.offsets[slot] ?? 0,
+    data.offsets[slot + 1] ?? 0,
+    inputType,
+  );
+  if (match.ok) return match.field;
   const typeLabel =
     inputType.kind === "date"
       ? "date"
@@ -144,32 +108,13 @@ function parseExtractField(data: VarlenData, slot: number, inputType: PhysicalTy
         : inputType.kind === "timestamp" && inputType.zoned
           ? "timestamp with time zone"
           : "timestamp without time zone";
-  if (field === undefined)
-    throw new ExecutionError(
-      `unit "${token}" not recognized for type ${typeLabel}`,
-      "MINNOW_DATETIME_UNIT",
-      "22023",
-    );
-  const supported =
-    inputType.kind === "date"
-      ? !TZ_FIELDS.has(field) &&
-        field !== "hour" &&
-        field !== "minute" &&
-        field !== "second" &&
-        field !== "milliseconds" &&
-        field !== "microseconds"
-      : inputType.kind === "time"
-        ? TIME_ONLY_FIELDS.has(field)
-        : inputType.kind === "timestamp" && !inputType.zoned
-          ? !TZ_FIELDS.has(field)
-          : true;
-  if (!supported)
-    throw new ExecutionError(
-      `unit "${token}" not supported for type ${typeLabel}`,
-      "MINNOW_DATETIME_UNIT",
-      "0A000",
-    );
-  return field;
+  throw new ExecutionError(
+    match.reason === "unknown"
+      ? `unit "${match.token}" not recognized for type ${typeLabel}`
+      : `unit "${match.token}" not supported for type ${typeLabel}`,
+    "MINNOW_DATETIME_UNIT",
+    match.reason === "unknown" ? "22023" : "0A000",
+  );
 }
 
 /** Returns `[coefficient, scale, special]` (special: 0 finite, 2 +Inf, 3 -Inf) or null (PG NULL). */

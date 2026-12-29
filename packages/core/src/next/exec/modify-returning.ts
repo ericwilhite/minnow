@@ -139,6 +139,7 @@ export class ReturningProjector {
     }
   }
   async emit(batch: Batch): Promise<void> {
+    this.context.arena.assertBatch(batch.length);
     if (this.#project !== null) {
       if (this.#project.push(batch) === "blocked") await this.#project.ready();
       return;
@@ -260,22 +261,41 @@ export class ReturningWriter implements Operator {
     return "blocked";
   }
   async #write(batch: Batch): Promise<void> {
+    if (this.#project !== null) this.context.arena.assertBatch(batch.length);
     const total = batch.selection?.count ?? batch.length;
+    const directBatch =
+      this.#hooks === undefined && this.#project === null && batch.selection === null;
     for (let from = 0; from < total;) {
       this.signal.throwIfAborted();
-      let count = this.#hooks === undefined ? total - from : 1;
+      let count =
+        this.#hooks !== undefined
+          ? 1
+          : directBatch && from === 0
+            ? total
+            : Math.min(MODIFY_ROWS, total - from);
       this.#hooks?.row();
       let prepared: { columns: readonly Vector[]; affected: readonly Vector[] };
+      let whole = false;
       for (;;) {
-        for (let k = 0; k < count; k++)
-          this.#part.rows[k] = batch.selection?.rows[from + k] ?? from + k;
-        this.#part.count = count;
+        whole = directBatch && from === 0 && count === total;
+        let stepSelection: Selection | null = null;
+        if (!whole) {
+          if (count > MODIFY_ROWS) count = MODIFY_ROWS;
+          if (count > this.#part.rows.length)
+            throw new RangeError(
+              `Modify slice count ${String(count)} exceeds selection buffer capacity ${String(this.#part.rows.length)}`,
+            );
+          for (let k = 0; k < count; k++)
+            this.#part.rows[k] = batch.selection?.rows[from + k] ?? from + k;
+          this.#part.count = count;
+          stepSelection = this.#part;
+        }
         if (this.#hooks !== undefined) {
           const { old, next } = this.#images(batch);
           await this.#hooks.before(this.rel.kind as RowHookEvent, old, next);
         }
         try {
-          prepared = await this.#prepare({ ...batch, selection: this.#part });
+          prepared = await this.#prepare({ ...batch, selection: stepSelection });
           break;
         } catch (error) {
           if (count === 1) throw error;
@@ -290,7 +310,7 @@ export class ReturningWriter implements Operator {
             this.scope?.retire(this.table.id);
             count = 1;
           } else if (error instanceof ExpressionMemoryError)
-            count = Math.max(1, Math.floor(count / 2));
+            count = Math.max(1, Math.min(MODIFY_ROWS, Math.floor(count / 2)));
           else throw error;
         }
       }
@@ -300,8 +320,8 @@ export class ReturningWriter implements Operator {
       const writeBatch = () =>
         Promise.resolve(
           this.#writer[kind](
-            { ...batch, selection: this.#part, columns: prepared.columns },
-            this.#written,
+            { ...batch, selection: whole ? null : this.#part, columns: prepared.columns },
+            this.#project === null ? null : this.#written,
           ),
         );
       const written =

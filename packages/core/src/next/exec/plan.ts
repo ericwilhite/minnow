@@ -36,6 +36,7 @@ import {
   MODIFY_ROWS,
 } from "./modify-returning.js";
 import {
+  directModifyHandoff,
   MODIFY_SPOOL_BATCH_BYTES,
   MODIFY_SPOOL_RETURN_BATCH_BYTES,
   ModifySpool,
@@ -310,6 +311,7 @@ import {
 } from "./run.js";
 import { operatorInputs, operatorsOver } from "./operator-inputs.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
+import { collectTopNConstProbes } from "../ir/can-raise.js";
 import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -329,6 +331,7 @@ import {
   memoryScanBufferBytes,
   columnsOf,
   scanScratchBytes,
+  type ScanTopNHint,
 } from "./table-scan.js";
 import {
   orderedSort,
@@ -2065,6 +2068,70 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
     { shape: StarDictionaryShape; identity: OperatorIdentity; bound: StarBound }
   >();
   const starBooks = new WeakMap<QueryRuntime, StarDictionaryBooks>();
+  const scanTopN = new WeakMap<QueryRuntime, Map<number, ScanTopNHint>>();
+  const withScanTopN = <T>(
+    runtime: QueryRuntime,
+    scanId: number,
+    hint: ScanTopNHint | null,
+    run: () => MaybePromise<T>,
+  ): MaybePromise<T> => {
+    if (hint === null) return run();
+    let map = scanTopN.get(runtime);
+    if (map === undefined) {
+      map = new Map<number, ScanTopNHint>();
+      scanTopN.set(runtime, map);
+    }
+    const prev = map.get(scanId);
+    map.set(scanId, hint);
+    const restore = (): void => {
+      if (prev === undefined) map.delete(scanId);
+      else map.set(scanId, prev);
+    };
+    try {
+      const res = run();
+      if (isPromise(res)) return res.finally(restore);
+      restore();
+      return res;
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  };
+  const topNScanTarget = (
+    rel: Extract<Rel, { op: "sort" }>,
+  ): {
+    readonly scanId: number;
+    readonly column: number;
+    readonly probes: readonly ScalarExpr[];
+  } | null => {
+    const first = rel.keys[0];
+    if (first?.expr.op !== "column") return null;
+    const probes: ScalarExpr[] = [];
+    const safe = (expr: ScalarExpr): boolean => collectTopNConstProbes(expr, initSlots, probes);
+    if (!rel.keys.every((key) => safe(key.expr))) return null;
+    let col = first.expr.index;
+    let cur: Rel = rel.input;
+    for (;;) {
+      if (cur.op === "project") {
+        if (!cur.exprs.every(safe)) return null;
+        const expr = cur.exprs[col];
+        if (expr?.op !== "column") return null;
+        col = expr.index;
+        cur = cur.input;
+      } else if (cur.op === "filter") {
+        if (!safe(cur.predicate)) return null;
+        cur = cur.input;
+      } else if (cur.op === "scan") {
+        if (cur.filter !== null && !safe(cur.filter)) return null;
+        if (col < 0 || col >= cur.columns.length) return null;
+        const field = cur.output[col];
+        if (field === undefined || !samePhysicalType(field.type, first.expr.type)) return null;
+        return { scanId: cur.id, column: col, probes };
+      } else {
+        return null;
+      }
+    }
+  };
   const starRel = (runtime: QueryRuntime, rel: Rel): Rel =>
     starChoices.get(runtime)?.shape.typed.get(rel.id) ?? rel;
   const jsonWorkspaces = new Map<number, number>();
@@ -2075,6 +2142,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   // fetch source keeps the logical column ordinals. Sizing walks the logical plan, so every
   // source column it names resolves there.
   const lateResultSources = new Map<number, number>();
+  const lateParamSorts: Array<Extract<Rel, { op: "sort" }>> = [];
   const sourceOf = (logical: number) => lateResultSources.get(logical) ?? logical;
   const ids = new Set<number>();
   // A terminal names-only projection forwards export ownership while retaining profile counts.
@@ -2452,6 +2520,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               (operator) => operator.abort(undefined),
             );
           const hasReturning = rel.returning !== null;
+          const isDirectBatchInput = (node: Rel): boolean =>
+            node.op === "input" || (node.op === "project" && isDirectBatchInput(node.input));
+          const directBatchCandidate =
+            (rel.kind === "insert" || rel.kind === "upsert") &&
+            !hasReturning &&
+            rel.onRepeat !== "first" &&
+            plan.initPlans.length === 0 &&
+            isDirectBatchInput(rel.input);
+          const isDirectBatchModify = (runtime: QueryRuntime): boolean => {
+            if (!directBatchCandidate) return false;
+            const catalog = runtime.request.statement?.catalog;
+            if (catalog !== undefined) {
+              if (catalog.triggers.some((t) => t.tableId === rel.tableId)) return false;
+              const table = catalog.table(rel.tableId);
+              if (table?.foreignKeys.some((fk) => fk.parentTableId === rel.tableId)) return false;
+            }
+            return true;
+          };
           const poolBase =
             compiler +
             modifySpoolBytes(rel.input.output.length) +
@@ -2514,20 +2600,23 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     0,
                     false,
                   );
-                const input = new ModifySpool(
-                  types(rel.input),
-                  grant,
-                  runtime.request.spill,
-                  runtime.request.queryId,
-                  runtime.signal,
-                  pool,
-                  2 +
-                    (2 * variableColumns(types(rel))) /
-                      Math.max(1, variableColumns(types(rel.input))) +
-                    (runtime.request.rowRules?.progressCopies() ?? 0) /
-                      Math.max(1, variableColumns(types(rel.input))),
-                  classifyModifyRefusal,
-                );
+                const direct = isDirectBatchModify(runtime);
+                const input = direct
+                  ? null
+                  : new ModifySpool(
+                      types(rel.input),
+                      grant,
+                      runtime.request.spill,
+                      runtime.request.queryId,
+                      runtime.signal,
+                      pool,
+                      2 +
+                        (2 * variableColumns(types(rel))) /
+                          Math.max(1, variableColumns(types(rel.input))) +
+                        (runtime.request.rowRules?.progressCopies() ?? 0) /
+                          Math.max(1, variableColumns(types(rel.input))),
+                      classifyModifyRefusal,
+                    );
                 const returned = hasReturning
                   ? new ModifySpool(
                       types(rel),
@@ -2617,7 +2706,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 } catch (error) {
                   return (async () => {
                     try {
-                      await input.close();
+                      await input?.close();
                       await returned?.close();
                     } finally {
                       arena.close();
@@ -2632,12 +2721,17 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     throw error;
                   })();
                 }
+                const handoff = input === null ? directModifyHandoff(writer) : null;
+                const spool = handoff?.spool ?? input;
+                const sink = handoff?.sink ?? input;
+                if (spool === null || sink === null)
+                  throw new TypeError("Missing modification sink");
                 let retired: Promise<void> | null = null,
                   closed: Promise<void> | null = null;
                 const retireInput = () =>
                   (retired ??= (async () => {
                     await writer.close();
-                    await input.close();
+                    await input?.close();
                     arena.close();
                   })());
                 const close = () =>
@@ -2657,14 +2751,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     }
                   })());
                 runtime.modification = {
-                  spool: input,
+                  spool,
                   writer,
                   ...(returned === null ? {} : { returned }),
                   retireInput,
                   close,
                 };
                 runtime.onAbort((reason) => writer.abort(reason));
-                return child(runtime, input, stops);
+                return child(runtime, sink, stops);
               },
             );
           });
@@ -3434,6 +3528,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                       return rowsNeeded?.() ?? BATCH_ROWS;
                     }
                   : rowsNeeded;
+                const topN = scanTopN.get(runtime)?.get(rel.id);
                 const scan = new Scan({
                   table,
                   pages: runtime.readPages(runtime.view.pages),
@@ -3441,6 +3536,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                   ...(directories === undefined
                     ? {}
                     : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
+                  ...(topN === undefined ? {} : { topN }),
                   budget: grant,
                   columns: rel.columns,
                   filter: bindKeySlots(rel.filter, keySlots, runtime.params.slots),
@@ -4534,11 +4630,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const shape = groupTopNShape(rel);
           if (shape) groupTops.set(shape.aggregate.id, shape.spec);
         }
-        const late =
-          rel.op === "sort" && options.lateSort !== false && plan.parameters.length === 0
-            ? lateSortShape(rel)
-            : null;
-        if (late !== null && rel.op === "sort") return prepareLate(rel, late);
+        const late = rel.op === "sort" && options.lateSort !== false ? lateSortShape(rel) : null;
+        if (late !== null && rel.op === "sort") {
+          if (late.hasParamLimit) lateParamSorts.push(rel);
+          return prepareLate(rel, late);
+        }
+        const topNTarget = rel.op === "sort" ? topNScanTarget(rel) : null;
         const child = prepare(rel.input),
           input = types(rel.input);
         const keys =
@@ -4725,7 +4822,18 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                         if (state?.savedWindows.get(rel.id) === saved)
                           state.savedWindows.delete(rel.id);
                       }
-                      await child(runtime, operator, []);
+                      const topNGate =
+                        breaker instanceof SortOperator ? breaker.topNScanGate : null;
+                      const activeTopN =
+                        topNTarget !== null &&
+                        topNGate !== null &&
+                        (topNTarget.probes.length === 0 ||
+                          probeTopNConstExprs(topNTarget.probes, runtime, resolveCall))
+                          ? { column: topNTarget.column, gate: topNGate }
+                          : null;
+                      await withScanTopN(runtime, topNTarget?.scanId ?? -1, activeTopN, () =>
+                        child(runtime, operator, []),
+                      );
                       const p = breaker.profile,
                         out = runtime.profile(rel);
                       out.spilledBytes = p.spilledBytes + ("sort" in p ? p.sort.spilledBytes : 0);
@@ -5639,14 +5747,26 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                     (sort) => {
                       runtime.onAbort((reason) => sort.abort(reason));
                       runtime.dispose(() => sort.closed);
-                      return then(child(runtime, sort, []), () => {
-                        const profile = runtime.profile(rel);
-                        profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
-                        profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
-                        runtime.profile(project).pagesRead = fetch.pagesRead;
-                        profile.rowsOut = fetch.rowsOut;
-                        profile.batchesOut = fetch.batchesOut;
-                      });
+                      const firstKey = keys[0];
+                      const topNGate = sort.topNScanGate;
+                      return then(
+                        withScanTopN(
+                          runtime,
+                          narrow.id,
+                          firstKey !== undefined && topNGate !== null
+                            ? { column: firstKey.column, gate: topNGate }
+                            : null,
+                          () => child(runtime, sort, []),
+                        ),
+                        () => {
+                          const profile = runtime.profile(rel);
+                          profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
+                          profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
+                          runtime.profile(project).pagesRead = fetch.pagesRead;
+                          profile.rowsOut = fetch.rowsOut;
+                          profile.batchesOut = fetch.batchesOut;
+                        },
+                      );
                     },
                   );
                 },
@@ -5793,6 +5913,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   const planSizingCache = new WeakMap<SizingSpace, Array<CachedPlanSizing<AggregateStrategy>>>();
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
+    // Register the cheaper twin (if any) before sizing, aggregate choice, or reservation starts
+    // so every admission path (direct, phased, or inner plan) falls back through one mechanism.
+    runtime.setReservationFallback(fallback);
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
     // buffers for those unreachable pipelines (including when zero is a bound parameter).
     const active = new Set<number>();
@@ -5812,6 +5935,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
     };
     visit(plan.root);
+    if (
+      fallback !== null &&
+      lateParamSorts.some((rel) => {
+        if (!active.has(rel.id)) return false;
+        const lim = runtime.bounds(rel).limit;
+        return lim === null || lim > BATCH_ROWS;
+      })
+    )
+      return fallback(runtime, sink);
     indexActive.set(runtime, active);
     // Query-local scalar key bounds. They are populated by complete sizing passes,
     // before any execution grant exists; no native vectors/grants are retained here.
@@ -6471,6 +6603,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ? entry.minimum
             : entry.minimum(runtime.sizingBytes, runtime),
       }));
+    runtime.compactSavings = compactSavings;
     const activeJsonParamSlots = new Set<number>();
     if (hasInputSizedJson)
       for (const [id, slots] of jsonWorkspaces) {
@@ -6622,7 +6755,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const planner = aggregatePlanners.get(id);
       if (planner) runtime.aggregateProgress(id, strategy.kind, aggregateLayout(planner.rel));
     };
-    /** The cap less what is held now. */
+    /** The cap less what is held now, and less the room its caller wants. */
     const unusedRoom = (): number => {
       const { governor } = runtime.request;
       // A query can share its governor with the native write owner too. Try
@@ -6635,19 +6768,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           : 0;
       return Math.min(
         runtime.sizingBytes,
-        Math.max(0, governor.capBytes - governor.usedBytes + creditBytes),
+        Math.max(
+          0,
+          governor.capBytes - governor.usedBytes - runtime.resultRoomWanted + creditBytes,
+        ),
       );
-    };
-    /**
-     * The least step for the compact joins that read values the plan makes too, for a plan that
-     * admission could never grant with more. False when that changes nothing.
-     */
-    const leastJoinSteps = (): boolean => {
-      if (runtime.leastJoinSteps) return false;
-      runtime.leastJoinSteps = [...runtime.compactJoins].some(
-        (id) => !runtime.readsStoredValues(id),
-      );
-      return runtime.leastJoinSteps;
     };
     /**
      * Gives the plan's joins compact buffers when the full ones would take a large part of the
@@ -6665,12 +6790,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           runtime.compactJoins.add(id);
         }
       };
-      if (runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
-      const room = Math.min(unusedRoom(), servableCap());
-      compact((id) => runtime.readsStoredValues(id));
+      if (!runtime.leastJoins && runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom())
+        return;
+      const room = Math.min(unusedRoom(), runtime.servableBytes());
+      compact((id) => runtime.leastJoins || runtime.readsStoredValues(id));
       if (runtime.requiredBytes(entries) > room) compact(() => true);
       // Without a source, no smaller read can make room.
-      if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap()) leastJoinSteps();
+      if (sources.length === 0 && runtime.requiredBytes(entries) > runtime.servableBytes())
+        runtime.takeLeastJoins();
     };
     /** Gives the aggregates that may spill the least buffers to do it with. */
     let spillReduced = false;
@@ -6758,12 +6885,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 entry.loanSlots = strategy.loans;
                 if (
                   direct.minimum < strategy.minimum &&
-                  runtime.minimumBytes(entries) >
-                    Math.min(
-                      runtime.sizingBytes,
-                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
-                        Infinity,
-                    )
+                  runtime.minimumBytes(entries) > runtime.servableBytes()
                 )
                   strategy = direct;
               }
@@ -6841,7 +6963,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             restored,
             (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
           );
-      if (runtime.requiredBytes(entries) + restored > Math.min(unusedRoom(), servableCap()))
+      if (
+        runtime.requiredBytes(entries) + restored >
+        Math.min(unusedRoom(), runtime.servableBytes())
+      )
         leastSpillBuffers();
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
@@ -6942,6 +7067,25 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       choicesReady = true;
     };
     const needsChoices = aggregatePlanners.size + percentilePlanners.size > 0;
+    /**
+     * Reserves the plan's buffers. What the database holds for good can grow between the sizing
+     * and the admission (a wide plan is sized for seconds): a plan is refused in its least form only.
+     */
+    const reserve = (chosen: typeof entries): MaybePromise<void> => {
+      const refused = (error: unknown): MaybePromise<void> => {
+        if (!(error instanceof MemoryAdmissionError && error.overCap && runtime.takeLeastJoins()))
+          throw error;
+        fitJoins();
+        return runtime.reserve(chosen);
+      };
+      let reserved: MaybePromise<void>;
+      try {
+        reserved = runtime.reserve(chosen);
+      } catch (error) {
+        return refused(error);
+      }
+      return reserved instanceof Promise ? reserved.catch(refused) : reserved;
+    };
     const execute = () =>
       then(needsChoices && !choicesReady ? chooseAggregates() : undefined, () => {
         if (
@@ -6954,7 +7098,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unionAllRecipes.size === 0
               ? entries
               : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
-          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+          return then(reserve(direct), () => recipe(runtime, sink, []));
         }
         runtime.enablePhases();
         const state: Phases = {
@@ -6984,7 +7128,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           let failed = false,
             failure: unknown;
           try {
-            await runtime.reserve(entries);
+            await reserve(entries);
             await recipe(runtime, guarded, []);
             while (state.pending) {
               const cut: Cut = state.pending;
@@ -7209,18 +7353,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           }
         })();
       });
-    /** The most admission can grant this statement now: the cap less lifetime holdings. */
-    const servableCap = (): number =>
-      Math.min(
-        runtime.sizingBytes,
-        runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
-      );
     /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
     const smallerProgram = (least: () => number, other: Program | null): Program | null => {
       const smaller = options.spooled ?? other;
-      // Most statements have neither, and `servableCap` is not cheap.
+      // Most statements have neither, and `servableBytes` is not cheap.
       if (smaller === null && !expansionTightens(runtime)) return null;
-      if (least() <= servableCap()) return null;
+      if (least() <= runtime.servableBytes()) return null;
       if (smaller === null) tightenExpansion(runtime);
       return smaller ?? genericProgram;
     };
@@ -7229,7 +7367,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
 
       runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
       const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
-      if (smaller !== null) return smaller(runtime, sink);
+      if (smaller !== null) {
+        runtime.resetSizing();
+        return smaller(runtime, sink);
+      }
       runtime.compactJoins.clear();
       if (!hasJson) {
         if (!needsChoices) fitJoins();
@@ -7320,8 +7461,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             aggregatePlanners.size === 0 ? fallback : null,
           );
           if (smaller !== null) {
-            runtime.sourceBounds(new Map());
-            runtime.readMinimum(0, 0);
+            runtime.resetSizing();
             return yield* readValue(smaller(runtime, sink));
           }
           return yield* readValue(execute());
@@ -7461,13 +7601,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 if (aggMin > runtime.sizingBytes) return false;
                 if (compactSavings.size > 0 && aggMin * FULL_JOIN_SHARE > unusedRoom())
                   return false;
-                if (aggMin + matched.restored > Math.min(unusedRoom(), servableCap())) return false;
+                if (aggMin + matched.restored > Math.min(unusedRoom(), runtime.servableBytes()))
+                  return false;
               } else {
                 fitJoins();
               }
               const minimum = runtime.requiredBytes(entries);
-              const servable =
-                runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+              const servable = runtime.servableBytes();
               const room = Math.min(unusedRoom(), servable);
               const overCap = minimum > room;
               const tightHeadroom =
@@ -8109,8 +8249,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (needsChoices) yield* readValue(chooseAggregates());
         else fitJoins();
         const minimum = runtime.requiredBytes(entries);
-        const servable =
-          runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+        const servable = runtime.servableBytes();
         const room = Math.min(unusedRoom(), servable);
         const overCap = minimum > room;
         // Leave at least one row-width (`progress`) of headroom, so single-row expressions such as
@@ -8214,27 +8353,22 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         // Preserve an existing cheaper strategy before changing source retention.
         if (
           (overCap || tightHeadroom) &&
-          !(fallback !== null && aggregatePlanners.size === 0) &&
+          !(fallback !== null && aggregatePlanners.size === 0 && minimum > servable) &&
           (yield* readValue(runtime.retryResidentSources(sources, overCap)))
         ) {
           usualSizes();
           pressuredRetry = true;
           continue;
         }
-        if (
-          !compactValues &&
-          (minimum > Math.min(runtime.sizingBytes, servable) ||
-            (progress > 0 && minimum + progress > Math.min(runtime.sizingBytes, servable)))
-        ) {
-          // Over the cap (or leaving less than one row-width of headroom beside servable memory):
-          // size out-of-line values at the two copies a scan holds rather than the four-copy
+        if ((overCap || tightHeadroom) && !compactValues) {
+          // Size out-of-line values at the two copies a scan holds rather than the four-copy
           // envelope (e.g. a 64 MiB value at 256 MiB, or 4 x 5 MiB SELECT upper(body) at 64 MiB).
           compactValues = true;
           windows = false;
           pressuredRetry = true;
           continue;
         }
-        if (minimum > Math.min(runtime.sizingBytes, servable) && leastJoinSteps()) {
+        if (minimum > servable && runtime.takeLeastJoins()) {
           pressuredRetry = true;
           continue;
         }
@@ -8289,7 +8423,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         !compactValues &&
         windows &&
         runtime.smallerBatches === 1 &&
-        !runtime.leastJoinSteps &&
+        !runtime.leastJoins &&
         (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
       ) {
         const postRetainStamps =
@@ -8567,7 +8701,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         };
         runtime.sourceBounds(new Map([[project.id, payload]]));
         runtime.readMinimum(payload.io, payload.progress);
-        if (runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) > cap) {
+        // Its batches do not shrink further: those of the generic recipe do, down to single rows.
+        if (
+          runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) >
+          runtime.servableBytes()
+        ) {
           runtime.sourceBounds(new Map());
           runtime.readMinimum(0, 0);
           return yield* readValue(genericProgram(runtime, sink));
@@ -9112,6 +9250,52 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
       return { ...node, slot: slotMap.get(node.slot) ?? node.slot };
     default:
       return node;
+  }
+}
+
+/**
+ * Evaluates column-free, non-volatile subexpressions collected by `topNScanTarget` once before a
+ * Top-N scan starts. If every probe succeeds, none of them can raise for any row, so block/page
+ * pruning is sound. If any probe throws (invalid cast, overflow, or scratch overflow), pruning is
+ * disabled for this execution so the unpruned scan preserves exact PostgreSQL error / short-circuit
+ * semantics identically across memory and compacted layouts.
+ */
+function probeTopNConstExprs(
+  probes: readonly ScalarExpr[],
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): boolean {
+  const scratchLimit = Math.min(256 * 1024, Math.max(64 * 1024, runtime.request.governor.capBytes));
+  let scratchBytes = 0;
+  const charge: ByteCharge = {
+    allocate: (n) => {
+      if (scratchBytes + n > scratchLimit) return false;
+      scratchBytes += n;
+      return true;
+    },
+    free: (n) => {
+      scratchBytes = Math.max(0, scratchBytes - n);
+    },
+  };
+  const arena = new OutputArena(charge, 1);
+  const rowHost = ensureRowExpressionHost(arena, { signal: runtime.signal });
+  const ctx: CompileContext = {
+    arena,
+    params: runtime.params,
+    input: [],
+    resolveCall,
+  };
+  try {
+    for (const expr of probes) {
+      compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
+    }
+    return true;
+  } catch (error) {
+    if (runtime.signal.aborted) throw error;
+    return false;
+  } finally {
+    rowHost.retire();
+    arena.close();
   }
 }
 

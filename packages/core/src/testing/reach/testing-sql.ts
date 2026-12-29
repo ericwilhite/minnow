@@ -385,7 +385,7 @@ export const KEY_SHIFT_REACH = [
   "two keys over one column",
   "two keys that share a column",
   "a row that two keys change",
-  "a child under two tables",
+  "a child under two tables, refused",
   "accepted by PostgreSQL",
   "accepted by PostgreSQL in two steps",
   "accepted by PostgreSQL, with a trigger",
@@ -580,7 +580,129 @@ export const REUSED_KEY_REACH = [
   "accepted, a trigger, native commands",
   "accepted, no deleted key is taken",
   "accepted, a changed key is taken",
+  "the default is a deleted key that is taken",
+  "a child gets the key of a deleted row, ON DELETE CASCADE",
+  "a child gets the key of a deleted row, ON DELETE SET NULL",
+  "a child gets the key of a deleted row, ON DELETE SET DEFAULT",
+  "a child gets the key of a deleted row, ON DELETE RESTRICT",
+  "a child gets the key of a deleted row, ON DELETE NO ACTION",
   "PostgreSQL refuses it",
+] as const;
+
+/** next/testing/shared-column-pglite.test.ts: the actions of two foreign keys over one column. */
+export const SHARED_COLUMN_REACH = [
+  "UPDATE, one key",
+  "UPDATE, two keys",
+  "UPDATE, two tables",
+  "UPDATE, a composite key",
+  "UPDATE, first left out",
+  "UPDATE, first CASCADE",
+  "UPDATE, first SET NULL",
+  "UPDATE, first SET DEFAULT",
+  "UPDATE, first RESTRICT",
+  "UPDATE, first NO ACTION",
+  "UPDATE, second left out",
+  "UPDATE, second CASCADE",
+  "UPDATE, second SET NULL",
+  "UPDATE, second SET DEFAULT",
+  "UPDATE, second RESTRICT",
+  "UPDATE, second NO ACTION",
+  "UPDATE, several rows",
+  "UPDATE, a unique reference",
+  "UPDATE, a NULL reference",
+  "UPDATE, refused with 23001",
+  "UPDATE, refused with 23503",
+  "DELETE, one key",
+  "DELETE, two keys",
+  "DELETE, two tables",
+  "DELETE, a composite key",
+  "DELETE, first CASCADE",
+  "DELETE, first SET NULL",
+  "DELETE, first SET DEFAULT",
+  "DELETE, first RESTRICT",
+  "DELETE, first NO ACTION",
+  "DELETE, second CASCADE",
+  "DELETE, second SET NULL",
+  "DELETE, second SET DEFAULT",
+  "DELETE, second RESTRICT",
+  "DELETE, second NO ACTION",
+  "DELETE, several rows",
+  "DELETE, a unique reference",
+  "DELETE, a NULL reference",
+  "DELETE, refused with 23001",
+  "DELETE, refused with 23503",
+  "UPDATE, a key goes to the next row",
+  "UPDATE, a composite key moved whole",
+  "UPDATE, a child of two rows",
+  "UPDATE of several rows, SET NULL before a key without a clause",
+  "UPDATE of several rows, SET DEFAULT before a key without a clause",
+  "UPDATE of several rows, RESTRICT before a key without a clause",
+  "UPDATE of several rows, NO ACTION before a key without a clause",
+  "a trigger, as it chooses",
+  "a trigger, row by row",
+  "a trigger, native commands",
+] as const;
+
+/** next/testing/linked-keys-pglite.test.ts: foreign keys linked by the columns they share. */
+export const LINKED_KEYS_REACH = [
+  "UPDATE",
+  "UPDATE ... FROM",
+  "MERGE",
+  "2 keys",
+  "3 keys",
+  "4 keys",
+  "CASCADE beside a key that follows",
+  "SET NULL beside a key that follows",
+  "SET DEFAULT beside a key that follows",
+  "RESTRICT beside a key that follows",
+  "NO ACTION beside a key that follows",
+  "CASCADE, UNIQUE, a key is passed along",
+  "SET NULL, UNIQUE, a key is passed along",
+  "SET DEFAULT, UNIQUE, a key is passed along",
+  "NO ACTION, UNIQUE, a key is passed along",
+  "linked only through a third key",
+  "all linked keys move the children",
+  "a key is passed along",
+  "a key is passed along, refused for the order of the rows",
+  "a key that is not enforced",
+  "refused with 23001",
+  "refused with 23503",
+  "refused with 23505",
+  "a trigger, as it chooses",
+  "a trigger, row by row",
+  "a trigger, native commands",
+] as const;
+
+/** next/testing/crossed-keys-pglite.test.ts: foreign-key actions that meet in one column. */
+export const CROSSED_KEYS_REACH = [
+  "UPDATE",
+  "MERGE",
+  "a single row",
+  "several rows, one key handed on",
+  "refused: a circle",
+  "refused: a key is passed along",
+  "refused: two columns",
+  "refused: an action that writes something else",
+  "a grandchild",
+  "a UNIQUE column",
+  "a trigger, as it chooses",
+  "a trigger, row by row",
+  "a trigger, native commands",
+] as const;
+
+/** next/testing/constraint-names-pglite.test.ts: the names of a table's constraints. */
+export const CONSTRAINT_NAMES_REACH = [
+  "a CHECK of one column",
+  "a CHECK of two columns",
+  "a CHECK of no column",
+  "a numbered CHECK",
+  "a numbered UNIQUE",
+  "a numbered FOREIGN KEY",
+  "a third FOREIGN KEY of one name",
+  "a name given to another kind",
+  "a UNIQUE that adds no key",
+  "a later name for an unnamed UNIQUE",
+  "a repeated name",
 ] as const;
 
 /** next/testing/referential-first-rule-pglite.test.ts: the rule named, and by which path. */
@@ -3555,6 +3677,29 @@ export const CAP_WALK_REACH = [
   "stored rows, then rows in memory",
 ] as const;
 
+/** Wide plans over few rows, each in a fresh database, at caps around what they reserve. */
+export const WIDE_PLAN_CAPS_REACH = [
+  "stored values alone",
+  "a condition over a made value",
+  "a made value in the rows",
+  "hundreds of operators",
+  "rows in memory",
+  "stored rows only",
+  "refused at the smaller caps",
+  "a cap above 512 MiB",
+  "more than its least with memory free",
+] as const;
+
+/** next/testing/wide-plan-caps.test.ts: joins above a late sort, in memory that is just too small. */
+export const LATE_LEAST_JOINS_REACH = [
+  "least form of the late plan",
+  "ordinary after a refusal",
+  "ordinary while sized",
+  "full form of the ordinary plan",
+  "least form of the ordinary plan",
+  "refused as the ordinary plan is",
+] as const;
+
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
 export const COMPACT_JOIN_REACH = [
   "inner",
@@ -4173,6 +4318,14 @@ export const UPDATE_PREFETCHED_ROW_REACH = [
   "23505",
   "children followed",
   "several conflicting rows",
+  "bulk computed integer key",
+  "bulk computed date key",
+  "bulk computed text key",
+  "bulk with generated column",
+  "bulk across multiple batches",
+  "bulk upsert",
+  "bulk merge",
+  "referenced key kept",
 ] as const;
 
 /** Prefix pin expiry can occur while the bounded target tracker awaits its own spill I/O. */
@@ -4543,13 +4696,15 @@ export const LIVE_LIFECYCLE_REACH = [
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
   "refusal passed unheard",
+  "refusal told beside a result",
   "refusal told once",
+  "refusal with nothing else running",
+  "error waits for room",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
 
 export const LIVE_ERROR_REACH = [
-  "error baseline evictable",
   "diagnostic admission retirement",
   "one unacknowledged error",
   "error burst coalesced",
@@ -4592,16 +4747,15 @@ export const LIVE_RUNTIME_REACH = [
 ] as const;
 
 export const LIVE_ADMISSION_CLOSE_REACH = [
-  "cohort durability",
+  "commit durability",
   "begin",
+  "room",
   "next frame",
   "next end",
   "frame durability",
-  "adoption",
   "done",
   "cleaned",
   "dependencies",
-  "history",
   "copy",
   "deliver",
   "handle",
@@ -4866,6 +5020,30 @@ export const LATE_SORT_CAP_REACH = [
   "served at every cap",
   "late recipe",
   "generic recipe",
+] as const;
+
+/**
+ * Generated late Top-N key types and parameterized LIMIT coverage (executor-late-sort.test.ts).
+ */
+export const LATE_SORT_KEY_TYPES_REACH = [
+  "text",
+  "decimal",
+  "uuid",
+  "date",
+  "bool",
+  "timestamp",
+  "interval",
+  "enum",
+  "param-late",
+  "param-zero",
+  "param-null",
+  "param-over-batch",
+  "literal-late",
+  "offset",
+  "descending",
+  "ascending",
+  "nulls-first",
+  "nulls-last",
 ] as const;
 
 export const GROUP_AGGREGATE_NATIVE_REACH = [
@@ -6822,6 +7000,56 @@ export const KYSELY_NAMES_REACH = [
   "column: upper case",
 ] as const;
 
+/** Top-N scan boundary histories (`next/testing/topn-scan-boundaries-pglite.test.ts`). */
+export const TOPN_SCAN_BOUNDARIES_REACH = [
+  "group-pruned",
+  "page-pruned",
+  "snapshot-pruned",
+  "added-column",
+  "float8-specials",
+  "bigint-over-53bit",
+  "long-text-utf8",
+  "fat-rows",
+  "deletions",
+] as const;
+
+/** Exhaustive 3-block Top-N threshold orderings (`next/testing/topn-scan-blocks-pglite.test.ts`). */
+export const TOPN_SCAN_BLOCKS_REACH = [
+  "DOUBLE PRECISION",
+  "REAL",
+  "TEXT",
+  "BIGINT",
+  "DATE",
+  "BOOLEAN",
+  "group-or-page-pruned",
+  "offset-crossing-block",
+] as const;
+
+/** Multi-page key batches and fat dense-batch splits (`next/testing/topn-scan-edges-pglite.test.ts`). */
+export const TOPN_SCAN_EDGES_REACH = [
+  "multi-page-key-batch",
+  "multi-page-pruned",
+  "fat-dense-batch-fallback",
+  "fat-dense-filtered",
+] as const;
+
+/** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
+export const LATE_SORT_FALLBACK_REACH = [
+  "outer-reserve",
+  "outer-restart",
+  "inner-reserve",
+  "inner-restart",
+  "cancel-no-fallback",
+  "snapshot-insert",
+  "snapshot-delete",
+  "snapshot-compact",
+  "cursor-nested-json",
+  "cursor-nested-array",
+  "cursor-outer-agg",
+  "cursor-outer-json-phase",
+  "cursor-expanding-concat",
+] as const;
+
 /** What phase-wide-rows-pglite.test.ts must reach: each operator over each kind of wide group. */
 export const PHASE_WIDE_ROWS_REACH = [
   "sort over a wide key",
@@ -6845,6 +7073,7 @@ export const START_OVER_REACH = [
   "joined to groups",
   "joined on computed values",
   "a wide parameter",
+  "room for the rows",
 ] as const;
 
 /** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
@@ -6943,4 +7172,16 @@ export const GROUPING_SET_SUBQUERY_REACH = [
   "DISTINCT",
   "a window",
   "a scalar subquery in the SELECT list",
+] as const;
+
+/** Step-down (`smaller(runtime, sink)`) after `computeFirst` over wide Top-N & expanding plans (`stepdown-compute-first-pglite.test.ts`). */
+export const STEPDOWN_COMPUTE_FIRST_REACH = [
+  "subquery computed first, then stepped down on the same runtime",
+  "late-sort step-down after computeFirst",
+  "spooled step-down after computeFirst",
+  "two subqueries over wide Top-N",
+  "materialized CTE self-join with subquery",
+  "ALL(ARRAY(subquery)) over wide Top-N",
+  "large ARRAY subquery at 80..100 MiB",
+  "legitimate many-subquery query",
 ] as const;

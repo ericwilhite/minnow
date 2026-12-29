@@ -2,7 +2,7 @@
  * Full OLD inputs are sealed before any mutation;
  * child BEFORE runs inline, while child AFTER appends through the caller's hooks. */
 import type { StatementImpl } from "../write/transaction.js";
-import type { CatalogView } from "../access/catalog.js";
+import { followsOnly, updateActionOf, type CatalogView } from "../access/catalog.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -125,11 +125,11 @@ export class NativeReferentialMutations {
         for (const fk of table.foreignKeys) {
           if (fk.id !== entry.fkId || fk.parentTableId !== parent.tableId) continue;
           if (
-            (!fk.enforced && !(entry.kind === "follow" && entry.event === "parentUpdate")) ||
+            (!fk.enforced && !(entry.event === "parentUpdate" && followsOnly(fk))) ||
             (entry.event === "parentDelete"
               ? fk.onDelete
               : entry.event === "parentUpdate"
-                ? fk.onUpdate
+                ? updateActionOf(table, fk)
                 : null) !== entry.kind
           )
             throw new TypeError("RI mode differs from catalog");
@@ -165,7 +165,7 @@ export class NativeReferentialMutations {
         return;
       }
       check();
-      /** Another foreign key may have moved a child along already: PostgreSQL finds it no more. */
+      /** The action of another foreign key may have written the reference of a child since it was found. */
       const sharesColumn =
         entry.kind === "follow" &&
         child.foreignKeys.some(
@@ -239,13 +239,14 @@ export class NativeReferentialMutations {
             }
           }
           if (sharesColumn) {
-            const moves = await scope.checks.referenceChanges(
+            const isChild = await scope.checks.referencesOldKey(
               { tableId: child.id, images },
               fk,
+              parent,
               signal,
             );
             check();
-            if (!moves) continue;
+            if (!isChild) continue;
           }
           await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal);
           check();

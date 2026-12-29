@@ -38,7 +38,7 @@
  */
 import { mint } from "../../engine/minted-names.js";
 import type { CatalogView } from "../access/catalog.js";
-import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
+import { isPureNonVolatileExpr } from "../ir/can-raise.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { groupDistinctArguments } from "./distinct-aggregates.js";
@@ -121,50 +121,7 @@ const EMPTY_FACTS: RelFacts = {
   hasFilter: true,
 };
 
-export function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
-  switch (expr.op) {
-    case "column":
-    case "literal":
-      return true;
-    case "param":
-      return !initSlots.has(expr.slot);
-    case "cast":
-      return isPureNonVolatileExpr(expr.input, initSlots);
-    case "not":
-    case "isNull":
-      return isPureNonVolatileExpr(expr.arg, initSlots);
-    case "compare":
-    case "distinctFrom":
-      return (
-        isPureNonVolatileExpr(expr.left, initSlots) && isPureNonVolatileExpr(expr.right, initSlots)
-      );
-    case "like":
-      return (
-        isPureNonVolatileExpr(expr.arg, initSlots) && isPureNonVolatileExpr(expr.pattern, initSlots)
-      );
-    case "and":
-    case "or":
-      return expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots));
-    case "call":
-      return (
-        !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn) &&
-        expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots))
-      );
-    case "case":
-      return (
-        expr.branches.every(
-          (b) =>
-            isPureNonVolatileExpr(b.when, initSlots) && isPureNonVolatileExpr(b.then, initSlots),
-        ) &&
-        (expr.otherwise === null || isPureNonVolatileExpr(expr.otherwise, initSlots))
-      );
-    case "inList":
-      return (
-        isPureNonVolatileExpr(expr.arg, initSlots) &&
-        expr.list.every((item) => isPureNonVolatileExpr(item, initSlots))
-      );
-  }
-}
+export { isPureNonVolatileExpr };
 
 /**
  * Conservative proof that evaluating `expr` on any row cannot raise a SQL runtime error

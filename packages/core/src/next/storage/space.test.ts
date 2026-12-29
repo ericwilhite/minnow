@@ -5,6 +5,8 @@
  * testing/storage-space.test.ts.
  */
 import { describe, expect, it, vi } from "vitest";
+import { createReach, FAILED_SEAL_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { storeConformanceCases } from "./conformance.js";
 import { DATA_ALIGN, StoreCorruptionError, type StoreSession } from "./contract.js";
 import {
@@ -823,12 +825,15 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
   });
 
   it("3: a relocation that fails leaves its ranges to the writer's abort", async () => {
+    // The builder's last sector is written first; the write after a read is the relocation's.
     let failWrites = false;
+    let copying = false;
     const { space } = await openOver(new MemoryBackend(), {
       wrap: (session) =>
         new Proxy(session, {
           get(target, key, receiver) {
-            if (key === "writeData" && failWrites)
+            if (key === "readDataInto") copying = true;
+            if (key === "writeData" && failWrites && copying)
               return () => Promise.reject(new Error("device gone"));
             const value: unknown = Reflect.get(target, key, receiver);
             return typeof value === "function" ? (value as () => unknown).bind(target) : value;
@@ -842,6 +847,7 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     expect(builder.extend(DATA_ALIGN)).toBe(false);
     await builder.append([bytesOf(500, 3)]);
     failWrites = true;
+    copying = false;
     await expect(builder.seal()).rejects.toThrow("device gone");
     failWrites = false;
     await writer.abort();
@@ -897,5 +903,283 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     expect(space.stats.releasingBytes).toBe(4096);
     unblock();
     await pending;
+  });
+
+  it("6: parking a shared-slab builder writes only aligned sectors with zero self-overlap", async () => {
+    const writes: Array<{ readonly offset: number; readonly end: number }> = [];
+    const { space, budget: reader } = await openOver(new MemoryBackend(), {
+      wrap: (session) =>
+        new Proxy(session, {
+          get(target, key) {
+            if (key === "writeData")
+              return (offset: number, bytes: Uint8Array, options?: { transfer?: boolean }) => {
+                writes.push({ offset, end: offset + bytes.length });
+                return target.writeData(offset, bytes, options);
+              };
+            const value: unknown = Reflect.get(target, key);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }),
+    });
+    // No per-builder own budget: all builders share writeSlab.
+    const writer = space.beginWrite("columns");
+    const builders = [
+      writer.open(128 * 1024), // < 4096 total, sealed while parked
+      writer.open(128 * 1024), // interleaved non-aligned, sealed while parked
+      writer.open(128 * 1024), // interleaved exact 4096 multiple, sealed while parked
+      writer.open(128 * 1024), // interleaved non-aligned, sealed while active on slab
+    ];
+    const expected: Uint8Array[][] = builders.map(() => []);
+    let seed = 1;
+    // Builder 0 gets only < 4096 bytes and is immediately parked by builder 1.
+    const small = bytesOf(1_234, seed++);
+    await at(builders, 0).append([small]);
+    at(expected, 0).push(small);
+    // Interleave non-aligned and exact-aligned appends across builders 1..3.
+    const sizes = [
+      [8_472, 5_100, 2_726],
+      [4_096, 8_192, 4_096],
+      [6_000, 9_312, 1_500],
+    ];
+    for (let round = 0; round < 3; round++) {
+      for (let b = 1; b <= 3; b++) {
+        const part = bytesOf(at(at(sizes, b - 1), round), seed++);
+        await at(builders, b).append([part]);
+        at(expected, b).push(part);
+      }
+    }
+    // Builder 3 is currently staged on writeSlab; 0, 1, 2 are parked.
+    // Seal 0, 1, 2 (parked, flushing their tails at seal) then 3 (active on slab).
+    const sealedExtents: ExtentRef[] = [];
+    for (let b = 0; b < builders.length; b++) {
+      const sealed = await at(builders, b).seal();
+      if (sealed === null) throw new Error(`builder ${String(b)} sealed empty`);
+      sealedExtents.push(sealed.extent);
+    }
+    // No two writes may overlap (zero straddling rewrites of partial tail sectors).
+    const sorted = [...writes].sort((a, b) => a.offset - b.offset);
+    for (let i = 1; i < sorted.length; i++) {
+      expect(
+        at(sorted, i).offset,
+        `write ${String(i)} overlapped previous write`,
+      ).toBeGreaterThanOrEqual(at(sorted, i - 1).end);
+    }
+    await space.publish(rootOf([], sealedExtents), { writers: [writer], retired: [] });
+    // Every extent reads back byte-for-byte identical.
+    for (let b = 0; b < sealedExtents.length; b++) {
+      const extent = at(sealedExtents, b);
+      const flat = new Uint8Array(Buffer.concat(at(expected, b)));
+      expect(extent.length).toBe(flat.length);
+      const lease = await space.read(
+        [{ extent, offset: 0, length: flat.length, checksum: xxHash32(flat) }],
+        { budget: reader },
+      );
+      expectBytes(lease.bytes[0], flat, `builder ${String(b)}`);
+      lease.release();
+    }
+    await space.audit();
+  });
+
+  it("7: sealMany coalesces tail releases across many builders into one releaseData call", async () => {
+    let releaseCalls = 0;
+    const { space, budget: reader } = await openOver(new MemoryBackend(), {
+      wrap: (session) =>
+        new Proxy(session, {
+          get(target, key) {
+            if (key === "releaseData")
+              return (ranges: Parameters<StoreSession["releaseData"]>[0]) => {
+                releaseCalls += 1;
+                return target.releaseData(ranges);
+              };
+            const value: unknown = Reflect.get(target, key);
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }),
+    });
+    const writer = space.beginWrite("batch-seal");
+    // Open 12 builders with over-reserved capacity (plus 1 empty builder).
+    const builders = Array.from({ length: 12 }, () => writer.open(64 * 1024));
+    const expected: Array<Uint8Array | null> = [];
+    for (let i = 0; i < builders.length; i++) {
+      if (i === 5) {
+        expected.push(null);
+        continue;
+      }
+      const data = bytesOf(5_000 + i * 701, i + 1);
+      await at(builders, i).append([data]);
+      expected.push(data);
+    }
+    releaseCalls = 0;
+    if (writer.sealMany === undefined) throw new Error("missing sealMany");
+    // Rejecting a duplicate builder leaves earlier builders open and usable.
+    await expect(writer.sealMany([at(builders, 0), at(builders, 0)])).rejects.toThrow(
+      "Duplicate builder in sealMany",
+    );
+    const sealed = await writer.sealMany(builders);
+    expect(releaseCalls).toBe(1);
+    // Single-builder sealMany also succeeds.
+    const single = writer.open(8192);
+    const singleData = bytesOf(5000, 99);
+    await single.append([singleData]);
+    const [singleSealed] = await writer.sealMany([single]);
+    if (singleSealed === null || singleSealed === undefined)
+      throw new Error("missing single extent");
+    const extents: ExtentRef[] = [];
+    for (let i = 0; i < builders.length; i++) {
+      const want = expected[i];
+      const got = sealed[i];
+      if (want === null) {
+        expect(got).toBeNull();
+      } else {
+        if (got === null || got === undefined) throw new Error(`missing extent ${String(i)}`);
+        extents.push(got.extent);
+      }
+    }
+    extents.push(singleSealed.extent);
+    await space.publish(rootOf([], extents), { writers: [writer], retired: [] });
+    for (let i = 0, e = 0; i < builders.length; i++) {
+      const want = expected[i];
+      if (want === null || want === undefined) continue;
+      const extent = at(extents, e++);
+      const lease = await space.read(
+        [{ extent, offset: 0, length: want.length, checksum: xxHash32(want) }],
+        { budget: reader },
+      );
+      expectBytes(lease.bytes[0], want, `builder ${String(i)}`);
+      lease.release();
+    }
+    await space.audit();
+  });
+
+  it("8: sealMany works after WriterInventory has spilled across chunks", async () => {
+    const { space } = await openOver(new MemoryBackend());
+    const writer = space.beginWrite("spill-seal-many");
+    if (writer.sealMany === undefined) throw new Error("missing sealMany");
+    // Seal enough extents to spill WriterInventory beyond its resident tail capacity, then sealMany.
+    const allExtents: ExtentRef[] = [];
+    for (let round = 0; round < 6; round++) {
+      const builders = Array.from({ length: 64 }, () => writer.open(8192));
+      for (let i = 0; i < builders.length; i++)
+        await at(builders, i).append([bytesOf(5000, round * 64 + i + 1)]);
+      const sealed = await writer.sealMany(builders);
+      for (const item of sealed) {
+        if (item === null) throw new Error("unexpected empty extent");
+        allExtents.push(item.extent);
+      }
+    }
+    expect(allExtents).toHaveLength(384);
+    await space.publish(rootOf([], allExtents), { writers: [writer], retired: [] });
+    await space.audit();
+  });
+});
+
+/**
+ * One writer, its builders filled in turns, then sealed together with the `failAt`th write of the
+ * seal failing (0: none). Checks what must hold after either outcome; returns the seal's writes.
+ */
+async function sealWithFault(
+  seed: number,
+  failAt: number,
+  reached: (state: (typeof FAILED_SEAL_REACH)[number]) => void,
+): Promise<number> {
+  const random = mulberry32(seed);
+  const label = `seed ${String(seed)}, write ${String(failAt)}`;
+  const reason = new Error("device gone");
+  let sealing = false;
+  let writes = 0;
+  let copying = false;
+  let emptyFirst = false;
+  const { space, budget: reader } = await openOver(new MemoryBackend(), {
+    wrap: (session) =>
+      new Proxy(session, {
+        get(target, key) {
+          if (key === "readDataInto") copying = true;
+          if (key === "writeData" && sealing)
+            return (...call: Parameters<StoreSession["writeData"]>) => {
+              if (++writes !== failAt) {
+                copying = false;
+                return target.writeData(...call);
+              }
+              if (copying) reached("a relocation");
+              else if (call[1].length < DATA_ALIGN) reached("the last partial sector");
+              else reached("whole sectors");
+              if (emptyFirst) reached("after an empty builder");
+              return Promise.reject(reason);
+            };
+          const value: unknown = Reflect.get(target, key);
+          return typeof value === "function" ? (value as () => unknown).bind(target) : value;
+        },
+      }),
+  });
+  const writer = space.beginWrite("t", random() < 0.3 ? { budget: countingBudget(Infinity) } : {});
+  if (writer.sealMany === undefined) throw new Error("missing sealMany");
+  const builders = Array.from({ length: 3 + Math.floor(random() * 6) }, () => ({
+    builder: writer.open(1 + Math.floor(random() * 20_000)),
+    parts: [] as Uint8Array[],
+    empty: random() < 0.4,
+  }));
+  for (let step = builders.length * 3; step > 0; step--) {
+    const item = at(builders, Math.floor(random() * builders.length));
+    if (item.empty) continue;
+    const part = bytesOf(1 + Math.floor(random() * 9000), step);
+    const room = item.builder.capacity - item.builder.length;
+    if (part.length > room) item.builder.extend(part.length - room);
+    await item.builder.append([part]);
+    item.parts.push(part);
+  }
+  emptyFirst = at(builders, 0).parts.length === 0;
+  sealing = true;
+  copying = false;
+  const sealed = await writer
+    .sealMany(builders.map(({ builder }) => builder))
+    .catch((error: unknown) => error);
+  sealing = false;
+  if (failAt > 0) {
+    expect(sealed, `${label}: the seal reports the storage's error`).toBe(reason);
+    await writer.abort();
+    await (space as unknown as { settled(): Promise<void> }).settled();
+    expect(space.stats.dataBytes, `${label}: every range came back`).toBe(0);
+    await space.audit();
+    return writes;
+  }
+  if (!Array.isArray(sealed)) throw sealed;
+  const written = sealed as Awaited<ReturnType<NonNullable<typeof writer.sealMany>>>;
+  const blobs = written.flatMap((item) => item?.blobs ?? []);
+  await space.publish(rootOf(blobs), { writers: [writer], retired: [] });
+  const lease = await space.read(blobs, { budget: reader });
+  const parts = builders.flatMap((item) => item.parts);
+  expect(lease.bytes).toHaveLength(parts.length);
+  for (const [k, part] of parts.entries())
+    expectBytes(lease.bytes[k], part, `${label}: ${String(k)}`);
+  lease.release();
+  await space.audit();
+  return writes;
+}
+
+/**
+ * Law (`ExtentWriter` in extents.ts, `Builder.seal` in space.ts): a seal whose bytes did not all
+ * reach storage rejects with the storage's error, and every range its builders held stays the
+ * writer's until its abort frees it. Every write of each generated seal fails once.
+ */
+describe("extent space: a write that fails during a seal", () => {
+  const reach = createReach("failed seals", FAILED_SEAL_REACH);
+  it.each(seedsFor("next-failed-seal", [0x5ea1, 0x5ea2, 0x5ea3, 0x5ea4, 0x5ea5, 0x5ea6]))(
+    "rejects, and the abort returns every range, whichever write fails (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const reached = (state: (typeof FAILED_SEAL_REACH)[number]) => {
+        reach.reach(state);
+      };
+      const writes = await sealWithFault(seed, 0, reached);
+      for (let k = 1; k <= writes; k++)
+        expect(await sealWithFault(seed, k, reached)).toBeGreaterThanOrEqual(k);
+    },
+  );
+  it("the generated seals reached every kind of write", () => {
+    reach.assertReached();
   });
 });

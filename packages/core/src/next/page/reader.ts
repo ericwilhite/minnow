@@ -301,11 +301,11 @@ interface Held {
   readonly inflated: BlobRef | null;
 }
 
-/** One page of `ChunkReader.loadTogether`. */
+/** One page (or the chunk dictionary when `page` is null) of `ChunkReader.loadTogether`. */
 interface TogetherJob {
   readonly reader: ChunkReader;
   readonly entry: PageEntry;
-  readonly page: number;
+  readonly page: number | null;
 }
 
 class SharedLease {
@@ -765,16 +765,20 @@ export class ChunkReader {
       reject = no;
     });
     const claimed = new Map<ChunkReader, number[]>();
+    const claimedDicts: ChunkReader[] = [];
     const finish = (failure?: { error: unknown }): void => {
       for (const [reader, pages] of claimed) {
         const pending = reader.#pending;
         if (pending === null) continue;
         for (const page of pages) if (pending.get(page) === completion) pending.delete(page);
       }
+      for (const reader of claimedDicts) {
+        if (reader.#dictionaryPending === completion) reader.#dictionaryPending = null;
+      }
       if (failure === undefined) resolve();
       else reject(failure.error);
     };
-    const step = ChunkReader.#together(loads, completion, claimed);
+    const step = ChunkReader.#together(loads, completion, claimed, claimedDicts);
     const resume = (failure?: { error: unknown }): MaybePromise<void> => {
       const next = failure === undefined ? step.next() : step.throw(failure.error);
       if (next.done) return next.value;
@@ -803,6 +807,7 @@ export class ChunkReader {
     loads: ReadonlyArray<{ readonly reader: ChunkReader; readonly pages: readonly number[] }>,
     completion: Promise<void>,
     missingOf: Map<ChunkReader, number[]>,
+    claimedDicts: ChunkReader[],
   ): Generator<Promise<void>, MaybePromise<void>, unknown> {
     const first = loads[0]?.reader;
     if (first === undefined) return;
@@ -816,6 +821,7 @@ export class ChunkReader {
     };
     try {
       const jobs: TogetherJob[] = [];
+      const wantsDictOf = new Set<ChunkReader>();
       // One page set per reader before any work: a reader named twice, or
       // overlapping page arrays, must not install a page twice (the second install would drop
       // the first's lease share without releasing it).
@@ -833,6 +839,7 @@ export class ChunkReader {
         const pages = [...requested];
         const entries = reader.directory.pages;
         const missing: number[] = [];
+        let wantsDict = false;
         let alone =
           reader.#space !== first.#space ||
           reader.#options.budget !== first.#options.budget ||
@@ -844,12 +851,16 @@ export class ChunkReader {
         for (const index of pages) {
           const entry = entries[index];
           if (entry === undefined) throw new RangeError("Page index outside the chunk");
-          if (isDictionary(entry) && reader.#dictionary === null) alone = true;
+          if (isDictionary(entry) && reader.#dictionary === null) wantsDict = true;
           if (isGzip(entry)) alone = true;
           if (reader.#pages[index] !== undefined) continue;
           const pending = reader.#pending?.get(index);
           if (pending !== undefined) watch(pending);
           else missing.push(index);
+        }
+        if (!alone && wantsDict) {
+          const dictEntry = reader.directory.dictionary;
+          if (dictEntry === null || isGzip(dictEntry)) alone = true;
         }
         if (alone) {
           const loaded = reader.load(pages);
@@ -862,24 +873,47 @@ export class ChunkReader {
             );
           continue;
         }
-        if (missing.length === 0) continue;
+        if (wantsDict) {
+          const pendingDict = reader.#dictionaryPending;
+          if (pendingDict !== null) {
+            watch(pendingDict);
+            wantsDict = false;
+          } else {
+            reader.#dictionaryPending = completion;
+            claimedDicts.push(reader);
+            wantsDictOf.add(reader);
+          }
+        }
+        if (missing.length === 0 && !wantsDict) continue;
         // Reserve every shared missing page before the first possible yield. A concurrent
         // load sees this completion, never a gap between planning and starting the read.
         missingOf.set(reader, missing);
-        const pendingMap = (reader.#pending ??= new Map());
-        for (const page of missing) pendingMap.set(page, completion);
+        if (missing.length > 0) {
+          const pendingMap = (reader.#pending ??= new Map());
+          for (const page of missing) pendingMap.set(page, completion);
+        }
       }
       for (const [reader, missing] of missingOf) {
         if (reader.#isClosed()) continue;
+        const wantsDict = wantsDictOf.has(reader);
         if (reader.#options.task === undefined) {
-          if (reader.#loadCached(missing, false)) continue;
+          if (reader.#loadCached(missing, wantsDict)) continue;
         } else {
           // Bounded cached installation keeps the sync path until the shared clock is due.
-          for (let start = 0; start < missing.length; start += 128) {
+          let dictDone = !wantsDict;
+          for (let start = 0; start < missing.length || !dictDone; start += 128) {
             const pause = reader.#pause();
             if (pause !== undefined) yield pause;
             if (reader.#isClosed()) break;
-            if (!reader.#loadCached(missing.slice(start, start + 128), false)) break;
+            const takeDict = !dictDone;
+            dictDone = true;
+            if (!reader.#loadCached(missing.slice(start, start + 128), takeDict)) break;
+          }
+        }
+        if (wantsDict && !reader.#isClosed() && reader.#dictionary === null) {
+          if (!reader.#loadCached([], true)) {
+            const dictEntry = reader.directory.dictionary;
+            if (dictEntry !== null) jobs.push({ reader, entry: dictEntry, page: null });
           }
         }
         for (let k = 0; k < missing.length; k++) {

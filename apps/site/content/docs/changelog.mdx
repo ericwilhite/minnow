@@ -179,8 +179,9 @@ written by 0.x or a beta are refused and left unchanged.
   ` 0,005.00`, not ` 0005.00`. In date and time templates, `TH` applies only to the number right before
   it and `FM` only to the field right after it. A field must be spelled in one case (or as `Month`,
   `Mon`, `Day`, `Dy`).
-- **Rows that tie (`@minnowdb/core`).** In `ORDER BY ... LIMIT` over a join, rows with equal sort values
-  can come in another order than before. Add a unique column to the `ORDER BY` if the order matters.
+- **Rows that tie (`@minnowdb/core`).** In `ORDER BY ... LIMIT` (including over a join or with
+  `DESC`), rows with equal sort values can come in another order than before. Add a unique column to
+  the `ORDER BY` if the order matters.
 - **`UPDATE ... FROM` with several matches (`@minnowdb/core`).** When more than one source row matches a
   row, Minnow uses the first one it reads. A statement that did not fit in memory could use another
   one; now it is always the same row. PostgreSQL does not say which row it uses, so make the match
@@ -302,10 +303,25 @@ written by 0.x or a beta are refused and left unchanged.
   `MemoryAdmissionError` at ordinary sizes, such as 20 queries of 3,000 rows, because the page counted
   up to 20 times what a row really takes. It now counts close to the real size, keeps each row once
   instead of twice, and rows with more than 16 columns take a fifth of the memory. After a commit
-  it decodes only the rows that changed. A live query that shows rows keeps them when the page has no
-  room for the next result, and catches up when another one closes. The page's limit for
+  it decodes only the rows that changed. The page leaves room for the next result of what it shows. If
+  there is none all the same, the rows stay, the live query reports the error beside them after five
+  seconds, and it catches up when another one closes. The page's limit for
   live queries is now `memoryLimitBytes` instead of a fixed 64 MiB. See
   [memory of live queries](/docs/engine/memory#memory-of-live-queries).
+- **A stopped tab no longer holds up live queries in other tabs (`@minnowdb/core`).** Browsers stop
+  tabs in the background. The worker keeps memory for a result that such a tab does not take for
+  about two seconds only, and the tab catches up when it goes on. See
+  [bounds, refresh and failover](/docs/extensions/live-queries#bounds-refresh-and-failover).
+- **A live query that is too large no longer slows the page (`@minnowdb/core`).** When a result can never
+  fit in the worker's memory for live queries, its run now stops as soon as that is known. The query
+  then waits before it runs again, even if its tables change, and recovers by itself when the result
+  fits. See [bounds, refresh and failover](/docs/extensions/live-queries#bounds-refresh-and-failover).
+- **A slow live query no longer delays the others (`@minnowdb/core`).** In 0.20.1 the new results of one
+  commit waited for the slowest query it changed. Now all results that are ready within 200 ms after
+  the first one still appear together, so a component that reads several live queries renders once.
+  A slower one comes later on its own, and the others go on with the next commit meanwhile. For a
+  moment two live queries can then show different commits. See
+  [results of one commit](/docs/extensions/live-queries#results-of-one-commit-appear-together).
 - **Mixed versions in open tabs (`@minnowdb/core`).** Tabs running different Minnow builds now agree
   on a protocol version they both support. A newer build replaces an older one only when they share
   none, and a tab whose version is not supported is told at once instead of timing out.
@@ -411,7 +427,9 @@ written by 0.x or a beta are refused and left unchanged.
 - **Lists and pages (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order reads only the
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
-  table of a million rows, from 50 to 70 ms before.
+  table of a million rows, from 50 to 70 ms before. Without an index, `ORDER BY ... LIMIT` skips stored
+  blocks that cannot hold a result row, and reads the other columns only for rows that can. It reads
+  every row when an expression in the query could fail, such as a division.
 - **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
   stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
@@ -431,7 +449,9 @@ written by 0.x or a beta are refused and left unchanged.
   Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several
   milliseconds. The same holds for a statement with triggers that ends in an error.
   Long writes and rollbacks run in short steps, mostly under 8 ms, so other work gets its turn.
-  A large upsert can still hold the thread for up to about 30 ms at a time, and undoing a large
+  A large upsert holds the worker for up to about 30 ms on narrow tables and up to about 250 ms on
+  100-column all-text tables (packing 5,000 wide rows on the page takes about 50 to 90 ms
+  synchronously so later edits to the caller's array cannot alter the write), and undoing a large
   `UPDATE` that failed or was cancelled for up to about 200 ms. See
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text
@@ -598,12 +618,32 @@ written by 0.x or a beta are refused and left unchanged.
   deletes a row and gives its key to another row now fails with `0A000` when an `ON DELETE` action has to
   change children of the deleted row; before, it could keep or change the wrong child rows. An
   `UPDATE` that swaps the values of a key that references itself (`id INT PRIMARY KEY REFERENCES p (id)`)
-  now fails with `23505`, as in PostgreSQL; before, it never ended. See
+  now fails with `23505`, as in PostgreSQL; before, it never ended. With two foreign keys over one
+  column, one with `ON UPDATE NO ACTION`, `RESTRICT`, `SET NULL`, or `SET DEFAULT` and a later one that
+  follows, an `UPDATE` of several rows could move child rows that the first key refuses or clears; the
+  keys now act in the order they were made, also when only a third key links them, as `(x, y)` links `(x)`
+  and `(y)`. Where such keys reference different columns of the parent, and one row takes the key of
+  another, a child row could get the wrong value; the statement now fails with `23505` if the row that
+  takes the key is changed first. An `UPDATE` of several rows could also leave child rows with a wrong
+  key, without an error, when the new key reaches one of their columns through two tables: for example
+  when two tenants swap their IDs. Where the result could depend on the order of the rows, it now fails
+  with `0A000` and changes nothing; see
+  [when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
+  A `MERGE` could delete or clear a child row that
+  `ON UPDATE SET DEFAULT` had just given the key of a deleted row; it now fails with `23503`, or the
+  child row stays with the row that took the key. See
   [rekeying offline records](/docs/sql/dml#rekeying-offline-records).
 - **Schema changes (`@minnowdb/core`).** `ADD COLUMN` with a computed default fills the existing rows.
   When two tabs changed one table at the same time, one change could be lost with its data; both are
   now kept. `migrate()` no longer takes a value from `ADD COLUMN ... DEFAULT` for a backfill and fails.
   Statements that run during a change in another tab are planned again instead of failing.
+  `CREATE TABLE` takes several constraints without a name on the same columns, such as two foreign keys;
+  before, it failed with `42710`. A constraint without a name now gets PostgreSQL's in more cases:
+  `CHECK (x > 0)` on its own is `t_x_check` and no longer `t_check_1`, and `x INT CONSTRAINT u UNIQUE`
+  is `u`. A second `UNIQUE` over the same columns, or one over the primary key, adds no index. Tables
+  that exist keep their names. If a schema for `migrate()` lists `t_check_1` for a table that SQL creates
+  with such a `CHECK`, it no longer matches a new database: give the `CHECK` a name in the SQL and in the
+  schema.
 - **Opening after a crash or a power loss (`@minnowdb/core`).** Several exact moments could leave a
   database that did not open (`LogCorruptionError`, "A logged delete names unknown row"), an index with
   missing or deleted rows, or a table that came back without its rows after an undone `DROP`. Opening a database now first
@@ -682,9 +722,12 @@ written by 0.x or a beta are refused and left unchanged.
   no longer run before the last of many statements sent at once. `close()` waits for open transactions
   and no longer hangs among many requests.
 - **Live queries (`@minnowdb/core`).** They no longer miss some updates to columns outside the primary
-  key. When memory is short for a moment, they keep their last result and run again; the error shows
-  only after five seconds. After a tab gave up on a hung owner, its live queries stayed on old data
-  until the next request; they now follow again by themselves when an owner answers.
+  key. When memory is short for a moment, they keep their last result and run again. If a result still
+  cannot be brought up to date after a few tries, the live query now says so: its status becomes
+  `"error"` beside the last rows, after five seconds if other work holds the memory, and at once if the
+  result can never fit. It runs again by itself when its data changes or memory comes back. After a tab
+  gave up on a hung owner, its live queries stayed on old data until the next request; they now follow
+  again by themselves when an owner answers.
 - **Errors in your listeners (`@minnowdb/core`).** An error thrown by a `liveQuery()` subscriber or an
   `onStatusChange()` listener was dropped without a word. It is now reported with `reportError()`, as the
   browser does for event listeners. The other listeners still run.

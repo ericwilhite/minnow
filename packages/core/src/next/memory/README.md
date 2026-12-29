@@ -76,11 +76,16 @@ statement for something its own statement does not need.
   after the other, so the plan reserves for the largest input and not for the sum
   (`exec/turns.ts`).
 - **Smaller before refused.** Where the usual buffers would take a large part of the room, the joins
-  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`).
+  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`). So a
+  wide query of a few rows leaves the pages in the cache (`testing/wide-plan-caps.test.ts`). A join
+  over values that the plan makes keeps its usual ones while they fit, because a small one cannot take
+  a value wider than its step. A condition over a made value does not put it in the rows.
   Where a plan is still over its room, its scans take smaller batches, with room beside each for the
   pages that its filter decodes. The room is what is free beside other statements, not only the cap.
   Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
-  fixed part and a part for each operator.
+  fixed part and a part for each operator. Where memory that the database holds for good grew while a
+  plan was sized, its joins take their least form before it is refused. A plan with an
+  optional late sort does so before the ordinary plan replaces it, and that one is sized anew.
 - **Smaller batches cost no more reads, and no more pieces of the result.** A query of one table
   gives about as many pieces under a small cap (`testing/filtered-scan-memory-pglite.test.ts`). How
   far a scan reads ahead follows the memory that is free, not its batches. Read-ahead has a grant
@@ -196,8 +201,8 @@ everything the waiting session requests keep. One that needs their memory waits 
   When nothing does, the backstop refuses it, since it lacks room, and those behind it get theirs.
 - A read refused only because the owner's work goes first (`BehindOwnWorkError`), or because other
   reads run beside it (`BesideOthersError`), starts over when its caller has seen nothing of it
-  (`owner/starting-over.ts`). It gives everything back, its snapshot too, and waits until those reads
-  have ended. Reads that start over run one at a time. A read that only open cursors or live queries
+  (`owner/starting-over.ts`). It gives everything back, its snapshot and the room for its result
+  too, and waits until those reads have ended. Reads that start over run one at a time. A read that only open cursors or live queries
   keep from its memory does not start over: nothing says that they will end.
 - Every place that frees the writer's slot reports the end of the turn, a cancelled `begin` and
   maintenance too. One that did not would leave new writers at the turnstile.
@@ -240,8 +245,9 @@ The safety order is only as exact as each holder's figure. So the governor also 
 anything waits (`watchQuiet`). When nothing has moved for three ticks of 100 ms, and nothing that
 runs could free memory, the youngest waiting statement is refused.
 
-- **What runs.** A grant that no waiter keeps counts as running work. The write path's own work holds
-  no such grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
+- **What runs.** A grant that no waiter keeps counts as running work. Idle credit that queries in
+  phases share does not: the head of the queue has it already. The write path's own work holds no such
+  grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
   is in flight, and it moves when one starts or settles.
 - **What must be named.** All that the statement with the writer's turn keeps is named in
   `StatementImpl.keptWhileWaiting`. A grant left out looks like running work, and the wait is never
