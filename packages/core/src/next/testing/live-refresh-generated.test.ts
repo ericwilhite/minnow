@@ -47,7 +47,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
     const capBytes = (CAPS[seed % CAPS.length] ?? 24) << 20;
     const sorted = random() < 0.4;
     // With less memory an ordinary query of 75 columns has no room either.
-    const columns = random() < 0.75 ? (capBytes < 28 << 20 ? 60 : 75) : 3;
+    const columns = random() < 0.75 ? (capBytes < 24 << 20 ? 60 : 75) : 3;
     const width = columns === 3 ? 500 : 7,
       bytes = columns === 3 ? 1_600 : 1_000;
     // From half of the live share to more than all of it.
@@ -161,7 +161,12 @@ for (const seed of seedsFor("next-live-refresh-generated", [
           const others =
             message.includes("other live queries hold") && bytes - capacity < stats().bytes;
           expect(overCap || cursor !== null || others, message).toBe(true);
-          if (/other statements hold|live queries and cursors keep/u.test(message) || others)
+          if (
+            /other statements hold|live queries and cursors (?:waiting for their caller )?keep/u.test(
+              message,
+            ) ||
+            others
+          )
             reach.reach("a result without room beside an open cursor");
           else if (message.includes("/fixed-buffers"))
             reach.reach("a plan that does not fit alone");

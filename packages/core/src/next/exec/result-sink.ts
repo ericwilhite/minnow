@@ -39,6 +39,7 @@ import {
   ResultChannel,
   type WireVector,
 } from "./result.js";
+import { materializePackedFrame, planPackedFrame, resolvePackColumns } from "./result-pack.js";
 
 interface FrameStore extends DictionaryFrame {
   readonly store: ColumnStore | null;
@@ -549,14 +550,86 @@ export class ResultSink implements Operator {
       if (owned !== null) return owned;
     }
     const input = this.#dictionaryPlan?.columns ?? batch.columns;
+    const types = this.#dictionaryPlan?.types ?? this.types;
     const stage = (frame: FrameStore) =>
       this.#dictionaryPlan === null || this.#dictionaries.stage(this.#dictionaryPlan, frame);
     const count = batch.selection?.count ?? batch.length;
+    const resolved = resolvePackColumns(input);
+    const selection = batch.selection?.rows ?? null;
     while (this.#at < count) {
       this.#check();
       if (this.#at > 0 && this.#clock.due(YIELD_INTERVAL_MS)) {
         this.#wait(this.#yield());
         return "blocked";
+      }
+      if (resolved !== null) {
+        const remaining = count - this.#at;
+        const maxRows = Math.min(remaining, this.#maxRows ?? BATCH_ROWS);
+        const dictNeeded =
+          this.#dictionaryPlan === null ? 0 : this.#dictionaries.needed(this.#dictionaryPlan);
+        const targetPayload = Math.max(0, this.#target - dictNeeded);
+        let plan = planPackedFrame(resolved, selection, this.#at, maxRows, targetPayload);
+        let total = this.#metadataBytes + dictNeeded + plan.payloadBytes;
+        let allocated = this.grant.allocate(total);
+        if (!allocated && this.#frames.size === 0 && plan.rows > 1) {
+          const shrinkBudget = Math.max(
+            0,
+            allocatableFree(this.grant) - this.#metadataBytes - dictNeeded,
+          );
+          if (shrinkBudget > 0) {
+            plan = planPackedFrame(resolved, selection, this.#at, plan.rows - 1, shrinkBudget);
+            total = this.#metadataBytes + dictNeeded + plan.payloadBytes;
+            allocated = this.grant.allocate(total);
+          }
+        }
+        if (allocated) {
+          // Hand dictionary staging charge back momentarily so `stage(frame)` accounts for it once.
+          if (dictNeeded > 0) this.grant.free(dictNeeded);
+          const frame: FrameStore = {
+            store: null,
+            columns: null,
+            dictionaries: [],
+            extraBytes: 0,
+            metadata: true,
+            loan: null,
+            freed: false,
+            returned: null,
+          };
+          this.#pending = frame;
+          let payloadClaimed = false;
+          try {
+            if (dictNeeded > 0 && !stage(frame)) {
+              this.grant.free(plan.payloadBytes);
+              this.#free(frame);
+              allocated = false;
+            } else {
+              frame.extraBytes += plan.payloadBytes;
+              payloadClaimed = true;
+              const flats = materializePackedFrame(plan, types, selection, this.#at);
+              const dictPlan = this.#dictionaryPlan;
+              frame.columns =
+                dictPlan === null
+                  ? flats
+                  : flats.map((flat, c) => this.#dictionaries.wire(dictPlan, flat, c));
+              this.#at += plan.rows;
+              this.#rows += plan.rows;
+              if (this.#offer(frame, plan.rows) === "blocked") {
+                this.#wait(this.channel.ready());
+                if (this.#at === count) this.#releaseInput();
+                return "blocked";
+              }
+              continue;
+            }
+          } catch (error) {
+            if (!payloadClaimed) this.grant.free(plan.payloadBytes);
+            this.#free(frame);
+            throw error;
+          }
+        }
+        if (this.#frames.size > 0) {
+          this.#wait(this.#credit());
+          return "blocked";
+        }
       }
       const remaining = count - this.#at;
       let capacity =

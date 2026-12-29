@@ -2414,6 +2414,11 @@ class Connection {
       request.result.frameRows === null &&
       request.result.recycle !== true;
     const halfWindow = "result" in request ? request.result.windowBytes >>> 1 : 0;
+    const postedBytes = () => {
+      let bytes = 0;
+      for (const frame of stream.posted) bytes += frame.bytes;
+      return bytes;
+    };
     const flush = () => {
       if (pending.length === 0) return;
       if (this.#state === "closed" || this.#drainingForRestore || running.closeEarly) {
@@ -2459,7 +2464,7 @@ class Connection {
       for (;;) {
         let frame = run.results.poll();
         if (frame === undefined) {
-          if (pending.length > 0 && (!buffered || pendingBytes >= halfWindow)) {
+          if (pending.length > 0 && (!buffered || postedBytes() + pendingBytes >= halfWindow)) {
             flush();
             frame = await run.results.next();
           } else if (pending.length > 0) {

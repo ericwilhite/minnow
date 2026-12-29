@@ -42,7 +42,7 @@ const { setInterval: everyReal, clearInterval: endReal } = globalThis;
 const MIB = 1 << 20;
 const TEXT = 340;
 /** What a row of three such texts takes in the owner, about. */
-const ROW_BYTES = 1_130;
+const ROW_BYTES = 1_100;
 interface Row extends Record<string, unknown> {
   readonly id: number;
 }
@@ -152,8 +152,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
         }
 
       // Beside statements that run, a live query waits in line; beside a cursor it is refused.
-      const holder =
-        !close && random() < 0.7 ? "an open cursor" : (HOLDERS[int(2) * 2] ?? HOLDERS[0]);
+      const holder = random() < 0.7 ? "an open cursor" : (HOLDERS[int(2) * 2] ?? HOLDERS[0]);
       reach.reach(holder);
       const free =
         governor.capBytes -
@@ -164,7 +163,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
       reach.reach(little ? "a little memory held" : "nearly all memory held");
       const held = Math.floor(
         little
-          ? (close ? 4.2 + 1.3 * random() : 1 + 3 * random()) * MIB
+          ? (close ? 15 + 2 * random() : 1 + 3 * random()) * MIB
           : free - (2 + 3 * random()) * MIB,
       );
       const hold = async (bytes: number) => {
@@ -207,6 +206,8 @@ for (const seed of seedsFor("next-live-memory-returns", [
       if (last > 0) await hold(last);
 
       await pass(30);
+      await until(still, 20_000, 1);
+      await pass(6);
       await until(still, 20_000, 1);
       const resting = live.stats.short;
       if (resting > 2) reach.reach("several rest at once");
