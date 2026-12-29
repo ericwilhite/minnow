@@ -17,6 +17,7 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -100,6 +101,7 @@ for (const seed of seedsFor(
     const sql = SHAPES[shape];
     // Every run of the large one: how long it took, and the rows it made.
     const attempts: Attempt[] = [];
+    const refusals: string[] = [];
     let beside: (() => Promise<void>) | null = null;
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
@@ -118,6 +120,9 @@ for (const seed of seedsFor(
         const execution = run(...input),
           mine = attempt;
         if (mine === null) return execution;
+        execution.done.catch((error: unknown) => {
+          if (error instanceof MemoryAdmissionError) refusals.push(error.message);
+        });
         const next = execution.results.next.bind(execution.results);
         vi.spyOn(execution.results, "next").mockImplementation(async () => {
           const frame = await next();
@@ -201,6 +206,7 @@ for (const seed of seedsFor(
         },
       });
       expect(store.getSnapshot().rows.length > 0).toBe(grew);
+      refusals.push(String((store.getSnapshot() as { error?: unknown }).error));
 
       const before = attempts.length;
       const small = open("SELECT id FROM t WHERE id <= $1", [3]);
@@ -282,6 +288,8 @@ for (const seed of seedsFor(
       expect(ready()).toBe(true);
       expect(store.getSnapshot().rows).toHaveLength(way < 2 ? expected : total);
       expect(attempts.length).toBeLessThanOrEqual(now2 + (way < 2 ? 3 : 6));
+      // Whole bytes, whether they were counted or estimated.
+      for (const text of refusals) expect(text).toMatch(/\((-?\d+) bytes, (-?\d+) available\)/);
       for (const each of stores) await each.close();
     } finally {
       vi.useRealTimers();
