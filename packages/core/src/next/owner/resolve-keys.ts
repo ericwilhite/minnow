@@ -1,8 +1,9 @@
 /**
  * `resolveKeys`: the current keys of the keys a caller holds, at one snapshot. A key is converted
- * as a batch write converts it, so what a write could name is resolved, and comes back as a query
- * returns it. Every other key (another shape, a NULL, a value its column refuses) names no row, and
- * is left out of the reply: the caller keeps it as it was.
+ * as a batch write converts it, so what a write could name is resolved. One that has moved comes
+ * back as a query returns it. Every other key (one that never moved, another shape, a NULL, a value
+ * its column refuses) is left out of the reply, and the caller keeps it as it was: "-1" stays text
+ * for an INTEGER key, so a caller can tell by `===` whether the row's key changed.
  */
 import type { TableDef } from "../access/catalog.js";
 import type { KeyForwards } from "../access/key-forwards.js";
@@ -13,9 +14,10 @@ import type { WireFlat } from "../exec/result.js";
 import { resultColumn } from "../lower/result.js";
 import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
-import { BATCH_ROWS, type Vector } from "../vector/vector.js";
+import { BATCH_ROWS } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
-import { withRows } from "../write/key-forwards.js";
+import { sourceSlot } from "../write/columns.js";
+import { gathered } from "../write/key-forwards.js";
 import { OwnedAdminReply } from "./admin-reply.js";
 import { chargeTo, inputSource } from "./follow-keys.js";
 import type { ResolvedKeys, WireValue } from "./protocol.js";
@@ -91,7 +93,7 @@ async function addPart(
   grant: Grant,
   parts: Array<ResolvedKeys["parts"][number]>,
 ): Promise<void> {
-  const { governor, signal } = options;
+  const { governor, signal, forwards, table, now } = options;
   const values = rows.map((row) => need(cells(options.keys[row] ?? null, types.length)));
   const source = inputSource(
     types,
@@ -120,38 +122,29 @@ async function addPart(
       }
       if (item === null) return;
       const { columns, length } = item.batch;
-      const current = await currentKeys(columns, length, options);
-      charge.allocate(4 * length + current.reduce((sum, column) => sum + flatBytes(column), 0));
-      parts.push({
-        rows: Uint32Array.from(rows.slice(done, done + length)),
-        columns: current.map(({ validity, data }): WireFlat => ({
-          form: "flat",
-          length,
-          validity,
-          data,
-        })),
-      });
+      const moved = [...((await forwards?.resolve(table, columns, null, length, now)) ?? [])];
+      if (moved.length > 0) {
+        const current = columns.map(({ type }, c) =>
+          gathered(type, moved.length, (at, out) => {
+            sourceSlot(need(need(moved[at])[1][c]), 0, out);
+          }),
+        );
+        charge.allocate(
+          4 * moved.length + current.reduce((sum, column) => sum + flatBytes(column), 0),
+        );
+        parts.push({
+          rows: Uint32Array.from(moved, ([row]) => need(rows[done + row])),
+          columns: current.map(({ validity, data }): WireFlat => ({
+            form: "flat",
+            length: moved.length,
+            validity,
+            data,
+          })),
+        });
+      }
       done += length;
     }
   } finally {
     source.release();
   }
-}
-
-/** Copies of the key columns with every retired key replaced by its row's current one. */
-async function currentKeys(
-  columns: readonly Vector[],
-  length: number,
-  { forwards, table, now }: ResolveKeysOptions,
-) {
-  const followed =
-    (await forwards?.resolve(table, columns, null, length, now)) ??
-    new Map<number, readonly Vector[]>();
-  return columns.map((column, c) =>
-    withRows(
-      column,
-      length,
-      new Map([...followed].map(([row, key]): [number, Vector] => [row, need(key[c])])),
-    ),
-  );
 }

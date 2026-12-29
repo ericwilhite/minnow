@@ -618,7 +618,7 @@ export const isSessionAdminOp = (op: string): op is SessionAdminOp =>
 
 /**
  * The value of `resolveKeys`, whose args are the table and the keys (composite ones as arrays). A
- * key in no part names no row and comes back as it was given.
+ * key in no part has not moved, or names no row, and comes back as it was given.
  */
 export interface ResolvedKeys {
   /** The primary key's columns. */

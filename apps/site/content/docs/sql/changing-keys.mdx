@@ -155,7 +155,8 @@ await db.resolveKeys("orders", [-1, -2, 7]); // [900001, 900002, 7]
 await db.resolveKey("receipts", [1, -1]); // a composite key, in primary key order
 ```
 
-A key that Minnow does not remember comes back unchanged. The answer does not say that the row exists.
+A key that has not changed, or that Minnow does not remember, comes back exactly as you gave it: `"7"`
+stays text even for an `INTEGER` key. A changed key comes back in the column's type. The answer does not say that the row exists.
 Inside `db.transaction()`, `tx.resolveKey()` also knows the changes that the transaction made.
 
 An old key can be resolved for 10 days only. If your app may stay offline longer, keep the queue in a

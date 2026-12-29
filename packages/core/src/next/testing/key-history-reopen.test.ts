@@ -235,8 +235,9 @@ it.each(Object.entries(STORES))(
       expect(await db.resolveKeys("m", ["1.1", "1.10", "1.2", "1.3"])).toEqual([
         "1.20",
         "1.20",
-        "1.20",
-        "1.30",
+        // Keys that rows have now: as they were given.
+        "1.2",
+        "1.3",
       ]);
       expect(await rows("SELECT * FROM m ORDER BY k")).toEqual([
         ["1.20", "m1"],

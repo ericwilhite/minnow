@@ -23,7 +23,7 @@ it("resolves many keys, and gives back as it was every value that is no key", as
   );
 });
 
-it("knows a key in each form that a write takes, and answers in the column's type", async () => {
+it("knows a moved key in each form that a write takes, and answers in the column's type", async () => {
   await db.execute(
     "CREATE TABLE t (at TIMESTAMP, n NUMERIC(6, 2), big BIGINT, PRIMARY KEY (at, n, big))",
   );
@@ -40,7 +40,23 @@ it("knows a key in each form that a write takes, and answers in the column's typ
       [at, 1.5, 6],
       ...strange,
     ]),
-  ).toEqual([current(8n), current(8n), current(6n), ...strange]);
+  ).toEqual([current(8n), current(8n), [at, 1.5, 6], ...strange]);
+});
+
+// reference/api.mdx: "any other key comes back unchanged". Callers compare the answer by `===`.
+it("gives back a key that has not moved in the type it was given", async () => {
+  const given = [700, "700", -1, "-1", 700n, "none"];
+  for (const type of ["TEXT", "INTEGER", "BIGINT", "NUMERIC(8, 2)"]) {
+    await db.execute(`CREATE TABLE t (id ${type} PRIMARY KEY)`);
+    await db.execute("INSERT INTO t VALUES (700), (-1), (-2)".replaceAll(/-?\d+/gu, "'$&'"));
+    expect(await db.resolveKeys("t", given), type).toEqual(given);
+    // Nor once another key has a forward.
+    await db.execute("UPDATE t SET id = '900' WHERE id = '-2'");
+    const moved = (await db.query("SELECT id FROM t WHERE id = '900'")).tuples()[0]?.[0];
+    expect(await db.resolveKeys("t", [...given, "-2", -2]), type).toEqual([...given, moved, moved]);
+    expect(await db.resolveKey("t", -1), type).toBe(-1);
+    await db.execute("DROP TABLE t");
+  }
 });
 
 it("keeps no memory, and none of its snapshot once it has answered", async () => {
