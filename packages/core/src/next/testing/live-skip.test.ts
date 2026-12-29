@@ -4,11 +4,14 @@
  * Judges behavior strictly by `runtime.skipStats` counters, delivered snapshots, and
  * `runtime.auditTotals()` — never by wall time.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { REKEY_HISTORY_LIMIT } from "../access/changes.js";
+import { LIVE_HELD_MS } from "../live/constants.js";
+import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { setup, until, WITHOUT_FORWARDS } from "./live-runtime.test-support.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
 
 async function waitQuiet(active: Awaited<ReturnType<typeof setup>>): Promise<void> {
   const live = active.engine.live;
@@ -369,6 +372,280 @@ describe("live-query runtime skip", () => {
       }
     } finally {
       await active.close();
+    }
+  });
+
+  it("never skips a query waiting for memory on a single unrelated commit and recovers when memory returns", async () => {
+    const MIB = 1 << 20;
+    const owner = await publicOwner({
+      capBytes: 80 * MIB,
+      keyForwarding: WITHOUT_FORWARDS,
+    });
+    const { governor } = owner.core.harness;
+    const live = owner.engine.live;
+    if (live === undefined) throw new Error("Live runtime missing");
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const waitIdle = async () => {
+      await until(() => {
+        const { dirty, running, waiting } = live.stats;
+        return live.seenLsn === live.feed.probe() && dirty === 0 && running === 0 && waiting === 0;
+      });
+    };
+    let releaseHold: (() => void) | null = null;
+    try {
+      await db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL, pad TEXT NOT NULL)",
+      );
+      for (let from = 1; from <= 6000; from += 500) {
+        await db.execute(
+          `INSERT INTO t SELECT i, 1, 0, rpad('v' || i, 2400, 'x') FROM generate_series(${String(from)}, ${String(Math.min(6000, from + 499))}) g(i)`,
+        );
+      }
+      await db.execute("INSERT INTO t VALUES (99999, 2, 0, 'unrelated')");
+      await owner.core.harness.path.compact();
+
+      const q = activate(
+        db.liveQuery<{ id: number; v: number; pad: string }>(
+          "SELECT id, v, pad FROM t WHERE g = 1 ORDER BY id",
+          [],
+          { key: "id", table: "t" },
+        ),
+      );
+      try {
+        await until(() => q.getSnapshot().status === "ready");
+        await waitIdle();
+
+        // Baseline: while current, an unrelated row update skips.
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 1 WHERE id = 99999");
+        await waitIdle();
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
+
+        // Hold 54 MiB of the 70 MiB usable cap (open cursor): at most 16 MiB total / ~13.5 MiB
+        // free, enough for one-row writes (~10.4 MiB) while strictly below q's ~15 MiB result + plan.
+        const holdBytes = 54 * MIB;
+        const grant = await governor.admit({
+          label: "an open cursor",
+          minimumBytes: holdBytes,
+          spillable: false,
+        });
+        const parked = governor.waitForCaller(() => ({ grants: [grant] }));
+        releaseHold = () => {
+          parked();
+          grant.close();
+        };
+
+        // Write 1: changes q's rows (and rekeys id 1 -> 100001) while memory is held.
+        await db.execute("UPDATE t SET id = 100001, v = 42 WHERE id = 1");
+        await until(
+          () =>
+            live.seenLsn === live.feed.probe() && live.stats.short > 0 && live.stats.running === 0,
+        );
+        // q still holds its pre-write rows (id 1 with v = 0).
+        expect(q.getSnapshot().rows[0]?.id).toBe(1);
+        expect(q.getSnapshot().rows[0]?.v).toBe(0);
+
+        // Write 2: EXACTLY ONE commit that does not concern q while it waits for memory.
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 7 WHERE id = 99999");
+        await until(() => live.seenLsn === live.feed.probe() && live.stats.running === 0);
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+
+        // Release the held memory with NO further writes: q must recover and keep the rekey.
+        releaseHold();
+        releaseHold = null;
+        await until(() => {
+          const snap = q.getSnapshot();
+          return (
+            snap.status === "ready" &&
+            snap.rows.some((r) => r.id === 100001 && r.v === 42) &&
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            live.stats.waiting === 0
+          );
+        });
+        const recovered = q.getSnapshot();
+        expect(recovered.status).toBe("ready");
+        if (recovered.status === "ready") {
+          expect(recovered.rows).toHaveLength(6000);
+          expect(recovered.rows.at(-1)?.id).toBe(100001);
+          expect(recovered.rows.at(-1)?.v).toBe(42);
+          expect(recovered.changes).toContainEqual(
+            expect.objectContaining({ type: "rekey", from: 1, key: 100001 }),
+          );
+        }
+
+        // Once current again, an unrelated commit skips normally.
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 8 WHERE id = 99999");
+        await waitIdle();
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
+      } finally {
+        await q.close();
+      }
+    } finally {
+      releaseHold?.();
+      await db.close();
+      await owner.close();
+    }
+  });
+
+  it("never skips a query resting as too large and does not end its rest on an unrelated commit", async () => {
+    const real = performance.now.bind(performance);
+    let ahead = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
+    const active = await setup(32 << 20);
+    try {
+      const db = new MinnowDatabaseClient(active.client, { ready: Promise.resolve() });
+      const live = active.engine.live;
+      if (live === undefined) throw new Error("Live runtime missing");
+      await db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, pad TEXT NOT NULL)",
+      );
+      await db.execute(
+        "INSERT INTO t SELECT i, 1, repeat('x', 20000) FROM generate_series(1, 50) g(i)",
+      );
+      await db.execute("INSERT INTO t VALUES (9999, 2, 'p2')");
+
+      const q = activate(
+        db.liveQuery<{ id: number; pad: string }>("SELECT id, pad FROM t WHERE g = 1 ORDER BY id"),
+      );
+      try {
+        await until(() => q.getSnapshot().status === "ready");
+        await waitQuiet(active);
+
+        // Grow past the live share (~7 MiB on 32 MiB cap) in ONE commit so q enters `entry.over`
+        // and rests with `dirty = false` until `restsUntil`.
+        await db.execute("BEGIN");
+        for (let from = 51; from <= 450; from += 100) {
+          await db.execute(
+            `INSERT INTO t SELECT i, 1, repeat('x', 20000) FROM generate_series(${String(from)}, ${String(Math.min(450, from + 99))}) g(i)`,
+          );
+        }
+        await db.execute("COMMIT");
+        await until(
+          () =>
+            live.seenLsn === live.feed.probe() &&
+            live.stats.short > 0 &&
+            live.stats.running === 0 &&
+            q.getSnapshot().status === "error",
+        );
+        const runsBefore = live.stats.runs;
+
+        // One unrelated commit while resting: must not skip AND must not wake before `restsUntil`.
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET pad = 'unrelated' WHERE id = 9999");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+        expect(live.stats.runs).toBe(runsBefore);
+
+        // Shrink back so q fits again, advance past the rest window, and verify recovery.
+        await db.execute("DELETE FROM t WHERE id > 50 AND g = 1");
+        ahead += 65_000;
+        await until(() => q.getSnapshot().status === "ready");
+        await waitQuiet(active);
+        expect(readyRows(q)).toHaveLength(50);
+      } finally {
+        await q.close();
+      }
+    } finally {
+      await active.close();
+      clock.mockRestore();
+    }
+  });
+
+  it("never skips a query with an unacknowledged result even after its copy room is taken back", async () => {
+    const real = performance.now.bind(performance);
+    let ahead = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
+    const owner = await publicOwner({ capBytes: 32 << 20 });
+    const live = owner.engine.live;
+    if (live === undefined) throw new Error("Live runtime missing");
+
+    const client = new ProtocolClient({ liveMemoryBytes: 1 << 30 });
+    const page = new MessageChannel();
+    const server = new MessageChannel();
+    const heldOut: unknown[] = [];
+    let holdAcks = false;
+    server.port1.onmessage = ({ data }: MessageEvent<unknown>) => {
+      page.port1.postMessage(data);
+    };
+    page.port1.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (holdAcks && (data as { readonly t?: string }).t === "liveAck") heldOut.push(data);
+      else server.port1.postMessage(data);
+    };
+    owner.server.accept(server.port2);
+    await client.connect(page.port2);
+    const tabDb = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    const writerDb = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await writerDb.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL)",
+      );
+      await writerDb.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)");
+
+      const q = activate(
+        tabDb.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE g = 1 ORDER BY id"),
+      );
+      try {
+        await until(
+          () =>
+            q.getSnapshot().status === "ready" &&
+            live.stats.waiting === 0 &&
+            live.stats.running === 0,
+        );
+
+        // Baseline: skips when current and acknowledged.
+        live.resetSkipStats();
+        await writerDb.execute("UPDATE t SET v = 21 WHERE id = 2");
+        await until(() => live.seenLsn === live.feed.probe() && live.stats.running === 0);
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
+
+        // Stop ACKs from reaching the owner, then commit a change to q's row.
+        holdAcks = true;
+        await writerDb.execute("UPDATE t SET v = 11 WHERE id = 1");
+        await until(() => live.stats.waiting === 1 && heldOut.length > 0);
+        // Advance clock past LIVE_HELD_MS so poll reclaims cloneBytes (`#takeBack`).
+        ahead += LIVE_HELD_MS + 500;
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+
+        // Exactly ONE unrelated commit while result is still unacknowledged: MUST NOT skip!
+        live.resetSkipStats();
+        await writerDb.execute("UPDATE t SET v = 22 WHERE id = 2");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+
+        // Release ACKs: q catches up cleanly and resumes skipping afterwards.
+        holdAcks = false;
+        for (const msg of heldOut.splice(0)) server.port1.postMessage(msg);
+        await until(
+          () =>
+            live.stats.waiting === 0 &&
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            q.getSnapshot().rows[0]?.v === 11,
+        );
+        live.resetSkipStats();
+        await writerDb.execute("UPDATE t SET v = 23 WHERE id = 2");
+        await until(() => live.seenLsn === live.feed.probe() && live.stats.running === 0);
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
+      } finally {
+        await q.close();
+      }
+    } finally {
+      await tabDb.close();
+      await writerDb.close();
+      client.close();
+      for (const p of [page.port1, page.port2, server.port1, server.port2]) p.close();
+      await owner.close();
+      clock.mockRestore();
     }
   });
 });
