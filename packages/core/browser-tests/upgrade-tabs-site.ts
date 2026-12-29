@@ -131,8 +131,16 @@ function bundler(id: string, plugins: Plugin[]) {
   return { files, add };
 }
 
+/** One slow answer: when it was asked for, and when it was sent in full or the browser hung up. */
+export interface Download {
+  readonly from: number;
+  to?: number;
+  whole?: boolean;
+}
+
 /** Sends `body` in twenty pieces over `ms`, unless the browser hangs up. */
-function trickle(response: ServerResponse, body: Buffer, ms: number): void {
+function trickle(response: ServerResponse, body: Buffer, ms: number): Download {
+  const download: Download = { from: Date.now() };
   const size = Math.ceil(body.length / 20);
   let sent = 0;
   const timer = setInterval(() => {
@@ -143,7 +151,10 @@ function trickle(response: ServerResponse, body: Buffer, ms: number): void {
   }, ms / 20);
   response.on("close", () => {
     clearInterval(timer);
+    download.to = Date.now();
+    download.whole = response.writableFinished;
   });
+  return download;
 }
 
 export class Site {
@@ -162,6 +173,7 @@ export class Site {
   away = false;
   /** Files whose text arrives piece by piece, over so many milliseconds, by URL. */
   readonly slow = new Map<string, number>();
+  readonly downloads: Download[] = [];
   /** Files that answer 404. */
   readonly missing = new Set<string>();
   /** Files that a cache still holds as the first build with that URL had them. */
@@ -226,7 +238,7 @@ export class Site {
         response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
         const slow = this.slow.get(url.pathname);
         if (slow === undefined) response.end(text ?? file);
-        else trickle(response, Buffer.from(text ?? file), slow);
+        else this.downloads.push(trickle(response, Buffer.from(text ?? file), slow));
         return;
       }
       response.writeHead(404, { "cache-control": "no-store" }).end();

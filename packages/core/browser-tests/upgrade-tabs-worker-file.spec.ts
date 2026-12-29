@@ -82,9 +82,17 @@ for (const [store, seconds] of [
           tabs.map((tab) => firstAnswer(app, tab, opened)),
         );
         note("starts of the worker", startsOf(app, current));
+        note(
+          "requests for its file, s",
+          app.site.downloads.map(({ from, to = Date.now(), whole }) => {
+            const [asked, over] = [from, to].map((t) => ((t - opened) / 1_000).toFixed(1));
+            return `${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
+          }),
+        );
         for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
         expect(answered(), "every tab works in the end").toBe(true);
-        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(3);
+        // The guide: tries of 15, 30, 60 and 120 s.
+        expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
         await app.audit("a", [current]);
       });
     });
@@ -129,8 +137,15 @@ for (const store of ["opfs", "indexeddb"] as const) {
           // Its worker ran and failed: the new tab waits until the older one is closed.
           if (fault === "cannot start") await app.close("old");
           await app.answers("new", next, 65_000);
-          if (fault === "is missing")
-            expect(app.unsettled("old"), "the older tab heard of each of its writes").toEqual([]);
+          if (fault === "is missing") {
+            // It goes on writing, and each write is refused: only those sent until now count.
+            const sent = new Set(app.unsettled("old"));
+            await expect
+              .poll(() => app.unsettled("old").filter((id) => sent.has(id)), {
+                message: "the older tab heard of each of its writes",
+              })
+              .toEqual([]);
+          }
           note("the file is good: first answer of the new tab, ms", firstAnswer(app, "new", back));
           note("the file is good: told to the older tab", told(app, "old", back));
           expect(app.reloads("old"), "only the user reloads a tab that is in use").toBe(0);
@@ -249,6 +264,13 @@ for (const store of ["opfs", "indexeddb"] as const) {
           tabs.map((tab) => firstAnswer(app, tab, opened)),
         );
         note("starts of the worker", startsOf(app, current));
+        note(
+          "requests for its file, s",
+          app.site.downloads.map(({ from, to = Date.now(), whole }) => {
+            const [asked, over] = [from, to].map((t) => ((t - opened) / 1_000).toFixed(1));
+            return `${String(asked)}-${String(over)}${whole === true ? "" : " cut off"}`;
+          }),
+        );
         for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
         expect(answered(), "both tabs work in the end").toBe(true);
         expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
