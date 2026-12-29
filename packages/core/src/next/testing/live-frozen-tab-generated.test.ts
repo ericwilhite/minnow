@@ -252,6 +252,12 @@ async function world(capBytes: number, rows: number, padBytes: number) {
       model = model.map((row) => (row.who >= first && row.who <= last ? { ...row, v } : row));
       commits.push({ lsn: live.feed.probe(), rows: model });
     },
+    /** Every text is twice as long from here on. */
+    async grow() {
+      await writer.db.execute("UPDATE t SET pad = pad || pad");
+      model = model.map((row) => ({ ...row, pad: row.pad + row.pad }));
+      commits.push({ lsn: live.feed.probe(), rows: model });
+    },
     async move(who: number, id: number) {
       await writer.db.execute(`UPDATE t SET id = ${String(id)} WHERE who = ${String(who)}`);
       model = model
@@ -501,3 +507,45 @@ it("a query that waits for the room of another says so after five seconds", asyn
     await w.close([here]);
   }
 });
+
+for (const grows of [false, true])
+  it(`shown queries whose results ${grows ? "grow and " : ""}go out one after the other do not say that memory is missing`, async () => {
+    reach.beginHistory();
+    const capBytes = 32 * MIB,
+      rows = 600;
+    // Two such results have no room at once. Those that grow have it before, so their runs start
+    // together and are refused, some of them after they waited for a place.
+    const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * (grows ? 0.45 : 0.6)));
+    const here = await openTab(w.owner);
+    try {
+      const large = Array.from({ length: grows ? 6 : 5 }, (_, at) => w.watch(here, rows - at));
+      await w.within(20_000, w.watched, "loading");
+      const failed: string[] = [];
+      for (const { store } of large)
+        store.subscribe(() => {
+          const now = store.getSnapshot();
+          if (now.status === "error") failed.push(String(now.error));
+        });
+      // Each run with a large result takes seconds.
+      const { engine } = w.owner;
+      const durable = engine.durable.bind(engine);
+      let slow = 0,
+        last = -1;
+      vi.spyOn(engine, "durable").mockImplementation((lsn) => {
+        const { runs, bytes } = w.live.stats;
+        if (runs === last || bytes < capBytes / 10) return durable(lsn);
+        last = runs;
+        slow++;
+        return w.pass(grows ? 1_500 : 3_000);
+      });
+      await (grows ? w.grow() : w.update(1, rows));
+      await vi.waitFor(() => expect(large.every((one) => w.current(one))).toBe(true), 30_000);
+      expect(slow).toBeGreaterThanOrEqual(large.length);
+      expect(failed).toEqual([]);
+      w.right();
+      for (const { store } of w.watched) await store.close();
+    } finally {
+      vi.restoreAllMocks();
+      await w.close([here]);
+    }
+  });

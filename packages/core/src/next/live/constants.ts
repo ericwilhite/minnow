@@ -17,6 +17,8 @@ export const LIVE_ERROR_MAX_BYTES = 64 * 1024;
  * It runs again, told or not.
  */
 export const LIVE_REFUSAL_GRACE_MS = 5_000;
+/** The same for a shown one whose result waits for the room of others, while they send. */
+export const LIVE_IN_LINE_MS = 30_000;
 /** How long the page waits before it asks again for a live query the owner had no memory for. */
 export const LIVE_REFUSAL_RETRY_MS = 500;
 

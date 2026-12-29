@@ -310,6 +310,10 @@ written by 0.x or a beta are refused and left unchanged.
   tabs in the background. The worker keeps memory for a result that such a tab does not take for
   about two seconds only, and the tab catches up when it goes on. See
   [bounds, refresh and failover](/docs/extensions/live-queries#bounds-refresh-and-failover).
+- **A live query that is too large no longer slows the page (`@minnowdb/core`).** When a result can never
+  fit in the worker's memory for live queries, its run now stops as soon as that is known. The query
+  then waits before it runs again, even if its tables change, and recovers by itself when the result
+  fits. See [bounds, refresh and failover](/docs/extensions/live-queries#bounds-refresh-and-failover).
 - **A slow live query no longer delays the others (`@minnowdb/core`).** In 0.20.1 the new results of one
   commit waited for the slowest query it changed. Now all results that are ready within 200 ms after
   the first one still appear together, so a component that reads several live queries renders once.

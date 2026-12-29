@@ -28,6 +28,7 @@ function sized(rows: number, columns: number, each: number) {
     const taken = size.add({
       payload: { sequence: at / each, rowCount: count, columns: vectors, dictionaries: [] },
       transfer: vectors.flatMap(({ data }) => [data.offsets.buffer, data.bytes.buffer]),
+      unused: 0,
     });
     counted += taken;
     expect(taken).toBeGreaterThan(16 * columns * count);

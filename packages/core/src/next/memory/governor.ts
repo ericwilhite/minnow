@@ -510,6 +510,12 @@ export interface MemoryGovernor {
     unregister?(): void;
   };
   /**
+   * Calls `listener` whenever memory was given back, whoever held it: for work that was refused and
+   * waits in no queue here. It runs inside the release, so it may only take note. Returns the
+   * unregistration. Optional for wrapping governors.
+   */
+  watchFreed?(listener: () => void): () => void;
+  /**
    * Notifies `onBlocked` with a transient `MemoryAdmissionError` whenever a queued holder-growth
    * request on `chain` (background owner work without `statementWaits`) cannot be served because
    * outside events (parked cursors, pinned cache) hold memory it needs and would fit once they
@@ -4096,6 +4102,15 @@ export class Governor implements MemoryGovernor {
             request.reclaimTried = false;
           }
     this.#drain();
+    if (this.#freedWatchers.size > 0) for (const listener of this.#freedWatchers) listener();
+  }
+
+  readonly #freedWatchers = new Set<() => void>();
+  watchFreed(listener: () => void): () => void {
+    this.#freedWatchers.add(listener);
+    return () => {
+      this.#freedWatchers.delete(listener);
+    };
   }
 
   forget(grant: GrantImpl): void {
