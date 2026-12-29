@@ -52,6 +52,7 @@ const reach = createReach("plan sizing cache", [
   "late least bypasses cache after refusal",
   "ordinary full after step-down",
   "ordinary least bypasses cache",
+  "flush during cold read",
 ]);
 
 afterAll(() => reach.assertReached());
@@ -1161,6 +1162,109 @@ describe("plan sizing cache differential verification", () => {
       setPlanSizingObserver(null);
       setPlanSizingCacheEnabled(true);
       await core.close();
+    }
+  });
+
+  it("does not cache stale sizing when a flush publishes rows during a cold read of another table", async () => {
+    reach.beginHistory();
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["union", "SELECT id, body FROM a UNION ALL SELECT id, tag FROM b"],
+      ["unionRev", "SELECT id, tag FROM b UNION ALL SELECT id, body FROM a"],
+      ["join", "SELECT a.id, a.body, b.tag FROM a JOIN b ON b.id = a.b_id"],
+      ["joinRev", "SELECT a.id, a.body, b.tag FROM b JOIN a ON b.id = a.b_id"],
+      [
+        "agg",
+        "SELECT b.tag, count(*)::int AS n, max(a.body) AS m FROM a JOIN b ON b.id = a.b_id GROUP BY b.tag",
+      ],
+      [
+        "sort",
+        "SELECT a.id, a.body, b.tag FROM a LEFT JOIN b ON b.id = a.b_id ORDER BY a.body, a.id",
+      ],
+    ];
+
+    for (const [name, sql] of cases) {
+      for (const width of [200_000, 8192, 10]) {
+        for (const capMiB of [256, 32]) {
+          const core = await new StorageCore(1 << 16).open();
+          try {
+            await core.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, tag TEXT)");
+            await core.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, b_id INTEGER, body TEXT)");
+            await core.writeBatch(
+              "insertBatch",
+              "b",
+              Array.from({ length: 12 }, (_, i) => ({ id: i + 1, tag: `t${String(i)}` })),
+            );
+            await core.harness.path.recycleLog();
+            await core.reopen();
+            await core.writeBatch(
+              "insertBatch",
+              "a",
+              Array.from({ length: 24 }, (_, i) => ({
+                id: i + 1,
+                b_id: (i % 12) + 1,
+                body: String.fromCharCode(97 + i).repeat(width),
+              })),
+            );
+
+            const space = core.harness.space;
+            const origRead = space.read.bind(space);
+            let armed = true;
+            let flushed = 0;
+            vi.spyOn(space, "read").mockImplementation(async (...args) => {
+              if (armed) {
+                armed = false;
+                await core.harness.path.recycleLog();
+                flushed++;
+              }
+              return origRead(...args);
+            });
+
+            const gov = new Governor(capMiB * MIB);
+            const plan = core.prepare(sql);
+            let queryId = 1;
+            const runOn = async (
+              snap: ReturnType<StorageCore["harness"]["path"]["pin"]>,
+              cacheEnabled: boolean,
+            ): Promise<RunOutcome> =>
+              runPrepared(core, plan, [], gov, queryId++, cacheEnabled, snap);
+
+            // Pin one snapshot across the mid-sizing flush so `a` stays a MemorySegmentView whose
+            // memtable is now published, then also check a fresh snapshot pinned after the flush.
+            const label = `${name} width=${String(width)} cap=${String(capMiB)}`;
+            const snapBefore = core.harness.path.pin();
+            try {
+              const first = await runOn(snapBefore, true);
+              const sameSnapCached = await runOn(snapBefore, true);
+              const sameSnapFresh = await runOn(snapBefore, false);
+              expect(flushed, `${label}: flush fired during cold read`).toBe(1);
+              assertSizingMatches(sameSnapCached, sameSnapFresh, `${label} same-snapshot`);
+              expect(sameSnapCached.event?.hit, `${label}: published memtable must not hit`).toBe(
+                false,
+              );
+              if (first.event !== null && sameSnapFresh.event !== null) {
+                reach.reach("flush during cold read");
+              }
+            } finally {
+              snapBefore.release();
+            }
+
+            const snapAfter = core.harness.path.pin();
+            try {
+              const afterCached = await runOn(snapAfter, true);
+              const afterFresh = await runOn(snapAfter, false);
+              const afterCached2 = await runOn(snapAfter, true);
+              assertSizingMatches(afterCached, afterFresh, `${label} post-flush`);
+              assertSizingMatches(afterCached2, afterFresh, `${label} post-flush repeat`);
+            } finally {
+              snapAfter.release();
+            }
+            expect(gov.usedBytes, `${label}: no memory leak`).toBe(0);
+          } finally {
+            vi.restoreAllMocks();
+            await core.close();
+          }
+        }
+      }
     }
   });
 });
