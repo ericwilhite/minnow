@@ -25,8 +25,10 @@ import { TableScan } from "../exec/table-scan.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { writeGroup } from "../page/test-support.js";
-import { blobAddress } from "../storage/extents.js";
+import { blobAddress, ReadDeniedError } from "../storage/extents.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { PageCache } from "../storage/page-cache.js";
 import { SimDisk, SimLocks } from "../storage/sim-disk.js";
 import { simIndexedDb } from "../storage/sim-idb.js";
 import type { PhysicalType } from "../types.js";
@@ -161,6 +163,75 @@ describe("Top-N sparse coalescing memory and one-interval laws", () => {
             await db.close();
           }
         }
+      }
+    },
+    180_000,
+  );
+
+  it.each(seedsFor("next-topn-filtered-memory", [0x7301, 0x7302, 0x7303]))(
+    "a filtered wide list is answered at every cap that has room for it (seed %i)",
+    async (seed) => {
+      const rnd = mulberry32(seed);
+      const padLen = 1200 * (1 + (seed % 2));
+      const source = Array.from({ length: 8000 }, (_, id) => ({
+        id,
+        x: Math.floor(rnd() * 1e6),
+        g: id % 10,
+        pad: rndText(rnd, padLen),
+      }));
+      const backend = new MemoryBackend();
+      const open = (capMiB: number) =>
+        MinnowDatabase.open({ memoryLimitBytes: capMiB * MiB, backend });
+      const load = await open(512);
+      await load.execute(
+        "CREATE TABLE w (id INT PRIMARY KEY, x INT NOT NULL, g INT NOT NULL, pad TEXT NOT NULL)",
+      );
+      for (let at = 0; at < source.length; at += 4000)
+        await load.insert("w", source.slice(at, at + 4000));
+      await load.compact();
+      await load.close();
+
+      let denied = 0;
+      const original = Reflect.get(PageCache.prototype, "read");
+      const read = vi.spyOn(PageCache.prototype, "read").mockImplementation(function (
+        this: PageCache,
+        ...args
+      ) {
+        const refused = (error: unknown): never => {
+          if (error instanceof ReadDeniedError) denied++;
+          throw error;
+        };
+        try {
+          const pages = original.apply(this, args);
+          return pages instanceof Promise ? pages.catch(refused) : pages;
+        } catch (error) {
+          return refused(error);
+        }
+      });
+      try {
+        // A new database for each: only a first query reads the pages.
+        for (const cap of [24, 32, 40, 48, 56, 64, 80, 96, 128])
+          for (const below of [3, 5, 7]) {
+            reach.beginHistory();
+            denied = 0;
+            const expected = source
+              .filter((row) => row.g < below)
+              .sort((a, b) => a.x - b.x || a.id - b.id)
+              .slice(0, 50)
+              .map((row) => row.id);
+            const db = await open(cap);
+            try {
+              const result = await db.query(
+                `SELECT * FROM w WHERE g < ${String(below)} ORDER BY x, id LIMIT 50`,
+              );
+              expect(result.rows().map((row) => row.id)).toEqual(expected);
+              if (denied > 0) reach.reach("refused read taken again in parts");
+            } finally {
+              await db.close();
+            }
+          }
+      } finally {
+        read.mockRestore();
       }
     },
     180_000,

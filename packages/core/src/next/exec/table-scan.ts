@@ -430,6 +430,8 @@ class OpenGroup {
   pendingAll: boolean;
   /** True when pending positions already passed `#residual` (late-mat fallback to gather). */
   pendingFiltered: boolean;
+  /** How often a batch took pending positions, which cannot be tried again. */
+  taken = 0;
   /** The pending positions are the whole selection of their range (nothing emitted yet). */
   fresh: boolean;
   /**
@@ -2266,6 +2268,14 @@ export class TableScan implements BatchSource {
     group.oneInterval = true;
   }
 
+  /** A batch has every pending position. */
+  #takeAll(group: OpenGroup): void {
+    group.taken += 1;
+    group.pendingCount = 0;
+    group.pendingAll = false;
+    group.pendingFiltered = false;
+  }
+
   /** How many of the first `count` pending positions lie in the read interval of the first. */
   #inFirstInterval(count: number): number {
     const positions = this.#pending;
@@ -2282,18 +2292,20 @@ export class TableScan implements BatchSource {
    * progress lane), the pages go back and the positions leave one interval at a time.
    */
   *#emitPending(group: OpenGroup): Step<SourceItem | null> {
-    const count = group.pendingCount;
+    const { taken, from } = group;
     this.#releaseBefore(group, group.pendingAll ? group.pendingFrom : (this.#pending[0] ?? 0));
     try {
       return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
     } catch (error) {
-      // Positions taken already cannot be taken again; one interval's have no smaller step.
+      // Positions taken already cannot be taken again, nor intervals the scan has gone past; one
+      // interval's have no smaller step.
       if (
         !stepRefused(error) ||
         group.oneInterval ||
         group.pendingAll ||
-        group.pendingCount !== count ||
-        this.#inFirstInterval(count) === count
+        group.taken !== taken ||
+        group.from !== from ||
+        this.#inFirstInterval(group.pendingCount) === group.pendingCount
       )
         throw error;
     }
@@ -2960,7 +2972,8 @@ export class TableScan implements BatchSource {
    * Dense residual late materialization: decode only `#residualColList` for `[from, to)`, run
    * `#residual`, and skip or sparsely gather `#nonResidualColList` when few rows survive.
    * Returns `{ done: true, item }` if handled (including 0-survivor null), or `{ done: false }`
-   * to continue with the caller's normal path.
+   * to continue with the caller's normal path. The caller takes the pending positions when it is
+   * done: refused memory on the way leaves them as they were (`#emitPending`).
    */
   *#tryDenseResidualLate(
     group: OpenGroup,
@@ -2992,9 +3005,6 @@ export class TableScan implements BatchSource {
     }
     const rows = yield* this.#selectResidual({ length: span, columns, selection });
     this.stats.residualBatches += 1;
-    group.pendingCount = 0;
-    group.pendingAll = false;
-    group.pendingFiltered = false;
     if (rows.count === 0) return { done: true, item: null };
     yield* this.#ensureColumnsOpen(group, this.#all);
     if (rows.count < span * DENSE_SELECTION) {
@@ -3100,9 +3110,6 @@ export class TableScan implements BatchSource {
     const keyVec = at(columns, topN.column);
     const survivors = this.#survivors;
     const kept = topN.gate.filter(keyVec, selRows, count, survivors);
-    group.pendingCount = 0;
-    group.pendingAll = false;
-    group.pendingFiltered = false;
     if (kept === 0) return { done: true, item: null };
     yield* this.#ensureColumnsOpen(group, this.#all);
     if (
@@ -3354,7 +3361,10 @@ export class TableScan implements BatchSource {
       this.#nonResidualColList.length > 0
     ) {
       const late = yield* this.#tryDenseResidualLate(group, from, to, owned);
-      if (late.done) return late.item;
+      if (late.done) {
+        this.#takeAll(group);
+        return late.item;
+      }
       dense = false;
     } else if (
       dense &&
@@ -3365,7 +3375,10 @@ export class TableScan implements BatchSource {
       this.#nonTopNColList.length > 0
     ) {
       const late = yield* this.#tryDenseTopNLate(group, from, to, owned);
-      if (late.done) return late.item;
+      if (late.done) {
+        this.#takeAll(group);
+        return late.item;
+      }
       dense = false;
     }
     const count = group.pendingCount;
@@ -3381,8 +3394,7 @@ export class TableScan implements BatchSource {
           ? denseRowsView(from, to)
           : (this.#ensurePending(group), positions);
       if (this.#consumePages(group, consumeRows, count, from, to)) {
-        group.pendingCount = 0;
-        group.pendingAll = false;
+        this.#takeAll(group);
         this.stats.denseBatches++;
         return null;
       }
@@ -3401,8 +3413,7 @@ export class TableScan implements BatchSource {
         s.count = count;
         selection = s;
       }
-      group.pendingCount = 0;
-      group.pendingAll = false;
+      this.#takeAll(group);
       let batch: Batch = { length: span, columns, selection };
       if (group.deferred.length > 0) {
         const kept = this.#applyDeferred(group, columns, span, batch.selection);
@@ -3529,6 +3540,7 @@ export class TableScan implements BatchSource {
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
+    group.taken += 1;
     group.pendingCount = count - consumed;
     if (group.pendingCount === 0) group.pendingFiltered = false;
     if (kept === 0) return null;

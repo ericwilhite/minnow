@@ -7099,6 +7099,7 @@ export const TOPN_COALESCE_MEMORY_REACH = [
   "empty-key-pages-released",
   "one-interval-entered",
   "one-interval-reused",
+  "refused read taken again in parts",
 ] as const;
 
 /** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
