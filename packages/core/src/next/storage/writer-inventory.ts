@@ -78,6 +78,9 @@ export class WriterInventory {
   get needsFlush(): boolean {
     return this.#slots === this.capacity;
   }
+  get freeSlots(): number {
+    return this.capacity - this.#slots;
+  }
   /** Borrowed, bounded compatibility view. It is not an unbounded materialization API. */
   get resident(): readonly ExtentRef[] {
     if (this.#chunks.head !== 0) throw new WriterInventoryRequiredError();

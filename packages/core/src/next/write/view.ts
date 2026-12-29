@@ -1903,11 +1903,11 @@ export class ViewIndex implements IndexReader {
   #skip: Set<RunRef> | null = null;
 
   /**
-   * Whether any layer but the delta `own` (the live memtable's, which a statement writes into)
-   * could hold a key in `[low, high]` (byte order): durable runs, staged and published runs and
-   * other memtables' deltas are compared by their key ranges (perf step 3).
+   * Whether any layer (other than `own` when given) could hold a key in `[low, high]` (byte
+   * order): durable runs, staged and published runs, and memtable deltas are compared by their
+   * key ranges (perf step 3).
    */
-  othersOverlap(low: Uint8Array, high: Uint8Array, own: KeyDelta): boolean {
+  othersOverlap(low: Uint8Array, high: Uint8Array, own: KeyDelta | null): boolean {
     const outside = (min: Uint8Array, max: Uint8Array) =>
       compareBytes(max, 0, max.length, low, 0, low.length) < 0 ||
       compareBytes(min, 0, min.length, high, 0, high.length) > 0;
@@ -1924,8 +1924,14 @@ export class ViewIndex implements IndexReader {
       }
       const delta = memtable.deltas.get(this.def.id);
       if (delta === undefined || delta === own) continue;
-      const range = delta.keyRange();
-      if (range === null ? delta.keyCount > 0 : !outside(range.min, range.max)) return true;
+      // Arbiter conflict checks (`own === null`) run outside an admitted write step and must not
+      // charge `KeyDelta.keyRange()`'s optional range cache to the row grant.
+      if (own === null) {
+        if (delta.overlapsRange(low, high)) return true;
+      } else {
+        const range = delta.keyRange();
+        if (range === null ? delta.keyCount > 0 : !outside(range.min, range.max)) return true;
+      }
     }
     return false;
   }

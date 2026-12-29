@@ -103,7 +103,7 @@ export type ReadForwardRows = (
   table: TableSnapshotImpl,
   rowIds: readonly number[],
   columnIds: ReadonlySet<number>,
-) => MaybePromise<readonly Vector[]>;
+) => MaybePromise<KeyRow>;
 
 // ── Codecs ─────────────────────────────────────────────────────────────────────────────────────
 
