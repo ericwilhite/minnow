@@ -132,7 +132,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (12 blocks)
+  // sql/dml.mdx (15 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -247,6 +247,18 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     ],
     ...(block === 1 ? { split: (sql: string) => sql.split("\n\n") } : {}),
   })),
+  {
+    file: "sql/dml.mdx",
+    block: 13,
+    setup: ["CREATE TABLE shipments (shipment_id INTEGER PRIMARY KEY, order_id TEXT)"],
+  },
+  { file: "sql/dml.mdx", block: 14, split: (sql) => sql.split(/;\n/) },
+  {
+    file: "sql/dml.mdx",
+    block: 15,
+    setup: ["CREATE TABLE tenants (id INT PRIMARY KEY)", "INSERT INTO tenants VALUES (1), (2)"],
+    split: (sql) => sql.split(/;\n/),
+  },
   // sql/full-text-search.mdx (4 blocks)
   ...[1, 2, 3, 4].map<DocumentedSqlCase>((block) => ({
     file: "sql/full-text-search.mdx",

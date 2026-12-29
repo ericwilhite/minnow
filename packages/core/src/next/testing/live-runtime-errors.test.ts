@@ -181,7 +181,8 @@ describe("native live-query runtime and MessageChannel transport", () => {
             const expected = await oracle();
             release?.();
             await publicationTurn();
-            await until(idle);
+            // What could never fit rests first.
+            await until(() => idle() && (rekey || status === "ready"));
             expect(status, "a successful identical value must clear the error snapshot").toBe(
               "ready",
             );

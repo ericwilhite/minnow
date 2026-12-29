@@ -1,5 +1,9 @@
 /** One bounded delivery may remain unacknowledged for this long before re-subscription. */
 export const LIVE_UNACKED_DROP_MS = 60_000;
+/** After this long without an answer the live share no longer pays for it: other tabs need the room. */
+export const LIVE_HELD_MS = 2_000;
+/** A tab that does not answer gets one more result, to see whether it does, each time this passed. */
+export const LIVE_PROBE_MS = 5_000;
 
 /** Prepaid bounded diagnostic sizing/fallback, even when query admission has exhausted credit. */
 export const LIVE_ERROR_SCRATCH_BYTES = 16 * 1024;
@@ -13,6 +17,8 @@ export const LIVE_ERROR_MAX_BYTES = 64 * 1024;
  * It runs again, told or not.
  */
 export const LIVE_REFUSAL_GRACE_MS = 5_000;
+/** The same for a shown one whose result waits for the room of others, while they send. */
+export const LIVE_IN_LINE_MS = 30_000;
 /** How long the page waits before it asks again for a live query the owner had no memory for. */
 export const LIVE_REFUSAL_RETRY_MS = 500;
 

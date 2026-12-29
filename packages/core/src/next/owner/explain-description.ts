@@ -53,7 +53,8 @@ function detail(node: Rel): string {
   if ("kind" in node) text += ` kind=${node.kind}`;
   if (node.op === "join") text += ` algorithm=${node.algorithm}`;
   if (node.op === "cteScan") text += ` cte=${String(node.slot)}`;
-  if ("shared" in node) text += ` once=${String(node.shared.slot)}`;
+  if (node.op === "project" && node.attempt !== undefined)
+    text += ` attempt=${String(node.attempt)}`;
   return text;
 }
 export function describeExplain(statement: PlannedStatement): ExplainDescription {

@@ -107,10 +107,11 @@ const operators = (rel: Rel): Rel[] => [
 
 /** How the page of `plan` was computed in the last statement. */
 function outcomeOf(core: StorageCore, plan: PhysicalPlan): State | null {
-  const attempt = (plan.sharedPlans ?? []).find((shared) => shared.attempt !== undefined);
-  if (attempt === undefined) return null;
+  if (plan.pageAttempts === undefined) return null;
   // The page itself: below the projection that names the attempt.
-  const page = operators(plan.root).find((rel) => "shared" in rel);
+  const page = operators(plan.root).find(
+    (rel) => rel.op === "project" && rel.attempt !== undefined,
+  );
   if (page?.op !== "project") throw new Error("no page names the attempt");
   const { id } = page.input;
   const ran = core.lastProfile?.operators.some(
@@ -367,7 +368,7 @@ describe("pages over joins", () => {
 
   it("are tried one by one in a statement of several", async () => {
     const { plan } = stored.prepare(SEVERAL);
-    expect(plan.sharedPlans).toHaveLength(3);
+    expect(plan.pageAttempts).toHaveLength(3);
     const result = await stored.execute(SEVERAL);
     if (!("batches" in result)) throw new Error("no rows");
     expect(text(oracleRows(result))).toEqual(text(await postgres(SEVERAL)));
@@ -411,7 +412,7 @@ describe("the work of a page over joins", () => {
         `(SELECT c.id, m.body FROM c JOIN large AS m ON m.chat = c.id ORDER BY ${order}, m.id LIMIT 5)`,
     );
     const sql = pages.join(" UNION ALL ");
-    expect(stored.prepare(sql).plan.sharedPlans).toHaveLength(3);
+    expect(stored.prepare(sql).plan.pageAttempts).toHaveLength(3);
     let scans = 0;
     observeIndexReads({ take: (rows) => rows, read: () => undefined, scanned: () => (scans += 1) });
     try {

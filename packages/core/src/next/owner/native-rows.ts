@@ -1,6 +1,6 @@
 /** Common admitted primary continuation for root/body/RI writes. Discovery and rule
  * programs are immutable root preparation; no independent governor admission or end. */
-import { updateAction, type IndexDef, type TableDef } from "../access/catalog.js";
+import { updateActionOf, type IndexDef, type TableDef } from "../access/catalog.js";
 import { layoutOf } from "../types.js";
 import { indexLimitViolation } from "../write/index-limits.js";
 import type {
@@ -430,7 +430,7 @@ export class NativeRows {
           await add(
             fk.id,
             row.event === "delete" ? "parentDelete" : "parentUpdate",
-            row.event === "delete" ? fk.onDelete : updateAction(fk),
+            row.event === "delete" ? fk.onDelete : updateActionOf(child, fk),
           );
         }
   }

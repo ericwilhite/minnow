@@ -173,7 +173,13 @@ for (const name of Object.keys(SHAPES) as Array<keyof typeof SHAPES>)
             }
           },
         ),
-        { seed, numRuns: 1, endOnFailure: true },
+        {
+          seed,
+          numRuns: 2,
+          endOnFailure: true,
+          // Right after the load the writer still holds memory, and an aggregate starts small.
+          examples: [[{ wide: 40, narrow: 6, megabytes: 9 }]],
+        },
       );
     },
   );

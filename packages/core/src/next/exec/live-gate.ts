@@ -889,7 +889,7 @@ export function derivePlanGate(
     plan.root,
     ...plan.initPlans.map((entry) => entry.plan),
     ...(plan.ctePlans ?? []).map((entry) => entry.plan),
-    ...(plan.sharedPlans ?? []).map((entry) => entry.plan),
+    ...(plan.pageAttempts ?? []).map((entry) => entry.plan),
   ];
   for (const root of roots) {
     const reason = walk(root, []);

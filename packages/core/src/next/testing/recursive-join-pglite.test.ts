@@ -540,6 +540,49 @@ describe("recursive joins under a 32 MiB cap", () => {
   );
 });
 
+// Law: next/memory-values.ts, `MemoryAdmissionError.overCap`: a caller may try a refused statement
+// again when it is false, and must not when it is true.
+it("a refused UNION says whether its memory is held by others", async () => {
+  const core = await new StorageCore().open(),
+    prepare = core.executor.prepare.bind(core.executor);
+  let governor = new Governor(32 * MIB);
+  core.executor.prepare = (plan) => {
+    const prepared = prepare(plan);
+    return { ...prepared, execute: (request) => prepared.execute({ ...request, governor }) };
+  };
+  const union = (levels: number) =>
+    core
+      .execute(
+        `WITH RECURSIVE r(i, s) AS (SELECT 1, repeat('a', 1000) UNION SELECT i + 1, repeat('a', 1000) || i FROM r WHERE i < ${String(levels)}) SELECT count(*) FROM r`,
+      )
+      .catch((error: unknown) => error);
+  try {
+    expect(await union(2_000)).toHaveProperty("batches");
+    // Alone, whether the table is too large for the cap or only beside the rest of its statement.
+    let refused = 0;
+    for (const cap of [16, 20, 24, 28, 32]) {
+      governor = new Governor(cap * MIB);
+      const outcome = await union(12_000);
+      if (!(outcome instanceof Error)) continue;
+      expect(outcome, `${String(cap)} MiB`).toMatchObject({ sqlState: "53200", overCap: true });
+      refused++;
+    }
+    expect(refused).toBeGreaterThan(2);
+    governor = new Governor(32 * MIB);
+    const other = await governor.admit({
+      label: "other",
+      minimumBytes: 16 * MIB,
+      spillable: false,
+    });
+    expect(await union(2_000)).toMatchObject({ sqlState: "53200", overCap: false });
+    other.close();
+    expect(await union(2_000)).toHaveProperty("batches");
+    expect(governor.usedBytes).toBe(0);
+  } finally {
+    await core.close();
+  }
+});
+
 it("refreshes a live recursion when any table it reads changes", async () => {
   const active = await setup();
   try {

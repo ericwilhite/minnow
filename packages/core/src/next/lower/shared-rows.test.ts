@@ -1,6 +1,6 @@
 /**
- * Which repeated subplans one plan computes (shared-rows.ts). Every plan is also checked for
- * well-formed marks and equal plans by testing/ir-check.ts wherever a suite lowers one.
+ * Which repeated subplans run once (shared-rows.ts). testing/ir-check.ts also checks every plan a
+ * suite lowers for a `cteScan` whose columns are not its plan's.
  */
 import { describe, expect, it } from "vitest";
 import type { PhysicalPlan } from "../ir/ir.js";
@@ -12,22 +12,9 @@ import { shareRepeatedRows } from "./shared-rows.js";
 
 const lowerer = createLowerer();
 const catalog = new MemoryCatalog();
-let rows = 10_000;
 const context = (): LoweringContext => ({
   catalog: catalog.view,
-  // A column holds nulls in a tenth of the rows, and values of ten bytes per column id.
-  statistics: {
-    table: () => ({
-      rowCount: rows,
-      column: (id) => ({
-        nullCount: rows / 10,
-        distinct: null,
-        min: null,
-        max: null,
-        averageWidth: 10 * id,
-      }),
-    }),
-  },
+  statistics: { table: () => null },
   costs: {
     decodePerValue: 1,
     filterPerRow: 1,
@@ -52,9 +39,11 @@ function planOf(sql: string): PhysicalPlan {
   if (lowered.kind !== "query") throw new Error(`Expected a query: ${sql}`);
   return lowered.plan;
 }
-/** The operators one plan each computes, with the number of columns it gives. */
+/** The operators that run once each, with the number of columns kept of them. */
 const shared = (sql: string): string[] =>
-  (planOf(sql).sharedPlans ?? []).map(({ plan }) => `${plan.op} ${String(plan.output.length)}`);
+  (planOf(sql).ctePlans ?? []).map(
+    ({ plan }) => `${(plan.op === "project" ? plan.input : plan).op} ${String(plan.output.length)}`,
+  );
 const twice = (body: string): string =>
   `WITH c AS (${body}) SELECT count(*) FROM c x JOIN c y ON x.a=y.a`;
 
@@ -62,11 +51,11 @@ describe("subplans that several operators need", () => {
   it.each([
     ["groups", twice("SELECT k a,sum(m) b FROM o GROUP BY k"), ["aggregate 2"]],
     ["distinct rows", twice("SELECT DISTINCT k a,s b FROM o"), ["aggregate 2"]],
-    ["a window", twice("SELECT k a,row_number() OVER (ORDER BY id) b FROM o"), ["window 3"]],
+    ["a window", twice("SELECT k a,row_number() OVER (ORDER BY id) b FROM o"), ["window 1"]],
     [
       "aggregates that each use reads some of",
       "WITH c AS (SELECT k,sum(m) a,min(s) b,count(*) n FROM o GROUP BY k) SELECT (SELECT max(a) FROM c),(SELECT max(b) FROM c),(SELECT max(n) FROM c)",
-      ["aggregate 4"],
+      ["aggregate 3"],
     ],
     [
       "a CTE over a CTE, at the outermost repeat",
@@ -87,12 +76,37 @@ describe("subplans that several operators need", () => {
     ["a scan and a filter", twice("SELECT k a,m b FROM o WHERE m>3"), []],
     [
       "a volatile function",
-      twice("SELECT k a,sum(random()) b FROM o GROUP BY k HAVING sum(random())>0"),
+      `SELECT ${["max", "min"].map((fn) => `(SELECT ${fn}(b) FROM (SELECT sum(random()) b FROM o GROUP BY k) x)`).join()}`,
       [],
     ],
     [
       "values that grow",
       twice("SELECT k a,string_agg(s,',') b FROM o GROUP BY k HAVING string_agg(s,',')>''"),
+      ["aggregate 2"],
+    ],
+    [
+      "an aggregate that may raise, where every use reads it",
+      twice("SELECT k a,max(10/id) b FROM o GROUP BY k HAVING max(10/id)>1"),
+      ["aggregate 2"],
+    ],
+    [
+      "an aggregate that may raise, where one use reads it",
+      "SELECT (SELECT max(a) FROM (SELECT max(10/id) a FROM o GROUP BY k) x),(SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY k) y)",
+      [],
+    ],
+    [
+      "aggregates that may raise, over other rows of a group",
+      `SELECT ${["id>0", "id<9"].map((rows) => `(SELECT max(a) FROM (SELECT string_agg(s,',') FILTER (WHERE ${rows}) a FROM o GROUP BY k) x)`).join()}`,
+      [],
+    ],
+    [
+      "the first row of each group",
+      twice("SELECT DISTINCT ON (k) k a,s b FROM o ORDER BY k,id"),
+      ["filter 3"],
+    ],
+    [
+      "the first row of each group, one use of which needs only the first",
+      "WITH c AS (SELECT DISTINCT ON (k) k,s FROM o ORDER BY k,id) SELECT count(*) FROM c x WHERE EXISTS (SELECT 1 FROM c)",
       [],
     ],
     [
@@ -106,9 +120,24 @@ describe("subplans that several operators need", () => {
       [],
     ],
     [
+      "a window, one use of which bounds its rank",
+      "WITH w AS (SELECT k,row_number() OVER (ORDER BY id) r FROM o) SELECT (SELECT max(k) FROM w),(SELECT max(k) FROM w WHERE r<=10)",
+      [],
+    ],
+    [
+      "a window, one use of which compares its rank with a subquery",
+      "WITH w AS (SELECT k,row_number() OVER (ORDER BY id) r FROM o) SELECT k FROM w WHERE r<(SELECT avg(r) FROM w)",
+      ["window 2"],
+    ],
+    [
+      "a window, one use of which picks some of its ranks",
+      "WITH w AS (SELECT k,row_number() OVER (ORDER BY id) r FROM o) SELECT (SELECT max(k) FROM w),(SELECT max(r) FROM w WHERE r%2=0)",
+      ["window 2"],
+    ],
+    [
       "groups that a ROLLUP needs too",
       "SELECT (SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY k) a),(SELECT max(n) FROM (SELECT count(*) n FROM o GROUP BY ROLLUP(k)) b)",
-      ["aggregate 2"],
+      ["aggregate 1"],
     ],
     ["another table", "SELECT (SELECT sum(k) FROM o),(SELECT sum(k) FROM p)", []],
     [
@@ -122,69 +151,37 @@ describe("subplans that several operators need", () => {
 
   it("leaves plans that read a value of the row outside alone", () => {
     // An `apply` binds its slots again for each row; a placeholder, slot 0 here, keeps its value.
-    const { root, initPlans } = planOf(
+    const plan = planOf(
       "SELECT (SELECT count(*) FROM o WHERE k>$1),(SELECT count(*) FROM o WHERE k>$1)",
     );
-    const slots = new Set([0, ...initPlans.map(({ slot }) => slot)]);
-    const builder = {
-      slot: () => 9,
-      id: () => 99,
-      rowsOf: () => rows,
-      statistics: context().statistics,
-      dependsOnStatistics: () => undefined,
-    } as unknown as PlanBuilder;
-    expect(shareRepeatedRows(root, initPlans, slots, builder).sharedPlans).toHaveLength(1);
+    const slots = new Set([0, ...plan.initPlans.map(({ slot }) => slot)]);
+    const builder = { slot: () => 9, id: () => 99 } as unknown as PlanBuilder;
+    // One count has the slot of the other as its `cteScan` already: undo that first.
+    const [cte] = plan.ctePlans ?? [];
+    if (cte === undefined) throw new Error("Expected one plan of two counts");
+    const twoCounts = {
+      root: plan.root,
+      initPlans: plan.initPlans.map((init) => ({ ...init, plan: cte.plan })),
+    };
+    expect(shareRepeatedRows(twoCounts, 1, slots, builder).ctePlans).toHaveLength(1);
     slots.delete(0);
-    expect(shareRepeatedRows(root, initPlans, slots, builder).sharedPlans).toBeUndefined();
-  });
-
-  it.each([
-    ["columns of a table", "SELECT k a,s,row_number() OVER (ORDER BY id) b FROM o", "id k s"],
-    // `id` orders the window.
-    ["computed ones", "SELECT k a,s||s,row_number() OVER (ORDER BY id) b FROM o", "id k"],
-    ["a filter", "SELECT k a,s,row_number() OVER (ORDER BY id) b FROM o WHERE k>3", ""],
-    ["groups", "SELECT k a,sum(m) b FROM o GROUP BY k", ""],
-  ])("knows the least a window's rows take: %s", (_name, body, known) => {
-    const plan = planOf(
-      `WITH c AS (${body}) SELECT x.*,y.* FROM c x JOIN c y ON x.a=y.a`,
-    ).sharedPlans;
-    const ids = (catalog.view.tableByName("o")?.columns ?? [])
-      .filter(({ name }) => known.split(" ").includes(name))
-      .map(({ id }) => id);
-    expect(ids).toHaveLength(known === "" ? 0 : known.split(" ").length);
-    // 9,000 values a column, of ten bytes per column id.
-    expect(plan?.map(({ leastBytes }) => leastBytes)).toEqual([
-      ids.reduce((bytes, id) => bytes + 9_000 * 10 * id, 0),
-    ]);
-  });
-
-  it("computes small tables again for two uses, but shares three or more", () => {
-    const sql = twice("SELECT k a,sum(m) b FROM o GROUP BY k");
-    const thrice =
-      "WITH c AS (SELECT k a,sum(m) b FROM o GROUP BY k) SELECT count(*) FROM c x JOIN c y ON x.a=y.a JOIN c z ON z.a=x.a";
-    rows = 999;
-    try {
-      expect(shared(sql)).toEqual([]);
-      expect(shared(thrice)).toEqual(["aggregate 2"]);
-    } finally {
-      rows = 10_000;
-    }
-    expect(shared(sql)).toEqual(["aggregate 2"]);
+    expect(shareRepeatedRows(twoCounts, 1, slots, builder).ctePlans).toBeUndefined();
   });
 
   it("gives every use the slot of the one plan and its own columns of it", () => {
-    const { root, initPlans, sharedPlans } = planOf(
+    const { root, initPlans, ctePlans } = planOf(
       `WITH c AS (SELECT k,sum(m) a,min(m) b FROM o GROUP BY k) ${Array.from(
         { length: 40 },
         (_, n) => `SELECT ${n % 2 === 0 ? "max(a)" : "max(b)"} v FROM c`,
       ).join(" UNION ALL ")}`,
     );
     // The CTE, and each of the two aggregates over it.
-    expect(sharedPlans?.map(({ plan }) => plan.output.length)).toEqual([3, 1, 1]);
-    const marks = JSON.stringify([root, initPlans], (_, value: unknown) =>
+    expect(ctePlans?.map(({ plan }) => plan.output.length)).toEqual([2, 1, 1]);
+    const scans = JSON.stringify([root, initPlans, ctePlans], (_, value: unknown) =>
       typeof value === "bigint" ? String(value) : value,
-    ).match(/"shared":\{[^}]*\}/gu);
-    expect(marks).toHaveLength(80);
-    expect(new Set(marks).size).toBe(4);
+    ).match(/"op":"cteScan","id":\d+,"slot":\d+/gu);
+    // Forty uses of the two aggregates, and those two of the CTE.
+    expect(scans).toHaveLength(42);
+    expect(new Set(scans?.map((scan) => scan.replace(/"id":\d+/u, ""))).size).toBe(3);
   });
 });

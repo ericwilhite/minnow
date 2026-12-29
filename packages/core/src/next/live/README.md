@@ -20,6 +20,14 @@ This directory implements reactive SQL subscriptions on the owner (`runtime.ts`,
   reconnect bypass the 4,096 / 256 caps so already-open live queries are never dropped).
   `onResult` and `onError` promises backpressure delivery; a 60 s unacknowledged delivery ends the
   owner handle and triggers client re-subscription.
+- **Tabs that do not answer:** Two seconds after it was sent (`LIVE_HELD_MS`), the live share no
+  longer pays for an unacknowledged result. The subscription stays, and its next run still waits for
+  the acknowledgement, so a tab gets results in order and none is skipped without the owner knowing.
+  A tab that was not heard of since then gets one result each `LIVE_PROBE_MS`, to see whether it
+  answers.
+- **Waiting for room:** Smaller queries go before one whose result has no room in the live share.
+  After 5 s it says that other live queries hold the memory, like one that was refused. One that
+  shows rows waits up to 30 s for its turn, as long as the results before it go out one by one.
 - **Request slot:** Initial `done` settles the ordinary request slot. Later `live` updates use their
   own handle and acknowledgement token.
 - **Acknowledgement:** `onResult` resolves once the rows are installed, all or nothing, and rejects
@@ -66,11 +74,20 @@ This directory implements reactive SQL subscriptions on the owner (`runtime.ts`,
   the run itself may wait behind it. A frame's memory goes back to the execution at once and the live
   share pays for the bytes it keeps. A run that was refused memory halfway counts the rest of its
   result, so that the next one asks for what it takes: in full frames (`result-size.ts`), and never
-  for more than open queries leave free. The short-lived copy that sending makes may go over the
+  for more than open queries leave free. It stops as soon as the count is more than the live share. With little memory a run makes small frames, which take
+  much more than their rows; they are joined as they come (`join-frames.ts`), so that what fits does
+  not depend on how the run cut them. The short-lived copy that sending makes may go over the
   share. A result that was finished can always be sent. After a transient
-  `MemoryAdmissionError` (`overCap: false`) the query runs again by itself, soon at first and then
-  every second; a subscriber with rows keeps them, one without hears of it once after 5 s. The error
-  of a result that is too large by itself says what it needs.
+  `MemoryAdmissionError` (`overCap: false`) the query runs again by itself, soon at first. After its last
+  try it rests: until what it missed comes back (`MemoryGovernor.watchFreed`), or its data change.
+  Because the shortage is an estimate, one of those that rest also tries every look at the clock,
+  each after 2 s at the earliest, and if it gets its memory the others follow. A subscriber keeps its
+  rows and hears of it once after 5 s. "Never" (`overCap: true`) is said only for a result that is
+  too large in the largest frames there are, or that did not fit with nothing else running. Such a
+  query rests ten times as long as its run took, from 2 s to 60 s, also when its tables change, so it
+  takes a tenth of the time at most; `refresh()` ends the rest. The next run of a result that was too
+  large only counts it, beside other queries and without taking room from them, and if it fits by now
+  the one after that has it.
 - **Client side:** Receiving stores (`owner/live-store.ts`) share a budget of `memoryLimitBytes` per
   client (`ProtocolClient.liveMemoryBytes`, by default the owner's default for the device), further
   bounded by `memoryBytes`. `owner/live-source.ts` compares a delivery with the last one in its

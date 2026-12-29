@@ -30,6 +30,8 @@ const DECLARED_REACH = [
   "concurrent-read",
   "fault-landed",
   "fault-discarded",
+  "fault-no-effect",
+  "fault-unknown-landed",
   "reopen-with-rows",
   "unique-refused",
   "alter-populated",
@@ -60,7 +62,7 @@ describe.each(stores)(
       reach.assertReached();
     });
     it.each(seedsOver(name))("seed %i", async (seed) => {
-      const driver = await createNextInteractionDriver(name);
+      const driver = await createNextInteractionDriver(name, { crashes: true });
       try {
         const plan = generateInteractionPlan(seed, {
           length: 200,
@@ -71,6 +73,7 @@ describe.each(stores)(
           schemaChanges: true,
           fullText: true,
           burstCommits: 60,
+          faultsDuringCompaction: true,
           dropColumnTakesOwnObjects: true,
         });
         const result = await runInteractionPlan(plan, driver);

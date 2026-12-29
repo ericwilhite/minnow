@@ -167,7 +167,7 @@ function collectOps(plan: PhysicalPlan): Set<string> {
   visit(plan.root);
   for (const init of plan.initPlans) visit(init.plan);
   for (const cte of plan.ctePlans ?? []) visit(cte.plan);
-  for (const shared of plan.sharedPlans ?? []) visit(shared.plan);
+  for (const attempt of plan.pageAttempts ?? []) visit(attempt.plan);
   return ops;
 }
 
@@ -551,11 +551,11 @@ describe("derivePlanGate: gated plan shapes", () => {
       "fail",
     );
 
-    // Repeated non-volatile CTE producing `sharedPlans`.
+    // Repeated non-volatile CTE producing `ctePlans`.
     const shared = db.gate(
       "WITH agg AS (SELECT g, count(*) AS cnt FROM items WHERE score > 5 GROUP BY g) SELECT a.g, b.cnt FROM agg a JOIN agg b ON a.g = b.g",
     );
-    expect((shared.lowered.plan.sharedPlans?.length ?? 0) > 0).toBe(true);
+    expect((shared.lowered.plan.ctePlans?.length ?? 0) > 0).toBe(true);
     const sharedRef = onlyRef(shared.gate, db, "items");
     expect(evalGateFilter(sharedRef, "items", db, { score: 6 })).toBe("pass");
     expect(evalGateFilter(sharedRef, "items", db, { score: 4 })).toBe("fail");
@@ -660,12 +660,12 @@ describe("derivePlanGate: gated plan shapes", () => {
     expect(evalGateFilter(cRef, "children", db, { k: 5 })).toBe("pass");
     expect(evalGateFilter(cRef, "children", db, { k: 6 })).toBe("fail");
 
-    // Inner join with ORDER BY + LIMIT over large tables produces a `pageAttempt` in `sharedPlans`.
+    // Inner join with ORDER BY + LIMIT over large tables produces `pageAttempts`.
     const attempt = db.gate(
       "SELECT p.id, c.v FROM parents p JOIN children c ON p.id = c.parent_id WHERE c.k = 5 ORDER BY p.g LIMIT 20",
       50_000,
     );
-    expect(attempt.lowered.plan.sharedPlans?.some((s) => s.attempt !== undefined)).toBe(true);
+    expect((attempt.lowered.plan.pageAttempts?.length ?? 0) > 0).toBe(true);
     expect(onlyRef(attempt.gate, db, "parents").filter).toBeNull();
     const cAtt = onlyRef(attempt.gate, db, "children");
     expect(evalGateFilter(cAtt, "children", db, { k: 5 })).toBe("pass");

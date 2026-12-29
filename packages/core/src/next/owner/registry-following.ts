@@ -3,6 +3,7 @@
 import { ownedController, withLinkedSignal } from "../signals.js";
 import {
   updateAction,
+  updateActionOf,
   type CatalogView,
   type ForeignKeyDef,
   type IndexDef,
@@ -16,6 +17,7 @@ import type {
 import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { SpillCorruptionError } from "../spill/contract.js";
+import { crossedKeys, crossedKeysRefusal, doKeysShare } from "../write/crossed-keys.js";
 import { reusedKeyRefusal } from "../write/referential-order.js";
 import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
@@ -40,10 +42,21 @@ const FOLLOWING = 9,
   LATE_CHILD = 19,
   LATE_KEY = 20;
 type ParentRow = Pick<AcceptedCommandRow, "tableId" | "images">;
+interface Crossing {
+  /** The other foreign key. */
+  readonly id: number;
+  /**
+   * A unique key of the parent that it takes shared columns from, and the columns that the first one
+   * takes them from: if these have the same values in a row, no other row has them.
+   */
+  readonly key: { readonly indexId: number; readonly same: readonly number[] } | null;
+}
 export interface RegistryFollowingScope {
   readonly rootId: number;
   readonly frames?: number;
   readonly catalog: CatalogView;
+  /** Whether the statement, with its triggers and foreign-key actions, may write the table. */
+  readonly writes?: (tableId: number) => boolean;
   readonly commands: Pick<
     RegistryCommands,
     "verify" | "rowReferentialEntries" | "resolveReferential" | "active"
@@ -52,7 +65,13 @@ export interface RegistryFollowingScope {
   readonly targets: RegistryTargets;
   readonly checks: Pick<
     NativeCommandChecks,
-    "captureChildren" | "parentKeyHolder" | "sameParentKeyLeft" | "takenKeyRefusal"
+    | "captureChildren"
+    | "hadInBoth"
+    | "missingParentRefusal"
+    | "parentKeyChanged"
+    | "parentKeyHolder"
+    | "sameParentKeyLeft"
+    | "takenKeyRefusal"
   >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
@@ -67,6 +86,56 @@ const asks = (action: ForeignKeyDef["onUpdate"]): boolean =>
   action === "restrict" || action === "noAction";
 const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+/** The rows of one UPDATE whose keys changed, for `crossedKeys`: before its first action. */
+class CrossedRows {
+  readonly #scope: Pick<RegistryFollowingScope, "catalog" | "checks">;
+  readonly #changed = new Set<number>();
+  /** The keys that a row left and another one has now. */
+  readonly #taken = new Set<number>();
+  #table: TableDef | null = null;
+  /** The row being added, and how many there were. */
+  #row = 0;
+  #rows = 0;
+  readonly #seen = new Set<number>();
+  constructor(scope: Pick<RegistryFollowingScope, "catalog" | "checks">) {
+    this.#scope = scope;
+  }
+  /** `row` left its key `indexId`. */
+  async add(row: AcceptedCommandRow, indexId: number, signal: AbortSignal): Promise<void> {
+    const { catalog, checks } = this.#scope;
+    this.#table ??= catalog.table(row.tableId) ?? invalid();
+    if (this.#row !== row.images.row) {
+      this.#row = row.images.row;
+      this.#rows++;
+      this.#seen.clear();
+    }
+    // (Several foreign keys may reference it.)
+    if (this.#seen.has(indexId)) return;
+    this.#seen.add(indexId);
+    const { unique, columnIds } = this.#table.indexes.find(({ id }) => id === indexId) ?? invalid();
+    for (const id of columnIds)
+      if (
+        !this.#changed.has(id) &&
+        (columnIds.length === 1 || (await checks.parentKeyChanged(row, indexId, signal, id)))
+      )
+        this.#changed.add(id);
+    if (
+      unique &&
+      !this.#taken.has(indexId) &&
+      (await checks.parentKeyHolder(row, indexId, signal)) !== null
+    )
+      this.#taken.add(indexId);
+  }
+  /** Refuses the statement if its actions may write one column over two paths. */
+  check(): void {
+    // (A single row has one order.)
+    if (this.#table === null || this.#rows < 2) return;
+    for (const keys of crossedKeys(this.#scope.catalog, this.#table, this.#changed)) {
+      const isTaken = keys.row !== null && this.#taken.has(keys.row);
+      if (keys.row === null || isTaken) throw crossedKeysRefusal(this.#table, keys, isTaken);
+    }
+  }
+}
 export class RegistryFollowing {
   readonly #stop = ownedController();
   #scope: RegistryFollowingScope | null;
@@ -80,6 +149,12 @@ export class RegistryFollowing {
   #leftLateOnce = false;
   /** Tables with rows the statement wrote: only these may hold a key that a deleted row left. */
   readonly #written = new Set<number>();
+  /** The foreign keys whose parent key the statement changed, whatever their action. */
+  readonly #changed = new Set<number>();
+  /** For a foreign key, the refusal if its parent key changes too (`#meets`). */
+  readonly #unordered = new Map<number, Error>();
+  /** For a foreign key, `#crossed`. */
+  readonly #crossings = new Map<number, readonly Crossing[]>();
   /** Per child table, the actions still to run that move children off a key left late. */
   readonly #toMove = new Map<number, number>();
   readonly #apart = new Map<number, boolean>();
@@ -225,11 +300,14 @@ export class RegistryFollowing {
    * The children of a key that its row left late (`#leftLate`) are recorded here too, whatever its
    * action does with them: from the first action on, the key has the children of both rows.
    * A deleted row whose key another one took leaves children that its action is to change, but the
-   * key has those of the other row too: refused, as by transaction.ts `#refuseReusedKeys`. */
-  prepare(command: CommandToken, signal: AbortSignal): Promise<void> {
+   * key has those of the other row too: refused, as by transaction.ts `#refuseReusedKeys`.
+   * `own`: the rows are those the statement itself wrote, not its actions. Only then it is refused
+   * where its actions may write one column over two paths (crossed-keys.ts). */
+  prepare(command: CommandToken, signal: AbortSignal, own = false): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (command.rootId !== this.scope.rootId) invalid();
       let first = true;
+      const crossed = own && doKeysShare(this.scope.catalog) ? new CrossedRows(this.scope) : null;
       await this.scope.commands.verify(
         command,
         "followTargets",
@@ -239,9 +317,21 @@ export class RegistryFollowing {
             row.images,
           )) {
             this.#check(inner);
+            if (entry.event === "parentUpdate") {
+              if (crossed !== null) {
+                await crossed.add(row, this.#parentKey(entry).fk.parentIndexId, inner);
+                this.#check(inner);
+              }
+              this.#changed.add(entry.fkId);
+              const refusal = this.#unordered.get(entry.fkId);
+              if (refusal) throw refusal;
+            }
             if (entry.kind !== "follow") {
-              if (entry.event === "parentDelete" && entry.kind !== "noAction")
+              if (entry.event === "parentDelete" && entry.kind !== "noAction") {
                 await this.#keyTaken(entry, row, inner);
+                if (own && this.#getsDefault(entry, row))
+                  await this.#reserve(entry, row, null, inner, true);
+              }
               if (entry.event === "parentUpdate" && entry.kind !== "noAction")
                 if (await this.#leftLate(entry, row, first, inner)) {
                   await this.#reserve(entry, row, null, inner);
@@ -318,6 +408,7 @@ export class RegistryFollowing {
         },
         stop,
       );
+      crossed?.check();
     });
   }
   /** A row of the table was written. */
@@ -346,6 +437,22 @@ export class RegistryFollowing {
       throw reusedKeyRefusal(catalog.table(row.tableId) ?? invalid(), child);
     if (["cascade", "follow"].includes(updateAction(fk)))
       await this.#reserve(entry, row, range, signal);
+  }
+  /**
+   * Whether a MERGE deleted `row` and wrote others, and an action may then give a child the default
+   * of its column. If that is the key of `row`, the child is not one of `row`: a join has no order of
+   * rows, so the deleted ones act as if they came first.
+   */
+  #getsDefault(entry: ReferentialEntry, row: AcceptedCommandRow): boolean {
+    const { child, fk } = this.#parentKey(entry);
+    return (
+      this.#written.has(row.tableId) &&
+      child.foreignKeys.some(
+        (key) =>
+          updateAction(key) === "setDefault" &&
+          key.columnIds.some((id) => fk.columnIds.includes(id)),
+      )
+    );
   }
   /** Resolve active origin first; stale IDs cannot read a binding from an earlier command. */
   require(id: number, signal: AbortSignal): Promise<RowTargetRange> {
@@ -510,13 +617,13 @@ export class RegistryFollowing {
     );
     if (others.length === 0) return false;
     const above = new Set<number>(),
-      keys = [...others, fk];
-    for (const key of keys) {
-      if (updateAction(key) === "follow") return true;
+      keys = [...others, fk].map((key) => ({ table: child, key }));
+    for (const { table, key } of keys) {
+      if (updateActionOf(table, key) === "follow") return true;
       if (above.has(key.parentTableId)) continue;
       above.add(key.parentTableId);
       const parent = this.scope.catalog.table(key.parentTableId) ?? invalid();
-      for (const next of parent.foreignKeys) keys.push(next);
+      for (const next of parent.foreignKeys) keys.push({ table: parent, key: next });
     }
     return false;
   }
@@ -533,21 +640,107 @@ export class RegistryFollowing {
     first: boolean,
     signal: AbortSignal,
   ): Promise<boolean> {
-    const { child, fk } = this.#parentKey(entry);
-    if (entry.kind !== "follow" && this.#outOfOrder(child, fk)) return true;
-    if (first && !this.#leftLateOnce) return false;
-    const holder = await this.scope.checks.parentKeyHolder(row, fk.parentIndexId, signal);
-    this.#check(signal);
-    // Row IDs ascend in the order the versions are written.
-    if (holder === null || holder >= (row.newRowId ?? invalid())) return false;
-    // It must hold the key until the action of `row` has run. Where an action may write it again,
-    // the statement is refused, as by PostgreSQL.
-    const parent = this.scope.catalog.table(row.tableId) ?? invalid(),
+    const { child, fk } = this.#parentKey(entry),
+      { checks, catalog } = this.scope,
+      outOfOrder = entry.kind !== "follow" && this.#outOfOrder(child, fk),
+      others = this.#crossed(child, fk);
+    if (outOfOrder && others.length === 0) return true;
+    if (!outOfOrder && first && !this.#leftLateOnce) return false;
+    const parent = catalog.table(row.tableId) ?? invalid();
+    for (const key of this.#taken(parent, child, fk, entry.kind === "cascade")) {
+      const holder = await checks.parentKeyHolder(row, key.id, signal);
+      this.#check(signal);
+      // Row IDs ascend in the order the versions are written.
+      if (holder === null || holder >= (row.newRowId ?? invalid())) continue;
+      for (const other of others) await this.#meets(row, fk, other, signal);
+      // It must hold the key until the action of `row` has run. Where an action may write it again,
+      // the statement is refused, as by PostgreSQL.
+      // (A trigger may well write another column of the parent.)
+      if (!outOfOrder && !this.#keyWrittenOnce(parent, key, false))
+        throw await checks.takenKeyRefusal(row, key.id, signal);
+      return true;
+    }
+    return outOfOrder;
+  }
+  /**
+   * The keys of `parent` that are left late for `fk`: the one it references and, if it `moves` the
+   * children along, any that alone gives a unique key of the child its value.
+   */
+  #taken(parent: TableDef, child: TableDef, fk: ForeignKeyDef, moves: boolean): IndexDef[] {
+    const key = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid();
+    if (!moves || fk.columnIds.length === 1) return [key];
+    const parts = child.indexes
+      .filter(({ unique }) => unique)
+      .map(({ columnIds }) =>
+        key.columnIds.filter((_, n) => columnIds.includes(fk.columnIds[n] ?? -1)),
+      );
+    return parent.indexes.filter(
+      (index) =>
+        index === key ||
+        (index.unique && parts.some((part) => index.columnIds.every((id) => part.includes(id)))),
+    );
+  }
+  /**
+   * The other foreign keys of `child` that may find a child of `fk` by another row of its parent table:
+   * they share a column, and take it from another one. (Where both move the children along, these end
+   * with one of the two rows.)
+   */
+  #crossed(child: TableDef, fk: ForeignKeyDef): readonly Crossing[] {
+    const known = this.#crossings.get(fk.id);
+    if (known) return known;
+    const moves = (key: ForeignKeyDef): boolean =>
+      ["follow", "cascade"].includes(updateAction(key));
+    const crossings = child.foreignKeys.flatMap((other): Crossing[] => {
+      const shared = other.columnIds.filter((id) => fk.columnIds.includes(id));
+      if (
+        other.id === fk.id ||
+        other.parentTableId !== fk.parentTableId ||
+        shared.length === 0 ||
+        (moves(fk) && moves(other))
+      )
+        return [];
+      const mine = this.#sources(fk, shared),
+        theirs = this.#sources(other, shared),
+        { indexes } = this.scope.catalog.table(fk.parentTableId) ?? invalid(),
+        // With a unique key of the parent in the shared columns, only one row has their values.
+        keys = indexes
+          .filter((index) => index.unique && index.columnIds.every((id) => theirs.includes(id)))
+          .map(({ id: indexId, columnIds }) => ({
+            indexId,
+            columnIds,
+            same: columnIds.map((id) => mine[theirs.indexOf(id)] ?? invalid()),
+          }));
+      return keys.some(({ columnIds, same }) => columnIds.every((id, n) => id === same[n]))
+        ? []
+        : [{ id: other.id, key: keys[0] ?? null }];
+    });
+    this.#crossings.set(fk.id, crossings);
+    return crossings;
+  }
+  /** The columns of its parent that `fk` takes `columnIds` from. */
+  #sources(fk: ForeignKeyDef, columnIds: readonly number[]): Array<number | undefined> {
+    const parent = this.scope.catalog.table(fk.parentTableId) ?? invalid(),
       key = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid();
-    // (A trigger may well write another column of the parent.)
-    if (!this.#keyWrittenOnce(parent, key, false))
-      throw await this.scope.checks.takenKeyRefusal(row, key.id, signal);
-    return true;
+    return columnIds.map((id) => key.columnIds[fk.columnIds.indexOf(id)]);
+  }
+  /**
+   * `row` left its key for `fk` after another row took it, so its actions belong before those of that
+   * one, and they run after them. That is made up for by what `#reserve` records, for `fk` alone: where
+   * a child of `row` may be one of another row by the foreign key `id`, and that key changes too, the
+   * statement is refused, as by PostgreSQL in this order of rows.
+   */
+  async #meets(
+    row: AcceptedCommandRow,
+    fk: ForeignKeyDef,
+    { id, key }: Crossing,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { checks } = this.scope;
+    if (key !== null && (await checks.hadInBoth(row, key.indexId, key.same, signal))) return;
+    this.#check(signal);
+    const refusal = await checks.takenKeyRefusal(row, fk.parentIndexId, signal);
+    if (this.#changed.has(id)) throw refusal;
+    this.#unordered.set(id, refusal);
   }
   #moves(entry: ReferentialEntry, by: 1 | -1): void {
     const { child } = this.#parentKey(entry);
@@ -586,7 +779,9 @@ export class RegistryFollowing {
   }
   /**
    * The same for one unique key; with `noTrigger`, triggers count too. `below`: the tables whose
-   * keys take their value from this one.
+   * keys take their value from this one. Several foreign keys count as one where they take the value
+   * from the same columns: once the first has moved a row, the others do not find it. And no one looks
+   * for the holder of a key that nothing references: any of them may write that.
    */
   #keyWrittenOnce(
     table: TableDef,
@@ -594,39 +789,53 @@ export class RegistryFollowing {
     noTrigger: boolean,
     below: readonly number[] = [],
   ): boolean {
-    const { catalog } = this.scope,
+    const { catalog, writes } = this.scope,
       writers = table.foreignKeys.filter(
         (fk) =>
           (!asks(fk.onDelete) || !asks(updateAction(fk))) &&
+          writes?.(fk.parentTableId) !== false &&
           fk.columnIds.some((id) => index.columnIds.includes(id)),
       ),
-      [writer] = writers;
+      tables = [...below, table.id];
     if (
-      writers.length > 1 ||
-      (noTrigger &&
-        catalog.triggers.some(({ statements }) =>
-          statements.some(({ targetTableId }) => targetTableId === table.id),
-        ))
+      noTrigger &&
+      catalog.triggers.some(({ statements }) =>
+        statements.some(({ targetTableId }) => targetTableId === table.id),
+      )
     )
       return false;
-    if (writer === undefined) return true;
-    const tables = [...below, table.id],
-      parent = catalog.table(writer.parentTableId) ?? invalid(),
-      key = parent.indexes.find(({ id }) => id === writer.parentIndexId) ?? invalid();
+    const sources = writers.map((fk) =>
+      [fk.parentTableId, ...this.#sources(fk, index.columnIds)].join(),
+    );
+    if (
+      sources.some((source) => source !== sources[0]) &&
+      catalog.tables.some(({ foreignKeys }) =>
+        foreignKeys.some((fk) => fk.parentTableId === table.id && fk.parentIndexId === index.id),
+      )
+    )
+      return false;
     // The statement itself may write a table it meets again.
-    return !tables.includes(parent.id) && this.#keyWrittenOnce(parent, key, noTrigger, tables);
+    return writers.every((fk) => {
+      const parent = catalog.table(fk.parentTableId) ?? invalid(),
+        key = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid();
+      return !tables.includes(parent.id) && this.#keyWrittenOnce(parent, key, noTrigger, tables);
+    });
   }
   /** Whether rows of `tableId` may hold a key that another one is still to leave: its unique keys
    * are not to be checked yet. */
   movesPending(tableId: number): boolean {
     return (this.#toMove.get(tableId) ?? 0) > 0;
   }
-  /** Records the children of the key `row` left as those of `entry`, until it has run. */
+  /**
+   * Records the children of the key `row` left as those of `entry`, until it has run. `only`: it
+   * never acts on others, which are refused if no row holds the key.
+   */
   async #reserve(
     entry: ReferentialEntry,
     row: AcceptedCommandRow,
     captured: RowTargetRange | null,
     signal: AbortSignal,
+    only = false,
   ): Promise<void> {
     const { child, fk } = this.#parentKey(entry),
       { checks, directory, targets } = this.scope,
@@ -646,6 +855,7 @@ export class RegistryFollowing {
     view.setFloat64(0, this.scope.rootId, true);
     view.setFloat64(8, row.images.row, true);
     view.setFloat64(16, row.tableId, true);
+    view.setUint8(25, Number(only));
     await directory.put(LATE_KEY, entry.id, record);
     this.#check(signal);
     this.#leftLateOnce = true;
@@ -700,13 +910,17 @@ export class RegistryFollowing {
     return this.#work(signal, async (stop) => {
       const heir = await this.#heir(entry, parent, originalId, stop);
       if (heir !== "none") return heir === "own";
-      const late = await this.scope.directory.get(LATE_KEY, entry.id, this.#record ?? invalid());
+      const { checks, directory } = this.scope,
+        record = this.#record ?? invalid(),
+        late = await directory.get(LATE_KEY, entry.id, record);
       this.#check(stop);
       if (!late) return true;
-      // A child that came to the key later stays with the row that holds it, if one still does.
-      const { fk } = this.#parentKey(entry),
-        holder = await this.scope.checks.parentKeyHolder(parent, fk.parentIndexId, stop);
+      const only = viewOf(record).getUint8(25) !== 0,
+        // A child that came to the key later stays with the row that holds it, if one still does.
+        { child, fk } = this.#parentKey(entry),
+        holder = await checks.parentKeyHolder(parent, fk.parentIndexId, stop);
       this.#check(stop);
+      if (holder === null && only) throw await checks.missingParentRefusal(child, fk, parent, stop);
       return holder === null;
     });
   }

@@ -6,7 +6,12 @@
  * parent rows together is much faster, and ends the same unless one action changes what another one
  * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
-import { updateAction, type ForeignKeyDef, type TableDef } from "../access/catalog.js";
+import {
+  updateAction,
+  type CatalogView,
+  type ForeignKeyDef,
+  type TableDef,
+} from "../access/catalog.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { Catalog } from "./catalog.js";
 
@@ -88,13 +93,13 @@ interface KeyOfParent {
   readonly child: TableDef;
   readonly fk: ForeignKeyDef;
 }
-const parentKeys = new WeakMap<Catalog, Map<number, readonly KeyOfParent[]>>();
+const parentKeys = new WeakMap<CatalogView, Map<number, readonly KeyOfParent[]>>();
 
 /**
  * The foreign keys that act when a key of `parentId` changes, in the order they were made
  * (`updateAction`).
  */
-export function followersOf(catalog: Catalog, parentId: number): readonly KeyOfParent[] {
+export function followersOf(catalog: CatalogView, parentId: number): readonly KeyOfParent[] {
   let known = parentKeys.get(catalog);
   if (known === undefined)
     parentKeys.set(catalog, (known = new Map<number, readonly KeyOfParent[]>()));

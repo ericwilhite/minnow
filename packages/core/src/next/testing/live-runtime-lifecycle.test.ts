@@ -453,10 +453,16 @@ describe("native live registration and dependency lifetimes", () => {
         active.client.query(
           `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
         );
-      /** Tried again twice more, so that whatever a try has to say has been said. */
-      const tried = async () => {
+      /**
+       * Tried again twice more, so that whatever a try has to say has been said. Once it has rested
+       * the owner tries every two seconds, which need not be real ones after the grace.
+       */
+      const tried = async (graceOver: boolean) => {
         const before = refusals;
-        await until(() => refusals > before + 2);
+        await until(() => {
+          if (graceOver) ahead += 2_000;
+          return refusals > before + 2;
+        });
       };
       // Other work: memory that moves.
       const others = await active.h.governor.admit({
@@ -479,12 +485,12 @@ describe("native live registration and dependency lifetimes", () => {
         passes = 0;
         refuse = true;
         await change();
-        await tried();
+        await tried(false);
         expect(shown.seen).toEqual(["n=0"]);
         reach.reach("refusal passed unheard");
         ahead += LIVE_REFUSAL_GRACE_MS;
         await until(() => shown.seen.length > 1);
-        await tried();
+        await tried(true);
         expect(shown.seen).toEqual(["n=0", "waits for memory"]);
         reach.reach("refusal told beside a result");
         // Room again, without a write: it catches up.
@@ -499,11 +505,11 @@ describe("native live registration and dependency lifetimes", () => {
         refuse = true;
         const first = watch();
         open.push(first.handle);
-        await tried();
+        await tried(false);
         expect(first.seen).toEqual([]);
         ahead += LIVE_REFUSAL_GRACE_MS;
         await until(() => first.seen.length > 0);
-        await tried();
+        await tried(true);
         expect(first.seen).toEqual(["waits for memory"]);
         reach.reach("refusal told once");
         refuse = false;
@@ -514,7 +520,7 @@ describe("native live registration and dependency lifetimes", () => {
         clearInterval(working);
         refuse = true;
         await change();
-        await tried();
+        await tried(false);
         ahead += LIVE_REFUSAL_GRACE_MS;
         await until(() => shown.seen.at(-1) === "waits for memory");
         expect(shown.seen).toHaveLength(4);

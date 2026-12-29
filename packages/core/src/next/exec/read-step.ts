@@ -156,6 +156,29 @@ export class ReadStep {
   ): Promise<ReadLease> {
     const check = linked.check;
     check();
+    if (options.ahead === true) {
+      const io = ioLink(linked.signal);
+      this.#pending++;
+      try {
+        const { task } = options;
+        const lease = await pages.read(refs, {
+          ...options,
+          ...(task === undefined ? {} : { task: { ...task, signal: io.signal } }),
+          ...(nonRetaining ? { retain: false } : {}),
+          signal: io.signal,
+        });
+        try {
+          check();
+        } catch (error) {
+          lease.release();
+          throw error;
+        }
+        return lease;
+      } finally {
+        this.#pending--;
+        io.release();
+      }
+    }
     const budget = new LeaseBudget({
       allocate: (bytes) => {
         if (!this.step.allocate(bytes)) return false;

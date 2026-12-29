@@ -87,6 +87,23 @@ export class ColumnsAhead {
   }
 }
 
+/**
+ * As `admitAhead`, for a reader that keeps what it read ahead while other work runs: `giveBack`
+ * runs as soon as anything else asks for the memory.
+ */
+export function admitSpare(
+  governor: MemoryGovernor,
+  label: string,
+  bytes: number,
+  giveBack: () => void,
+): Grant | null {
+  if (bytes > governor.capBytes - governor.reserveBytes) return null;
+  const grant = governor.tryAdmit({ label, minimumBytes: bytes, spillable: true });
+  grant?.onReclaimRequest(giveBack);
+  grant?.onIdleRequest?.(giveBack);
+  return grant;
+}
+
 /** Read-ahead memory from the governor: a grant of its own that never waits. */
 export function admitAhead(
   governor: MemoryGovernor,

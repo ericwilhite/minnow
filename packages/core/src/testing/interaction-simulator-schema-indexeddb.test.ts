@@ -25,6 +25,8 @@ const DECLARED_REACH = [
   "concurrent-read",
   "fault-landed",
   "fault-discarded",
+  "fault-no-effect",
+  "fault-unknown-landed",
   "reopen-with-rows",
   "unique-refused",
   "alter-populated",
@@ -48,7 +50,7 @@ describe("interaction simulator with constraints and schema changes over 'indexe
     reach.assertReached();
   });
   it.each(oddSeeds)("seed %i", async (seed) => {
-    const driver = await createNextInteractionDriver("indexeddb");
+    const driver = await createNextInteractionDriver("indexeddb", { crashes: true });
     try {
       const plan = generateInteractionPlan(seed, {
         length: 200,
@@ -59,6 +61,7 @@ describe("interaction simulator with constraints and schema changes over 'indexe
         schemaChanges: true,
         fullText: true,
         burstCommits: 60,
+        faultsDuringCompaction: true,
         dropColumnTakesOwnObjects: true,
       });
       const result = await runInteractionPlan(plan, driver);

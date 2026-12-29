@@ -206,9 +206,12 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     }
   }
   verifyCommandUnique(command: CommandToken, signal: AbortSignal): Promise<void> {
+    return this.#prepare(command, true, signal);
+  }
+  #prepare(command: CommandToken, own: boolean, signal: AbortSignal): Promise<void> {
     return this.#run(signal, async (stop) => {
       await this.#verifyUnique(command, stop);
-      await this.scope.following.prepare(command, stop);
+      await this.scope.following.prepare(command, stop, own);
     });
   }
   /** The unique keys of the rows written since it last ran, those that waited (`#waits`) too. */
@@ -305,7 +308,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         this.#check(stop);
         // Never cache this by token: this action may have added new child work.
         if (this.#waits(entry)) await this.scope.following.prepare(command, stop);
-        else await this.verifyCommandUnique(command, stop);
+        else await this.#prepare(command, false, stop);
         if (grouped) await this.scope.followUnique?.finish(command, stop);
         this.#check(stop);
         await commands.retireReferential(entry.id);

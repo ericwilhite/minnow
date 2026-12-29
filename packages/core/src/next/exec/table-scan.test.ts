@@ -617,6 +617,49 @@ describe("table scan: pushdown, gather and late materialization never change the
     120_000,
   );
 
+  it("reads the pages of selected rows together when they leave one interval at a time", async () => {
+    const source = rowsOf(mulberry32(7), 6000, true),
+      space = new MemoryExtentSpace();
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: source.length,
+      segments: [await groupSegment(0, source, new Set(), false, space)],
+    };
+    const stored = space.view({ cache: false });
+    let reads = 0;
+    const pages: SpaceReader = {
+      transactionalReads: true,
+      peek: () => null,
+      read(refs, options) {
+        reads++;
+        return stored.read(refs, options);
+      },
+    };
+    let held = 0;
+    const scan = scanOf(table, space, cmp("=", col(0, I32), lit(numbers(I32, [7]))), {
+      pages,
+      reads: directChunkReads,
+      intervalRows: 64,
+      yieldIntervalMs: Infinity,
+      budget: {
+        // The pages of all selected rows do not fit at once.
+        allocate: (bytes) => held + bytes <= 500_000 && ((held += bytes), true),
+        free: (bytes) => {
+          held -= bytes;
+        },
+      },
+      admitAhead: () => ({ allocate: () => true, free: () => undefined, close: () => undefined }),
+    });
+    const rows = await collect(scan);
+    scan.close();
+    expect(held).toBe(0);
+    expect(rows).toEqual(source.filter(({ i }) => i === 7).map((row) => expectedRow(row, false)));
+    // Not one for each of the 29 rows.
+    expect(reads).toBeLessThanOrEqual(12);
+  });
+
   it.each(seedsFor("next-scan-windows", [0xb2a1, 0xb2a2]))(
     "one-pass row windows balance retries and cancellation (seed %i)",
     async (seed) => {
