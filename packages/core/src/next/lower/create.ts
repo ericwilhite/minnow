@@ -50,6 +50,7 @@ import { markEitherJoins } from "./either-joins.js";
 import { orderedPages } from "./ordered-page.js";
 import { narrowReads } from "./narrow-reads.js";
 import { pageFirst } from "./page-first.js";
+import { deferWideProjectAboveSort } from "./defer-sort-project.js";
 import {
   ctasQueryText,
   descriptorOf,
@@ -256,7 +257,10 @@ function physicalPlan(
     );
   const placed = (rel: Rel, main: boolean): Rel => {
     let query = rel;
-    if (repeatable) query = markKeyEnds(orderedPages(query, plan.builder), plan.builder);
+    if (repeatable) {
+      query = markKeyEnds(orderedPages(query, plan.builder), plan.builder);
+      query = deferWideProjectAboveSort(query, nextId, main ? lazySlots : initSlots);
+    }
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
   };

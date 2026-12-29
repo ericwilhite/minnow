@@ -690,10 +690,17 @@ export class ProjectOperator implements Operator {
   }
   #evalIndex = 0;
   #evaluate(batch: Batch, start = 0): void {
-    for (let c = start; c < this.#exprs.length; c++) {
-      this.#evalIndex = c;
-      const expr = this.#exprs[c];
-      if (expr !== undefined) this.#columns[c] = expr.evaluate(batch, batch.selection);
+    const arena = this.#context.arena;
+    const borrow = arena.borrowVarlen;
+    arena.borrowVarlen = true;
+    try {
+      for (let c = start; c < this.#exprs.length; c++) {
+        this.#evalIndex = c;
+        const expr = this.#exprs[c];
+        if (expr !== undefined) this.#columns[c] = expr.evaluate(batch, batch.selection);
+      }
+    } finally {
+      arena.borrowVarlen = borrow;
     }
   }
   #deliver(batch: Batch, transfer?: Transfer): PushResult {

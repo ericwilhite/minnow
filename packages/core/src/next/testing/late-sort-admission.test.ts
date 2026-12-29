@@ -180,11 +180,11 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
       return { load };
     };
 
-    // 1. Real owner + open cursor: 18x300 @ 31 MiB (tightened from 32 MiB to match exact-packed
-    //    result frames; `prefetchBytes: MiB` keeps the 2.5 MiB exact-packed cursor paused
-    //    mid-sort beside the Top-N query across all 5 rounds).
+    // 1. Real owner + open cursor: 18x300 @ 30.5 MiB (tightened from 32 MiB to match exact-packed
+    //    result frames and columnar 20-column sort savings; `prefetchBytes: MiB` keeps the 2.5 MiB
+    //    exact-packed cursor paused mid-sort beside the Top-N query across all 5 rounds).
     for (const { label, width, len, capMiB } of [
-      { label: "wide-18x300-cap32", width: 18, len: 300, capMiB: 31 },
+      { label: "wide-18x300-cap32", width: 18, len: 300, capMiB: 30.5 },
       { label: "wide-60x20-cap32", width: 60, len: 20, capMiB: 32 },
     ] as const) {
       reach.beginHistory();

@@ -66,15 +66,17 @@ export class SortKeyCompression {
     n: number,
     slice: Slice,
     directDigits: number,
+    rankLimit = LIMIT,
+    slotCount = SLOTS,
   ): SlicedJob<Uint32Array | null> {
     const count = this.#arrays.length,
       charged = this.#charged;
-    const limit = directDigits === 0 ? LIMIT : DIRECT_RANK_LIMIT;
-    const slotCount = directDigits === 0 ? SLOTS : 16384;
-    const slotMask = slotCount - 1;
+    const limit = directDigits === 0 ? rankLimit : DIRECT_RANK_LIMIT;
+    const slotsSize = directDigits === 0 ? slotCount : 16384;
+    const slotMask = slotsSize - 1;
     let keep = false;
     try {
-      const slots = this.#array(slotCount),
+      const slots = this.#array(slotsSize),
         representatives = this.#array(limit),
         codes = this.#array(n);
       if (
@@ -227,9 +229,31 @@ export class SortKeyCompression {
         active === 1 && this.stats.orderedSuffixKeys > 0 && originalDigits <= DIRECT_MAX_DIGITS
           ? originalDigits
           : 0;
+      let rankLimit = LIMIT;
+      let slotCount = SLOTS;
+      if (
+        directDigits === 0 &&
+        active === 1 &&
+        this.stats.orderedSuffixKeys === 0 &&
+        originalDigits <= DIRECT_MAX_DIGITS
+      ) {
+        // Ranking a single <=4-digit key only beats direct radix when distinct values are a
+        // small fraction of n; hashing and merge-sorting near-unique keys costs more than the
+        // radix passes it saves.
+        rankLimit = Math.min(DIRECT_RANK_LIMIT, Math.max(256, n >>> 4));
+        slotCount = 512;
+        while (slotCount < rankLimit * 2 && slotCount < 16384) slotCount <<= 1;
+      }
       const ranked =
         width > 16
-          ? yield* this.#rank(words.slice(from, from + length), n, slice, directDigits)
+          ? yield* this.#rank(
+              words.slice(from, from + length),
+              n,
+              slice,
+              directDigits,
+              rankLimit,
+              slotCount,
+            )
           : null;
       // Stable radix preserves input order among prefix peers, which already puts the proved
       // suffix in order. Use the existing key words; don't pack or move any rows.
