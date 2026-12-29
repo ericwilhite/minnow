@@ -20,6 +20,7 @@ import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
@@ -96,7 +97,10 @@ beforeAll(async () => {
       await pg.exec(sql);
       await core.execute(sql);
     }
+    await core.harness.path.recycleLog();
     await core.harness.path.quiesce();
+    for (const name of ["f", "d", "g"])
+      expect(segmentKinds(core, name)).toEqual(new Set(SIZES[size] === 0 ? [] : ["group"]));
   }
 }, 120_000);
 afterAll(async () => {

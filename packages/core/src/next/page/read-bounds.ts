@@ -52,6 +52,8 @@ const BATCH_ROWS = SHARED_BATCH_ROWS;
  */
 const LARGE_VALUE_COPIES = 2;
 const ENVELOPE_VALUE_COPIES = 4;
+/** A row of a memory summary above this is measured where the view sees few rows. */
+const WIDE_SUMMARY_BYTES = 65536;
 
 interface Snapshot {
   readonly pages: SpaceReader;
@@ -815,8 +817,15 @@ export function boundSource(
                       ),
                     )
                   : null;
+              // It also counts rows that this view does not see, such as those of a refused
+              // statement: a wide one says nothing about the few rows of an unpublished chunk.
               const summary =
-                oneRow || rows > BATCH_ROWS || (read?.residentBytes ?? 0) > 0 ? read : null;
+                read !== null &&
+                (rows > BATCH_ROWS ||
+                  read.residentBytes > 0 ||
+                  (oneRow && read.rowBytes <= WIDE_SUMMARY_BYTES))
+                  ? read
+                  : null;
               if (summary !== null) {
                 totalOutput += Math.min(summary.totalBytes, Math.max(0, target - totalOutput));
                 largestOutput = Math.max(largestOutput, summary.rowBytes);
