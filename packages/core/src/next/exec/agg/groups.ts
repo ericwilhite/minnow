@@ -2363,7 +2363,7 @@ export class ByteArena {
       this.view = new DataView(next.buffer);
     }
     const bytes = this.bytes;
-    if (length > 64) bytes.set(source.subarray(start, end), at);
+    if (length > 4096) bytes.set(source.subarray(start, end), at);
     else if (view === undefined)
       for (let b = 0; b < length; b++) bytes[at + b] = source[start + b] ?? 0;
     else {

@@ -192,7 +192,7 @@ export function writeQuoted(
   if (limit - at < length + 2) return NO_ROOM;
   out[at++] = 34;
   let from = start;
-  if (length <= 64) {
+  if (length <= 4096) {
     for (; from < end; from++) {
       const c = bytes[from] ?? 0;
       if (c < 32 || c === 34 || c === 92) break;
@@ -327,7 +327,7 @@ export function writeBytes(
   const length = end - start;
   if (length > COPIED_BYTES) return DECLINED;
   if (out.length - at < length) return NO_ROOM;
-  if (length <= 48) for (let k = start; k < end; k++) out[at++] = bytes[k] ?? 0;
+  if (length <= 4096) for (let k = start; k < end; k++) out[at++] = bytes[k] ?? 0;
   else {
     out.set(bytes.subarray(start, end), at);
     at += length;
@@ -587,8 +587,10 @@ class Template implements JsonRowWriter {
     const { fixed, parts } = this;
     for (let k = 0; k < fixed.length; k++) {
       const bytes = fixed[k] ?? EMPTY;
-      if (out.length - at < bytes.length) return NO_ROOM;
-      for (const byte of bytes) out[at++] = byte;
+      const len = bytes.length;
+      if (out.length - at < len) return NO_ROOM;
+      for (let b = 0; b < len; b++) out[at + b] = bytes[b] ?? 0;
+      at += len;
       const part = parts[k];
       if (part === undefined) return at;
       at = part.write(row, out, at);
@@ -599,6 +601,9 @@ class Template implements JsonRowWriter {
 }
 const EMPTY = new Uint8Array(0);
 const encoder = new TextEncoder();
+const COMMON_TEXT = new Map<string, Uint8Array>(
+  ["{", "}", ", ", " : ", "[", "]", ":", ",", ",\n "].map((s) => [s, encoder.encode(s)]),
+);
 
 /** Collects constant text and columns; a constant's value becomes constant text. */
 export class TemplateBuilder {
@@ -607,7 +612,7 @@ export class TemplateBuilder {
   #pending: Uint8Array[] = [];
   constructor(readonly count: number) {}
   text(text: string): void {
-    this.bytes(encoder.encode(text));
+    this.bytes(COMMON_TEXT.get(text) ?? encoder.encode(text));
   }
   bytes(bytes: Uint8Array): void {
     this.#pending.push(bytes);

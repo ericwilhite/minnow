@@ -312,7 +312,7 @@ export function gatherColumn(
           end = input.offsets[slot + 1] ?? 0,
           srcBytes = input.bytes,
           len = end - start;
-        if (len <= 64) {
+        if (len <= 4096) {
           for (let b = start; b < end; b++) outBytes[at++] = srcBytes[b] ?? 0;
         } else {
           outBytes.set(srcBytes.subarray(start, end), at);
