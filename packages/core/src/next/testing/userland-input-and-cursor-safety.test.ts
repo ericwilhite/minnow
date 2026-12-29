@@ -16,12 +16,8 @@ import { MemoryAdmissionError } from "../memory-values.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import {
-  defaultErrorRegistry,
-  fromWireError,
-  toWireError,
-  TransactionIdleTimeoutError,
-} from "../owner/errors.js";
+import { fromWireError, toWireError, TransactionIdleTimeoutError } from "../owner/errors.js";
+import { defaultErrorRegistry } from "../owner/error-registry.test-support.js";
 import { parseClientMessage, ProtocolError } from "../owner/protocol.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { parkRest } from "./cursor-caller-wait.test-support.js";

@@ -200,6 +200,15 @@ export function groupDeletions(view: TableView, groupId: number, bound: number):
   return out;
 }
 
+/** How many positions `groupDeletions` lists, without listing them. */
+export function groupDeletedCount(view: TableView, groupId: number, bound: number): number {
+  const after = view.foldedThrough;
+  return (
+    (view.groupDeletes.byGroup.get(groupId)?.countBetween(after, bound) ?? 0) +
+    (view.groupSources.get(groupId)?.deletions.countBetween(after, bound) ?? 0)
+  );
+}
+
 /** Whether `groupId` has any uncommitted or newer deletions with `seq > after`. */
 export function groupHasDeletesAfter(view: TableView, groupId: number, after: number): boolean {
   const marks = view.groupDeletes.byGroup.get(groupId);

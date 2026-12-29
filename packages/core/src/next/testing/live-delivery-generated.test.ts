@@ -15,6 +15,7 @@ import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { sameLiveValue } from "../live/rows.js";
 import { ProtocolClient, type ClientLiveOptions } from "../owner/client.js";
+import { liveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
 import { decodeResult } from "../owner/result.js";
 import {
@@ -99,7 +100,7 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
             return next.done === true ? 0 : next.value % n;
           };
           const kinds = ["text", "text", "bytes", "int32", "float64", "int64", "timestamp"];
-          kinds.push("decimal", "interval", "uuid", "date", "bool");
+          kinds.push("decimal", "wide decimal", "interval", "uuid", "date", "bool");
           const width = draw(6) === 0 ? 17 + draw(4) : 1 + draw(5);
           let columns = [
             encodedColumn("id", ["int32", "int64", "uuid", "text"][draw(4)] ?? "int32"),
@@ -166,10 +167,17 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
               ),
               summary: { ...SUMMARY, rowCount: rows.length, lsn: ++version },
             };
+            const size = liveResultBytes(input.columns, input.frames);
+            for (const bytes of Object.values(size) as number[])
+              expect(Number.isSafeInteger(bytes) && bytes >= 0, JSON.stringify(size)).toBe(true);
             const expected = decodeResult<Row>(structuredClone(input)).rows();
             const before = store.getSnapshot().rows;
             const copies = before.map((row) => structuredClone({ ...row }));
-            await client.options?.onResult(input as never, version, 1, { reset, keyChanges: [] });
+            await client.options?.onResult(input as never, version, 1, {
+              reset,
+              keyChanges: [],
+              size,
+            });
             const now = store.getSnapshot();
             if (now.status === "error") throw now.error;
             expect(now.rows.length).toBe(expected.length);
@@ -180,7 +188,7 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
               expect(Object.keys(row)).toEqual(Object.keys(whole ?? {}));
               if (!sameLiveValue(row, whole)) expect(row).toEqual(whole);
               const old = places.get(keyed ? String(row.id) : at);
-              if (renamed && (!keyed || !reset))
+              if (renamed)
                 expect(row === old, "the object of a row is kept when nothing in it changed").toBe(
                   old !== undefined && sameLiveValue(old, whole),
                 );
@@ -188,6 +196,8 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
                 if (value instanceof Uint8Array)
                   expect(value.byteLength).toBe(value.buffer.byteLength);
             }
+            if (keyed && reset && now.status === "ready" && renamed)
+              expect(now).toMatchObject({ changes: [], patch: { type: "reset" }, reset: true });
             before.forEach((row, at) => {
               if (!sameLiveValue(row, copies[at])) expect(row).toEqual(copies[at]);
             });

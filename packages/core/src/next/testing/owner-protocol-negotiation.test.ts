@@ -224,6 +224,17 @@ describe("handshake negotiation", () => {
     expect(client.negotiatedProtocol).toBeNull();
   });
 
+  it.each([
+    ["this build's client at that owner", { protocol: 12 }, {}],
+    ["that client at this build's owner", {}, { protocol: 12 }],
+  ])("never pairs with a build that does not count live results: %s", async (_, owner, page) => {
+    const { server } = harness(owner);
+    const client = new ProtocolClient(page);
+    // Paired, a live query would wait for a size that never comes.
+    await expect(connectClient(server, client)).rejects.toMatchObject({ reason: "version" });
+    expect(client.connected).toBe(false);
+  });
+
   it("answers a malformed range with a protocol diagnostic, never a welcome", () => {
     const { server } = harness();
     const seen = handshake(server, hello({ minProtocol: V + 1, maxProtocol: V }));
@@ -257,7 +268,7 @@ describe("handshake negotiation", () => {
       port1.close();
       port2.close();
     });
-    await expect(client.connect(port2)).rejects.toThrow(/outside \[12, 13\]/u);
+    await expect(client.connect(port2)).rejects.toThrow(`outside [${String(V)}, ${String(V + 1)}]`);
     expect(client.negotiatedProtocol).toBeNull();
   });
 

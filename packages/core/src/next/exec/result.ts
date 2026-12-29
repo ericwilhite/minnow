@@ -73,7 +73,7 @@ import { frameTransferList, flats } from "./frame-buffers.js";
 export { frameTransferList, FrameBufferError } from "./frame-buffers.js";
 import { Fifo } from "../fifo.js";
 import type { OutputColumn } from "../ir/ir.js";
-import { bigintBytes, type Grant } from "../memory/governor.js";
+import { bigintBytes } from "../memory/governor.js";
 import { BATCH_TARGET_BYTES, type Validity, type VectorData } from "../vector/vector.js";
 import { QueryCancelledError } from "./errors.js";
 import type { PushResult } from "./pipeline.js";
@@ -130,8 +130,6 @@ export interface FramePayload {
 }
 
 export interface ResultFrame {
-  /** Internal retention: atomically adopt ordinary credit before release. Null leaves ownership unchanged. */
-  adopt?(take: (source: Grant, bytes: number) => boolean): number | null;
   readonly payload: FramePayload;
   /** The payload's ArrayBuffers, for `postMessage`'s transfer list. */
   readonly transfer: readonly ArrayBuffer[];
@@ -165,7 +163,6 @@ export type UnnumberedPayload = Omit<FramePayload, "sequence">;
 
 /** What the result sink offers: a sealed payload and how to free its bytes. */
 export interface FrameOffer {
-  readonly adopt?: (take: (source: Grant, bytes: number) => boolean) => number | null;
   readonly payload: UnnumberedPayload;
   readonly requiresLsn: number;
   /** Frees the frame's bytes from the result grant (called once, on release). */
@@ -238,6 +235,11 @@ export class ResultChannel implements ResultStream {
   /** Unreleased frame bytes (queued or handed out). */
   get outstandingBytes(): number {
     return this.#outstanding;
+  }
+
+  /** Whether a frame was offered: a caller may have some of the result. */
+  get offered(): boolean {
+    return this.#sequence > 0;
   }
 
   /** Whether the stream waits for its caller (`ResultChannelOptions.onParked`). */
@@ -398,7 +400,6 @@ export class ResultChannel implements ResultStream {
 
   #frame(offer: FrameOffer): ResultFrame {
     let released = false;
-    let adopted = false;
     const payload: FramePayload = { ...offer.payload, sequence: this.#sequence++ };
     const byteLength = frameByteLength(payload);
     return {
@@ -406,12 +407,6 @@ export class ResultChannel implements ResultStream {
       transfer: frameTransferList(payload),
       byteLength,
       requiresLsn: offer.requiresLsn,
-      adopt: (take) => {
-        if (released || adopted || offer.adopt === undefined) return null;
-        const bytes = offer.adopt(take);
-        if (bytes !== null) adopted = true;
-        return bytes;
-      },
       release: () => {
         if (released) return;
         released = true;

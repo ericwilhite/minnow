@@ -94,7 +94,8 @@ export function captureRekey(
         if (slot.index < 0) throw new Error("Null live key");
         const writer = new ByteWriter(KEY_BYTES, undefined, KEY_BYTES);
         encodeColumn(slot.flat, slot.index, 1, writer);
-        return writer.bytes.subarray(0, writer.length);
+        // A copy of its own: every live query's message would carry the writer's whole buffer.
+        return writer.bytes.slice(0, writer.length);
       });
     const from = image(old),
       to = image(next);

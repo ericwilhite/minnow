@@ -11,14 +11,15 @@
  *   value of 1 MiB until the plan does not fit, because a small one cannot ask for more.
  * - It takes that out of free memory, so the pages in the cache stay there.
  * - Memory that is held for good may grow between the sizing of a plan and its admission: the plan
- *   takes its least joins then, and is not refused.
+ *   takes its least joins then, and is not refused. The room that its caller wants for the rows
+ *   (exec/executor.ts `ResultRoom`) is granted once, and the refused reservation keeps none of it.
  */
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createReach, WIDE_PLAN_CAPS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { QueryRuntime } from "../exec/run.js";
-import { Governor, MemoryAdmissionError } from "../memory/governor.js";
+import { type Grant, Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -186,6 +187,17 @@ it.each(seedsFor("wide-plan-drift", [0x71e1, 0x71e2]))(
       "INSERT INTO l SELECT g, g % 7, g % 9 FROM generate_series(1, 100) s(g)",
     ])
       await core.execute(sql);
+    let wanted = 0;
+    const rooms: Grant[] = [];
+    const prepare = core.executor.prepare.bind(core.executor);
+    core.executor.prepare = (plan) => {
+      const prepared = prepare(plan);
+      const resultRoom = { bytes: wanted, granted: (room: Grant) => void rooms.push(room) };
+      return {
+        ...prepared,
+        execute: (request) => prepared.execute(wanted === 0 ? request : { ...request, resultRoom }),
+      };
+    };
     // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
     const { reserve } = QueryRuntime.prototype;
     try {
@@ -194,7 +206,10 @@ it.each(seedsFor("wide-plan-drift", [0x71e1, 0x71e2]))(
           fc.integer({ min: 8, max: 20 }),
           fc.integer({ min: 64, max: 128 }),
           fc.integer({ min: 1, max: MIB }),
-          async (terms, cap, short) => {
+          fc.constantFrom(0, 4 * MIB),
+          async (terms, cap, short, room) => {
+            wanted = room;
+            rooms.length = 0;
             const governor = new Governor(cap * MIB);
             const held = await governor.admit({
               label: "held for good",
@@ -221,6 +236,8 @@ it.each(seedsFor("wide-plan-drift", [0x71e1, 0x71e2]))(
               const result = await core.execute(sql, [], undefined, governor);
               expect(grown).toBe(true);
               expect(oracleRows(result as Parameters<typeof oracleRows>[0])).toHaveLength(1);
+              expect(rooms).toHaveLength(room === 0 ? 0 : 1);
+              for (const granted of rooms) granted.close();
             } finally {
               spy.mockRestore();
               unregister();

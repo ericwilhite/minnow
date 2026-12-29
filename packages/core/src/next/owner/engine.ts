@@ -65,7 +65,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
 import type { StatementHoldings } from "../memory/governor.js";
-import type { SequenceSession } from "../exec/executor.js";
+import type { ResultRoom, SequenceSession } from "../exec/executor.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { PhysicalType } from "../types.js";
@@ -123,6 +123,8 @@ export interface RunContext {
    * any transaction (client.ts `changesNothing`).
    */
   readonly queryOnly?: boolean;
+  /** Room for the rows that the caller keeps until the run has ended (exec/executor.ts). */
+  readonly resultRoom?: ResultRoom;
   /** A streaming cursor: its rows wait for its caller, who may take them at any pace. */
   readonly pacedByCaller?: boolean;
   /**
@@ -246,8 +248,8 @@ export interface EngineSession {
   begin(readOnly: boolean, signal: AbortSignal): Promise<void>;
   /**
    * Takes the open transaction's snapshot now, synchronously, as its first statement would: a
-   * live sweep pins every session of a cohort in one turn, before it plans, so the cohort reads
-   * one committed state and its plans match their snapshot's catalog (live/runtime.ts `#sweep`).
+   * live query pins it before it plans, so that its plan matches its snapshot's catalog
+   * (live/runtime.ts `#plan`).
    */
   pinSnapshot(): void;
   /** Commits the open transaction; resolves when acknowledged per durability mode. */

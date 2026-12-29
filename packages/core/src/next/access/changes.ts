@@ -6,6 +6,8 @@ import type { PhysicalType } from "../types.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
 
+/** Rows whose keys are not told one by one: all of them stayed (`reset`), or some may have moved. */
+export type RekeyReset = "reset" | "moved";
 /** One bounded accepted primary-key UPDATE, in commit/statement/row order. Columns use the
  * existing lossless native column encoding; the facade decodes them with its normal decoder. */
 export interface RekeyEffect {
@@ -171,7 +173,11 @@ export class ChangeFeed {
   #pendingCount = 0;
   #pendingBytes = 0;
   #rekeyReset = false;
+  /** Whether a key may have moved in the prepared commit. */
+  #rekeyMoved = false;
   #floor = 0;
+  /** The last commit in which a key may have moved, of those the history no longer tells. */
+  #movedAt = -1;
   #prepared: unknown = null;
   #closed = false;
   static create(budget: ByteBudget, lsn: number): ChangeFeed {
@@ -224,22 +230,27 @@ export class ChangeFeed {
       readonly kind: string;
       readonly tableId?: number;
       /** Of a "deletes" entry: every row's, or "reset" for all of them. */
-      readonly liveRekeys?: "reset" | ReadonlyArray<RekeyEffect | "reset" | null> | null;
+      readonly liveRekeys?: RekeyReset | ReadonlyArray<RekeyEffect | RekeyReset | null> | null;
     }>,
   ): void {
     this.#dropPending();
-    this.#rekeyReset = false;
+    this.#rekeyReset = this.#rekeyMoved = false;
     this.#prepared = owner;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
     for (const entry of undo) {
       if (entry.kind === "deletes") {
         const rekeys = entry.liveRekeys;
-        if (rekeys == null || rekeys === "reset") this.#rekeyReset = true;
+        if (rekeys == null) this.#rekeyReset = this.#rekeyMoved = true;
         else
-          for (const effect of rekeys)
-            if (effect === null || effect === "reset") this.#rekeyReset = true;
-            else this.#prepareRekey(effect);
+          for (const effect of typeof rekeys === "string" ? [rekeys] : rekeys)
+            if (effect === null || typeof effect === "string") {
+              this.#rekeyReset = true;
+              this.#rekeyMoved ||= effect === "moved";
+            } else {
+              this.#rekeyMoved ||= effect.keyChanged;
+              this.#prepareRekey(effect);
+            }
       }
       switch (entry.kind) {
         case "rows":
@@ -267,7 +278,7 @@ export class ChangeFeed {
           break;
         default:
           this.#event.unknown = true;
-          this.#rekeyReset = true;
+          this.#rekeyReset = this.#rekeyMoved = true;
       }
     }
   }
@@ -277,13 +288,14 @@ export class ChangeFeed {
       this.#event.tableCount = 0;
       this.#event.unknown = true;
       this.#event.catalog = true;
-      this.#rekeyReset = true;
+      this.#rekeyReset = this.#rekeyMoved = true;
     }
     if (this.#rekeyReset) {
       this.#floor = lsn;
       this.#dropPending();
       this.#dropHistory();
-      this.#rekeyReset = false;
+      if (this.#rekeyMoved) this.#movedAt = lsn;
+      this.#rekeyReset = this.#rekeyMoved = false;
     } else {
       for (let i = 0; i < this.#pendingCount; i++) {
         const effect = this.#pending[i];
@@ -317,13 +329,21 @@ export class ChangeFeed {
     }
     return { reset: false, rekeys };
   }
+  /** Whether a key may have moved after `after` in a commit that `rekeysSince` cannot tell of. */
+  movedSince(after: number): boolean {
+    return this.#movedAt > after;
+  }
   #dropPending(): void {
     for (let i = 0; i < this.#pendingCount; i++) this.#pending[i] = null;
     this.budget.free(this.#pendingBytes);
     this.#pendingBytes = this.#pendingCount = 0;
   }
   #dropHistory(): void {
-    for (let i = 0; i < this.#historyCount; i++) this.#history[i] = null;
+    for (let i = 0; i < this.#historyCount; i++) {
+      const effect = this.#history[i];
+      if (effect?.keyChanged === true) this.#movedAt = Math.max(this.#movedAt, effect.lsn);
+      this.#history[i] = null;
+    }
     this.budget.free(this.#historyBytes);
     this.#historyBytes = this.#historyCount = 0;
   }

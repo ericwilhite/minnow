@@ -3,11 +3,13 @@
  * one statistics blob per table and no group root, and the planning summary after a reopen is the
  * one maintained before it, across generated flushes of int and text columns with NULLs.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ColumnSummary } from "../access/write-path.js";
 import type { BlobRef } from "../storage/extents.js";
+import { probe } from "./crash-sweep.test-support.js";
 import type { WritePathImpl } from "./engine.js";
+import { MarkTable } from "./mark-table.js";
 import {
   autocommit,
   batch,
@@ -15,6 +17,7 @@ import {
   Harness,
   INT,
   ints,
+  locators,
   TEXT,
   tableInput,
   texts,
@@ -108,4 +111,35 @@ describe("persisted planning statistics", () => {
       await harness.space.audit();
       await harness.close();
     }, 300_000);
+});
+
+/**
+ * Law: lower/statistics.ts "Re-planning": a cached plan is checked with one lookup per table it
+ * reads. A thousand live queries of a table check it a thousand times after each commit.
+ */
+it("counts the rows left without listing the deleted ones", async () => {
+  const harness = new Harness("strict", "memory");
+  const path = await harness.open();
+  try {
+    let t = 0;
+    await autocommit(path, async (s) => {
+      const table = tableInput("t", [column("id", INT, false)]);
+      t = (await s.changeCatalog({ kind: "createTable", table })).id ?? 0;
+    });
+    const ids = Array.from({ length: 2_000 }, (_, k) => k);
+    await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
+    await path.compact();
+    const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, ids);
+    // Two commits: the marks of one alone are a bitmap.
+    for (const rest of [1, 3]) {
+      const gone = at.filter((_, k) => k % 4 === rest);
+      await autocommit(path, (s) => s.table(t).delete(batch(locators(gone, t)), null));
+    }
+    const listed = vi.spyOn(MarkTable.prototype, "collectBetween");
+    expect(path.statistics(t)?.rowCount).toBe(1_000);
+    expect(listed).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    await harness.close();
+  }
 });
