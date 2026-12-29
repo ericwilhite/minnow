@@ -12,12 +12,24 @@
  *
  * **Memory.** A result is held here only until its page has it: what stays is its fingerprint. When
  * the live share has no room for the next result, the rest runs once what was sent is acknowledged.
+ * The room for a result is admitted together with the memory of its plan (`ResultRoom`).
+ *
+ * **Refusals.** A query that was refused memory runs again soon, and by then it knows the size of
+ * its result. After `TRIES_BESIDE` refusals it waits for its turn to run with no other live query
+ * beside it, at most `TRIES_ALONE` times. Then its subscriber gets the error, beside the rows it may
+ * have, and the query rests until its data change or more memory is free (`#short`). So every
+ * change costs a bounded number of runs, and no subscriber is late without hearing of it.
  */
 import { ownedController } from "../signals.js";
 import { CHANGE_LISTENER_BYTES, type ChangeFeed, type CommittedChange } from "../access/changes.js";
 import { keyChangeBytes, type KeyChangeRun } from "../access/key-changes.js";
 import { forwardsOf } from "../access/key-forwards.js";
-import { MemoryAdmissionError, stringBytes, type MemoryGovernor } from "../memory/governor.js";
+import {
+  MemoryAdmissionError,
+  stringBytes,
+  type Grant,
+  type MemoryGovernor,
+} from "../memory/governor.js";
 import { deterministicAdmissionError } from "../memory-values.js";
 import { forRequest, StoreQuotaError } from "../storage-errors.js";
 import type { EngineSession, OwnerEngine, PlannedStatement } from "../owner/engine.js";
@@ -25,13 +37,18 @@ import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
 import { prepareLiveError } from "./errors.js";
+import { KeptFrames } from "./join-frames.js";
 import { KeyStream, type KeyStreamPeer } from "./key-stream.js";
 import { LIVE_FRAME_BYTES, ResultSize, valueBytes } from "./result-size.js";
+import { tightFrame } from "./tight-frame.js";
 import { LiveFingerprinter, sameFingerprint, type LiveFingerprint } from "./fingerprint.js";
 import {
   LIVE_ERROR_ROOM_BYTES,
   LIVE_ERROR_SCRATCH_BYTES,
+  LIVE_HELD_MS,
   LIVE_MOVED_BYTES,
+  LIVE_PROBE_MS,
+  LIVE_IN_LINE_MS,
   LIVE_REFUSAL_GRACE_MS,
   LIVE_TOGETHER_MS,
   LIVE_UNACKED_DROP_MS,
@@ -72,7 +89,21 @@ class LiveTotals {
   pinned = 0;
   /** Open subscriptions whose dependencies are not known: every commit dirties them. */
   readonly unknown = new Set<Entry>();
+  /** The subscribers that have open subscriptions. */
+  readonly peers = new Map<unknown, Peer>();
 }
+
+/** One subscriber with open subscriptions: a tab. */
+interface Peer {
+  open: number;
+  /** When it was last heard of. */
+  heardAt: number;
+  /** While it does not answer: when the next result is due that finds out whether it does. */
+  quietUntil: number | null;
+}
+
+/** A connection's key stream: its record, and the views it reads. */
+const KEY_STREAM_BYTES = 4096;
 
 /**
  * One subscription. The fields the totals sum are accessors: each assignment moves the totals by
@@ -97,14 +128,21 @@ class Entry {
   missed = false;
   errored = false;
   planError = false;
-  /** It has shown a result: from then on it is late under pressure, never in error for it. */
+  /** It has shown a result. */
   delivered = false;
-  /** When such refusals began (`performance.now()`), until a run succeeds. */
+  /** Refused runs since the last that was not, and how many of the last ones had no other beside. */
+  tries = 0;
+  alone = 0;
+  /** Its result alone is larger than the live share, by its last run. */
+  over = false;
+  /** Until then (`performance.now()`) it does not run, whatever changes. */
+  restsUntil = 0;
+  /** How often it ran again for memory that came back, and was refused all the same. */
+  woken = 0;
+  /** When the refusals began (`performance.now()`). */
   refusedSince: number | null = null;
-  /** Since when each of those runs had the memory to itself: such a result never fits. */
-  aloneSince: number | null = null;
-  /** The subscriber was told about them: once is enough. */
-  refusalReported = false;
+  /** What the subscriber was told about them, once each: the memory may come back, or never will. */
+  told: "waits" | "never" | null = null;
   sentAt = 0;
   acknowledgedLsn: number | null = null;
   /** The snapshot of the last result sent, and what is left of that result here. */
@@ -112,9 +150,6 @@ class Entry {
   fingerprint: LiveFingerprint | null = null;
   /** A finished result, until it is sent. */
   stage: LiveDelivery | null = null;
-  stageBytes = 0;
-  /** The sent copy, until it is acknowledged: at most `stageBytes`. */
-  cloneBytes = 0;
   failure: WireError | null = null;
   failed = false;
   session: EngineSession | null = null;
@@ -123,12 +158,21 @@ class Entry {
   estimatedBytes = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
   resultBytes = FIRST_RESULT_BYTES;
+  /** What its frames took when there was no memory to join them, or 0. */
+  apartBytes = 0;
+  /** What of it sending copies. */
+  copiedBytes = 0;
   /** What its last run took in milliseconds of its own (`LiveRuntime.#share`); null before one. */
   cost: number | null = null;
+  /** What a finished result holds until it is sent. */
+  stageBytes = 0;
+  /** The sent copy, until it is acknowledged: at most `stageBytes`, which covers it before. */
+  cloneBytes = 0;
   /** The version its subscriber has not acknowledged, and whether that is a result or an error. */
   waiting: number | null = null;
   waitingResult = false;
 
+  readonly tab: Peer;
   #attached = false;
   #dependencyBytes = 0;
   #failureBytes = 0;
@@ -148,10 +192,16 @@ class Entry {
     readonly keys: () => KeyStream | null,
   ) {
     this.params = params;
+    this.tab = totals.peers.get(peer) ?? { open: 0, heardAt: 0, quietUntil: null };
   }
 
-  #pinned(): number {
+  /** What it keeps until it closes. */
+  get pinned(): number {
     return this.metadata + this.#dependencyBytes + this.#failureBytes;
+  }
+  /** What there is beside its result even when nothing else is open, as is its connection's stream. */
+  get own(): number {
+    return this.metadata + this.#dependencyBytes + (this.keys() === null ? 0 : KEY_STREAM_BYTES);
   }
   /** Runs `apply` with this entry's share of the totals taken out and put back after. */
   #moving(apply: () => void): void {
@@ -160,11 +210,21 @@ class Entry {
       return;
     }
     const totals = this.totals;
-    totals.pinned -= this.#pinned();
+    totals.pinned -= this.pinned;
     apply();
-    totals.pinned += this.#pinned();
+    totals.pinned += this.pinned;
   }
 
+  /**
+   * The room to set aside before it runs. One that was too large is only counted at first: it takes
+   * nothing from the others until it is known to fit.
+   */
+  get wanted(): number {
+    return this.over ? 0 : this.resultBytes;
+  }
+  get resting(): boolean {
+    return this.restsUntil > 0 && performance.now() < this.restsUntil;
+  }
   /** Its rows may be out of date, from the first change its next run will see. */
   invalidate(): void {
     if (this.dirty) return;
@@ -180,24 +240,28 @@ class Entry {
     return this.cost !== null && this.cost <= DEAR_MS;
   }
 
-  /** A run had the memory it needed: refusals count from anew. */
+  /** A run had the memory it needed, or it is to start at once: refusals count from anew. */
   admitted(): void {
+    this.tries = this.alone = this.woken = this.restsUntil = 0;
+    this.over = false;
     this.refusedSince = null;
-    this.aloneSince = null;
-    this.refusalReported = false;
+    this.told = null;
   }
 
   /** Counts this entry in the totals: it joined the runtime's set. */
   attach(): void {
     if (this.#attached) return;
     this.#attached = true;
-    this.totals.pinned += this.#pinned();
+    this.totals.pinned += this.pinned;
+    this.tab.open++;
+    this.totals.peers.set(this.peer, this.tab);
     if (!this.#dependenciesKnown) this.totals.unknown.add(this);
   }
   /** Stops counting this entry: it left the runtime's set. */
   detach(): void {
     if (!this.#attached) return;
-    this.totals.pinned -= this.#pinned();
+    this.totals.pinned -= this.pinned;
+    if (--this.tab.open === 0) this.totals.peers.delete(this.peer);
     this.totals.unknown.delete(this);
     this.#attached = false;
   }
@@ -229,8 +293,6 @@ class Entry {
   }
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
-/** A connection's key stream: its record, and the views it reads. */
-const KEY_STREAM_BYTES = 4096;
 /** The runtime's own base charge, held from construction until close. */
 const LIVE_RUNTIME_BASE_BYTES = 512 + LIVE_ERROR_SCRATCH_BYTES + LIVE_ERROR_ROOM_BYTES;
 /** Queries that run at once, while memory allows. */
@@ -242,6 +304,21 @@ const FIRST_RESULT_BYTES = 256 * 1024;
 /** The wait before refused queries run again: doubled each time, at most the poll's second. */
 const RETRY_MS = 20;
 const RETRY_MAX_MS = 1_000;
+/** So often a query is refused beside others before it runs alone, and so often it then does. */
+const TRIES_BESIDE = 2;
+const TRIES_ALONE = 3;
+/** What joining small frames takes at most while both they and the joined one exist, about. */
+const JOINING_BYTES = 2 * LIVE_FRAME_BYTES;
+/** Less than this comes and goes with every small statement: no reason to run again. */
+const LITTLE_BYTES = 512 * 1024;
+/** After this long a query that other work left no memory runs again, if any came back or not. */
+const REST_MS = 2_000;
+/**
+ * A query whose result can never fit rests so many times as long as its run took, within these
+ * bounds: it takes a tenth of the time at most, however often its tables change.
+ */
+const REST_RUNS = 10;
+const REST_MAX_MS = 60_000;
 
 /** One run's place among those that run at once. */
 interface Place {
@@ -251,16 +328,25 @@ interface Place {
   observed: number;
   /** The shared clock (`#share`) when it started. */
   started: number;
+  /** When it started (`performance.now()`). */
+  readonly at: number;
+  /** What was free then (`#unused`). */
+  readonly free: number;
   /** Since when its subscriber's rows may have been out of date. */
   readonly since: number;
-  /**
-   * It started with the memory to itself: nothing else ran, no memory had moved since the last run
-   * ended and no parked cursor held any, so there is nothing to wait for.
-   */
-  readonly quiet: boolean;
-  /** Bytes charged for its result, and those the result has taken so far. */
+  /** No other live query runs beside it. */
+  readonly alone: boolean;
+  /** Bytes of the live share set aside for its result, and those the result has taken so far. */
   room: number;
   bytes: number;
+  /** The memory asked for with its plan, that grant, and what was taken beside it. */
+  asked: number;
+  grant: Grant | null;
+  charged: number;
+  /** The first rows of its result came. */
+  seen: boolean;
+  /** Its small frames could not be joined: that takes some memory for a moment. */
+  cramped: boolean;
 }
 
 /** What is free of the live share, and of the memory everything here shares. */
@@ -353,13 +439,37 @@ export class LiveRuntime {
   #width = MAX_WIDTH;
   /** Queries that wait for memory other work holds. */
   readonly #refused = new Set<Entry>();
+  /**
+   * Queries that rest after their last try: the bytes they missed, and what was free before it,
+   * without any run (`#unused`). They run again once that much more is free. When other work had the memory
+   * (`waits`) they also do when their data change, and after a while (`again`), one at a time: what
+   * they missed is an estimate. The others can only fit after a change, and rest until then all the
+   * same (`Entry.restsUntil`).
+   */
+  readonly #short = new Map<
+    Entry,
+    {
+      readonly missing: number;
+      free: number | null;
+      readonly again: number;
+      readonly waits: boolean;
+    }
+  >();
+  /** Set while queries rest: tells of memory that comes back. */
+  #unwatchFreed: (() => void) | null = null;
+  #freedNoted = false;
+  /** Errors their subscribers have not heard of: too early to tell, or no memory to tell it. */
+  readonly #unheard = new Map<Entry, unknown>();
+  /** Runs so far, and the results sent. */
+  #ran = 0;
+  #sent = 0;
+  /** When a result or a run last gave its room back. */
+  #roomAt = 0;
+  /** The refusals for which other live queries held the live share. */
+  readonly #shareHeld = new WeakSet<MemoryAdmissionError>();
   /** They run again after this long, or when an acknowledgement gives memory back. */
   #retryMs = RETRY_MS;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** The least room that was refused since memory came back: a query that wants as much waits. */
-  #full = Infinity;
-  /** The governor's `progressStamp` after the last run. */
-  #restStamp: number | null = null;
   /** Whose error the prepaid room holds. */
   #errorRoomOf: Entry | null = null;
   /** Unregisters this runtime's lifetime holding (GOVERNOR-WAIT-POLICY). */
@@ -376,34 +486,12 @@ export class LiveRuntime {
     )
       throw new RangeError("Live poll interval must be a positive integer");
     this.#limit = Math.floor((governor.capBytes - governor.reserveBytes) / 4);
-    const totals = this.#totals,
-      places = this.#places;
+    const totals = this.#totals;
     this.#cache = governor.registerCache({
       label: "live query results",
-      // No result stays here once its page has it. What a run set aside and has not used is all
-      // there is to take back, and only for a request in the queue: that may be ahead of the run
-      // itself, which would never use it. A run whose room was taken still finishes, and runs again
-      // if its result then does not fit. Not for a request served at once: that may be the run's
-      // own, for memory it can do without, and would leave its result no room.
-      get evictableBytes() {
-        if (governor.queued !== true) return 0;
-        let spare = 0;
-        for (const { room, bytes } of places) spare += Math.max(0, room - bytes);
-        return spare;
-      },
-      evict: (wanted) => {
-        let freed = 0;
-        // The last ones started: the first may be the one that waits, for its own result.
-        for (const place of [...places].reverse()) {
-          if (freed >= wanted) break;
-          const spare = place.room - place.bytes;
-          if (spare <= 0) continue;
-          place.room = place.bytes;
-          freed += spare;
-          this.#free(spare);
-        }
-        return freed;
-      },
+      // Nothing to take back: a result leaves by itself once its page has it.
+      evictableBytes: 0,
+      evict: () => 0,
       // What each open subscription keeps until its client closes it, whatever runs here: its
       // record (SQL, parameters, scratch), its dependency index and a failure waiting to be
       // delivered; and the record of each open key stream. No eviction returns them (counted as
@@ -445,8 +533,15 @@ export class LiveRuntime {
         }
       }
       const now = performance.now();
+      let back = false;
       for (const entry of this.#entries) {
-        if (entry.waiting !== null && now - entry.sentAt >= LIVE_UNACKED_DROP_MS) {
+        if (entry.waiting === null) continue;
+        const since = now - entry.sentAt;
+        if (since >= LIVE_HELD_MS && (entry.cloneBytes > 0 || this.#errorRoomOf === entry)) {
+          back = true;
+          this.#takeBack(entry, now);
+        }
+        if (since >= LIVE_UNACKED_DROP_MS) {
           this.#closeEntry(entry);
           try {
             entry.ended();
@@ -455,6 +550,9 @@ export class LiveRuntime {
           }
         }
       }
+      if (back) this.#roomBack();
+      this.#tellUnheard();
+      this.#retryShort(true);
       this.#retryRefused();
     }, options.pollIntervalMs ?? 1000);
     (this.#poll as unknown as { unref?: () => void }).unref?.();
@@ -473,15 +571,21 @@ export class LiveRuntime {
       running = 0,
       waiting = 0;
     for (const entry of this.#entries) {
-      dirty += Number(entry.dirty || this.#refused.has(entry));
+      dirty += Number((entry.dirty && !entry.resting) || this.#refused.has(entry));
       running += Number(entry.running || entry.finished);
       waiting += Number(entry.waiting !== null);
     }
     return {
       subscriptions: this.#entries.size,
+      /** Those to run as soon as they can: not one that rests. */
       dirty,
       running,
       waiting,
+      /** Those that wait for memory after their last try, with an error or soon to have one. */
+      short: this.#short.size,
+      /** Runs so far, and results sent. */
+      runs: this.#ran,
+      results: this.#sent,
       bytes: this.#used,
     };
   }
@@ -531,35 +635,76 @@ export class LiveRuntime {
    * queries or other work, which a retry can find again once they close: transient. It names the
    * room left where it is missing: of the live share, or of the memory everything here shares.
    */
-  #refusal(label: string, bytes: number, own: number, left = this.#left()): MemoryAdmissionError {
+  #refusal(
+    label: string,
+    bytes: number,
+    own: number,
+    left = this.#left(),
+    /** Its run stopped there: `bytes` is what there was of it. */
+    stopped = false,
+  ): MemoryAdmissionError {
     const alone = this.#limit - LIVE_RUNTIME_BASE_BYTES;
     if (own + bytes > alone)
       return deterministicAdmissionError(
         label,
         own + bytes,
         alone,
-        "needs more than the database worker keeps for live queries: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes",
+        `needs more than the database worker keeps for live queries${stopped ? ", and its run stopped there" : ""}: select fewer rows or columns, pass smaller parameters, or raise memoryLimitBytes`,
       );
-    return bytes > left.share
-      ? new MemoryAdmissionError(
-          label,
+    if (bytes <= left.share)
+      return new MemoryAdmissionError(
+        label,
+        bytes,
+        Math.min(bytes - 1, left.memory),
+        "needs memory other statements hold: retry once they end",
+      );
+    const error = new MemoryAdmissionError(
+      label,
+      bytes,
+      left.share,
+      "needs memory other live queries hold: retry once they close",
+    );
+    this.#shareHeld.add(error);
+    return error;
+  }
+  /** What other open live queries and cursors keep for as long as they are open. */
+  #keptBeside(entry: Entry): number {
+    return (
+      this.#totals.pinned - entry.own - entry.failureBytes + (this.governor.callerHeldBytes ?? 0)
+    );
+  }
+  /** The error of a result of `bytes` when its plan leaves it `room` of the whole memory. */
+  #neverFits(entry: Entry, bytes: number, room: number): MemoryAdmissionError {
+    const capacity = Math.min(room, bytes - 1);
+    return bytes - capacity > this.#keptBeside(entry)
+      ? deterministicAdmissionError(
+          "live query result",
           bytes,
-          left.share,
-          "needs memory other live queries hold: retry once they close",
+          capacity,
+          "does not fit with nothing else running: select fewer rows or columns, or raise memoryLimitBytes",
         )
       : new MemoryAdmissionError(
-          label,
+          "live query result",
           bytes,
-          Math.min(bytes - 1, left.memory),
-          "needs memory other statements hold: retry once they end",
+          capacity,
+          "needs memory that other open live queries and cursors keep: close those you no longer use, or raise memoryLimitBytes",
         );
   }
-  /** What is free, with the `held` bytes that a run gives back. */
-  #left(held = 0): Left {
+  /** The most that a plan can have. */
+  #plannable(): number {
+    const { capBytes, reserveBytes, permanentBytes = 0, pinnedCacheBytes = 0 } = this.governor;
+    return capBytes - reserveBytes - permanentBytes - pinnedCacheBytes;
+  }
+  /** The most that a result can have: what the open queries keep, run or not, is never free. */
+  #most(): number {
+    return this.#limit - LIVE_RUNTIME_BASE_BYTES - this.#totals.pinned;
+  }
+  /** What is free. */
+  #left(): Left {
     const { capBytes, reserveBytes, usedBytes } = this.governor;
     return {
-      share: Math.max(0, this.#limit - this.#used + held),
-      memory: Math.max(0, capBytes - reserveBytes - usedBytes + held),
+      share: Math.max(0, this.#limit - this.#used),
+      memory: Math.max(0, capBytes - reserveBytes - usedBytes),
     };
   }
   #free(bytes: number): void {
@@ -619,6 +764,7 @@ export class LiveRuntime {
       if (this.#closed) throw new Error("Live runtime is closed");
       this.#entries.add(entry);
       entry.attach();
+      this.#heard(entry);
     } catch (failure) {
       this.#free(metadata);
       throw failure;
@@ -627,6 +773,7 @@ export class LiveRuntime {
     this.#schedule();
     return {
       ack: (version, accepted = true) => {
+        this.#heard(entry);
         if (!entry.closed && entry.waiting === version) {
           const result = entry.waitingResult;
           // Returning error credit is not accepting any newer data or rekey watermark.
@@ -648,10 +795,16 @@ export class LiveRuntime {
       },
       refresh: () => {
         if (entry.closed) return;
+        this.#heard(entry);
+        // Somebody asks for it: it does not rest any longer.
+        if (entry.restsUntil > 0) entry.admitted();
         this.#dirty(entry);
         this.#schedule();
       },
-      close: () => this.#closeEntry(entry),
+      close: () => {
+        this.#heard(entry);
+        this.#closeEntry(entry);
+      },
     };
   }
   /**
@@ -733,7 +886,6 @@ export class LiveRuntime {
   }
   /** Refused queries run again: soon at first, then with the poll. */
   #retryRefused(): void {
-    this.#full = Infinity;
     if (this.#refused.size === 0) this.#retryMs = RETRY_MS;
     // They are out of date since before: the wait counts.
     for (const entry of this.#refused) {
@@ -743,10 +895,99 @@ export class LiveRuntime {
     this.#refused.clear();
     this.#schedule(true);
   }
+  /** What a request could have at once. */
+  #unused(): number {
+    const { capBytes, reserveBytes, usedBytes, evictableCacheBytes = 0 } = this.governor;
+    return capBytes - reserveBytes - usedBytes + evictableCacheBytes;
+  }
+  /**
+   * Queries that rest run again once what they missed may be free. At a look at the clock (`look`)
+   * so does one that has rested for its while: if it gets its memory, the others follow (`#run`).
+   */
+  #retryShort(look = false): void {
+    if (this.#short.size === 0) return;
+    const free = this.#unused(),
+      now = performance.now();
+    let due = look;
+    for (const [entry, short] of this.#short) {
+      if (short.free !== null && free - short.free >= short.missing) entry.woken++;
+      else if (now < short.again) continue;
+      else if (!short.waits) {
+        this.#enqueue(entry);
+        continue;
+      } else if (due) due = false;
+      else continue;
+      this.#wake(entry);
+    }
+    this.#watchFreed();
+  }
+  /** A query that rests has one more try. */
+  #wake(entry: Entry): void {
+    this.#short.delete(entry);
+    entry.restsUntil = 0;
+    entry.alone = TRIES_ALONE - 1;
+    this.#dirty(entry);
+  }
+  /** Listens for memory that comes back while a query rests, and only then. */
+  #watchFreed(): void {
+    if (this.#short.size === 0) {
+      this.#unwatchFreed?.();
+      this.#unwatchFreed = null;
+      return;
+    }
+    this.#unwatchFreed ??=
+      this.governor.watchFreed?.(() => {
+        if (this.#freedNoted) return;
+        this.#freedNoted = true;
+        // Inside a release: whoever gives memory back does not wait for this.
+        scheduleTurnTask(() => {
+          this.#freedNoted = false;
+          if (this.#closed) return;
+          this.#retryShort();
+          this.#schedule(true);
+        });
+      }) ?? null;
+  }
+  /** Tells the subscribers what they have not heard yet, where that is due and there is room. */
+  #tellUnheard(): void {
+    // A copy: one that must wait on is put back, and a walk over the map itself would meet it again.
+    for (const [entry, error] of [...this.#unheard]) {
+      if (entry.waiting !== null || entry.running || entry.finished) continue;
+      this.#unheard.delete(entry);
+      this.#tell(entry, error);
+      this.#emitFailure(entry);
+    }
+  }
+  /**
+   * The copy that its tab does not acknowledge is on the way to that tab, and no longer paid for
+   * here: a tab that the browser stopped would keep the room from the others for as long as it
+   * likes. The subscription stays as it is. Its next run waits for the answer, however late, so the
+   * tab gets each result after the one before, and what it lacks is counted from the last it took.
+   */
+  #takeBack(entry: Entry, now: number): void {
+    const { cloneBytes, tab } = entry;
+    entry.cloneBytes = 0;
+    this.#freeError(entry, cloneBytes);
+    // Its page may only lack the room for this one, and take others.
+    if (tab.heardAt < entry.sentAt) tab.quietUntil = now + LIVE_PROBE_MS;
+  }
+  /** The tab of `entry` sent something. */
+  #heard({ tab }: Entry): void {
+    tab.heardAt = performance.now();
+    if (tab.quietUntil === null) return;
+    tab.quietUntil = null;
+    this.#schedule();
+  }
+  /** Whether the tab of `entry` does not answer, and no result is due that finds out whether it does. */
+  #isQuiet({ tab }: Entry): boolean {
+    return tab.quietUntil !== null && performance.now() < tab.quietUntil;
+  }
   /** Memory of the live share came back. */
   #roomBack(): void {
-    if (this.#full < Infinity) this.#retryRefused();
-    else this.#schedule(true);
+    this.#roomAt = performance.now();
+    this.#tellUnheard();
+    this.#retryShort();
+    this.#schedule(true);
   }
   /** `entry` was refused memory that will come back: it runs again soon, and fewer at once do. */
   #refuse(entry: Entry): void {
@@ -763,6 +1004,8 @@ export class LiveRuntime {
   /** Puts `entry` in the queue if it waits for a place now. */
   #enqueue(entry: Entry): void {
     if (entry.queued || !this.#ready(entry)) return;
+    // What changed while it rested does not put it before the others.
+    entry.since = Math.max(entry.since, entry.restsUntil);
     const queue = this.#queue,
       order = entry.startOrder;
     let low = 0,
@@ -790,6 +1033,7 @@ export class LiveRuntime {
       !entry.closed &&
       !entry.running &&
       !entry.finished &&
+      !entry.resting &&
       entry.keys()?.waits !== true
     );
   }
@@ -829,6 +1073,9 @@ export class LiveRuntime {
       if (place === null) break;
       this.#share();
       this.#places.add(place);
+      if (this.#short.delete(place.entry)) this.#watchFreed();
+      this.#unheard.delete(place.entry);
+      this.#ran++;
       place.entry.running = true;
       this.#started(this.#run(place));
     }
@@ -849,6 +1096,10 @@ export class LiveRuntime {
       quick += Number(place.entry.quick);
     }
     const free = usable - this.governor.usedBytes - expected;
+    for (const { alone } of this.#places) if (alone) return null;
+    const most = this.#most(),
+      { share } = this.#left();
+    const now = performance.now();
     // The last place is only for a quick query, unless one has it.
     const last = this.#width > 1 && quick === 0 && this.#places.size === this.#width - 1;
     for (let at = 0; at < queue.length; at++) {
@@ -858,33 +1109,55 @@ export class LiveRuntime {
         if (entry !== undefined) entry.queued = false;
         continue;
       }
-      if ((last && !entry.quick) || entry.resultBytes >= this.#full) continue;
+      const alone = !entry.over && entry.tries >= TRIES_BESIDE;
+      if (last && !entry.quick && !alone) continue;
+      if (this.#isQuiet(entry)) continue;
+      const room = Math.max(0, Math.min(entry.wanted, most));
+      if (room > share) {
+        if (entry.tab.quietUntil !== null) continue;
+        // It waits for acknowledgements. Meanwhile others run whose results have room. After a
+        // while its subscriber is told, like that of a query that was refused.
+        entry.refusedSince ??= now;
+        if (entry.told === null && !this.#unheard.has(entry))
+          this.#unheard.set(entry, this.#refusal("live query result", room, entry.own));
+        continue;
+      }
       const estimate = this.#estimate(entry, usable);
       // Memory stays free for writes and for the fixed buffers that a plan admits only later. A
       // quick query leaves less of it: it gives its own back soon.
       const floor = entry.quick
         ? Math.min(estimate, Math.floor(usable * 0.1))
         : Math.max(estimate, Math.floor(usable * 0.3));
-      if (this.#places.size === 0 || free >= floor) {
+      if (this.#places.size === 0 || (free >= floor && !alone)) {
         queue.splice(at, 1);
         entry.queued = false;
+        if (entry.tab.quietUntil !== null) entry.tab.quietUntil = now + LIVE_PROBE_MS;
+        this.#used += room;
         return {
           entry,
           estimate,
           observed: 0,
           started: 0,
-          room: 0,
+          at: now,
+          free: this.#unused(),
+          room,
           bytes: 0,
+          // One that was refused also asks for the room that sending and joining take.
+          asked:
+            entry.tries === 0 || entry.over
+              ? room
+              : Math.min(most, Math.max(room + entry.copiedBytes, entry.apartBytes)) +
+                JOINING_BYTES,
+          grant: null,
+          charged: 0,
+          seen: false,
+          cramped: false,
           since: entry.since,
-          quiet:
-            this.#places.size === 0 &&
-            this.governor.progressStamp === this.#restStamp &&
-            (this.governor.callerHeldBytes ?? 0) === 0 &&
-            this.#used === LIVE_RUNTIME_BASE_BYTES + this.#totals.pinned,
+          alone,
         };
       }
       // Smaller ones go before it only for as long as it would run.
-      if (performance.now() >= entry.since + (entry.cost ?? 0)) return null;
+      if (now >= entry.since + (entry.cost ?? 0)) return null;
     }
     return null;
   }
@@ -946,36 +1219,88 @@ export class LiveRuntime {
       this.#free(depBytes);
     }
   }
-  /** `alone`: the refused run had the memory to itself. */
-  #prepareFailure(entry: Entry, error: unknown, alone = false): void {
+  /**
+   * Whether a refused query runs again now. If not, it rests: `place` is that of its last try, whose
+   * result had all the memory it can have (`cut`), or is too large for any (`Entry.over`).
+   */
+  #runsAgain(
+    entry: Entry,
+    error: MemoryAdmissionError,
+    place: Place | null,
+    cut: boolean,
+  ): boolean {
+    entry.tries++;
+    entry.refusedSince ??= performance.now();
+    const alone = place?.alone === true;
+    if (cut || entry.over) return this.#rests(entry, error, place);
+    if (!error.overCap) {
+      if (!alone || ++entry.alone < TRIES_ALONE) return true;
+    } else if (place !== null && place.asked > 0 && entry.told === null) {
+      // What it was refused for good may be the room asked beside its plan. Or its result was
+      // measured while others left it only small frames, which take several times as much.
+      entry.tries = Math.max(entry.tries, TRIES_BESIDE);
+      if (!alone || ++entry.alone < 2) return true;
+    }
+    return this.#rests(entry, error, place);
+  }
+  /** It had its last try with `error`, in `place`: it does not run again before something changed. */
+  #rests(entry: Entry, error: MemoryAdmissionError, place: Place | null): false {
+    entry.tries = Math.max(entry.tries, TRIES_BESIDE);
+    entry.alone = 0;
+    // The shortage is an estimate, and small statements come and go all the time: each time that was
+    // not enough it takes more to try again, up to twice the result.
+    const least = Math.min(LITTLE_BYTES * 2 ** entry.woken, 2 * entry.resultBytes),
+      waits = !error.overCap && !entry.over,
+      now = performance.now(),
+      ran = place === null ? 0 : now - place.at,
+      again = now + (waits ? REST_MS : Math.min(REST_MAX_MS, Math.max(REST_MS, REST_RUNS * ran)));
+    entry.restsUntil = waits ? 0 : again;
+    // The memory of others is no help to one that is too large for the live share. Whether a plan
+    // fits may change with the tables' statistics, which no commit tells of; and a run that ended
+    // before its result was known has not seen the last change.
+    if (!waits && (place?.seen !== true || (entry.over && !error.overCap))) entry.dirty = true;
+    this.#short.set(entry, {
+      missing: entry.over ? Infinity : Math.max(least, error.bytes - error.capacity),
+      free: place?.alone === true ? place.free : null,
+      again,
+      waits,
+    });
+    this.#watchFreed();
+    return false;
+  }
+  /** `place` and `cut`: see `#runsAgain`. */
+  #prepareFailure(entry: Entry, error: unknown, place: Place | null = null, cut = false): void {
     if (entry.closed) return;
     if (entry.waiting !== null) {
       entry.dirty = true;
       return;
     }
-    // Memory that other work holds comes back: the query runs again soon. A subscriber with a
-    // result keeps it; one without hears of it only if that goes on (`LIVE_REFUSAL_GRACE_MS`).
-    const now = performance.now();
-    if (!(error instanceof MemoryAdmissionError) || error.overCap || !alone)
-      entry.aloneSince = null;
-    else {
-      entry.aloneSince ??= now;
-      if (now - entry.aloneSince >= LIVE_REFUSAL_GRACE_MS) {
-        error = deterministicAdmissionError(
-          error.label,
-          error.bytes,
-          Math.min(error.capacity, error.bytes - 1),
-          "does not fit with nothing else running: select fewer rows or columns, or raise memoryLimitBytes",
-        );
-        entry.aloneSince = null;
+    if (error instanceof MemoryAdmissionError) {
+      if (this.#runsAgain(entry, error, place, cut)) {
+        this.#refuse(entry);
+        return;
       }
+      if (entry.told === "never" || (entry.told === "waits" && !error.overCap)) return;
     }
-    if (error instanceof MemoryAdmissionError && !error.overCap) {
-      this.#refuse(entry);
-      if (entry.delivered) return;
-      entry.refusedSince ??= now;
-      if (entry.refusalReported || now - entry.refusedSince < LIVE_REFUSAL_GRACE_MS) return;
-      entry.refusalReported = true;
+    this.#tell(entry, error);
+  }
+  /** Makes the error for the subscriber, or keeps it for later if it is not due or has no room. */
+  #tell(entry: Entry, error: unknown): void {
+    if (entry.closed) return;
+    if (error instanceof MemoryAdmissionError) {
+      // Memory that others hold may come back at once: that is not worth an error yet.
+      const now = performance.now(),
+        since = now - (entry.refusedSince ?? 0),
+        // It is out of date, but the others before it get their results one after the other.
+        moves =
+          entry.delivered &&
+          this.#shareHeld.has(error) &&
+          now - this.#roomAt < LIVE_REFUSAL_GRACE_MS;
+      if (!error.overCap && since < (moves ? LIVE_IN_LINE_MS : LIVE_REFUSAL_GRACE_MS)) {
+        this.#unheard.set(entry, error);
+        return;
+      }
+      entry.told = error.overCap ? "never" : "waits";
     }
     // Admission can reenter close(). Keep the prepaid scratch alive until preparation returns.
     const running = entry.running;
@@ -999,10 +1324,10 @@ export class LiveRuntime {
       });
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- diagnostic admission can close the entry reentrantly.
       if (entry.closed) this.#freeError(entry, bytes);
-      // The query runs again and its error then has another chance to be heard.
+      // The next memory that comes back is for it.
       else if (waits as boolean) {
-        this.#refuse(entry);
-        entry.refusalReported = false;
+        this.#unheard.set(entry, error);
+        entry.told = null;
       } else {
         entry.failure = prepared;
         entry.failureBytes = bytes;
@@ -1057,11 +1382,11 @@ export class LiveRuntime {
   /** Sends the finished results in one turn, unless the rest of their round will end soon. */
   #sendFinished(): void {
     if (this.#finished.length === 0) {
-      if (this.#places.size === 0) this.#freeCopy();
+      this.#freeCopy();
       return;
     }
     const left = this.#finishedAt + LIVE_TOGETHER_MS - performance.now();
-    if (left > 0 && this.#full === Infinity && !this.#closed && this.#roundGoesOn()) {
+    if (left > 0 && !this.#roomWanted() && !this.#closed && this.#roundGoesOn()) {
       this.#sendTimer ??= setTimeout(() => {
         this.#sendTimer = null;
         this.#sendFinished();
@@ -1091,6 +1416,14 @@ export class LiveRuntime {
     }
     this.#freeCopy();
   }
+  /** Whether something waits for the memory that the finished results hold. */
+  #roomWanted(): boolean {
+    if (this.governor.queued === true) return true;
+    const { share } = this.#left();
+    for (const entry of this.#queue)
+      if (this.#ready(entry) && entry.wanted > share && !this.#isQuiet(entry)) return true;
+    return false;
+  }
   /**
    * Whether a shown query still runs, or waits for a place, that was out of date before the first
    * of the finished results was there. One that takes far longer than the window, by its last run,
@@ -1109,9 +1442,12 @@ export class LiveRuntime {
     for (const { entry, since, started } of this.#places)
       if (inRound(entry, since)) yield [entry, now - started];
     for (const entry of this.#queue)
-      if (this.#ready(entry) && inRound(entry, entry.since)) yield [entry, 0];
+      if (this.#ready(entry) && inRound(entry, entry.since) && !this.#isQuiet(entry))
+        yield [entry, 0];
   }
+  /** Gives the room for the copy back, unless a run just ended whose result is not sent yet. */
   #freeCopy(): void {
+    for (const { entry } of this.#places) if (entry.stage !== null) return;
     this.#free(this.#copyBytes);
     this.#copyBytes = 0;
   }
@@ -1130,6 +1466,7 @@ export class LiveRuntime {
     entry.waiting = result.version;
     entry.waitingResult = true;
     entry.sentAt = performance.now();
+    this.#sent++;
     try {
       entry.deliver(result, more);
     } catch (error) {
@@ -1160,37 +1497,94 @@ export class LiveRuntime {
           // (access/write-path.ts "Full storage"). The pin below takes the committed state.
           if (!(error instanceof StoreQuotaError)) throw error;
         });
-      if (this.#plan(entry)) await this.#execute(place);
+      if (this.#plan(place)) await this.#execute(place);
       const cost = this.#share() - place.started;
       // The first run also plans, and reads what is not in memory yet: it does not make a query dear.
       entry.cost = entry.cost === null ? Math.min(cost, DEAR_MS) : cost;
     } catch (error) {
-      this.#prepareFailure(entry, error);
+      this.#prepareFailure(entry, error, place);
     } finally {
+      this.#giveBack(place);
       entry.session?.close();
       entry.session = null;
       entry.plan = null;
       this.#share();
       this.#places.delete(place);
+      // What the runs themselves took does not count as memory that comes back.
+      if (this.#places.size === 0 && this.#short.size > 0) {
+        for (const [other, short] of this.#short) {
+          short.free ??= this.#unused();
+          // One that rested had its memory: there may be some for the others.
+          if (place.alone && entry.tries === 0 && short.waits) this.#wake(other);
+        }
+        this.#watchFreed();
+      }
       entry.running = false;
       if (this.#refused.has(entry)) entry.since = Math.min(entry.since, place.since);
-      else {
-        this.#width = Math.min(MAX_WIDTH, this.#width + 1);
-        this.#full = Infinity;
-      }
+      else this.#width = Math.min(MAX_WIDTH, this.#width + 1);
       if (entry.closed) this.#retire(entry);
       else this.#finish(entry);
+      // Memory may have come back while the last try ran.
+      if (this.#places.size === 0) this.#retryShort();
       this.#enqueue(entry);
       this.#start();
-      // In a later task: the run's own memory is back by then.
-      if (this.#places.size === 0 && this.#refused.size > 0)
-        scheduleTurnTask(() => {
-          if (this.#places.size === 0) this.#restStamp = this.governor.progressStamp ?? null;
-        });
     }
   }
+  /** `bytes` more of the result in `place`: from the memory admitted for it, then from what is free. */
+  #take(place: Place, bytes: number, label: string): void {
+    const { entry, grant } = place;
+    const own = entry.own + place.bytes;
+    const share = Math.max(0, place.bytes + bytes - place.room);
+    if (this.#used + share > this.#limit) throw this.#refusal(label, bytes, own);
+    const admitted = grant === null ? 0 : Math.min(bytes, grant.held - grant.allocated);
+    // Beside a plan that has the memory for its next step, there is no room even for nothing.
+    if (bytes > admitted && !this.#cache.charge(bytes - admitted, true))
+      throw this.#refusal(label, bytes, own);
+    if (admitted > 0 && grant?.allocate(admitted) !== true) {
+      this.#cache.release(bytes - admitted);
+      throw this.#refusal(label, bytes, own);
+    }
+    this.#used += share;
+    place.room += share;
+    place.charged += bytes - admitted;
+    place.bytes += bytes;
+  }
+  /** The result in `place` takes `bytes` less. What was set aside of the live share stays so. */
+  #less(place: Place, bytes: number): void {
+    const charged = Math.min(bytes, place.charged);
+    place.bytes -= bytes;
+    place.charged -= charged;
+    this.#cache.release(charged);
+    if (bytes > charged) place.grant?.free(bytes - charged);
+  }
+  /** Gives back what the result in `place` holds and what was set aside for it. */
+  #giveBack(place: Place): void {
+    const { grant, room, charged } = place;
+    if (room > 0) this.#roomAt = performance.now();
+    place.grant = null;
+    place.room = place.bytes = place.charged = 0;
+    this.#used -= room;
+    this.#cache.release(charged);
+    if (grant === null) return;
+    grant.free(grant.allocated);
+    grant.close();
+  }
+  /** Moves what the result in `place` holds to the runtime's own account, which pays from here on. */
+  #keep(place: Place): void {
+    const { grant, room, bytes } = place;
+    if (grant !== null) {
+      if (this.#cache.takeFrom?.(grant, grant.allocated) !== true)
+        throw new Error("The room of a live result did not change hands");
+      grant.close();
+    }
+    place.grant = null;
+    place.charged = bytes;
+    place.room = bytes;
+    this.#used -= room - bytes;
+  }
   /** Pins the committed state and plans the query for it; false when there is nothing to run. */
-  #plan(entry: Entry): boolean {
+  #plan(place: Place): boolean {
+    const { entry } = place;
     if (entry.closed || this.#closed) return false;
     // A commit from here on is not in this run: it marks the query again.
     entry.dirty = false;
@@ -1215,7 +1609,7 @@ export class LiveRuntime {
       const sqlState = (error as { sqlState?: unknown } | null)?.sqlState;
       entry.planError = typeof sqlState === "string" && sqlState.startsWith("42");
       if (entry.planError) this.#clearDependencies(entry);
-      this.#prepareFailure(entry, error);
+      this.#prepareFailure(entry, error, place);
       return false;
     }
   }
@@ -1224,50 +1618,47 @@ export class LiveRuntime {
     const { session, plan } = entry;
     if (session === null || plan === null) return;
     await entry.ready;
-    const usedBefore = this.governor.usedBytes;
-    const own = () => entry.metadata + entry.dependencyBytes;
-    const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
+    const usedBefore = this.governor.usedBytes,
+      // Then it has all the memory that a run can ever have.
+      free =
+        place.alone &&
+        (this.governor.otherWorkHeldBytes?.({ grants: [] }) ?? 0) <=
+          (this.governor.pinnedCacheBytes ?? 0);
+    const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - entry.own;
     const take = (more: number, label: string): void => {
-      place.bytes += more;
-      if (place.bytes <= place.room) return;
       try {
-        this.#charge(place.bytes - place.room, label, own() + place.room);
+        this.#take(place, more, label);
       } catch (error) {
         refusal = error;
         throw error;
       }
-      place.room = place.bytes;
-    };
-    const giveBack = (): void => {
-      const { room } = place;
-      place.room = place.bytes = 0;
-      this.#free(room);
     };
     let run: ReturnType<EngineSession["run"]> | null = null,
       squeezed = false,
       refusal: unknown = null;
+    let cut = false;
     const size = new ResultSize();
+    const needs = () => Math.max(size.bytes, place.bytes);
     // The next run sets aside some more than that: its frames may be cut differently.
-    const learn = (): void => {
-      entry.resultBytes = size.bytes + (size.bytes >> 3);
+    const learn = (bytes = needs()): void => {
+      entry.resultBytes = Math.ceil(bytes * 1.125);
+      entry.copiedBytes = size.copied;
+      entry.apartBytes = place.cramped ? size.apart : 0;
     };
     try {
-      // Room for the result first: without it the query would run for nothing. Never more than can
-      // be free, beside what the open queries keep whether they run or not: it would wait for good.
-      const free = this.#limit - LIVE_RUNTIME_BASE_BYTES - this.#totals.pinned;
-      const wanted = Math.max(0, Math.min(entry.resultBytes, free));
-      try {
-        this.#charge(wanted, "live query result", own());
-      } catch (error) {
-        this.#full = Math.min(this.#full, wanted);
-        throw error;
-      }
-      place.room = wanted;
       run = session.run(plan, entry.params, {
         signal: entry.abort.signal,
         request: null,
         windowBytes: LIVE_FRAME_BYTES,
         frameRows: null,
+        resultRoom: {
+          bytes: place.asked,
+          granted: (room) => {
+            // Its plan started over: nobody has seen a row of the run before.
+            place.grant?.close();
+            place.grant = room;
+          },
+        },
       });
       // Observe the rejection while draining the stream; it may fail before next().
       void run.done.catch(() => undefined);
@@ -1277,10 +1668,29 @@ export class LiveRuntime {
         entry.estimatedBytes = Math.max(entry.estimatedBytes, place.observed);
       };
       observe();
-      const frames: FramePayload[] = [];
-      const transfer: ArrayBuffer[] = [];
+      const joined = new KeptFrames();
+      /** Until the small ones are gone both exist: that takes room over the live share if need be. */
+      const join = (): boolean => {
+        const { joining } = joined,
+          { grant } = place;
+        place.cramped = false;
+        if (joining === 0) return false;
+        const charged = this.#cache.charge(joining, true);
+        if (!charged && grant?.allocate(joining) !== true) {
+          place.cramped = true;
+          return false;
+        }
+        try {
+          const less = joined.join();
+          this.#less(place, less);
+          return less > 0;
+        } finally {
+          if (charged) this.#cache.release(joining);
+          else grant?.free(joining);
+        }
+      };
       const fingerprinter = new LiveFingerprinter(plan.columns);
-      let left: Left | undefined;
+      let left: Left | undefined = entry.over ? { share: 0, memory: 0 } : undefined;
       for (;;) {
         const frame = await run.results.next();
         observe();
@@ -1289,39 +1699,74 @@ export class LiveRuntime {
           const durable = this.engine.durable(frame.requiresLsn);
           if (durable !== null) await durable;
           entry.abort.signal.throwIfAborted();
-          const more = size.add(frame);
-          squeezed ||= this.governor.canAdmitNow?.(0, false) === false;
+          const tight = tightFrame(frame);
+          const more = size.add(tight);
+          place.seen = true;
+          // Alone it is their turn once it has ended, and until then it counts what it needs.
+          squeezed ||= !place.alone && this.governor.queued === true;
           if (left !== undefined) {
             // Not while others wait for the memory that this run takes.
-            if (squeezed) throw refusal;
-            if (size.bytes > this.governor.capBytes) break;
+            if (squeezed && !entry.over) throw refusal;
+            // By any count it is too large: what more there is of it helps nobody.
+            if (size.least > alone()) break;
             continue;
           }
           // The result keeps the frame's buffers and pays for them itself. The memory they were
           // made in goes back to the execution, which was admitted with just enough to make the
           // next frame.
           try {
-            take(more, "live result frame");
+            try {
+              take(more, "live result frame");
+            } catch (error) {
+              if (squeezed || !join()) throw error;
+              take(more, "live result frame");
+            }
           } catch (error) {
             if (squeezed || !(error instanceof MemoryAdmissionError)) throw error;
-            // The rest is only counted: the next run then waits for the room it needs, or the error
-            // says how much that is. Up to the whole memory: a query may have no end.
-            left = this.#left(place.room);
-            frames.length = transfer.length = 0;
-            giveBack();
+            // The rest is only counted, for as long as it may fit: the next run then waits for the
+            // room it needs.
+            const { share, memory } = this.#left(),
+              unused = place.grant === null ? 0 : place.grant.held - place.grant.allocated;
+            left = { share: share + place.room, memory: memory + place.bytes + unused };
+            // Alone it had all that its plan can leave it: more never comes.
+            cut =
+              place.alone &&
+              !place.cramped &&
+              place.grant !== null &&
+              place.grant.held < place.asked;
+            joined.clear();
+            this.#giveBack(place);
             continue;
           }
-          frames.push(frame.payload);
-          for (const buffer of frame.transfer) transfer.push(buffer);
-          fingerprinter.add(frame.payload);
+          fingerprinter.add(tight.payload);
+          if (joined.add(tight, more)) join();
         } finally {
           frame.release();
         }
       }
+      const over = size.least > alone();
+      // Without its result it takes much less from here on.
+      if (over !== entry.over) entry.estimatedBytes = 0;
+      entry.over = over;
       if (left !== undefined) {
-        learn();
-        throw this.#refusal("live query result", size.bytes, own(), left);
+        // It is more than there was room for, whatever the count says, unless its frames could have
+        // been joined.
+        const { share, memory } = left,
+          least = squeezed || place.cramped ? 0 : Math.min(share, memory) + 1,
+          bytes = Math.max(needs(), least);
+        learn(bytes);
+        // Beside a room for more than it needs, its plan did not take the form that leaves the most.
+        cut &&= place.asked <= entry.resultBytes + entry.copiedBytes + JOINING_BYTES;
+        // Its plan left it too little room, and leaves it more now that the size is known.
+        if (Math.min(bytes, this.#most()) > place.asked - JOINING_BYTES)
+          entry.alone = Math.min(entry.alone, TRIES_ALONE - 2);
+        const refused = this.#refusal("live query result", bytes, entry.own, left, entry.over);
+        const kept = bytes <= share && bytes - memory <= this.#keptBeside(entry);
+        if ((cut || kept) && !refused.overCap) throw this.#neverFits(entry, bytes, memory);
+        throw (refusal = refused);
       }
+      join();
+      const { frames, transfer } = joined.result();
       await run.done;
       await run.cleaned;
       const snapshotLsn = session.snapshotLsn ?? this.feed.probe();
@@ -1344,7 +1789,6 @@ export class LiveRuntime {
         entry.admitted();
         entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, snapshotLsn);
         learn();
-        giveBack();
         return;
       }
       // The key changes it shows go before it. Without room for them it is dropped, and its query
@@ -1352,7 +1796,7 @@ export class LiveRuntime {
       if ((await entry.keys()?.sent(keysThrough)) === false) {
         entry.dirty = true;
         learn();
-        giveBack();
+        this.#giveBack(place);
         // The room that this run gives back may be what the stream lacked.
         entry.keys()?.poke();
         return;
@@ -1373,9 +1817,7 @@ export class LiveRuntime {
       const cloneBytes = valueBytes({ ...result, transfer: null });
       if (cloneBytes > place.bytes) take(cloneBytes - place.bytes, "live query result");
       // What was set aside and not used may be all there is for the copy.
-      const spare = place.room - place.bytes;
-      place.room = place.bytes;
-      this.#free(spare);
+      this.#keep(place);
       let copied = cloneBytes;
       for (const buffer of transfer)
         if (buffer.byteLength >= LIVE_MOVED_BYTES) copied -= buffer.byteLength;
@@ -1383,40 +1825,41 @@ export class LiveRuntime {
         // Over the live share if need be: it is short-lived, and smaller than the result.
         const more = copied - this.#copyBytes;
         if (this.#cache.charge(more, true)) this.#used += more;
-        else throw (refusal = this.#refusal("live query result", more, own() + place.room));
+        else {
+          learn();
+          throw (refusal = this.#refusal("live query result", more, entry.own + place.room));
+        }
         this.#copyBytes = copied;
       }
       learn();
-      if (entry.closed) {
-        giveBack();
-        return;
-      }
+      if (entry.closed) return;
       entry.stage = result;
       entry.stageBytes = place.bytes;
       entry.cloneBytes = cloneBytes;
       entry.fingerprint = fingerprint;
       // The finished result has the charge now.
-      place.room = place.bytes = 0;
+      place.room = place.bytes = place.charged = 0;
     } catch (failure) {
       let error: unknown = failure;
-      // That a result fits nowhere is only known from a run that could make full frames.
+      // That a result fits nowhere is only known when it is too large by any count, or did not fit
+      // beside nothing; and that a plan does not, when it is too large beside what is held for good.
       if (
-        error === refusal &&
         error instanceof MemoryAdmissionError &&
         error.overCap &&
-        (squeezed || size.bytes <= alone())
+        (error === refusal
+          ? !entry.over && (squeezed || !free || place.cramped)
+          : error.bytes <= this.#plannable())
       )
         error = new MemoryAdmissionError(
           error.label,
           error.bytes,
           error.capacity,
-          "needs memory that waiting statements ask for: it runs again",
+          "needs memory that other statements hold or wait for: it runs again once there is some",
         );
-      this.#prepareFailure(entry, error, place.quiet && this.#places.size === 1);
+      this.#prepareFailure(entry, error, place, cut);
       run?.results.cancel();
       await run?.done.catch(() => undefined);
       await run?.cleaned?.catch(() => undefined);
-      giveBack();
     }
   }
   #retire(entry: Entry): void {
@@ -1450,6 +1893,9 @@ export class LiveRuntime {
     }
     entry.abort.abort(new Error("Live query closed"));
     this.#refused.delete(entry);
+    this.#short.delete(entry);
+    this.#watchFreed();
+    this.#unheard.delete(entry);
     if (!entry.running) this.#retire(entry);
     this.#roomBack();
   }

@@ -21,7 +21,7 @@ import {
 import { I64, col, sqlLiteral } from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { YIELD_INTERVAL_MS, drive } from "../pipeline.js";
-import { HybridAggregateOperator } from "./hybrid.js";
+import { HYBRID_IO_BYTES, HybridAggregateOperator, LEAST_HYBRID_IO_BYTES } from "./hybrid.js";
 import { HashTape } from "./hash-tape.js";
 import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import { xxHash32 } from "../../hash/xxhash32.js";
@@ -58,6 +58,7 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
       "later pass",
       "recursive repartition",
       "bounded job directory",
+      "the least buffers",
       "selected rows",
       "PG exact",
       "all charges returned",
@@ -70,11 +71,11 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
         fc.integer({ min: 4000, max: 6000 }),
         fc.boolean(),
         fc.boolean(),
-        async (groups, reverse, privateHelpers) => {
+        fc.constantFrom(HYBRID_IO_BYTES, LEAST_HYBRID_IO_BYTES),
+        async (groups, reverse, privateHelpers, ioMinimum) => {
           reach.beginHistory();
           const governor = new Governor(32 << 20),
-            hashMinimum = 512 << 10,
-            ioMinimum = 2 << 20;
+            hashMinimum = 512 << 10;
           const grant = await governor.admit({
             label: "hybrid",
             minimumBytes: hashMinimum + ioMinimum,
@@ -201,6 +202,7 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
             reach.reach("resident update");
             reach.reach("new group spill");
             reach.reach("later pass");
+            if (ioMinimum === LEAST_HYBRID_IO_BYTES) reach.reach("the least buffers");
             reach.reach("selected rows");
             reach.reach("PG exact");
             reach.reach(privateHelpers ? "native private helper lanes" : "ordinary helper lanes");
@@ -223,10 +225,10 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
         seed,
         numRuns: 6,
         examples: [
-          [10000, false, false],
-          [10000, true, false],
-          [10000, false, true],
-          [10000, true, true],
+          [10000, false, false, HYBRID_IO_BYTES],
+          [10000, true, false, LEAST_HYBRID_IO_BYTES],
+          [10000, false, true, LEAST_HYBRID_IO_BYTES],
+          [10000, true, true, HYBRID_IO_BYTES],
         ],
       },
     );

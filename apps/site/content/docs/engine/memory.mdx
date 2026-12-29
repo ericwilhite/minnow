@@ -53,7 +53,7 @@ Every other window call keeps only the rows its frames need. That is at most the
 
 Building an index works the same way: `CREATE INDEX`, `db.reindex()` and migrations sort the keys in parts of at most an eighth of the cap (32 MiB at most) and write each part to storage. So an index can be larger than `memoryLimitBytes`. If the app closes before the new index is saved, the next open builds it again, in the same small parts.
 
-Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (from about 68 hash joins at once under a 256 MiB cap, or 36 under a 128 MiB cap; wider rows reach it sooner) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
+Every operator still requires a fixed minimum working buffer (for example, hash-join partition staging and batch buffers). If a query's fixed minimum exceeds `memoryLimitBytes` — such as a tight cap with very wide rows or an unusually deep multi-way join tree (a chain of plain joins over a small table runs up to about 640 hash joins under a 512 MiB cap, and about 380 under a 256 MiB cap; wider rows and computed values allow fewer) — Minnow refuses cleanly with `MemoryAdmissionError` (SQLSTATE `53200`) and frees every byte it allocated. Raising `memoryLimitBytes` lets those deep join pipelines run.
 
 ## Large values and the cap
 
@@ -72,7 +72,7 @@ Some statements need more room than that:
 - An `UPDATE` that changes one value near the 64 MiB limit (`SET body = upper(body)` on a 64 MiB value): it needs the old and the new value at once.
 - An `UPDATE` that changes a small column of many rows holding large values (more than roughly 200 MiB of total row data in one statement under the default cap).
 
-An `INSERT` can be larger than the cap: Minnow writes the new rows to storage while the statement runs. An `UPDATE` or `DELETE` keeps a small entry for each changed row and each index until its transaction ends, about 75 to 100 bytes, and so do the rows a cascade changes. On a table with three indexes, one statement can change about 50,000 rows at a 32 MiB cap, and a second change of the same rows in one transaction counts again. A row trigger's own inserts do not count.
+An `INSERT` can be larger than the cap: Minnow writes the new rows to storage while the statement runs. An `UPDATE` or `DELETE` keeps a small entry for each changed row and each index until its transaction ends, about 75 to 100 bytes, and so do the rows a cascade changes. On a table of short rows with three indexes, one statement can change about 50,000 rows at a 32 MiB cap, 470,000 at 128 MiB, 970,000 at 256 MiB, and 2 million at the default 512 MiB. Longer rows lower that: with rows of about 300 bytes it is about 380,000 at 256 MiB and 780,000 at 512 MiB. A second change of the same rows in one transaction counts again. A row trigger's own inserts do not count.
 
 When a statement cannot fit, Minnow refuses it with `MemoryAdmissionError` (SQLSTATE `53200`) before it changes anything, and the database stays usable. When it cannot fit even on an otherwise idle database, `err.overCap` is `true` and retrying the same statement fails the same way. Write in smaller batches (for example, `UPDATE` a range of keys at a time) or raise `memoryLimitBytes`.
 

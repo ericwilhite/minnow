@@ -320,6 +320,11 @@ export type Interaction =
       readonly table: string;
       readonly mutation: KeyedMutation;
       readonly point: FaultPointName;
+      /**
+       * The fault hits other work: `connection` compacts the database, and the mutation is sent
+       * once the fault fired (`fault`) or once the owner stopped because of it (`stop`).
+       */
+      readonly during?: { readonly connection: number; readonly send: "fault" | "stop" };
     }
   | {
       /**
@@ -418,6 +423,11 @@ export interface InteractionPlanOptions {
    * random stream so plans without it stay unchanged.
    */
   readonly compaction?: boolean;
+  /**
+   * Ends the plan with fault steps whose fault hits a compaction instead of the mutation
+   * (`during`). They draw from no random stream.
+   */
+  readonly faultsDuringCompaction?: boolean;
 }
 
 // --- Driver ----------------------------------------------------------------------------------------
@@ -464,6 +474,10 @@ export interface SimulatedFaults {
   arm(point: Exclude<FaultPointName, "crash">, occurrence: number): void;
   disarm(): void;
   fired(): boolean;
+  /** Resolves when the armed fault fires; never, if it does not. */
+  whenFired(): Promise<void>;
+  /** Whether the owner told a client that it stops since the fault was armed. */
+  ownerStopped(): boolean;
 }
 
 export interface SimulationDriver {
@@ -519,6 +533,13 @@ export const INTERACTION_REACH_STATES = [
   "fault-landed",
   /** An injected fault on a write that changed rows, after which the write had not landed. */
   "fault-discarded",
+  /**
+   * A fault that hit other work stopped the owner, a write that would change rows was refused as
+   * without effect, and the reopened database did not have it.
+   */
+  "fault-no-effect",
+  /** A fault or crash left a write that changed rows with an unknown outcome, and it was stored. */
+  "fault-unknown-landed",
   /** A reopen of a database holding rows. */
   "reopen-with-rows",
   /** A rekey that moved at least one row. */
@@ -638,6 +659,9 @@ const TEXT_POOL = [
   "",
   "42",
 ] as const;
+
+/** How long a fault step waits for the owner to stop before it sends its write anyway (ms). */
+const OWNER_STOP_WAIT_MS = 10_000;
 
 const FAULT_POINTS: readonly FaultPointName[] = [
   "beforeBlockWrite",
@@ -1454,6 +1478,25 @@ export function generateInteractionPlan(
       point,
     });
   }
+  if (options.faultsDuringCompaction === true) {
+    let step = 0;
+    for (const point of new Set(faultPoints)) {
+      if (point === "crash") continue;
+      // A failed commit stops the owner; a failed compaction write only ends the compaction.
+      const stops = point === "beforeTransactionCommit" || point === "afterTransactionCommit";
+      for (const send of stops ? (["fault", "stop"] as const) : (["fault"] as const)) {
+        interactions.push({
+          kind: "fault",
+          connection: step % connections,
+          table: faultTable.name,
+          mutation: { kind: "insert", row: faultProbeRow(faultTable, keySpace + 128 + step) },
+          point,
+          during: { connection: (step + 1) % connections, send },
+        });
+        step++;
+      }
+    }
+  }
   interactions.push({ kind: "checkpoint" });
   return { version: 1, seed, connections, interactions };
 }
@@ -2135,6 +2178,20 @@ function validateInteraction(value: unknown, connections: number, index: number)
         !FAULT_POINTS.includes(value.point as FaultPointName)
       ) {
         throw new TypeError(`${where} fault point is invalid`);
+      }
+      if (value.during !== undefined) {
+        const { during } = value;
+        if (
+          value.point === "crash" ||
+          !isRecord(during) ||
+          typeof during.connection !== "number" ||
+          !Number.isSafeInteger(during.connection) ||
+          during.connection < 0 ||
+          during.connection >= connections ||
+          (during.send !== "fault" && during.send !== "stop")
+        ) {
+          throw new TypeError(`${where} fault during a compaction is invalid`);
+        }
       }
       return;
     }
@@ -4368,7 +4425,21 @@ class PlanRunner {
       }
       faults.arm(interaction.point, 1);
       try {
+        const compaction =
+          interaction.during === undefined
+            ? undefined
+            : await this.#compactIntoFault(interaction.during, faults);
         outcome = await this.#attempt(interaction.connection, sql);
+        const failure = await compaction?.outcome;
+        if (
+          failure?.error !== undefined &&
+          !isInjectedFault(failure.error, interaction.point) &&
+          !isRefusedByStoppedOwner(failure.error, faults)
+        )
+          this.#fail(
+            `compact failed with an unexpected error during a fault step: ${describeError(failure.error)}`,
+            failure.error,
+          );
       } finally {
         faults.disarm();
       }
@@ -4394,7 +4465,9 @@ class PlanRunner {
         ? true
         : interaction.point === "crash"
           ? isExpectedCrashOutcome(outcome.error)
-          : isInjectedFault(outcome.error, interaction.point);
+          : isInjectedFault(outcome.error, interaction.point) ||
+            (this.#driver.faults !== undefined &&
+              isRefusedByStoppedOwner(outcome.error, this.#driver.faults));
     if (!expectedError) {
       this.#fail(
         `fault ${interaction.point} surfaced an unexpected error: ${describeError(outcome.error)}`,
@@ -4421,6 +4494,21 @@ class PlanRunner {
     const observed = canonicalRows(actual, columns);
     if (beforeRows !== afterRows)
       this.#reach(observed === afterRows ? "fault-landed" : "fault-discarded");
+    if (
+      beforeRows !== afterRows &&
+      observed === afterRows &&
+      isRecord(outcome.error) &&
+      outcome.error.name === "OutcomeUnknownError"
+    )
+      this.#reach("fault-unknown-landed");
+    if (beforeRows !== afterRows && claimsNoEffect(outcome.error)) {
+      if (observed === afterRows)
+        this.#fail(
+          `fault-honesty: after ${interaction.point} the error says that nothing took effect, but the mutation is stored: ${describeError(outcome.error)}`,
+          outcome.error,
+        );
+      if (interaction.point !== "crash") this.#reach("fault-no-effect");
+    }
     if (observed === afterRows) this.#model = after;
     else if (observed === beforeRows) {
       if (outcome.error === undefined)
@@ -4433,6 +4521,30 @@ class PlanRunner {
         `fault-atomicity: after ${interaction.point} the table is neither before nor after the mutation\n  observed ${observed}\n  before   ${beforeRows}\n  after    ${afterRows}`,
       );
     }
+  }
+
+  /**
+   * Starts a compaction, which changes no rows, and returns when the armed fault has fired in it
+   * (`fault`), when the owner has stopped because of that (`stop`), or when it ended without.
+   */
+  async #compactIntoFault(
+    during: NonNullable<Extract<Interaction, { kind: "fault" }>["during"]>,
+    faults: SimulatedFaults,
+  ): Promise<{ readonly outcome: Promise<{ readonly error?: unknown }> } | undefined> {
+    const connection = this.#connection(during.connection);
+    if (connection.compact === undefined) return undefined;
+    this.#record(`[${String(during.connection)}] -- compact (database), into a fault`);
+    const outcome = connection.compact(null).then(
+      () => ({}),
+      (error: unknown) => ({ error }),
+    );
+    await Promise.race([faults.whenFired(), outcome]);
+    if (during.send === "stop" && faults.fired()) {
+      const deadline = Date.now() + OWNER_STOP_WAIT_MS;
+      while (!faults.ownerStopped() && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    return { outcome };
   }
 
   /**
@@ -5077,6 +5189,26 @@ function isExpectedCrashOutcome(error: unknown): boolean {
 function isInjectedFault(error: unknown, point: Exclude<FaultPointName, "crash">): boolean {
   const expected = `injected ${point} #1`;
   return errorChainSome(error, (name, message) => name === "Error" && message === expected);
+}
+
+/**
+ * A fault that hits other work stops the owner, which reads nothing more. A write that it never
+ * read is refused with `OwnerUnreachableError`, effect `none` (owner/errors.ts). No other effect,
+ * and no such error while the owner still runs, is an answer to a fault.
+ */
+function isRefusedByStoppedOwner(error: unknown, faults: SimulatedFaults): boolean {
+  return (
+    isRecord(error) &&
+    error.name === "OwnerUnreachableError" &&
+    claimsNoEffect(error) &&
+    faults.fired() &&
+    faults.ownerStopped()
+  );
+}
+
+/** Whether `error` itself, not a cause of it, says that the statement changed nothing. */
+function claimsNoEffect(error: unknown): boolean {
+  return isRecord(error) && error.effect === "none";
 }
 
 function errorInChainWithName(

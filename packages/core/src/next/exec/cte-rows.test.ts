@@ -10,7 +10,7 @@ import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
-import { CteRows } from "./cte-rows.js";
+import { CteRows, rowsBudget } from "./cte-rows.js";
 import { ANYNUM, BIG, DBL, INT, NUM, rowsOf, TEXT, vectorOf } from "./join-fixtures.js";
 import type { Row, Value } from "./join-fixtures.js";
 import type { Operator } from "./pipeline.js";
@@ -104,7 +104,12 @@ async function kept(types: readonly PhysicalType[], capBytes: number) {
     request: { governor, spill, queryId: 1 },
     signal: controller.signal,
   } as unknown as QueryRuntime;
-  return { governor, spill, controller, rows: new CteRows(types, grant, runtime) };
+  return {
+    governor,
+    spill,
+    controller,
+    rows: new CteRows(types, grant, runtime, rowsBudget(capBytes)),
+  };
 }
 
 it.each(seedsFor("next-cte-rows", [0xc7e1, 0xc7e2]))(

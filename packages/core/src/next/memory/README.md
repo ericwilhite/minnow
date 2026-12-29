@@ -58,9 +58,46 @@ statement for something its own statement does not need.
 
 ## Execution admission
 
+- **The minimum of a plan.** An operator reserves room for a step over the widest row that can reach
+  it, not over the widest of the plan (`exec/operator-inputs.ts`). A scan of a small table reserves
+  what the rows it holds need, not a whole batch (`sourceTarget` in `exec/plan.ts`). So what a plan
+  asks for grows with what each of its operators reads, and one wide table does not make every join
+  above the others pay for it. Groups, distinct rows and windows that a statement repeats are one
+  part of its plan with several readers (`lower/shared-rows.ts`), so they reserve once.
+- **Every larger cap.** A statement that runs alone at one cap runs at every larger one
+  (`testing/cap-walk.test.ts`). The least step of a scan is one row, with room for that row's bytes
+  alone. When memory is refused to it, the scan first gives back the buffers of its earlier batches.
+  A plan that leaves less than its widest row free, the reserve aside, takes its smaller forms as one
+  over the cap does: its expressions grow into what it leaves. Two steps of one operator that run at
+  once, a window's row to storage and the merge step under it that made the row, borrow from the one
+  progress room that the plan reserved.
+- **In turn.** A join reads its build side to the end before its probe side, and a set operation one
+  input after the other. The operators under such inputs take their shares of one grant, one input
+  after the other, so the plan reserves for the largest input and not for the sum
+  (`exec/turns.ts`).
+- **Smaller before refused.** Where the usual buffers would take a large part of the room, the joins
+  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`).
+  Where a plan is still over its room, its scans take smaller batches, with room beside each for the
+  pages that its filter decodes. The room is what is free beside other statements, not only the cap.
+  Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
+  fixed part and a part for each operator.
+- **Smaller batches cost no more reads, and no more pieces of the result.** A query of one table
+  gives about as many pieces under a small cap (`testing/filtered-scan-memory-pglite.test.ts`). How
+  far a scan reads ahead follows the memory that is free, not its batches. Read-ahead has a grant
+  that never waits and goes back when anything asks (`page/columns-ahead.ts` `admitSpare`), and it
+  takes nothing from the credit of the reads a step needs (`ReadOptions.ahead`).
+  `testing/cold-read-transactions.test.ts` counts the transactions.
+- **Inner plans.** A subquery that is refused beside the plan that waits for its value is refused by
+  its own statement. The outer plan gives its memory back and starts over with the subquery computed
+  first, unless it has given a row or taken a number of a sequence (`InnerPlanRefused`).
 - **Read steps.** A step's complete minimum is admitted before it allocates, and opening the readers
-  it needs is part of the step. An admitted execution never asks for memory that another execution
-  keeps: it spills, or goes on within its minimum.
+  it needs is part of the step. A table scan gives back the buffers of its stored rows before it reads
+  the rows in memory, so its step is the longer of the two and never both. An admitted execution
+  never asks for memory that another execution keeps: it spills, or goes on within its minimum.
+  Where an aggregate hands its spilled groups to a later phase, the operators of the first close and
+  the later one is an admission of its own. Each operator in it keeps the step it had. One over the
+  aggregate takes a longer step where the groups hold wider rows than the sizing expected, but none
+  longer than the plan's widest row needs.
 - **What a statement keeps while it waits.** Its own grants, the memory its snapshots keep from
   release, and, while it has the writer's turn, what the writer keeps until the statement ends.
 - **One count for each byte.** A grant counts once by identity, whatever role names it. Snapshots
@@ -203,8 +240,9 @@ The safety order is only as exact as each holder's figure. So the governor also 
 anything waits (`watchQuiet`). When nothing has moved for three ticks of 100 ms, and nothing that
 runs could free memory, the youngest waiting statement is refused.
 
-- **What runs.** A grant that no waiter keeps counts as running work. The write path's own work holds
-  no such grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
+- **What runs.** A grant that no waiter keeps counts as running work. Idle credit that queries in
+  phases share does not: the head of the queue has it already. The write path's own work holds no such
+  grant, so it registers itself (`QuietOwner`): it runs while one of its storage operations
   is in flight, and it moves when one starts or settles.
 - **What must be named.** All that the statement with the writer's turn keeps is named in
   `StatementImpl.keptWhileWaiting`. A grant left out looks like running work, and the wait is never

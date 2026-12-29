@@ -319,12 +319,18 @@ export class HeldValues {
   }
 }
 
+/** What a keyed snapshot of `count` rows keeps beside them. */
+export const liveIndexBytes = (count: number): number =>
+  1024 + count * (INDEX_BYTES + 2 * FIELD_BYTES);
+
 interface RowsDelivery {
   readonly reset?: boolean;
   /** Told with the snapshot, also of a reset. The caller charges them. */
   readonly keyChanges?: readonly KeyChange[];
   /** More changed keys, which rows are followed by and nobody is told. */
   readonly rekeys?: readonly KeyChange[];
+  /** Throws if so much more than now, or that much less, may not stay charged for the new rows. */
+  readonly staying?: (more: number) => void;
 }
 type OpenSource = (charge: Charge) => LiveRowSource<object>;
 type ApplySource = (
@@ -452,7 +458,7 @@ export class LiveRows<R extends object> {
       const count = source.length;
       if (this.options.maxRows !== undefined && count > this.options.maxRows)
         throw new RangeError("Live query exceeded its window limit");
-      const fixed = 1024 + count * (INDEX_BYTES + 2 * FIELD_BYTES);
+      const fixed = liveIndexBytes(count);
       charge(fixed);
       const prevSnapshot = this.#snapshot;
       const reset = prevSnapshot === null || delivery.reset === true;
@@ -496,6 +502,10 @@ export class LiveRows<R extends object> {
               matchedCount++;
             }
           }
+        } else {
+          // Which row had this key before is not known, so no change is told. One that shows the
+          // same values is kept all the same: nothing about it is new.
+          oldIndex = prevIndex.get(id);
         }
         const oldRow = oldIndex !== undefined ? prevRows[oldIndex] : undefined;
         const row = source.row(at, oldRow, oldIndex ?? -1);
@@ -504,11 +514,11 @@ export class LiveRows<R extends object> {
         // The row's own text: the source's may be another copy of it.
         index.set(typeof id === "string" ? (row[keyProp] as string) : id, at);
         if (same && oldIndex !== undefined) retained[at] = oldIndex;
-        else {
+        if (reset) continue;
+        if (!same) {
           charge(CHANGED_ROW_BYTES + CHANGE_BYTES);
           changedRows.push({ index: at, row });
         }
-        if (reset) continue;
         if (oldRow === undefined || oldIndex === undefined)
           changes.push({ type: "insert", row, index: at });
         else if (origin !== undefined)
@@ -536,7 +546,7 @@ export class LiveRows<R extends object> {
         }
       }
       const delivered = source.finish();
-      for (const { row } of changedRows) Object.freeze(row);
+      for (const [at, row] of rows.entries()) if (retained[at] === -1) Object.freeze(row);
       const deletions: Array<RowChange<R>> = [];
       if (!reset && matched !== null && matchedCount < prevRows.length) {
         charge((prevRows.length - matchedCount) * CHANGE_BYTES);
@@ -561,6 +571,17 @@ export class LiveRows<R extends object> {
         this.budget.free(bytes);
         return prevSnapshot;
       }
+      const previous: R[] = [];
+      for (const change of allChanges) if ("previous" in change) previous.push(change.previous);
+      const beside =
+        fixed +
+        source.rowBytes * count +
+        this.#rowBytes * previous.length +
+        allChanges.length * CHANGE_BYTES +
+        changedRows.length * CHANGED_ROW_BYTES;
+      delivery.staying?.(
+        beside + this.#values.bytes + delivered.sharedText + delivered.values - this.#bytes - bytes,
+      );
       const frozen =
         !reset && rows.length === prevRows.length && rows.every((row, i) => row === prevRows[i])
           ? prevRows
@@ -578,19 +599,10 @@ export class LiveRows<R extends object> {
       this.#snapshot = snapshot;
       this.#index = index;
       this.#dateKeys = nextDateKeys;
-      const previous: R[] = [];
-      for (const change of allChanges) if ("previous" in change) previous.push(change.previous);
       // Values that only the previous rows hold leave the count with the next delivery.
       const replaced = delivered.replaces && !reset ? this.#values.bytes : 0;
       this.#values.install(delivered, rows, previous, (row) => source.measure(row));
-      const held =
-        fixed +
-        source.rowBytes * count +
-        this.#rowBytes * previous.length +
-        this.#values.bytes +
-        replaced +
-        allChanges.length * CHANGE_BYTES +
-        changedRows.length * CHANGED_ROW_BYTES;
+      const held = beside + this.#values.bytes + replaced;
       this.#rowBytes = source.rowBytes;
       const release = this.#bytes + bytes - held;
       this.#bytes = held;

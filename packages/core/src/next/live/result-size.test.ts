@@ -28,6 +28,7 @@ function sized(rows: number, columns: number, each: number) {
     const taken = size.add({
       payload: { sequence: at / each, rowCount: count, columns: vectors, dictionaries: [] },
       transfer: vectors.flatMap(({ data }) => [data.offsets.buffer, data.bytes.buffer]),
+      unused: 0,
     });
     counted += taken;
     expect(taken).toBeGreaterThan(16 * columns * count);
@@ -48,6 +49,14 @@ for (const columns of [3, 40])
       if (cut.counted > 4 * full.counted) reach.reach("small frames count several times as much");
     }
   });
+
+it("rows so wide that a full frame is little more than half full count as they came", () => {
+  for (const columns of [60, 100, 150, 250]) {
+    const each = 2 ** Math.floor(Math.log2((64 * 1024) / (16 * columns)));
+    const came = sized(100 * each, columns, each);
+    expect(came.bytes, `${String(columns)} columns`).toBe(came.counted);
+  }
+});
 
 it("a result without rows has a size, and one frame counts as it came", () => {
   expect(new ResultSize().bytes).toBe(0);

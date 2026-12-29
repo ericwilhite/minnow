@@ -1,5 +1,5 @@
 /** What the values of a live query take while the owner keeps them: its parameters and its result. */
-import type { FramePayload } from "../owner/frame.js";
+import { LIVE_MOVED_BYTES } from "./constants.js";
 import { stringBytes } from "../memory/governor.js";
 import {
   arrayBufferState,
@@ -7,6 +7,8 @@ import {
   isSharedMemory,
   viewedBuffer,
 } from "../buffer-brand.js";
+import type { TightFrame } from "./tight-frame.js";
+
 /** What a run is asked to put in one frame of its result. */
 export const LIVE_FRAME_BYTES = 64 * 1024;
 
@@ -39,30 +41,54 @@ export function valueBytes(value: unknown): number {
   return bytes;
 }
 
+/** From this much data on, small frames are joined; a frame that a run had the memory for has more. */
+export const JOINED_BYTES = LIVE_FRAME_BYTES / 2;
+/** The small ones before one that is not, and that one. */
+const LARGEST_FRAME_BYTES = JOINED_BYTES + LIVE_FRAME_BYTES;
+
 /**
  * The size of a result, frame by frame. When memory is short a run makes many small frames, each
- * with its objects and headers, and the same rows then count several times as much. `bytes` is about
- * what they take in full frames, however they came.
+ * with its objects and headers, and the same rows then take several times as much until they are
+ * joined (join-frames.ts): `bytes` is about what they take then. `least` is what they take in the
+ * largest frames there are, which a run with more memory might make: it never takes less.
  */
 export class ResultSize {
-  #counted = 0;
-  #data = 0;
+  /** Of all frames, and of the small ones. */
+  readonly #all = { counted: 0, data: 0 };
+  readonly #small = { counted: 0, data: 0 };
+  /** What the frames take as they are, one by one. */
+  apart = 0;
   #around = 0;
+  #leastAround = Infinity;
+  #moved = 0;
   /** Returns what `frame` itself takes. */
-  add(frame: {
-    readonly payload: FramePayload;
-    readonly transfer: readonly ArrayBuffer[];
-  }): number {
-    const bytes = valueBytes(frame.payload);
+  add({ payload, transfer, unused }: TightFrame): number {
+    const bytes = valueBytes(payload);
+    this.apart += bytes;
     let data = 0;
-    for (const buffer of frame.transfer) data += buffer.byteLength;
-    this.#counted += bytes;
-    this.#data += data;
+    for (const { byteLength } of transfer) {
+      data += byteLength;
+      if (byteLength >= LIVE_MOVED_BYTES) this.#moved += byteLength;
+    }
+    for (const sum of data < JOINED_BYTES ? [this.#all, this.#small] : [this.#all]) {
+      sum.counted += bytes - unused;
+      sum.data += data - unused;
+    }
     this.#around = Math.max(this.#around, bytes - data);
+    this.#leastAround = Math.min(this.#leastAround, bytes - data);
     return bytes;
   }
+  /** What of it sending copies and does not move. */
+  get copied(): number {
+    return Math.max(0, this.bytes - this.#moved);
+  }
   get bytes(): number {
-    const frames = Math.ceil(this.#data / LIVE_FRAME_BYTES);
-    return Math.min(this.#counted, this.#data + this.#around * frames);
+    const { counted, data } = this.#small,
+      joined = data + this.#around * Math.ceil(data / LARGEST_FRAME_BYTES);
+    return this.#all.counted - counted + Math.min(counted, joined);
+  }
+  get least(): number {
+    const { counted, data } = this.#all;
+    return counted === 0 ? 0 : data + this.#leastAround * Math.ceil(data / LARGEST_FRAME_BYTES);
   }
 }

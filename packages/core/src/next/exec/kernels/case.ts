@@ -121,7 +121,7 @@ class Assembler {
       arena.onVarlenRetire(() => {
         const size = this.#bytes.length;
         this.#bytes = EMPTY;
-        if (size > 0) arena.give(size);
+        if (size > 0) arena.giveVarlen(size);
       });
       arena.take(4 * (capacity + 1));
       this.#offsets = new Int32Array(capacity + 1);
@@ -323,8 +323,8 @@ class Assembler {
     }
     if (this.#bytes.length < total) {
       const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
-      this.#arena.take(size);
-      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+      this.#arena.takeVarlen(size);
+      if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
       this.#bytes = new Uint8Array(size);
     }
     const bytes = this.#bytes;

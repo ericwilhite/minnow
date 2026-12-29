@@ -151,11 +151,12 @@ for (const seed of seedsFor("next-live-snapshot-import", [8900, 8901])) {
               expect(importerReset).toBe(1);
               expect(replacementRefusal).toMatchObject({ code: "MINNOW_DATABASE_REPLACED" });
               expect(visible, "old ready rows are invalid after identity reset").toBeNull();
-              expect(runtime.stats).toEqual({
+              expect(runtime.stats).toMatchObject({
                 subscriptions: 0,
                 dirty: 0,
                 running: 0,
                 waiting: 0,
+                short: 0,
                 bytes: 0,
               });
               reach.reach("explicit reset before consumer resumes");

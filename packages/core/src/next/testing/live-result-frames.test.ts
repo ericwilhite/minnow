@@ -1,5 +1,6 @@
 /**
- * A live query delivers what the same statement returns when it runs once, in the same frames.
+ * A live query delivers what the same statement returns when it runs once, in no more frames: it may
+ * join small ones.
  *
  * Law: extensions/live-queries.mdx, "rows contain the current results", and rule 3 of
  * memory/governor.ts: an execution runs at the minimum it was admitted with. A result the live
@@ -78,6 +79,18 @@ function wait(governor: Governor): Waiting {
     );
   return waiting;
 }
+/** Table `w`: so many columns that each buffer of a frame is short. */
+async function wide(client: ProtocolClient, rows: number): Promise<void> {
+  const columns = Array.from({ length: 150 }, (_, at) => String(at));
+  await client.query(
+    `CREATE TABLE w (id INTEGER PRIMARY KEY, ${columns.map((at) => `c${at} INTEGER`).join(", ")})`,
+  );
+  for (let from = 1; from <= rows; from += 1_500)
+    await client.query(
+      `INSERT INTO w SELECT i, ${columns.map((at) => `i + ${at}`).join(", ")}
+       FROM generate_series(${String(from)}, ${String(Math.min(rows, from + 1_499))}) i`,
+    );
+}
 /** Calls `then` when a live query has taken the first frame of a result. */
 function afterFirstFrame(engine: OwnerEngine, then: () => void): void {
   const open = engine.openSession.bind(engine);
@@ -100,7 +113,7 @@ function afterFirstFrame(engine: OwnerEngine, then: () => void): void {
 }
 
 for (const seed of seedsFor("next-live-result-frames", [0x2f4a1, 0x2f4a2]))
-  it(`the rows of the ordinary query, in the same frames (seed ${String(seed)})`, async () => {
+  it(`the rows of the ordinary query, in no more frames (seed ${String(seed)})`, async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(
@@ -154,8 +167,12 @@ for (const seed of seedsFor("next-live-result-frames", [0x2f4a1, 0x2f4a2]))
               const tuples = (result: ClientResult) =>
                 [...decodeResult(result).tuples()].sort((a, b) => Number(a[0]) - Number(b[0]));
               expect(tuples(shown), shape).toEqual(tuples(once));
-              const rows = (result: ClientResult) => result.frames.map((frame) => frame.rowCount);
-              expect(rows(shown), shape).toEqual(rows(once));
+              // The end of each of its frames is the end of one of the query.
+              const ends = (result: ClientResult) => {
+                let end = 0;
+                return result.frames.map((frame) => (end += frame.rowCount));
+              };
+              expect(ends(once), shape).toEqual(expect.arrayContaining(ends(shown)));
               reach.reach(shape);
               if (once.frames.length > 1) reach.reach("several frames");
             }
@@ -307,6 +324,60 @@ it("a run behind a statement that waits gives it the room set aside for its resu
   }
 });
 
+// Sending copies a frame's short buffers, so the wide result has room for a copy of all of it.
+it("a result that was sent leaves nothing behind that a query beside it waits for", async () => {
+  const owner = await publicOwner({ capBytes: 32 << 20 });
+  const { governor } = owner.core.harness;
+  try {
+    await wide(owner.client, 1_500);
+    // The first one asks for nearly all that can be free, once the wide result is there.
+    let read: (() => void) | undefined;
+    const wideRead = new Promise<void>((resolve) => (read = resolve));
+    let asked = 0;
+    const open = owner.engine.openSession.bind(owner.engine);
+    vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = open(...args);
+      if (args[0] !== "live") return session;
+      if (asked === 0) {
+        const { capBytes, reserveBytes, permanentBytes } = governor;
+        const minimumBytes = (asked = capBytes - reserveBytes - permanentBytes - (1 << 20));
+        const begin = session.begin.bind(session);
+        vi.spyOn(session, "begin").mockImplementation(async (...input) => {
+          await begin(...input);
+          await wideRead;
+          (await governor.admit({ label: "nearly all", minimumBytes, spillable: false })).close();
+        });
+        return session;
+      }
+      const run = session.run.bind(session);
+      vi.spyOn(session, "run").mockImplementation((...input) => {
+        const execution = run(...input);
+        const next = execution.results.next.bind(execution.results);
+        vi.spyOn(execution.results, "next").mockImplementation(async () => {
+          const frame = await next();
+          if (frame === null) read?.();
+          return frame;
+        });
+        return execution;
+      });
+      return session;
+    });
+    const seen: string[] = [];
+    const subscribe = (sql: string) =>
+      owner.client.subscribeLive(sql, [], {
+        onResult: (result) => void seen.push(`${String(decodeResult(result).rowCount)} rows`),
+        onError: (error) => void seen.push(error.message),
+      });
+    const handles = [subscribe("SELECT count(*) AS n FROM w"), subscribe("SELECT * FROM w")];
+    await until(() => seen.length === 2);
+    expect(seen.sort()).toEqual(["1 rows", "1500 rows"]);
+    expect(asked).toBeGreaterThan(20 << 20);
+    for (const handle of handles) handle.close();
+  } finally {
+    await owner.close();
+  }
+});
+
 it("a result that was refused once has its turn, however many other queries are open", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
   const { governor } = owner.core.harness;
@@ -362,7 +433,7 @@ it("a result that was refused once has its turn, however many other queries are 
   }
 });
 
-it("a result too large for the live share says how much it needs and what to do", async () => {
+it("a result too large for the live share stops there and says what to do", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
   try {
     await table(owner.client, 20_000, 1_000);
@@ -374,9 +445,9 @@ it("a result too large for the live share says how much it needs and what to do"
     await until(() => errors.length > 0);
     const [error] = errors as MemoryAdmissionError[];
     expect(error).toMatchObject({ code: "MINNOW_MEMORY_ADMISSION", overCap: true });
-    // The whole result, not what there was of it when the room ended.
-    expect(error?.bytes).toBeGreaterThan(20_000_000);
-    expect(error?.bytes).toBeLessThan(25_000_000);
+    // The rest of its 20 MB are not made only to count them.
+    expect(error?.bytes).toBeGreaterThan(error?.capacity ?? 0);
+    expect(error?.bytes).toBeLessThan(16_000_000);
     expect(error?.capacity).toBeGreaterThan(13 << 20);
     expect(error?.capacity).toBeLessThanOrEqual(14 << 20);
     expect(error?.message).toContain(String(error?.bytes));
@@ -384,19 +455,79 @@ it("a result too large for the live share says how much it needs and what to do"
     expect(error?.message).toContain("or raise memoryLimitBytes");
     handle.close();
     await until(() => owner.engine.live?.stats.running === 0);
-    // Counting ends at the memory there is.
+    // So a result without end is refused like any other.
     const endless = owner.client.subscribeLive(
       "SELECT a.a, b.id FROM s AS a CROSS JOIN s AS b WHERE a.n + b.n > 0",
       [],
       { onResult: () => undefined, onError: (more) => void errors.push(more) },
     );
     await until(() => errors.length > 1);
-    expect((errors[1] as MemoryAdmissionError).bytes).toBeGreaterThan(64 << 20);
+    expect((errors[1] as MemoryAdmissionError).bytes).toBeLessThan(16_000_000);
     endless.close();
   } finally {
     await owner.close();
   }
 });
+
+it("the size in the error of a wide result is more than the room it names", async () => {
+  const owner = await publicOwner({ capBytes: 32 << 20 });
+  try {
+    await wide(owner.client, 15_000);
+    const errors: MemoryAdmissionError[] = [];
+    const handle = owner.client.subscribeLive("SELECT * FROM w", [], {
+      onResult: () => expect.unreachable("7 MiB hold no 9 MB"),
+      onError: (error) => void errors.push(error as MemoryAdmissionError),
+    });
+    await until(() => errors.length > 0);
+    expect(errors[0]).toMatchObject({ overCap: true });
+    expect(errors[0]?.capacity).toBeGreaterThan(7_200_000);
+    expect(errors[0]?.bytes).toBeGreaterThan(errors[0]?.capacity ?? 0);
+    expect(errors[0]?.bytes).toBeLessThan(20_000_000);
+    handle.close();
+  } finally {
+    await owner.close();
+  }
+});
+
+it.each([
+  { columns: 3, width: 500, rows: 3_100 },
+  { columns: 75, width: 7, rows: 2_000 },
+])(
+  "a result of $rows rows has the room admitted for it also while its plan uses the last memory",
+  async ({ columns, width, rows }) => {
+    const owner = await publicOwner({ capBytes: 28 << 20 });
+    try {
+      const names = Array.from({ length: columns }, (_, at) => `c${String(at)}`);
+      const texts = names
+        .map((_, at) => `rpad('v' || (i * ${String(at + 1)}), ${String(width)}, 'x')`)
+        .join(", ");
+      await owner.client.query(
+        `CREATE TABLE t (id INTEGER PRIMARY KEY, ${names.map((name) => `${name} TEXT`).join(", ")})`,
+      );
+      for (let from = 1; from <= rows; from += 250)
+        await owner.client.query(
+          `INSERT INTO t SELECT i, ${texts} FROM generate_series(${String(from)}, ${String(Math.min(rows, from + 249))}) g(i)`,
+        );
+      let shown = 0;
+      const errors: unknown[] = [];
+      const handle = owner.client.subscribeLive(
+        `SELECT * FROM t ORDER BY id LIMIT ${String(rows)}`,
+        [],
+        {
+          onResult: (result) => void (shown = result.rows().length),
+          onError: (error) => void errors.push(error),
+        },
+      );
+      await until(() => shown > 0 || errors.length > 0);
+      expect(errors).toEqual([]);
+      expect(shown).toBe(rows);
+      expect(owner.engine.live?.stats.runs).toBeLessThanOrEqual(3);
+      handle.close();
+    } finally {
+      await owner.close();
+    }
+  },
+);
 
 it("a query whose result has no room does not run until an acknowledgement makes some", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
@@ -442,6 +573,33 @@ it("a query whose result has no room does not run until an acknowledgement makes
     one.close();
     other.close();
     little.close();
+  } finally {
+    await owner.close();
+  }
+});
+
+it("a result of nearly the whole live share loads although its run makes small frames", async () => {
+  const capBytes = 28 << 20;
+  const owner = await publicOwner({ capBytes });
+  try {
+    // A row takes about 1,130 bytes in full frames: the live share holds 5,680 of them.
+    const rows = 5_230;
+    const text = (factor: number) => `rpad('v' || (i * ${String(factor)}), 340, 'x')`;
+    await owner.client.query("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)");
+    for (let from = 1; from <= 6_250; from += 500)
+      await owner.client.query(
+        `INSERT INTO t SELECT i, ${text(1)}, ${text(2)}, ${text(3)}
+         FROM generate_series(${String(from)}, ${String(from + 499)}) g(i)`,
+      );
+    const seen: string[] = [];
+    const sql = `SELECT * FROM t ORDER BY id LIMIT ${String(rows)}`;
+    const handle = owner.client.subscribeLive(sql, [], {
+      onResult: (result) => void seen.push(`${String(decodeResult(result).rowCount)} rows`),
+      onError: (error) => void seen.push(error.message),
+    });
+    await until(() => seen.length > 0);
+    expect(seen).toEqual([`${String(rows)} rows`]);
+    handle.close();
   } finally {
     await owner.close();
   }

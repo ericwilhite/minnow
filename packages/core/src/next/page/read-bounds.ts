@@ -48,10 +48,12 @@ const BATCH_ROWS = SHARED_BATCH_ROWS;
  * (an aggregate's output after a spill, say) are admitted after the scan and are not sized
  * beside it, and that headroom is what has kept them inside the cap. Only a source the planner
  * would otherwise refuse is sized with `compactValues` (exec/plan.ts), at the two copies a scan
- * really holds: a legal 64 MiB value at the default 256 MiB cap asked 275-342 MB with four.
+ * really holds: a legal 64 MiB value at a 256 MiB cap asked 275-342 MB with four.
  */
 const LARGE_VALUE_COPIES = 2;
 const ENVELOPE_VALUE_COPIES = 4;
+/** A row of a memory summary above this is measured where the view sees few rows. */
+const WIDE_SUMMARY_BYTES = 65536;
 
 interface Snapshot {
   readonly pages: SpaceReader;
@@ -183,11 +185,21 @@ export interface ReadSource {
    * one. Without it, a selected-row source is sized for any one row of its segments.
    */
   readonly locators?: Float64Array;
+  /**
+   * The batch byte target the source would have in a plan with room, when its own is smaller. One
+   * row can be wider than the smaller one: the bound then has room for its page values, up to
+   * this many bytes.
+   */
+  readonly fullTarget?: number;
 }
 export interface ReadBound {
   readonly batchRows?: 1;
   /** The read interval `bytes` was sized for, when shorter than a batch (`ReadSource.spanRows`). */
   readonly spanRows?: number;
+  /** The most rows a segment of the source has. */
+  readonly segmentRows?: number;
+  /** The most rows a stored segment of the source has. */
+  readonly groupRows?: number;
   readonly retain?: boolean;
   readonly bytes: number;
   readonly io: number;
@@ -369,6 +381,7 @@ function groupBoundKey(
   rows: number,
   windowBytes: number,
   target: number,
+  rowTarget: number,
   batchRows: number,
   single: boolean,
   bitmapBytes: number,
@@ -378,7 +391,7 @@ function groupBoundKey(
   spanRows: number,
   coarse: boolean,
 ): string {
-  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}|${coarse ? "1" : "0"}|${String(spanRows)}`;
+  return `${String(tableId)}|${String(root.extent.offset)}:${String(root.extent.length)}:${String(root.offset)}:${String(root.length)}:${String(root.checksum)}|${String(rows)}|${String(windowBytes)}|${String(target)}|${String(rowTarget)}|${String(batchRows)}|${single ? "1" : "0"}|${String(bitmapBytes)}|${columnsKey}|${typesKey}|${String(copies)}|${coarse ? "1" : "0"}|${String(spanRows)}`;
 }
 
 export function boundSource(
@@ -397,6 +410,7 @@ export function boundSource(
   const coarse = single && source.coarseValue === true;
   const copies = source.compactValues === true ? LARGE_VALUE_COPIES : ENVELOPE_VALUE_COPIES;
   const spanRows = source.spanRows ?? BATCH_ROWS;
+  const rowTarget = Math.max(target, source.fullTarget ?? 0);
   if (single && source.columns.length !== 1)
     throw new TypeError("Single-value sizing needs one column");
   let floatColsMask = 0;
@@ -437,6 +451,7 @@ export function boundSource(
         let valueBytes = 0;
         let safeFloatMask = allFloatMask;
         let totalRows = 0;
+        let segmentRows = 0;
         let remaining = source.rows;
         let allHit = true;
         for (let at = 0; at < visits; at++) {
@@ -461,6 +476,7 @@ export function boundSource(
             rows,
             windowBytes,
             target,
+            rowTarget,
             batchRowsKey,
             single,
             bitmapBytes,
@@ -487,12 +503,15 @@ export function boundSource(
           if (hit.valueBytes > valueBytes) valueBytes = hit.valueBytes;
           safeFloatMask &= hit.safeFloatMask;
           totalRows += hit.rowCount;
+          segmentRows = Math.max(segmentRows, rows);
         }
         if (allHit) {
           if (totalRows > SAFE_FLOAT_MAX_ROWS) safeFloatMask = 0;
           return {
             ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
             ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
+            segmentRows,
+            groupRows: segmentRows,
             bytes: maximum,
             io,
             progress: Math.max(65536, 4 * largestValue),
@@ -582,6 +601,8 @@ export function boundSource(
       valueBytes = 0,
       safeFloatMask = allFloatMask,
       totalRows = 0,
+      segmentRows = 0,
+      groupRows = 0,
       remaining = source.rows;
     // Only the segments the source lists, when it lists them (a key read's, in ascending order):
     // the others are never touched, so a view that builds its segment wrappers on demand (a point
@@ -626,6 +647,8 @@ export function boundSource(
           ? Math.min(segment.rowCount, remaining ?? segment.rowCount)
           : segment.rowCount;
       if (remaining !== null) remaining = live === undefined ? null : Math.max(0, remaining - live);
+      segmentRows = Math.max(segmentRows, rows);
+      if (segment.kind === "group") groupRows = Math.max(groupRows, rows);
       if (segment.kind === "memory") {
         hasMemorySegment = true;
         safeFloatMask = 0;
@@ -687,8 +710,15 @@ export function boundSource(
                       ),
                     )
                   : null;
+              // It also counts rows that this view does not see, such as those of a refused
+              // statement: a wide one says nothing about the few rows of an unpublished chunk.
               const summary =
-                oneRow || rows > BATCH_ROWS || (read?.residentBytes ?? 0) > 0 ? read : null;
+                read !== null &&
+                (rows > BATCH_ROWS ||
+                  read.residentBytes > 0 ||
+                  (oneRow && read.rowBytes <= WIDE_SUMMARY_BYTES))
+                  ? read
+                  : null;
               if (summary !== null) {
                 totalOutput += Math.min(summary.totalBytes, Math.max(0, target - totalOutput));
                 largestOutput = Math.max(largestOutput, summary.rowBytes);
@@ -833,6 +863,7 @@ export function boundSource(
               rows,
               windowBytes,
               target,
+              rowTarget,
               batchRowsKey,
               single,
               segBitmapBytes,
@@ -1103,6 +1134,11 @@ export function boundSource(
               if (bytes > segValueBytes) segValueBytes = bytes;
               if (bytes > valueBytes) valueBytes = bytes;
             };
+            /** The longest dictionary or page of each column: no value in it is longer. */
+            const longest = new Array<number>(source.columns.length).fill(0);
+            const noteLongest = (c: number, bytes: number): void => {
+              longest[c] = Math.max(longest[c] ?? 0, bytes);
+            };
             const addWindowBytes = (
               first: number,
               last: number,
@@ -1186,6 +1222,7 @@ export function boundSource(
                                 const dictionaryBytes =
                                   2 * dictionary.length + 4 * dictionary.rowCount + 1024;
                                 dictionaries += dictionaryBytes;
+                                noteLongest(c, dictionary.length);
                                 noteValue(single ? dictionary.length : dictionaryBytes);
                                 noteIo(dictionary.length);
                               }
@@ -1205,6 +1242,7 @@ export function boundSource(
                                   encoded + encoded + (isWide64 ? 8 * page.rowCount : 0) + 1024;
                                 noteIo(encoded);
                                 noteValue(encoded);
+                                noteLongest(c, encoded);
                                 if (source.selectedRow) {
                                   selectedHeld = Math.max(selectedHeld, pageHeld);
                                   selectedEncoded = Math.max(selectedEncoded, encoded);
@@ -1276,6 +1314,7 @@ export function boundSource(
                     : dictionary.length;
                   const dictionaryBytes = dictionary.length + raw + 4 * dictionary.rowCount + 1024;
                   dictionaries += dictionaryBytes;
+                  noteLongest(c, raw);
                   const decoded = question.longestValue
                     ? yield* readValue(reader.loadDictionary())
                     : null;
@@ -1333,6 +1372,7 @@ export function boundSource(
                     }
                   }
                   if (!page.largeRegion && !question.longestValue) noteValue(raw);
+                  noteLongest(c, raw);
                   const pageHeld = encoded + raw + lane + 1024;
                   if (source.selectedRow) {
                     selectedHeld = Math.max(selectedHeld, pageHeld);
@@ -1403,11 +1443,15 @@ export function boundSource(
                 0,
               );
               // The recipe already reserves one target of output; add the fixed arrays and
-              // resize overlap here, rather than reserving that same target twice.
-              const variableOutput = source.types.some((type) =>
+              // resize overlap here, rather than reserving that same target twice. A row wider than
+              // a target below the full one is a batch of its own.
+              const variable = source.types.map((type) =>
                 ["text", "bytes", "decimal", "array", "json", "enum"].includes(type.kind),
               );
-              const output = 2 * fixed + (variableOutput ? target : 0);
+              const row = longest.reduce((sum, bytes, c) => sum + (variable[c] ? bytes : 0), 0);
+              const output =
+                2 * fixed +
+                (variable.includes(true) ? Math.max(target, Math.min(rowTarget, row)) : 0);
               for (let w = 0; w < windows; w++) {
                 const v = values[w] ?? 0;
                 segLargestValue = Math.max(segLargestValue, v);
@@ -1518,6 +1562,8 @@ export function boundSource(
     return {
       ...(source.batchRows === undefined ? {} : { batchRows: source.batchRows }),
       ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
+      segmentRows,
+      groupRows,
       bytes: maximum,
       io,
       progress: Math.max(65536, 4 * largestValue),
@@ -1534,25 +1580,26 @@ export function boundSource(
   }
 }
 
-/** The shortest read interval worth its per-interval work. */
-const MIN_SPAN_ROWS = 16;
+/** A read interval that holds less than this saves no memory worth its per-interval work. */
+export const LEAST_INTERVAL_BYTES = 256 * 1024;
 
 /**
  * `boundSource` with a read interval that holds about `most` bytes, where a whole batch of the
  * source's rows holds more. 2,048 rows of 1.6 KB hold 6.7 MB of pages: two such scans at a 32 MiB
  * cap left a join no memory for one build row, and out-of-line values put the read over the cap,
  * which then went one row at a time. Sizing repeats only for sources over `most`, and each stored
- * group's result is cached.
+ * group's result is cached. `most` is `LEAST_INTERVAL_BYTES` at least, so an interval of very few
+ * rows is one of very wide rows.
  */
 export function boundSpan(
   most: number,
   size: (spanRows: number) => MaybePromise<ReadBound>,
 ): MaybePromise<ReadBound> {
   const shrink = (bound: ReadBound): MaybePromise<ReadBound> => {
-    const span = bound.spanRows ?? BATCH_ROWS;
-    if (bound.bytes <= most || span <= MIN_SPAN_ROWS) return bound;
+    const span = Math.min(bound.spanRows ?? BATCH_ROWS, bound.segmentRows ?? BATCH_ROWS);
+    if (bound.bytes <= most || span <= 1) return bound;
     const fits = 2 ** Math.floor(Math.log2((span * most) / bound.bytes));
-    const next = size(Math.max(MIN_SPAN_ROWS, Math.min(span / 2, fits)));
+    const next = size(Math.max(1, Math.min(Math.floor(span / 2), fits)));
     // What does not shrink with the interval (directories, one large value) ends the search.
     const take = (shorter: ReadBound): MaybePromise<ReadBound> =>
       4 * shorter.bytes > 3 * bound.bytes ? bound : shrink(shorter);

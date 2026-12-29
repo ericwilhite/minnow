@@ -7,6 +7,8 @@ export const STEP_LOANS_REFUSAL_REACH = [
   "capacity boundary and retry succeed",
   "abort has precedence",
   "closed has precedence",
+  "two loans out at once",
+  "a second loan past the lane is refused",
 ] as const;
 
 /** Moving an existing allocation changes ownership, never capacity or the progress reserve. */

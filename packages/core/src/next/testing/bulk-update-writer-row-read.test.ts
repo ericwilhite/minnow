@@ -7,7 +7,7 @@
  * the writer runs no work of its own, what the writer keeps is what stays
  * (`LentHoldings.retained`, `WriteCredits.retainedWhileOpen`); the rest must really come back.
  *
- * At the default 256 MiB cap with 60 rows of 5 MiB, a bulk UPDATE refused, smaller UPDATEs and
+ * At a 256 MiB cap with 60 rows of 5 MiB, a bulk UPDATE refused, smaller UPDATEs and
  * reads, and then the bulk UPDATE again must not hang or queue later statements behind it: the
  * writer's figure must include FTS mutation records an UPDATE leaves on the writer's metadata
  * account until a publication covers them (1 KiB here). The
@@ -184,7 +184,7 @@ it.each(sequences)(
 
 /** The production owner (`openOwner` over a memory backend) and a client over a real port. */
 async function productionOwner() {
-  const owner = await openOwner({ backend: new MemoryBackend() });
+  const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 256 * MiB });
   const closers: Array<() => void> = [];
   /** Another client of the same owner, over its own port (another tab). */
   const connect = async () => {

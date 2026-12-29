@@ -3,7 +3,7 @@ import type { ProtocolClient } from "./client.js";
 
 interface Waiting {
   /** The next attempt can only work once this much is free of `limit`. */
-  readonly bytes: number;
+  readonly bytes: () => number;
   readonly limit: number;
   /**
    * What waits: an `update` of a result already shown goes first. A `first` result is held only
@@ -65,7 +65,12 @@ export class LiveAccount {
    * Resolves once `bytes` of `limit` are free, or when `signal` aborts. With false: a first result
    * has no room and nothing at work will make any.
    */
-  room(bytes: number, limit: number, kind: Waiting["kind"], signal: AbortSignal): Promise<boolean> {
+  room(
+    bytes: () => number,
+    limit: number,
+    kind: Waiting["kind"],
+    signal: AbortSignal,
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       const wake = (room: boolean) => {
         this.#waiting.delete(waiting);
@@ -96,12 +101,12 @@ export class LiveAccount {
         next = null;
         for (const waiting of this.#waiting)
           if (
-            this.used + asked + waiting.bytes <= waiting.limit &&
+            this.used + asked + waiting.bytes() <= waiting.limit &&
             (next === null || (next.kind !== "update" && waiting.kind === "update"))
           )
             next = waiting;
         next?.wake(true);
-        asked += next?.bytes ?? 0;
+        asked += next?.bytes() ?? 0;
       } while (next?.kind === "unheld");
       if (asked === 0 && this.#working === 0)
         for (const waiting of [...this.#waiting]) if (waiting.kind === "first") waiting.wake(false);

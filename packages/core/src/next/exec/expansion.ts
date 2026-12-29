@@ -37,6 +37,7 @@ import {
   type InputSizes,
 } from "./input-size-plan.js";
 import { BATCH_ROWS } from "../vector/vector.js";
+import type { PhysicalType } from "../types.js";
 import type { ParameterValue } from "./executor.js";
 import { childrenOf } from "./recursive.js";
 import type { Program, QueryRuntime } from "./run.js";
@@ -113,12 +114,51 @@ function sitesOf(root: Rel, evaluates: (expr: ScalarExpr) => boolean): readonly 
 
 /** Whether `site` computes a text, bytes, JSON or array value: as wide as what it reads. */
 export function makesValues(site: Site): boolean {
-  const visit = (expr: ScalarExpr): boolean =>
-    (expr.op !== "column" &&
-      expr.op !== "literal" &&
-      ["text", "bytes", "json", "array"].includes(expr.type.kind)) ||
-    operandsOf(expr).some(visit);
-  return siteExprs(site).some(visit);
+  return siteExprs(site).some(makesValue);
+}
+const holdsAnyWidth = (type: PhysicalType): boolean =>
+  ["text", "bytes", "json", "array"].includes(type.kind);
+function makesValue(expr: ScalarExpr): boolean {
+  return (
+    (expr.op !== "column" && expr.op !== "literal" && holdsAnyWidth(expr.type)) ||
+    operandsOf(expr).some(makesValue)
+  );
+}
+
+/** Aggregates whose value is one of those they read. */
+const PICKS_A_VALUE = new Set(["min", "max", "single_value", "mode", "percentile_disc"]);
+
+/** Whether `rel` can make a value wider than those it reads. True where that is not known. */
+export function widensValues(rel: Rel): boolean {
+  switch (rel.op) {
+    case "scan":
+    case "fetch":
+    case "keyLookup":
+    case "indexRange":
+    case "fts":
+    case "series":
+    case "sort":
+    case "limit":
+    case "distinct":
+    case "setOp":
+      return false;
+    case "filter":
+    case "project":
+      return makesValues(rel);
+    case "join":
+      return [rel.residual, rel.filter ?? null, ...rel.leftKeys, ...rel.rightKeys].some(
+        (expr) => expr !== null && makesValue(expr),
+      );
+    case "aggregate":
+      return rel.aggregates.some(
+        (call) =>
+          (holdsAnyWidth(call.type) && !PICKS_A_VALUE.has(call.fn)) || call.args.some(makesValue),
+      );
+    case "window":
+      return rel.functions.some((call) => holdsAnyWidth(call.type));
+    default:
+      return true;
+  }
 }
 
 /** An integer literal's value; null for any other expression. */
@@ -410,6 +450,13 @@ function* rowBounds(
         found.set(column, 4 * type.maxLength);
         continue;
       }
+      const rows = runtime.storedRows(rel.tableId);
+      if (rows === 0) {
+        found.set(column, 0);
+        continue;
+      }
+      // A few rows are bounded by the pages that hold them, whose directories are read anyway.
+      const few = rows !== null && rows < BATCH_ROWS;
       const bound = yield* readValue(
         boundSource(
           runtime.sourceView(),
@@ -421,6 +468,7 @@ function* rowBounds(
             // One row's values: a memtable reports its widest row, a stored group its widest
             // out-of-line value. Neither reads a value.
             batchRows: 1,
+            ...(few ? { singleValueBound: true, coarseValue: true } : {}),
             stagingBytes: 0,
             windowBytes: 0,
             rows: null,
@@ -433,7 +481,12 @@ function* rowBounds(
       );
       // `progress` is four copies of that value. A stored group keeps values up to
       // `LARGE_VALUE_BYTES` in its pages without recording how wide they are.
-      found.set(column, Math.max(bound.progress / 4, LARGE_VALUE_BYTES));
+      found.set(
+        column,
+        few && bound.valueBytes !== undefined
+          ? bound.valueBytes
+          : Math.max(bound.progress / 4, LARGE_VALUE_BYTES),
+      );
     }
   }
   measured = true;

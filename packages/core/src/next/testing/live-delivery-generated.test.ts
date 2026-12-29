@@ -191,7 +191,7 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
               expect(Object.keys(row)).toEqual(Object.keys(whole ?? {}));
               if (!sameLiveValue(row, whole)) expect(row).toEqual(whole);
               const old = places.get(keyed ? String(row.id) : at);
-              if (renamed && (!keyed || !reset))
+              if (renamed)
                 expect(row === old, "the object of a row is kept when nothing in it changed").toBe(
                   old !== undefined && sameLiveValue(old, whole),
                 );
@@ -199,6 +199,8 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
                 if (value instanceof Uint8Array)
                   expect(value.byteLength).toBe(value.buffer.byteLength);
             }
+            if (keyed && reset && now.status === "ready" && renamed)
+              expect(now).toMatchObject({ changes: [], patch: { type: "reset" }, reset: true });
             before.forEach((row, at) => {
               if (!sameLiveValue(row, copies[at])) expect(row).toEqual(copies[at]);
             });

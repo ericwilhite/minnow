@@ -721,6 +721,12 @@ export const ROW_WAIT_RECLAIM_REACH = [
   "its metadata minimum waited beside its holdings",
 ] as const;
 
+/** Reads after an UPDATE that memory refused. */
+export const READ_AFTER_REFUSAL_REACH = [
+  "refused before its first row",
+  "refused after it staged rows",
+] as const;
+
 /** Sequence effects are checked when executed; session reads and unexecuted calls stay allowed. */
 export const OWNER_SEQUENCE_EFFECT_STATES = [
   "currval",

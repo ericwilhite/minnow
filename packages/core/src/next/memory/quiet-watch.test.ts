@@ -182,6 +182,19 @@ it("refuses a reader beside an idle writer that gives nothing back", async () =>
   expect(await after(ask("reader", SHORT))).toMatchObject(refused);
 });
 
+it("refuses a reader beside idle credit that whoever comes first may use", async () => {
+  const { governor, hold, ask } = await setup();
+  const credit = 4096;
+  const pool = await hold("shared idle credit", 0);
+  const phase = await hold("phase", credit);
+  expect(governor.transferCredit(phase, pool, credit)).toBe(true);
+  phase.close();
+  await governor.admitGroup({ label: "register", idleCredit: pool, grants: [] });
+  // It is served from that credit too, and lacks as much as without it.
+  expect(await after(ask("reader", SHORT + credit))).toMatchObject(refused);
+  expect(pool.held).toBe(credit);
+});
+
 it.each<[string, (test: Awaited<ReturnType<typeof setup>>) => Promise<() => void>]>([
   [
     "another query runs",
@@ -369,6 +382,17 @@ it("refuses the statement with the writer's turn beside a parked cursor, to be t
   const wait = ask("query#1/buffers", SHORT - 4 * MiB, statement([]));
   expect(await after(wait)).toMatchObject({ ...refused, overCap: false });
   unpark();
+});
+
+it("refuses a statement beside what a cache cannot give back yet, to be tried again", async () => {
+  const { governor, ask, statement } = await setup();
+  // As a live result that its page has not acknowledged.
+  const cache = governor.registerCache({ evictableBytes: 0, evict: () => 0 });
+  expect(cache.charge(4 * MiB)).toBe(true);
+  const wait = ask("query#1/buffers", SHORT - 4 * MiB, statement([]));
+  expect(await after(wait)).toMatchObject({ ...refused, overCap: false });
+  cache.release(4 * MiB);
+  expect(await after(ask("query#1/buffers", SHORT - 4 * MiB, statement([])))).toBe("served");
 });
 
 it("goes on waiting while a query it asked for memory still spills", async () => {

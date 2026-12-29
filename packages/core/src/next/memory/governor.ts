@@ -377,6 +377,8 @@ export interface MemoryGovernor {
   readonly passingBytes?: number;
   readonly loanedBytes?: number;
   readonly evictableCacheBytes?: number;
+  /** What the registered caches hold until an outside event (`EvictableCache.pinnedBytes`). */
+  readonly pinnedCacheBytes?: number;
   /** What parked cursors and other outside callers hold (`waitForCaller`). */
   readonly callerHeldBytes?: number;
   /** Bytes held by other active grants, parked cursors, and pinned caches outside `holdings`. */
@@ -507,6 +509,12 @@ export interface MemoryGovernor {
      */
     unregister?(): void;
   };
+  /**
+   * Calls `listener` whenever memory was given back, whoever held it: for work that was refused and
+   * waits in no queue here. It runs inside the release, so it may only take note. Returns the
+   * unregistration. Optional for wrapping governors.
+   */
+  watchFreed?(listener: () => void): () => void;
   /**
    * Notifies `onBlocked` with a transient `MemoryAdmissionError` whenever a queued holder-growth
    * request on `chain` (background owner work without `statementWaits`) cannot be served because
@@ -2755,12 +2763,13 @@ export class Governor implements MemoryGovernor {
    * is served once the statement it waits for is refused. Running work (another statement, a
    * flush, a merge, an export) holds a grant while it runs, and nothing is refused beside it. A
    * grant that keeps only idle credit counts as running too (a query between batches keeps its
-   * minimum). Three kinds of holder are not running:
+   * minimum). Four kinds of holder are not running:
    * - the statement itself and the writer it holds: it waits (`QuietOwner.keeps`);
    * - every other waiting request, and what it keeps: it frees nothing while it waits (so a
    *   reader queued behind a bulk write beside a live query is not counted as running work);
    * - what only an outside caller frees: a cursor whose client has not taken its frames
    *   (`waitForCaller`), and the caches' pinned bytes (live queries).
+   * - idle credit that the queries running in phases share: the head of the queue has it already.
    *
    * One wait is left: a statement without the writer's turn waits for an open transaction whose
    * caller has the next move, since its idle timeout ends it.
@@ -2790,7 +2799,7 @@ export class Governor implements MemoryGovernor {
       const callersTransaction =
         owner.idleTransaction() || writer.grants.some((grant) => parked.has(grant as GrantImpl));
       for (const grant of this.#grants) {
-        if (grant.closed || grant.held === 0) continue;
+        if (grant.closed || grant.held === 0 || this.#idleCredit.has(grant)) continue;
         if (!keeps.has(grant) && !this.#permanentGrants.has(grant) && !parked.has(grant))
           return null;
       }
@@ -2860,8 +2869,8 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Transient (`overCap: false`) when closing the open cursors and live queries would make room,
-   * or room in a full browser storage would (`#passingBytes`), deterministic (`overCap`)
-   * otherwise. */
+   * or what a cache holds and cannot give back yet (a live result its page has not acknowledged),
+   * or room in a full browser storage (`#passingBytes`), deterministic (`overCap`) otherwise. */
   #quietRefusal(
     label: string,
     bytes: number,
@@ -2875,7 +2884,14 @@ export class Governor implements MemoryGovernor {
       );
     const free = room(0);
     const otherWork = this.otherWorkHeldBytes(holdings) + this.#parkedPinsBeside(holdings);
-    if (otherWork > 0 && room(otherWork) >= bytes) return new BesideOthersError(label, bytes, free);
+    let cached = -this.pinnedCacheBytes;
+    for (const held of this.#cacheHeld.values()) cached += held;
+    if (
+      otherWork + cached > 0 &&
+      room(otherWork + cached) >= bytes &&
+      bytes <= this.usableCapacity(includesProgress)
+    )
+      return new BesideOthersError(label, bytes, free);
     const passing = this.#passingBytes;
     return passing > 0 && room(otherWork + passing) >= bytes
       ? new MemoryAdmissionError(label, bytes, free, STORAGE_FULL_HOLDS)
@@ -4086,6 +4102,15 @@ export class Governor implements MemoryGovernor {
             request.reclaimTried = false;
           }
     this.#drain();
+    if (this.#freedWatchers.size > 0) for (const listener of this.#freedWatchers) listener();
+  }
+
+  readonly #freedWatchers = new Set<() => void>();
+  watchFreed(listener: () => void): () => void {
+    this.#freedWatchers.add(listener);
+    return () => {
+      this.#freedWatchers.delete(listener);
+    };
   }
 
   forget(grant: GrantImpl): void {
