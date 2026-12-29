@@ -13,10 +13,6 @@ import { StorageCore } from "./storage-core.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- original receiver retained
 const admit = QueryRuntime.prototype.admit;
 const ProjectOperator = filter.ProjectOperator;
-// eslint-disable-next-line @typescript-eslint/unbound-method -- getter called with its original receiver
-const closed = Object.getOwnPropertyDescriptor(ProjectOperator.prototype, "closed")?.get as (
-  this: filter.ProjectOperator,
-) => void | Promise<void>;
 const originalStackLimit = Error.stackTraceLimit;
 afterEach(() => {
   vi.restoreAllMocks();
@@ -47,12 +43,7 @@ it.each(seedsFor("executor-expression-fence", [0xb7bb, 0xb7bc]))(
             const paused = new Promise<void>((resolve) => {
               resume = resolve;
             });
-            let fenceRequested: () => void = () => undefined;
-            const closing = new Promise<void>((resolve) => {
-              fenceRequested = resolve;
-            });
             let helper: filter.ProjectOperator | undefined;
-            let helperFence: Promise<void> | undefined;
             let pushes = 0;
             const restores: Array<() => void> = [];
             const controller = new AbortController();
@@ -106,17 +97,6 @@ it.each(seedsFor("executor-expression-fence", [0xb7bb, 0xb7bc]))(
               }
               return project;
             });
-            const closedMock = vi
-              .spyOn(ProjectOperator.prototype, "closed", "get")
-              .mockImplementation(function (this: filter.ProjectOperator) {
-                const pending = closed.call(this);
-                if (this === helper) {
-                  expect(pipeline.isPromise(pending)).toBe(true);
-                  if (pipeline.isPromise(pending)) helperFence = pending;
-                  fenceRequested();
-                }
-                return pending;
-              });
             const prepareMock = vi.spyOn(core.executor, "prepare").mockImplementation((plan) => {
               const q = prepare(plan);
               return {
@@ -144,7 +124,10 @@ it.each(seedsFor("executor-expression-fence", [0xb7bb, 0xb7bc]))(
               expect(helper).toBeDefined();
               const pushesBeforeCancel = pushes;
               run.execution.cancel();
-              await Promise.race([closing, unexpectedSettlement]);
+              // All that a cancel does without waiting for the helper is done after these.
+              for (let task = 0; task < 20; task++) await pipeline.yieldTask();
+              const helperFence = helper?.closed;
+              expect(pipeline.isPromise(helperFence), "the helper has not ended").toBe(true);
               expect(
                 settled,
                 "execution must retain compiler resources until the helper exits its borrow",
@@ -174,7 +157,6 @@ it.each(seedsFor("executor-expression-fence", [0xb7bb, 0xb7bc]))(
               run.release();
               prepareMock.mockRestore();
               dueMock.mockRestore();
-              closedMock.mockRestore();
               projectMock.mockRestore();
               for (const restore of restores) restore();
               admitMock.mockRestore();

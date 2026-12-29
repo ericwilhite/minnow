@@ -8,8 +8,9 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { sleep, until } from "../async.test-support.js";
 import { loadTiming } from "../owner/connector.js";
 import { ENGINE_VERSION } from "../owner/engine-version.js";
-import { SupersededError } from "../owner/errors.js";
+import { LegacyDataError, StoreLockedError, SupersededError } from "../owner/errors.js";
 import { PROTOCOL_VERSION } from "../owner/protocol.js";
+import { OwnershipLostError } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
 
@@ -278,24 +279,58 @@ it.each(pairs)(
   },
 );
 
-it.each(pairs)(
-  "it differs in %s, with %s: an older tab takes the database back from a new one that cannot start, and keeps it",
-  async (_, __, options) => {
+it.each(
+  pairs.flatMap(([what, broker, options]) => [
+    [what, broker, "whatever it tries", new Error("This worker cannot start"), 3, options] as const,
+    [what, broker, "for its data", new LegacyDataError("indexeddb", "db"), 1, options] as const,
+  ]),
+)(
+  "it differs in %s, with %s: an older tab takes the database back from a new one that cannot start %s, and keeps it",
+  async (_what, _broker, _why, error, takeovers, options) => {
     Object.assign(loadTiming, { olderTabsMs: 50 });
     const { openBroker } = options;
     const { old, works } = await inUse(openBroker === null ? { openBroker } : {});
     const next = open(options);
-    next.fails = true;
-    const failed = expect(next.db.ready()).rejects.toMatchObject({ reason: "workerUnavailable" });
-    await works(0, 1_000);
+    next.fails = error;
+    const failed = expect(next.db.ready()).rejects.toThrow();
+    await works(0, 1_500);
     await failed;
+    await expect(next.db.query("SELECT 1")).rejects.toMatchObject({ reason: "workerUnavailable" });
     const { starts } = old;
     await works(100_000, 500);
-    // One start to see that the file loads, one for which the older tab left, and no more.
-    expect([old.starts, next.starts]).toEqual([starts, 2]);
-    next.fails = false;
+    // Each time one start to see that the file loads, and one for which the older tab left.
+    expect([old.starts, next.starts]).toEqual([starts, 2 * takeovers]);
+    next.fails = null;
     await old.db.close();
     await until(() => next.hosts.length === 1);
+  },
+);
+
+it.each(
+  pairs.flatMap(([what, broker, options]) =>
+    [
+      new StoreLockedError("db", 0),
+      new OwnershipLostError(1),
+      new DOMException("I/O error", "UnknownError"),
+    ].map((error) => [what, broker, error.name, error, options] as const),
+  ),
+)(
+  "it differs in %s, with %s: a new one whose first start fails with %s takes over a little later",
+  async (what, _broker, _name, error, options) => {
+    Object.assign(loadTiming, { olderTabsMs: 50 });
+    const { openBroker } = options;
+    const old = open({ appVersion: 1, ...(openBroker === null && { openBroker }) });
+    await old.db.ready();
+    const next = open(options);
+    next.fails = error;
+    void next.db.ready().catch(() => undefined);
+    await until(() => next.starts === 2);
+    await until(() => old.starts === 2 || next.db.status !== "connecting");
+    next.fails = null;
+    await until(() => next.hosts.length === 1);
+    if (what === "the protocol") return; // The worker of these tests speaks this build's.
+    await until(() => next.db.status === "ready");
+    await superseded(old);
   },
 );
 

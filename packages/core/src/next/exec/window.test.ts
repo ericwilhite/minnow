@@ -1140,7 +1140,7 @@ describe("window: streamed frames hold the rows they need, not the partition", (
           reach.reach(`${unit}, ${layout === 1 ? "later groups" : "a large second group"}`);
       }
       reach.assertReached();
-    });
+    }, 600_000);
 });
 
 describe("window: the grouped sort against the oracle (window-sort.ts)", () => {

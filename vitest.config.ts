@@ -127,6 +127,8 @@ export default defineConfig({
             reachUnions,
           ],
           setupFiles: [
+            // A decode takes no more than was reserved for it.
+            "scripts/column-target.setup.ts",
             // A governor wait with no progress for this long fails, naming every holder.
             ...(process.env.MINNOW_GOVERNOR_STALL_MS ? ["scripts/governor-stall.setup.ts"] : []),
           ],

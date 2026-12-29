@@ -400,8 +400,8 @@ written by 0.x or a beta are refused and left unchanged.
   your own that older tabs cannot work with, such as a renamed column. An older tab leaves only
   for a tab whose worker file loads, and takes the database back if that worker does not start. A tab
   whose worker file a deploy removed from the server lets another tab run the database, or reloads:
-  `SupersededError` then has the `reason` `"workerUnavailable"`. A worker file that takes up to two
-  minutes to download loads in the end. See
+  `SupersededError` then has the `reason` `"workerUnavailable"`. A worker file
+  that downloads slowly is waited for as long as data arrives. See
   [Different builds](/docs/engine/workers#different-builds) and
   [Slow networks](/docs/engine/workers#slow-networks).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
@@ -702,6 +702,31 @@ written by 0.x or a beta are refused and left unchanged.
   makes sure that what it found is on disk.
 - **Repeated sequence values (`@minnowdb/core`).** After a storage error at one exact moment, `nextval()`
   and generated keys could give out the same values again. They no longer do.
+- **Joins with a text condition under memory pressure (`@minnowdb/core`).** A join condition that builds
+  text, such as `a.s = 'x' || b.n::text`, could fail with `53200` for a few bytes while other queries
+  held the memory. So could `round()` and `trunc()` of numbers past 15 digits in such a condition. They
+  now use the room the join has reserved.
+- **Recursive `UNION` too large for the memory cap (`@minnowdb/core`).** The `MemoryAdmissionError` could
+  have `overCap: false`, which says that a later try can succeed. It is now `true` when no other work
+  holds the memory.
+- **Queries with many joins were refused for memory (`@minnowdb/core`).** One wide table, or one JSON
+  object built from a joined row, made every operator of the query reserve room for its widest row.
+  Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
+  operator now reserves room for the rows it reads, and a scan of a small table no longer reserves a
+  whole batch.
+- **Smaller buffers when a query needs many (`@minnowdb/core`).** The inputs that a join or a `UNION`
+  reads one after the other now use the same memory. A query with many joins starts them with small
+  buffers, which grow with the rows, and its scans read smaller batches before the query is refused. A
+  subquery that finds no memory because its own query holds it no longer fails: the query starts again
+  and computes the subquery first.
+- **Wide rows under small memory caps (`@minnowdb/core`).** A query over rows of hundreds of kilobytes
+  could run at one memory cap and fail with `53200` at some larger caps below 64 MiB. A query that runs
+  alone at one cap now runs at every larger one.
+- **Queries that repeat a subquery (`@minnowdb/core`).** A filter with many conditions that contain the
+  same `EXISTS` or `IN` subquery made the query reserve memory for each copy, and failed with `53200`
+  even over empty tables. The groups, distinct rows, and windows that a query repeats are now one part
+  of its plan, with one reservation, and run once. Rows that do not fit a sixteenth of the memory cap go
+  to temporary storage; before, each place that used them computed them again.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`

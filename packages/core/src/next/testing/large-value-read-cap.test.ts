@@ -5,12 +5,12 @@
  * is served). A stored scan decoding an out-of-line value holds two copies of it at once: the value
  * assembled from its parts and its decoded output (exec/table-scan.ts `#workingSet`), plus one read
  * step (page/read-bounds.ts `LARGE_VALUE_COPIES`). Its bound counted four, so a legal 64 MiB value
- * inserted at the default 256 MiB cap was refused (53200, 275–342 MB asked) by `length(body)`,
+ * inserted at a 256 MiB cap was refused (53200, 275–342 MB asked) by `length(body)`,
  * `SELECT body` and `LIKE` once its row flushed: the database could write a row it could not read.
  * A statement whose four-copy minimum passes the cap is now sized again at two copies
  * (`compactValues`, exec/plan.ts) before it is refused.
  *
- * At the default 256 MiB cap a value of exactly `MAX_VALUE_BYTES` (text and bytea), and at a 64 MiB
+ * At a 256 MiB cap a value of exactly `MAX_VALUE_BYTES` (text and bytea), and at a 64 MiB
  * cap a 16 MiB one, is inserted with `db.insert` and read (length, the value by key and by scan,
  * a LIKE filter; text also by `length()`) from the memtable, after a flush, after an UPDATE of another column, and after a
  * reopen at the same cap; then it is deleted. One byte past the limit is refused with 54000 at
@@ -56,7 +56,7 @@ it.each(cases)(
     const value = kind === "text" ? "w".repeat(size) : new Uint8Array(size).fill(0x77);
     const length = (read: unknown): number =>
       kind === "text" ? (read as string).length : (read as Uint8Array).byteLength;
-    // The default cap is the harness governor's own (256 MiB); a smaller one replaces it.
+    // The harness governor's own cap is 256 MiB; a smaller one replaces it.
     const options = cap === 256 ? {} : { capBytes: cap * MiB };
     let owner = await publicOwner(options);
     expect(owner.core.harness.governor.capBytes).toBe(cap * MiB);
