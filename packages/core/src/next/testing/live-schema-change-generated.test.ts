@@ -5,12 +5,16 @@
  * cannot): when all is quiet, each shows what the same ordinary query returns, or an error that a
  * fresh live query gives too. A schema change makes every query plan again: that is no change of
  * its rows, and must not cost it the room it had.
+ *
+ * And whatever refuses its run, its subscriber hears of it after five seconds (`live/constants.ts`
+ * `LIVE_REFUSAL_GRACE_MS`), unless it did not get its turn yet.
  */
 import { afterAll, expect, it, vi } from "vitest";
 import { until as pollUntil } from "../async.test-support.js";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 180_000 });
@@ -178,3 +182,84 @@ for (const seed of seedsFor(
     }
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
+
+it("says after five seconds that it was refused, whatever small thing its run asked for", async () => {
+  const real = performance.now.bind(performance);
+  let ahead = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const owner = await publicOwner({ capBytes: CAP });
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const live = owner.engine.live ?? expect.unreachable("no live runtime");
+  const quiet = () =>
+    live.stats.dirty + live.stats.running + live.stats.waiting === 0 &&
+    live.seenLsn === live.feed.probe();
+  const open = async (sql: string, params: ReadonlyArray<string | number>) => {
+    const store = db.liveQuery(sql, params);
+    store.subscribe(() => undefined);
+    await pollUntil(() => store.getSnapshot().status === "ready" && quiet(), 25_000, 5);
+    return store;
+  };
+  /** Lets seconds of the runtime's clock go by until `done`; returns how many. */
+  const seconds = async (most: number, done: (at: number) => boolean | Promise<boolean>) => {
+    for (let at = 0; ; at++) {
+      await pollUntil(quiet, 25_000, 2);
+      if ((await done(at)) || at === most) return at;
+      ahead += 1_000;
+      vi.advanceTimersByTime(1_000);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    await db.execute("CREATE TABLE u (n INTEGER PRIMARY KEY)");
+    await db.execute(
+      "INSERT INTO t SELECT i, repeat('x', 20000) || i FROM generate_series(1, 200) g(i)",
+    );
+    // It keeps this much of the share for as long as it is open.
+    const other = await open("SELECT id FROM t WHERE v = $1", ["p".repeat(1 << 20)]);
+    const store = await open("SELECT id, v FROM t ORDER BY id", []);
+    // Many more are open, so that no number of runs says before the time does that it was passed.
+    const still = [];
+    for (let at = 0; at < 12; at++) still.push(await open("SELECT v FROM t WHERE id = $1", [at]));
+    // Results of this one go out all the time.
+    const moving = await open("SELECT max(n) AS n FROM u", []);
+    const move = async (n: number) => {
+      await db.execute("INSERT INTO u VALUES ($1)", [n]);
+      await pollUntil(() => moving.getSnapshot().rows[0]?.n === n, 25_000, 2);
+    };
+    await move(1);
+    await pollUntil(quiet, 25_000, 2);
+    // The result has room. What its run asks for after that, here for the key changes since the
+    // last result, has none beside what the other query keeps.
+    const loaded = live.feed.probe();
+    const planted = vi.spyOn(live.feed, "rekeysSince").mockImplementation((after) => ({
+      reset: false,
+      rekeys: after < loaded ? [{ bytes: 4 << 20 } as KeyChangeRun] : [],
+    }));
+    await db.execute("DELETE FROM t WHERE id > 190");
+    const waited = await seconds(12, async (at) => {
+      await move(at + 2);
+      return store.getSnapshot().status === "error";
+    });
+    expect(planted).toHaveBeenCalled();
+    expect(store.getSnapshot()).toMatchObject({
+      status: "error",
+      error: { code: "MINNOW_MEMORY_ADMISSION", overCap: false },
+    });
+    expect(store.getSnapshot().rows).toHaveLength(200);
+    expect(waited).toBeGreaterThanOrEqual(4);
+    // Once nothing refuses it any more it runs again by itself.
+    planted.mockRestore();
+    await seconds(12, () => store.getSnapshot().status === "ready");
+    expect(store.getSnapshot()).toMatchObject({ status: "ready" });
+    expect(store.getSnapshot().rows).toHaveLength(190);
+    for (const one of [moving, ...still]) await one.close();
+    await other.close();
+    await store.close();
+  } finally {
+    vi.useRealTimers();
+    await owner.close();
+    clock.mockRestore();
+  }
+});

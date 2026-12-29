@@ -27,6 +27,7 @@ const reach = createReach("a page of live joins on little memory", [
   ...CAPS_MIB.map((cap) => `${String(cap)} MiB`),
   "several runs at once",
   "a statement waits for memory while live queries run",
+  "a slow machine",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -54,9 +55,19 @@ function query(at: number): string {
     WHERE x.n = ${String(at)} ORDER BY y.c5, y.id`;
 }
 
-for (const seed of seedsFor("next-live-page-joins", [0x3a101, 0x3a102, 0x3a103]))
-  it(`42 live joins load and follow every commit (seed ${String(seed)})`, async () => {
+const seeds = seedsFor("next-live-page-joins", [0x3a101, 0x3a102, 0x3a103]);
+const cases = [
+  ...seeds.map((seed) => ({ seed, slow: 1 })),
+  // So many times as slow is the machine by the clock of the live queries. The least memory makes
+  // the longest line.
+  ...seeds.filter((seed) => seed % CAPS_MIB.length === 0).map((seed) => ({ seed, slow: 12 })),
+];
+for (const { seed, slow } of cases)
+  it(`42 live joins load and follow every commit (seed ${String(seed)}${slow > 1 ? `, a machine ${String(slow)} times as slow` : ""})`, async () => {
     reach.beginHistory();
+    if (slow > 1) reach.reach("a slow machine");
+    const real = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => real() * slow);
     const random = mulberry32(seed);
     const cap = CAPS_MIB[seed % CAPS_MIB.length] ?? 40;
     reach.reach(`${String(cap)} MiB`);
@@ -157,5 +168,6 @@ for (const seed of seedsFor("next-live-page-joins", [0x3a101, 0x3a102, 0x3a103])
     } finally {
       for (const close of pages) close();
       await owner.close();
+      clock.mockRestore();
     }
   });

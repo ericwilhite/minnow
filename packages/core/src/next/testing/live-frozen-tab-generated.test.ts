@@ -13,6 +13,7 @@ import { afterAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { LIVE_PROBE_MS, LIVE_UNACKED_DROP_MS } from "../live/constants.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
@@ -508,8 +509,13 @@ it("a query that waits for the room of another says so after five seconds", asyn
   }
 });
 
-for (const grows of [false, true])
-  it(`shown queries whose results ${grows ? "grow and " : ""}go out one after the other do not say that memory is missing`, async () => {
+for (const [grows, computes] of [
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+] as const)
+  it(`shown queries whose results ${grows ? "grow and " : ""}go out one after the other do not say that memory is missing${computes ? ", on a slow machine" : ""}`, async () => {
     reach.beginHistory();
     const capBytes = 32 * MIB,
       rows = 600;
@@ -526,18 +532,36 @@ for (const grows of [false, true])
           const now = store.getSnapshot();
           if (now.status === "error") failed.push(String(now.error));
         });
-      // Each run with a large result takes seconds.
+      // Each run with a large result takes seconds: until a commit is stored, or by itself. The
+      // slow machine needs a minute or more for all of them.
       const { engine } = w.owner;
-      const durable = engine.durable.bind(engine);
+      const durable = engine.durable.bind(engine),
+        openSession = engine.openSession.bind(engine);
       let slow = 0,
         last = -1;
-      vi.spyOn(engine, "durable").mockImplementation((lsn) => {
+      const isNext = () => {
         const { runs, bytes } = w.live.stats;
-        if (runs === last || bytes < capBytes / 10) return durable(lsn);
+        if (runs === last || bytes < capBytes / 10) return false;
         last = runs;
         slow++;
-        return w.pass(grows ? 1_500 : 3_000);
-      });
+        return true;
+      };
+      if (computes)
+        vi.spyOn(engine, "openSession").mockImplementation((...of) => {
+          const session = openSession(...of);
+          if (of[0] === "live" && isNext()) {
+            const begin = session.begin.bind(session);
+            session.begin = async (...how) => {
+              await begin(...how);
+              await w.pass(12_000);
+            };
+          }
+          return session;
+        });
+      else
+        vi.spyOn(engine, "durable").mockImplementation((lsn) =>
+          isNext() ? w.pass(grows ? 1_500 : 3_000) : durable(lsn),
+        );
       await (grows ? w.grow() : w.update(1, rows));
       await vi.waitFor(() => expect(large.every((one) => w.current(one))).toBe(true), 30_000);
       expect(slow).toBeGreaterThanOrEqual(large.length);
@@ -549,3 +573,83 @@ for (const grows of [false, true])
       await w.close([here]);
     }
   });
+
+it("a query that others pass again and again says so, however fast their results are taken", async () => {
+  reach.beginHistory();
+  const capBytes = 32 * MIB,
+    rows = 600;
+  // Its result has room beside none of the small ones.
+  const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * 0.85));
+  const here = await openTab(w.owner);
+  const taken: Array<() => void> = [];
+  try {
+    const large = w.watch(here, rows);
+    const small = Array.from({ length: 2 }, (_, at) => {
+      const one: { sent: number | null; ack: () => void } = { sent: null, ack: () => undefined };
+      const handle = w.live.subscribe(
+        `SELECT * FROM t ORDER BY id LIMIT ${String(rows / 3 - at)}`,
+        [],
+        ({ version }) => void (one.sent = version),
+        () => expect.unreachable("a small one has room"),
+        () => undefined,
+        {},
+      );
+      one.ack = () => {
+        const { sent } = one;
+        one.sent = null;
+        if (sent !== null) handle.ack(sent);
+      };
+      taken.push(() => {
+        handle.close();
+      });
+      return one;
+    });
+    const [first, second] = small;
+    if (first === undefined || second === undefined) throw new Error("Two small ones");
+    const sent = (one: typeof first) =>
+      vi.waitFor(() => expect(one.sent).not.toBeNull(), { timeout: 20_000, interval: 2 });
+    await sent(first);
+    first.ack();
+    await sent(second);
+    second.ack();
+    await w.within(20_000, [large], "loading");
+    await w.update(1, rows);
+    // One of the small results is always on its way, none of them for long.
+    const { runs } = w.live.stats;
+    let one = first,
+      other = second,
+      passed = 0;
+    await sent(one);
+    for (let v = 2; v < 40 && large.store.getSnapshot().status === "ready"; v++) {
+      one.ack();
+      await w.update(v, rows);
+      [one, other] = [other, one];
+      await sent(one);
+      await w.pass(500);
+      passed = w.live.stats.runs - runs;
+    }
+    const said = () => {
+      const now = large.store.getSnapshot();
+      return now.status === "error" ? String(now.error) : now.status;
+    };
+    expect(said()).toMatch(/other live queries hold for their results/u);
+    // Each of the three may run four times before that.
+    expect(passed).toBeGreaterThan(8);
+    expect(passed).toBeLessThan(24);
+    // Its turn comes, and fails for another reason: it says that one.
+    const planted = vi.spyOn(w.owner.engine, "readSet").mockImplementation(() => {
+      throw new MemoryAdmissionError("plan", 2, 1, "needs memory other statements hold");
+    });
+    for (const end of taken.splice(0)) end();
+    for (let at = 0; at < 10 && !said().includes("other statements"); at++) await w.pass(1_000);
+    expect(said()).toMatch(/needs memory other statements hold/u);
+    planted.mockRestore();
+    await w.within(10_000, [large], "the others are closed");
+    w.right();
+    await large.store.close();
+  } finally {
+    vi.restoreAllMocks();
+    for (const end of taken) end();
+    await w.close([here]);
+  }
+});
