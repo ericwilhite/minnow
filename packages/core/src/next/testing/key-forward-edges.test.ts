@@ -186,3 +186,48 @@ it("says that a refused key is an old one, and not that a row has it", async () 
     message: 'Duplicate key in unique index "p_pkey" on table "p"',
   });
 });
+
+it.each(["(1, 1, NULL)", "(1, 1, 7)"])(
+  "a child %s whose parent's key contains a reference",
+  async (row) => {
+    await run(
+      "CREATE TABLE r (t INT PRIMARY KEY)",
+      "CREATE TABLE s (t INT REFERENCES r (t), m INT, PRIMARY KEY (t, m))",
+      `CREATE TABLE v (id INT PRIMARY KEY, t INT, m INT,
+       FOREIGN KEY (t, m) REFERENCES s (t, m), FOREIGN KEY (t) REFERENCES r (t))`,
+      "INSERT INTO r VALUES (1)",
+      "INSERT INTO s VALUES (1, 7)",
+      "UPDATE r SET t = 9",
+      `INSERT INTO v VALUES ${row}`,
+    );
+    // With a NULL it names no row of s: the reference to r alone leads to the current key.
+    expect(await rows("SELECT id, t, m FROM v")).toEqual([[1, 9, row.includes("NULL") ? null : 7]]);
+  },
+);
+
+/** One statement of a table changes a key, and its trigger writes the old one. */
+it.each(RUNNERS)(
+  "a trigger body may name the key that its statement retires (%o)",
+  async ({ batches, hooks }) => {
+    triggerBatchTuning.enabled = batches;
+    rowHooksTuning.enabled = hooks;
+    await run(
+      "CREATE TABLE p (id INT PRIMARY KEY, n INT)",
+      "CREATE TABLE was (id INT PRIMARY KEY, pid INT REFERENCES p (id), at INT)",
+      "INSERT INTO p VALUES (1, 0), (2, 0)",
+      "INSERT INTO was VALUES (100, 2, 0)",
+      `CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN
+       INSERT INTO was VALUES (NEW.id, OLD.id, OLD.id);
+       UPDATE was SET pid = OLD.id WHERE id = 100;
+     END`,
+      "UPDATE p SET id = id + 10",
+      "UPDATE p SET id = id + 10 WHERE id = 11",
+    );
+    expect(await rows("SELECT id, pid, at FROM was ORDER BY id")).toEqual([
+      [11, 21, 1],
+      [12, 12, 2],
+      [21, 21, 11],
+      [100, 21, 0],
+    ]);
+  },
+);

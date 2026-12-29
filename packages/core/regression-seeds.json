@@ -96,6 +96,7 @@
     "next-linked-keys": [],
     "next-crossed-keys": [],
     "next-constraint-names": [],
+    "next-rekey-paths": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],
     "json-object-pairs-pglite": [],

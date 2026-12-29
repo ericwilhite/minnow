@@ -672,7 +672,10 @@ export class ForwardView implements KeyForwards {
     return current;
   }
 
-  /** The keys of the rows with the current references in them, where one was retired. */
+  /**
+   * The keys of the rows with the current references in them, where one was retired. (A key with a
+   * NULL names no row.)
+   */
   async #replaceReferences(
     held: readonly HeldReference[],
     columns: readonly Vector[],
@@ -686,6 +689,7 @@ export class ForwardView implements KeyForwards {
       const part = positions.map((position) => need(columns[position]));
       for (const [row, key] of await this.resolve(parent, part, rows, count, now, within)) {
         let whole = renamed.get(row);
+        if (whole === undefined && columns.some((vector) => isNullAt(vector, row))) continue;
         if (whole === undefined)
           renamed.set(row, (whole = columns.map((vector) => oneRow(vector, row))));
         for (const [k, position] of positions.entries()) whole[position] = need(key[k]);

@@ -244,6 +244,8 @@ export interface TableWriteOptions {
   /** SQL streams without the unique-target proof require an admitted tracker. Refuse before
    * writer lookup when it is missing; the direct-native legacy Set is not a SQL fallback. */
   readonly requireTrackedTargets?: boolean;
+  /** Rows of a trigger body: they may name a key that the statement has just retired. */
+  readonly inBody?: boolean;
 }
 
 /**

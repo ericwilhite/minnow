@@ -763,6 +763,36 @@ export const CROSSED_KEYS_REACH = [
   "a trigger, native commands",
 ] as const;
 
+/** next/testing/rekey-paths-pglite.test.ts: keys that change where two foreign keys write one column. */
+export const REKEY_PATHS_REACH = [
+  "UPDATE",
+  "FROM",
+  "MERGE",
+  "upsert",
+  "update()",
+  "named by old keys",
+  "one row",
+  "several rows, new keys",
+  "a key passed along",
+  "a circle",
+  "a second key column changes",
+  "a parent moves to another tenant",
+  "a child written with an old key",
+  "a child written with an old key beside a NULL",
+  "a child found by its old key",
+  "an old key is refused",
+  "refused with 0A000",
+  "accepted between two keys",
+  "a reference that is not enforced has no parent",
+  "a trigger writes an old key",
+  "rolled back first",
+  "reopened",
+  "forwarding off",
+  "as it chooses",
+  "row by row",
+  "native commands",
+] as const;
+
 /** next/testing/constraint-names-pglite.test.ts: the names of a table's constraints. */
 export const CONSTRAINT_NAMES_REACH = [
   "a CHECK of one column",

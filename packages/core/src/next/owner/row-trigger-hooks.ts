@@ -499,6 +499,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       }
       const writer = statement.table(body.targetTableId, {
         inputView: ownView,
+        inBody: true,
         assigned: root.assigned,
         onRepeat: root.onRepeat,
       });

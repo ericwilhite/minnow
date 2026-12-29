@@ -2261,7 +2261,8 @@ export class StatementImpl implements Statement {
     const plain =
       options.assigned === undefined &&
       options.onRepeat === undefined &&
-      options.uniqueTargets !== true;
+      options.uniqueTargets !== true &&
+      options.inBody !== true;
     if (plain && this.#plain?.tableId === tableId) return this.#plain;
     if (plain && this.#plain === null && this.#writers === null) {
       // The first writer of a statement needs no map.
@@ -2275,7 +2276,7 @@ export class StatementImpl implements Statement {
       if (this.#plain !== null)
         this.#writers.set(`${String(this.#plain.tableId)}::error:false`, this.#plain);
     }
-    const key = `${String(tableId)}:${(options.assigned ?? []).join(",")}:${options.onRepeat ?? "error"}:${String(options.uniqueTargets === true)}`;
+    const key = `${String(tableId)}:${(options.assigned ?? []).join(",")}:${options.onRepeat ?? "error"}:${String(options.uniqueTargets === true)}${options.inBody === true ? ":body" : ""}`;
     let writer = this.#writers.get(key);
     if (writer === undefined) {
       const def = this.tx.catalog.table(tableId);
@@ -4764,6 +4765,7 @@ export class TableWriterImpl implements TableWriter {
     this.#referenced = enforced;
     this.#followed = followed;
     this.#keyed = def.primaryKey !== null || def.foreignKeys.length > 0;
+    this.#inBody = options.inBody === true;
     const hooks = statement.tx.hooks;
     this.#step = {
       def,
@@ -5070,7 +5072,7 @@ export class TableWriterImpl implements TableWriter {
         batch.columns.every((vector) => vector.form === "flat");
       const rows = contiguous ? null : activeRows(batch);
       const count = rows?.length ?? batch.length;
-      if (this.#keyed && this.statement.forwardsStored)
+      if (this.#follows)
         return this.statement.after(this.#followedInsert(batch), (followed) =>
           this.#insert(followed, rows, count, written),
         );
@@ -5104,9 +5106,17 @@ export class TableWriterImpl implements TableWriter {
 
   /** Whether a stored forward can concern this table's rows. */
   readonly #keyed: boolean;
+  readonly #inBody: boolean;
+
+  get #follows(): boolean {
+    const { statement } = this;
+    return (
+      this.#keyed && (statement.forwardsStored || (this.#inBody && statement.moves?.wrote === true))
+    );
+  }
 
   followed(rows: Batch, { update, retired }: FollowedOptions = {}): MaybePromise<Batch> {
-    if (!this.#keyed || !this.statement.forwardsStored) return rows;
+    if (!this.#follows) return rows;
     if (this.def.foreignKeys.length === 0 && retired !== "follow") return rows;
     return this.statement.guard(() => this.#replaced(rows, update ?? null, retired ?? "refuse"));
   }
@@ -5126,6 +5136,7 @@ export class TableWriterImpl implements TableWriter {
       update == null ? null : new Set(update.assigned),
       update?.old ?? null,
       retired,
+      this.#inBody,
     );
     if (replaced === null) return rows;
     const { columns: defs } = this.def;
@@ -6468,8 +6479,7 @@ export class TableWriterImpl implements TableWriter {
           columnIds: readonly number[],
           generate: boolean,
         ): MaybePromise<void> => this.#updateRows(rowIds, columnIds, old, columns, generate);
-        if (!this.#keyed || !this.statement.forwardsStored)
-          return written(columns, columnIds, generate);
+        if (!this.#follows) return written(columns, columnIds, generate);
         return this.statement.after(
           this.#followedUpdate(columnIds, old, columns, rowIds.length),
           (followed) =>
