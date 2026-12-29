@@ -829,6 +829,10 @@ class ComposedEngine implements CatalogOwnerEngine {
     this.#sessionPlans.delete(cache);
   }
 
+  tableRows(tableId: number): number {
+    return this.#statistics.table(tableId)?.rowCount ?? 0;
+  }
+
   readSet(statement: PlannedStatement): readonly number[] {
     const lowered = statement.lowered;
     return lowered.kind === "query" || lowered.kind === "modify" ? lowered.reads : [];

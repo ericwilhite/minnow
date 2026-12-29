@@ -852,6 +852,20 @@ export class QueryRuntime {
       ) - this.resultRoomWanted
     );
   }
+  #countsResult: number | null | undefined;
+  /** The node whose rows are the result's, which a sort still collects (`ResultRoom.expects`). */
+  get countsResult(): number | null {
+    if (this.#countsResult !== undefined) return this.#countsResult;
+    let node = this.plan.root;
+    while (node.op === "project") node = node.input;
+    return (this.#countsResult =
+      this.request.resultRoom?.expects !== undefined &&
+      node.op === "sort" &&
+      node.limit === null &&
+      node.offset === null
+        ? node.input.id
+        : null);
+  }
   /** The part of an admission that asks for that room beside the `plan` bytes; null for none. */
   #resultRoomPart(plan: number): AdmissionPart | null {
     const wanted = this.resultRoomWanted;

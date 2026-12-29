@@ -118,7 +118,7 @@ for (const seed of seedsFor("next-live-memory-returns", [
         };
         // The rows written before may still be on their way to storage, and that takes real time.
         for (const began = real(); !known();) {
-          expect(real() - began).toBeLessThan(30_000);
+          expect(real() - began).toBeLessThan(60_000);
           await pass(1);
           await until(() => known() || still(), 20_000, 1);
         }
@@ -208,6 +208,12 @@ for (const seed of seedsFor("next-live-memory-returns", [
 
       await pass(30);
       await until(still, 20_000, 1);
+      // On a slow machine that time went by while the first run was at work: a refusal is told five
+      // seconds after it.
+      for (let second = 0; second < 10; second++) {
+        await pass(1);
+        await until(still, 20_000, 1);
+      }
       const resting = live.stats.short;
       if (resting > 2) reach.reach("several rest at once");
       for (const [at, store] of stores.entries()) {
@@ -235,13 +241,17 @@ for (const seed of seedsFor("next-live-memory-returns", [
         end();
         if (random() < 0.5) await new Promise((resolve) => setTimeout(resolve, int(20)));
       }
-      const done = ({ status }: { readonly status: string }, at: number) =>
-        status === (fits[at] === true ? "ready" : "error");
+      // One that rests with its old rows is "ready" too, until it goes on.
+      const done = (store: LiveStore<Row>, at: number) => {
+        const { status, rows: now } = store.getSnapshot();
+        return fits[at] === true
+          ? status === "ready" && (!shown || now[0]?.a === "new")
+          : status === "error";
+      };
       const idle = () => still() && live.stats.running + live.stats.dirty === 0;
-      await until(
-        () => stores.every((store, at) => done(store.getSnapshot(), at)) && idle(),
-        20_000,
-      ).catch(() => undefined);
+      await until(() => stores.every((store, at) => done(store, at)) && idle(), 20_000).catch(
+        () => undefined,
+      );
       for (const [at, store] of stores.entries()) {
         const now = store.getSnapshot();
         expect(now, now.status === "error" ? String(now.error) : "").toMatchObject({

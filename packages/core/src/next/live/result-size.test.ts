@@ -1,12 +1,15 @@
 /**
  * Law (result-size.ts, `ResultSize`): a result has about the same size however a run cut it into
- * frames, and never more than what its frames took.
+ * frames, and never more than what its frames took. The least it can take is never over that size.
  */
 import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { ResultSize } from "./result-size.js";
 
-const reach = createReach("live result size", ["small frames count several times as much"]);
+const reach = createReach("live result size", [
+  "small frames count several times as much",
+  "a row is larger than a frame",
+]);
 afterAll(() => reach.assertReached());
 
 /** `rows` rows of `columns` short texts, `each` in a frame. */
@@ -56,6 +59,36 @@ it("rows so wide that a full frame is little more than half full count as they c
     const came = sized(100 * each, columns, each);
     expect(came.bytes, `${String(columns)} columns`).toBe(came.counted);
   }
+});
+
+it("no count of the least is over the size, also of rows larger than a frame", () => {
+  for (const wide of [100, 5_000, 40_000, 90_000, 150_000, 2_000_000])
+    for (const columns of [1, 6, 40]) {
+      const size = new ResultSize();
+      for (let sequence = 0; sequence < 50; sequence++) {
+        const vectors = Array.from({ length: columns }, (_, at) => ({
+          form: "flat" as const,
+          length: 1,
+          validity: null,
+          data: {
+            layout: "varlen" as const,
+            offsets: new Int32Array(2),
+            bytes: new Uint8Array(at === 0 ? wide : 4),
+          },
+        }));
+        size.add({
+          payload: { sequence, rowCount: 1, columns: vectors, dictionaries: [] },
+          transfer: vectors.flatMap(({ data }) => [data.offsets.buffer, data.bytes.buffer]),
+          unused: 0,
+        });
+        expect(size.least, `${String(wide)} bytes, ${String(columns)} columns`).toBeLessThanOrEqual(
+          size.bytes,
+        );
+        expect(size.least).toBeGreaterThan(wide * (sequence + 1));
+      }
+      reach.beginHistory();
+      if (wide > 100_000) reach.reach("a row is larger than a frame");
+    }
 });
 
 it("a result without rows has a size, and one frame counts as it came", () => {

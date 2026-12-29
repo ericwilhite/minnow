@@ -511,8 +511,8 @@ export interface MemoryGovernor {
   };
   /**
    * Calls `listener` whenever memory was given back, whoever held it: for work that was refused and
-   * waits in no queue here. It runs inside the release, so it may only take note. Returns the
-   * unregistration. Optional for wrapping governors.
+   * waits in no queue here. A release of zero bytes gives none back. It runs inside the release, so
+   * it may only take note. Returns the unregistration. Optional for wrapping governors.
    */
   watchFreed?(listener: () => void): () => void;
   /**
@@ -4103,7 +4103,7 @@ export class Governor implements MemoryGovernor {
             request.reclaimTried = false;
           }
     this.#drain();
-    if (this.#freedWatchers.size > 0) for (const listener of this.#freedWatchers) listener();
+    if (bytes > 0) for (const listener of this.#freedWatchers) listener();
   }
 
   readonly #freedWatchers = new Set<() => void>();
