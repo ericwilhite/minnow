@@ -231,3 +231,43 @@ it.each(RUNNERS)(
     ]);
   },
 );
+
+/** The keys lie apart from every stored one, so no index is asked for them. */
+it("batches of thousands of rows treat old keys as single rows do", async () => {
+  await db.close();
+  const backend = new MemoryBackend();
+  db = await MinnowDatabase.open({ backend });
+  const keys = Array.from({ length: 5_000 }, (_, k) => k - 5_000);
+  const fresh = [3, 5, 8];
+  const under = (ids: readonly number[], n: number) => ids.map((id) => ({ id, n }));
+  await run(
+    "CREATE TABLE p (id INT PRIMARY KEY, n INT)",
+    `CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id),
+       twice INT GENERATED ALWAYS AS (pid * 2) STORED)`,
+  );
+  await db.insert("p", under(keys, 0));
+  await run("UPDATE p SET id = 100000 - id", "DELETE FROM p WHERE id > 102500");
+  await db.compact();
+  await db.close();
+  db = await MinnowDatabase.open({ backend });
+
+  await db.insert(
+    "c",
+    keys.filter((key) => key >= -2_500).map((key) => ({ id: -key, pid: key })),
+  );
+  expect(await rows("SELECT COUNT(*) FROM c WHERE pid = 100000 + id AND twice = 2 * pid")).toEqual([
+    [2_500],
+  ]);
+
+  await expect(db.insert("p", under(keys, 1))).rejects.toMatchObject({ sqlState: "23505" });
+  const skipped = await db.insert("p", under([...keys, ...fresh], 2), { ignoreConflicts: true });
+  expect(skipped.affectedRows).toBe(fresh.length);
+  expect(await rows("SELECT id FROM p WHERE n = 2 ORDER BY id")).toEqual(fresh.map((id) => [id]));
+
+  // The rows that are gone come back under their current keys.
+  await db.upsert("p", under(keys, 3));
+  expect(await rows("SELECT COUNT(*), MIN(id), MAX(id) FROM p WHERE n = 3")).toEqual([
+    [5_000, 100_001, 105_000],
+  ]);
+  expect(await rows("SELECT COUNT(*) FROM p")).toEqual([[5_003]]);
+});
