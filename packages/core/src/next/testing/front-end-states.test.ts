@@ -351,9 +351,15 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string]> = [
     "CREATE TABLE t (a int, b int, FOREIGN KEY (a, b) REFERENCES a (id))",
     "FOREIGN KEY and REFERENCES must name the same number of columns",
   ],
-  ["CREATE TABLE t (a int CHECK (a > $1))", "CHECK t_a_check cannot take a parameter"],
+  ["CREATE TABLE t (a int CHECK (a > $1))", "CHECK (a > $1) cannot take a parameter"],
+  ["CREATE TABLE t (a int, CHECK (a >\n $1))", "CHECK (a >\n $1) cannot take a parameter"],
+  ["CREATE TABLE t (a int CONSTRAINT q CHECK (a > $1))", "CHECK q cannot take a parameter"],
   ["SELECT id FROM a WHERE id = $0", "Parameter numbers start at "],
-  ["CREATE TABLE t (a int CHECK (z > 0))", "CHECK t_a_check refers to a column this table has no"],
+  ["CREATE TABLE t (a int CHECK (z > 0))", "CHECK (z > 0) refers to a column this table has no"],
+  [
+    "CREATE TABLE t (a int, CONSTRAINT q CHECK (z > 0))",
+    "CHECK q refers to a column this table has no",
+  ],
   [
     "CREATE TABLE t (a int GENERATED ALWAYS AS (z + 1) STORED)",
     "Generated column a refers to a column this table has no",

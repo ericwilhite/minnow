@@ -426,10 +426,19 @@ export class UniqueViolationError extends ConstraintError {
       readonly constraintName?: string;
       readonly columnName?: string;
     },
+    /** No row has the key: it is an old key, kept for the row that had it. */
+    isOldKey = false,
   ) {
     const indexLabel = label(names?.indexName, indexId);
     const table = ofTable("on", names?.tableName);
-    super(`Duplicate key in unique index ${indexLabel}${table}`, tableId, names?.tableName);
+    const reason = isOldKey
+      ? ": a row had this key until its key changed, and it still stands for that row (keyForwardRetentionMs)"
+      : "";
+    super(
+      `Duplicate key in unique index ${indexLabel}${table}${reason}`,
+      tableId,
+      names?.tableName,
+    );
     this.name = "UniqueViolationError";
     if (names?.indexName !== undefined) this.indexName = names.indexName;
     const constraint = names?.constraintName ?? names?.indexName;

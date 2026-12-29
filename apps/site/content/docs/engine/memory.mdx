@@ -71,6 +71,7 @@ Some statements need more room than that:
 - `ORDER BY` over values near the 64 MiB limit.
 - An `UPDATE` that changes one value near the 64 MiB limit (`SET body = upper(body)` on a 64 MiB value): it needs the old and the new value at once.
 - An `UPDATE` that changes a small column of many rows holding large values (more than roughly 200 MiB of total row data in one statement under the default cap).
+- An `INSERT … SELECT … FROM json_array_elements($1::json) … ON CONFLICT DO UPDATE` over one large document. It needs several hundred times the document's size: about 2,400 rows of 20 columns (2 MB of JSON) do not fit in the default cap. Pass about 250 rows in each statement, or use `db.upsert()`, which needs far less.
 
 An `INSERT` can be larger than the cap: Minnow writes the new rows to storage while the statement runs. An `UPDATE` or `DELETE` keeps a small entry for each changed row and each index until its transaction ends, about 75 to 100 bytes, and so do the rows a cascade changes. On a table of short rows with three indexes, one statement can change about 50,000 rows at a 32 MiB cap, 470,000 at 128 MiB, 970,000 at 256 MiB, and 2 million at the default 512 MiB. Longer rows lower that: with rows of about 300 bytes it is about 380,000 at 256 MiB and 780,000 at 512 MiB. A second change of the same rows in one transaction counts again. A row trigger's own inserts do not count.
 

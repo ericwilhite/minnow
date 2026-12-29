@@ -313,6 +313,7 @@ export class KeyMoves {
           index.id,
           key,
           uniqueViolationNames(this.stored.catalog, table.id, index.id),
+          true,
         );
       }
       free.push(forward);

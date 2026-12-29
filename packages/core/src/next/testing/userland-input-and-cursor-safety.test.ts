@@ -232,10 +232,10 @@ describe("userland input, cursor, and lifecycle safety", () => {
       }
       expect(caught).toBeInstanceOf(UniqueViolationError);
       expect((caught as UniqueViolationError).tableName).toBe("parents");
-      expect((caught as UniqueViolationError).indexName).toBe("parents_email_key");
-      expect((caught as UniqueViolationError).constraintName).toBe("parents_email_key");
+      expect((caught as UniqueViolationError).indexName).toBe("parents_email_uniq");
+      expect((caught as UniqueViolationError).constraintName).toBe("parents_email_uniq");
       expect((caught as UniqueViolationError).columnName).toBe("email");
-      expect((caught as UniqueViolationError).message).toContain("parents_email_key");
+      expect((caught as UniqueViolationError).message).toContain("parents_email_uniq");
       expect((caught as UniqueViolationError).message).toContain("parents");
       // Wire round-trip preserves all new fields
       const wireUnique = fromWireError(
@@ -243,7 +243,7 @@ describe("userland input, cursor, and lifecycle safety", () => {
         defaultErrorRegistry,
       ) as UniqueViolationError;
       expect(wireUnique.tableName).toBe("parents");
-      expect(wireUnique.constraintName).toBe("parents_email_key");
+      expect(wireUnique.constraintName).toBe("parents_email_uniq");
 
       // Not-null violation
       caught = undefined;

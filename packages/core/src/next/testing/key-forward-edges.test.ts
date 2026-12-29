@@ -165,3 +165,24 @@ it("a reference to a row that is not here is brought up to date when it is writt
       [1, 9, 5],
     ]);
 });
+
+it("says that a refused key is an old one, and not that a row has it", async () => {
+  await run(...moved);
+  const old =
+    'Duplicate key in unique index "p_pkey" on table "p": a row had this key until its key changed, and it still stands for that row (keyForwardRetentionMs)';
+  for (const write of [
+    () => db.execute("INSERT INTO p VALUES (1, 5)"),
+    () => db.insert("p", [{ id: 1, n: 5 }]),
+    () => db.execute("UPDATE p SET id = 1 WHERE id = 9"),
+    () => db.update("p", { keys: [9], changes: { id: [1] } }),
+  ])
+    await expect(write()).rejects.toMatchObject({
+      name: "UniqueViolationError",
+      sqlState: "23505",
+      constraintName: "p_pkey",
+      message: old,
+    });
+  await expect(db.execute("INSERT INTO p VALUES (9, 5)")).rejects.toMatchObject({
+    message: 'Duplicate key in unique index "p_pkey" on table "p"',
+  });
+});

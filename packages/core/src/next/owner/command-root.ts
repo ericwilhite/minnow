@@ -314,6 +314,7 @@ export class NativeCommandRoot {
           rootId: scope.rootId,
           frames: scope.frames,
           catalog,
+          writes: (tableId) => scope.tables.some(({ table }) => table.id === tableId),
           commands,
           directory,
           targets,
