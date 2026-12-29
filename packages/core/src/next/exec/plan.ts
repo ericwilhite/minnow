@@ -7657,10 +7657,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           }
         }
       }
-      const preRetainStamps =
-        canUsePlanSizingCache && runtime.sourceView() === runtime.view
-          ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)
-          : null;
+      let preRetainStamps: readonly TableStamp[] | null = null;
       const retainedTables = new Set<number>();
       let pressuredRetry = false;
       let lastSized: {
@@ -8399,13 +8396,25 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const unretained = sources.filter(
             (source) => bounds.get(source.id)?.unretainedMemory === true,
           );
-          if (
-            unretained.length > 0 &&
-            (yield* readValue(runtime.retryResidentSources(unretained, false)))
-          ) {
-            for (const source of unretained) retainedTables.add(source.tableId);
-            usualSizes();
-            continue;
+          if (unretained.length > 0) {
+            if (
+              preRetainStamps === null &&
+              retainedTables.size === 0 &&
+              canUsePlanSizingCache &&
+              !pressuredRetry &&
+              runtime.sourceView() === runtime.view
+            ) {
+              preRetainStamps = captureTableStamps(
+                runtime.view,
+                runtime.view.catalog,
+                sourceTableIds,
+              );
+            }
+            if (yield* readValue(runtime.retryResidentSources(unretained, false))) {
+              for (const source of unretained) retainedTables.add(source.tableId);
+              usualSizes();
+              continue;
+            }
           }
         }
         break;
@@ -8415,7 +8424,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       );
       runtime.setHasMemorySegmentScan(hasMemorySegmentScan);
       if (
-        preRetainStamps !== null &&
+        canUsePlanSizingCache &&
         !pressuredRetry &&
         !lastSized.overCap &&
         !lastSized.tightHeadroom &&
@@ -8429,11 +8438,19 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         !runtime.leastJoins &&
         (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
       ) {
+        if (retainedTables.size === 0 && preRetainStamps === null) {
+          preRetainStamps =
+            runtime.sourceView() === runtime.view
+              ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)
+              : null;
+        }
         const postRetainStamps =
-          retainedTables.size === 0
-            ? preRetainStamps
-            : captureTableStamps(runtime.sourceView(), runtime.view.catalog, sourceTableIds);
-        if (postRetainStamps !== null) {
+          preRetainStamps === null
+            ? null
+            : retainedTables.size === 0
+              ? preRetainStamps
+              : captureTableStamps(runtime.sourceView(), runtime.view.catalog, sourceTableIds);
+        if (preRetainStamps !== null && postRetainStamps !== null) {
           const currentChoices = needsChoices ? (aggregateChoices.get(runtime) ?? null) : null;
           let restored = 0;
           if (currentChoices !== null) {

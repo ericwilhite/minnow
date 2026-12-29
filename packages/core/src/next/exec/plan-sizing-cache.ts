@@ -125,7 +125,10 @@ export function captureTableStamps(
   const stamps: TableStamp[] = [];
   for (const tableId of tableIds) {
     const tableOrPromise = view.table(tableId, { budget: NO_ALLOCATION });
-    if (tableOrPromise instanceof Promise) return null;
+    if (tableOrPromise instanceof Promise) {
+      void tableOrPromise.catch(() => undefined);
+      return null;
+    }
     const table = tableOrPromise;
     const visits = segmentCountOf(table);
     if (visits > MAX_STAMP_SEGMENTS) return null;
@@ -184,7 +187,10 @@ export function matchTableStamps(
   for (const stamp of stamps) {
     if (catalog.table(stamp.tableId) !== stamp.tableDef) return false;
     const tableOrPromise = view.table(stamp.tableId, { budget: NO_ALLOCATION });
-    if (tableOrPromise instanceof Promise) return false;
+    if (tableOrPromise instanceof Promise) {
+      void tableOrPromise.catch(() => undefined);
+      return false;
+    }
     const table = tableOrPromise;
     if (table.schemaVersion !== stamp.schemaVersion) return false;
     const visits = segmentCountOf(table);
