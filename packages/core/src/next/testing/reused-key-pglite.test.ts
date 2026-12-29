@@ -7,23 +7,36 @@
  * DEFAULT), it is refused with 0A000 and changes nothing (docs, sql/dml.mdx). It is not refused for
  * a key without children, nor where another row takes no deleted key.
  *
+ * A join has no order of rows. PostgreSQL's order shows where a child gets the default of its column and
+ * that is the key of a deleted row: Minnow ends as PostgreSQL does if the deleted rows come first.
+ *
  * Generated: every ON DELETE and ON UPDATE mode or none; one or two foreign keys of the child, or a
  * grandchild; a key taken by a row that changes or by a new one, with and without children; keys that
- * go from one changed row to another; triggers of both tables; each of the engine's three ways.
+ * go from one changed row to another; a default that stays, or is the key of a deleted row; triggers of
+ * both tables; each of the engine's three ways.
  *
- * Limits: PostgreSQL gets the rows in an order its unique keys allow, deleted ones first. The default
- * of a reference is a key that stays, except in the pinned test. A child with two keys has no trigger:
- * the log would show which key came first. Where both refuse, only the class of the error is compared.
+ * Limits: PostgreSQL gets the rows in an order its unique keys allow, deleted ones first. A child with
+ * two keys has no trigger: the log would show which key came first. Where both refuse, only the class of
+ * the error is compared.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReach, REUSED_KEY_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
-import { MinnowDatabase } from "../owner/database.js";
-import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
-import { triggerBatchTuning } from "../owner/trigger-batches.js";
-import { MemoryBackend } from "../storage/memory-store.js";
+import { NativeCommandChecks } from "../owner/command-checks.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import {
+  inMinnow,
+  inPostgres,
+  minnowRuns as minnow,
+  postgresRuns,
+  run,
+  trigger,
+  WAYS,
+  withoutClause,
+  type Rows,
+  type Text,
+} from "./referential-ways.test-support.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
 
@@ -38,70 +51,12 @@ afterAll(async () => {
   await pg.close();
   reach.assertReached();
 });
-const run = (way: Way): void => {
-  triggerBatchTuning.enabled = way === "as it chooses";
-  rowHooksTuning.enabled = way !== "native commands";
-};
 afterEach(() => {
   run("as it chooses");
 });
 
-const WAYS = ["as it chooses", "row by row", "native commands"] as const;
-type Way = (typeof WAYS)[number];
-type Rows = readonly unknown[][];
-/** The same statement in both dialects. */
-type Text = string | readonly [minnow: string, postgres: string];
-
-const stateOf = (work: Promise<unknown>): Promise<string> =>
-  work.then(
-    () => "ok",
-    (error: unknown) => {
-      const { sqlState, code } = error as Record<string, string | undefined>;
-      return sqlState ?? code ?? String(error);
-    },
-  );
-const inMinnow = (text: Text): string => (typeof text === "string" ? text : text[0]);
-const inPostgres = (text: Text): string => (typeof text === "string" ? text : text[1]);
-
-const trigger = (name: string, when: string, body: string): Text => {
-  const head = `CREATE TRIGGER ${name} ${when} FOR EACH ROW`;
-  return [
-    `${head} BEGIN ${body}; END`,
-    `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN COALESCE(NEW, OLD); END $$; ${head} EXECUTE FUNCTION ${name}()`,
-  ];
-};
-
-async function postgres(setup: readonly Text[], sql: string, tables: readonly string[]) {
-  await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
-  for (const text of setup) await pg.exec(inPostgres(text));
-  const state = await stateOf(pg.exec(sql));
-  const rows: Rows[] = [];
-  for (const table of tables)
-    rows.push((await pg.query<unknown[]>(read(table), [], { rowMode: "array" })).rows);
-  return { state, rows };
-}
-
-async function minnow(way: Way, setup: readonly Text[], sql: string, tables: readonly string[]) {
-  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
-  try {
-    for (const text of setup) await db.execute(inMinnow(text));
-    const all = async (): Promise<Rows[]> => {
-      const rows: Rows[] = [];
-      for (const table of tables) rows.push((await db.query(read(table))).tuples());
-      return rows;
-    };
-    const before = await all();
-    run(way);
-    const state = await stateOf(db.execute(sql));
-    run("as it chooses");
-    return { state, before, rows: await all() };
-  } finally {
-    await db.close();
-  }
-}
-
-const read = (table: string): string =>
-  `SELECT * FROM ${table} ORDER BY ${table === "log" ? "id, o, n" : "id"}`;
+const postgres = (setup: readonly Text[], sql: string, tables: readonly string[]) =>
+  postgresRuns(pg, setup, sql, tables);
 
 const DELETES = ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"] as const;
 const UPDATES = [
@@ -109,6 +64,7 @@ const UPDATES = [
   "CASCADE",
   "CASCADE",
   "SET NULL",
+  "SET DEFAULT",
   "SET DEFAULT",
   "RESTRICT",
   "NO ACTION",
@@ -121,7 +77,8 @@ const finds = (
 
 /** The histories of a seed, some to a test: each runs four times. */
 const PARTS = [0, 1, 2, 3];
-describe.each(seedsFor("next-reused-key", [0x4e01, 0x4e02, 0x4e03]))("seed %i", (seed) => {
+const SEEDS = [0x4e01, 0x4e02, 0x4e03, 0x4e05, 0x4e06];
+describe.each(seedsFor("next-reused-key", SEEDS))("seed %i", (seed) => {
   it.each(PARTS)("a deleted key goes to another row (part %i)", async (part) => {
     const random = mulberry32(seed + part * 0x10000);
     const pick = (n: number): number => Math.floor(random() * n);
@@ -131,7 +88,7 @@ describe.each(seedsFor("next-reused-key", [0x4e01, 0x4e02, 0x4e03]))("seed %i", 
     for (let history = 0; history < 15; history++) {
       reach.beginHistory();
       const count = 5 + pick(4);
-      /** Parents by id; the last one stays as it is: it holds the default. */
+      /** Parents by id; the last one stays as it is. */
       const keyOf = (id: number): number => id * 10;
       const ids = Array.from({ length: count - 1 }, (_, n) => n + 1).sort(() => random() - 0.5);
       const doomed = ids.splice(0, 1 + pick(2));
@@ -168,7 +125,13 @@ describe.each(seedsFor("next-reused-key", [0x4e01, 0x4e02, 0x4e03]))("seed %i", 
         `CREATE TABLE ${head}, ${keys.map(inMinnow).join(", ")})`,
         `CREATE TABLE ${head}, ${keys.map(inPostgres).join(", ")})`,
       ];
-      const last = String(keyOf(count));
+      const left = doomed.map(keyOf);
+      const lost = left.filter((key) => !taken.has(key));
+      /** The default of the references: a key that stays, or that of a deleted row. */
+      const named = !chance(x.upd === "SET DEFAULT" ? 0.8 : 0.1)
+        ? keyOf(count)
+        : one(lost.length > 0 && chance(0.7) ? lost : left);
+      const last = String(named);
       const setup: Text[] = [
         "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
         "CREATE TABLE log (id INT, o INT, n INT)",
@@ -262,6 +225,13 @@ describe.each(seedsFor("next-reused-key", [0x4e01, 0x4e02, 0x4e03]))("seed %i", 
       if (!isRefused && sought.length === 0 && passed)
         reach.reach("accepted, a changed key is taken");
       if (isRefused) reach.reach("PostgreSQL refuses it");
+      if (taken.has(named)) reach.reach("the default is a deleted key that is taken");
+      else if (
+        lost.includes(named) &&
+        x.upd === "SET DEFAULT" &&
+        changed.some((id) => children.some((row) => row.x === keyOf(id)))
+      )
+        reach.reach(`a child gets the key of a deleted row, ON DELETE ${x.del}`);
     }
   });
 });
@@ -320,27 +290,90 @@ describe.each(WAYS)("%s", (way) => {
     expect(rows).toEqual(before);
   });
 
-  it("deletes a child that a default gave the deleted key", async () => {
+  it.each(["(2), (3), (1)", "(3), (2), (1)"])(
+    "keeps a child that a default gave the deleted key, which another row took: %s",
+    async (order) => {
+      const setup = [
+        ...PARENTS,
+        "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 20 REFERENCES p (k) ON DELETE CASCADE ON UPDATE SET DEFAULT)",
+        "INSERT INTO c VALUES (1, 30)",
+      ];
+      const sql = (source: string): string =>
+        `MERGE INTO p USING (VALUES ${source}) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET k = CASE p.id WHEN 3 THEN 31 ELSE 20 END`;
+      // (With row 3 first, PostgreSQL deletes the child: it has the key when row 2's action runs.)
+      const expected = await postgres(setup, sql("(2), (3), (1)"), ["p", "c"]);
+      expect(expected.rows[1]).toEqual([[1, 20]]);
+      expect(await minnow(way, setup, sql(order), ["p", "c"])).toMatchObject(expected);
+    },
+  );
+
+  it.each(["CASCADE", "SET NULL"])(
+    "refuses a child whose default is the key of a deleted row, ON DELETE %s",
+    async (action) => {
+      const setup = [
+        "CREATE TABLE p (id INT PRIMARY KEY, k NUMERIC(6, 2) UNIQUE)",
+        `CREATE TABLE c (id INT PRIMARY KEY, x NUMERIC(6, 2) DEFAULT 1.50, y INT, FOREIGN KEY (x) REFERENCES p (k) ON DELETE ${action} ON UPDATE SET DEFAULT)`,
+        "INSERT INTO p VALUES (1, 1.50), (2, 2.50), (3, 3.50)",
+        "INSERT INTO c VALUES (1, 2.50, 1), (2, 3.50, 1)",
+      ];
+      const sql = (order: string): string =>
+        `MERGE INTO p USING (VALUES ${order}) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = p.k + 10`;
+      expect((await postgres(setup, sql("(1), (2)"), ["p", "c"])).state).toBe("23503");
+      // (Here PostgreSQL acts on the deleted row after the child has its key.)
+      expect((await postgres(setup, sql("(2), (1)"), ["p", "c"])).state).toBe("ok");
+      for (const order of ["(1), (2)", "(2), (1)"]) {
+        const { state, before, rows } = await minnow(way, setup, sql(order), ["p", "c"]);
+        expect(state, order).toBe("23503");
+        expect(rows, order).toEqual(before);
+      }
+    },
+  );
+
+  it("refuses it for a second foreign key over the column", async () => {
     const setup = [
-      ...PARENTS,
-      "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 20 REFERENCES p (k) ON DELETE CASCADE ON UPDATE SET DEFAULT)",
-      "INSERT INTO c VALUES (1, 30)",
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 10, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE SET DEFAULT, FOREIGN KEY (x) REFERENCES p (u) ON DELETE CASCADE)",
+      "INSERT INTO p VALUES (1, 11, 10), (2, 20, 20), (3, 10, 12)",
+      "INSERT INTO c VALUES (1, 20)",
     ];
-    // Row 3 changes first: its child has the key of row 2 when that row's action runs.
+    // Row 3 still has the default as its k; only row 1 had it as its u.
     const sql =
-      "MERGE INTO p USING (VALUES (3), (2), (1)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET k = CASE p.id WHEN 3 THEN 31 ELSE 20 END";
+      "MERGE INTO p USING (VALUES (1), (2)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = 40";
+    expect((await postgres(setup, sql, ["p", "c"])).state).toBe("23503");
+    const { state, before, rows } = await minnow(way, setup, sql, ["p", "c"]);
+    expect(state).toBe("23503");
+    expect(rows).toEqual(before);
+  });
+
+  it("acts on a child that a default gave the key of a row that a DELETE deletes later", async () => {
+    const setup = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 20, FOREIGN KEY (x) REFERENCES p (u) ON DELETE SET DEFAULT, FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE ON UPDATE SET DEFAULT)",
+      "INSERT INTO p VALUES (1, 11, 10), (2, 20, 21), (3, 10, 20)",
+      "INSERT INTO c VALUES (1, 10)",
+    ];
+    // A DELETE has an order of rows, that of the table. A MERGE has none.
+    const sql = "DELETE FROM p WHERE id < 3";
     const expected = await postgres(setup, sql, ["p", "c"]);
-    expect(expected).toEqual({
-      state: "ok",
-      rows: [
-        [
-          [1, 20],
-          [3, 31],
-        ],
-        [],
-      ],
-    });
+    expect(expected).toEqual({ state: "ok", rows: [[[3, 10, 20]], []] });
     expect(await minnow(way, setup, sql, ["p", "c"])).toMatchObject(expected);
+  });
+
+  it("clears such a child where the actions delete the row, in their order", async () => {
+    const setup = [
+      "CREATE TABLE p (id INT PRIMARY KEY)",
+      "CREATE TABLE m (id INT PRIMARY KEY, k INT UNIQUE, b INT, FOREIGN KEY (k) REFERENCES p (id) ON DELETE SET NULL, FOREIGN KEY (b) REFERENCES p (id) ON DELETE CASCADE)",
+      "CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 3 REFERENCES m (k) ON DELETE SET NULL ON UPDATE SET DEFAULT)",
+      "INSERT INTO p VALUES (1), (2), (3)",
+      "INSERT INTO m (id, k, b) VALUES (1, 1, NULL), (2, 3, 2)",
+      "INSERT INTO c VALUES (1, 1)",
+    ];
+    // Row 1 clears the key of m's first row, row 2 deletes its second: then the child gets that key.
+    const expected = await postgres(setup, "DELETE FROM p WHERE id < 3", ["m", "c"]);
+    expect(expected).toEqual({ state: "ok", rows: [[[1, null, null]], [[1, null]]] });
+    expect(await minnow(way, setup, "DELETE FROM p WHERE id < 3", ["m", "c"])).toMatchObject(
+      expected,
+    );
   });
 
   it.each([
@@ -412,14 +445,56 @@ describe.each(WAYS)("%s", (way) => {
     },
   );
 
+  it("RESTRICT refuses the key of a cascaded child for a child that follows", async () => {
+    const setup: Text[] = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT, UNIQUE (id, k))",
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, pid INT, x INT UNIQUE, FOREIGN KEY (pid, x) REFERENCES p (id, k) ON DELETE CASCADE${clause})`,
+      ),
+      "CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x) ON DELETE RESTRICT)",
+      "INSERT INTO p VALUES (1, 2), (2, 3)",
+      "INSERT INTO c VALUES (1, 1, 2), (3, 2, 3)",
+      "INSERT INTO g VALUES (1, 2), (3, 3)",
+    ];
+    const sql =
+      "MERGE INTO p USING (VALUES (1), (2)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = 2";
+    const tables = ["p", "c", "g"];
+    const expected = await postgres(setup, sql, tables);
+    expect(expected.state).toBe("23001");
+    expect(await minnow(way, setup, sql, tables)).toMatchObject(expected);
+  });
+
+  it("every child follows where the second changed key is the one that changed hands", async () => {
+    const setup: Text[] = [
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k) ON DELETE CASCADE${clause}, y INT REFERENCES p (u) ON DELETE CASCADE${clause}, g INT GENERATED ALWAYS AS (x + y) STORED UNIQUE)`,
+      ),
+      "INSERT INTO p VALUES (4, 4, 104), (1, 1, 101), (2, 2, 102), (5, 5, 105)",
+      "INSERT INTO c (id, x, y) VALUES (1, 2, 102), (2, 2, 104), (3, 5, 102), (4, 5, 104)",
+    ];
+    const take = (source: string): string =>
+      `MERGE INTO p USING (VALUES ${source}) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET u = CASE p.id WHEN 2 THEN 5000 ELSE 102 END`;
+    // (PostgreSQL takes the key of row 2 only once that row has another one.)
+    const expected = await postgres(setup, take("(1), (2), (4)"), ["p", "c"]);
+    expect(expected.rows[1]).toEqual([
+      [1, 2, 5000, 5002],
+      [2, 2, 102, 104],
+      [3, 5, 5000, 5005],
+      [4, 5, 102, 107],
+    ]);
+    expect(await minnow(way, setup, take("(1), (4), (2)"), ["p", "c"])).toMatchObject(expected);
+  });
+
   it("two foreign keys over one column write a child once", async () => {
     const setup: Text[] = [
       ...PARENTS,
-      ...[""].map((): Text => {
-        const text = (action: string): string =>
-          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k)${action}, CONSTRAINT also FOREIGN KEY (x) REFERENCES p (k)${action})`;
-        return [text(""), text(" ON UPDATE CASCADE")];
-      }),
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k)${clause}, CONSTRAINT also FOREIGN KEY (x) REFERENCES p (k)${clause})`,
+      ),
       "INSERT INTO c VALUES (1, 10), (2, 20)",
       LISTENS,
     ];
@@ -520,5 +595,27 @@ it("MERGE takes values from one sequence in two places only where rows are writt
     const accepted = await minnow(way, setup(...nests), one, ["p"]);
     expect(accepted.state).toBe("ok");
     expect(keys(accepted.rows)).toEqual([100, 101, 30]);
+  }
+});
+
+/** To look for children that a default may give the key of a deleted row costs a search for each row. */
+it("looks for the children of a deleted row once where only another column gets a default", async () => {
+  const searches = vi.spyOn(NativeCommandChecks.prototype, "captureChildren");
+  const count = async (column: "x" | "y"): Promise<number> => {
+    const setup = [
+      ...PARENTS,
+      `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 30, y INT DEFAULT 30, FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE, FOREIGN KEY (${column}) REFERENCES p (k) ON UPDATE SET DEFAULT)`,
+      "INSERT INTO c VALUES (1, 10, 30), (2, 20, 30)",
+    ];
+    searches.mockClear();
+    const sql =
+      "MERGE INTO p USING (VALUES (1), (2)) s(n) ON p.id = s.n WHEN MATCHED AND p.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET k = 21";
+    await minnow("native commands", setup, sql, ["p"]);
+    return searches.mock.calls.length;
+  };
+  try {
+    expect((await count("x")) - (await count("y"))).toBe(1);
+  } finally {
+    searches.mockRestore();
   }
 });

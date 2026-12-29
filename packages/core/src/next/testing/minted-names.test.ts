@@ -68,8 +68,8 @@ describe("engine-made names", () => {
     const postgres = new Set([
       '`${table}_${names.join("_")}_fkey`',
       '`${table}_${names.join("_")}_key`',
-      "`${table}_check_${String(checks.length + 1)}`",
-      "`${table}_${name}_check`",
+      "`${table}_check`",
+      "`${table}_${column}_check`",
       "`${table}_${name}_fkey`",
       "`${table}_${name}_key`",
       "`${input.name}_pkey`",

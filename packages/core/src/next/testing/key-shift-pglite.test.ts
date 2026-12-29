@@ -16,6 +16,10 @@
  * PostgreSQL itself: a statement it accepts gives the same rows. Only what it refuses for its order
  * of the unique checks (23505) is compared with the two steps.
  *
+ * A child under two tables is the exception: where a row takes the key of another one, or a key clears the
+ * child, an UPDATE of several rows is refused (docs, sql/dml.mdx "When two foreign keys write one
+ * column"), also where PostgreSQL accepts it. crossed-keys-pglite.test.ts has more of these.
+ *
  * The third generated test follows keys that change to ones no row holds, where the reference is NOT
  * ENFORCED too and the tables have rules that build text, NUMERIC or JSON.
  *
@@ -376,8 +380,26 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
         );
       }
       triggerBatchTuning.enabled = random() < 0.5;
+      const rowsNow = async (): Promise<unknown[]> => {
+        const found = [];
+        for (const table of shape.tables)
+          found.push((await db.execute(`SELECT * FROM ${table} ORDER BY id`)).tuples());
+        return found;
+      };
+      const before = await rowsNow();
       const actual = await stateOf(db.execute(change("")));
-      if (!accepted && fires) reach.reach("refused by PostgreSQL, with a trigger");
+      const clauses = ddl.at(-1) ?? "";
+      const isCrossed =
+        name === "a child under two tables" &&
+        moved.length > 1 &&
+        !clauses.includes("RESTRICT") &&
+        (clauses.includes("SET NULL") ||
+          moved.some((id) => moved.some((from) => held[from - 1] === to[id - 1])));
+      if (isCrossed && actual !== "23505") {
+        expect(actual, label).toBe("0A000");
+        expect(await rowsNow(), label).toEqual(before);
+        reach.reach("a child under two tables, refused");
+      } else if (!accepted && fires) reach.reach("refused by PostgreSQL, with a trigger");
       else if (!accepted && actual === "23505") reach.reach("refused by a unique key");
       else {
         expect(actual, label).toBe(expected);
@@ -391,7 +413,7 @@ it.each(seedsFor("key-shift-pglite any keys", [5501, 5502, 5503]))(
           );
         }
         if (actual === null) {
-          reach.reach(name);
+          if (name !== "a child under two tables") reach.reach(name);
           reach.reach(accepted ? "accepted by PostgreSQL" : "accepted by PostgreSQL in two steps");
           if (fires) reach.reach("accepted by PostgreSQL, with a trigger");
           if (logs && !accepted && name === "a row that two keys change")
@@ -1104,12 +1126,12 @@ it.each([
       "INSERT INTO q SELECT * FROM p",
       "INSERT INTO r SELECT * FROM p",
       "INSERT INTO c SELECT * FROM p",
-      "UPDATE p SET k = k + 1",
+      "UPDATE p SET k = k + 10",
     ],
     rows: [
-      [1, 4],
-      [2, 3],
-      [3, 2],
+      [1, 13],
+      [2, 12],
+      [3, 11],
     ],
   })),
 ])("whose child it is: $name", async ({ sql, rows }) => {

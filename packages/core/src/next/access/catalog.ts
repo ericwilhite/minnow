@@ -197,6 +197,31 @@ export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): 
   !key.enforced && key.onUpdate === "follow";
 
 /**
+ * What an UPDATE of a parent key does to the children of `key`, a foreign key of `child`. PostgreSQL
+ * has no key that follows. Alone, or beside others that move the children along, such a key does so for
+ * all parent rows at once. But where another key, linked to it by the columns they share, asks for the
+ * children or clears them, each has to find them as the ones before it left them: it then acts as
+ * CASCADE, parent row by parent row. A key of another parent table that only asks does not need that:
+ * the rows it asks for are changed by the same statement, and the children move before or after all of
+ * them.
+ */
+export function updateActionOf(child: TableDef, key: ForeignKeyDef): ForeignKeyUpdateAction {
+  if (key.onUpdate !== "follow") return key.onUpdate;
+  const linked = new Set([key]);
+  // (The walk meets what it adds.)
+  for (const { columnIds } of linked)
+    for (const other of child.foreignKeys) {
+      if (linked.has(other) || !other.columnIds.some((id) => columnIds.includes(id))) continue;
+      if (other.onUpdate !== "follow" && !other.enforced) continue;
+      const asks = other.onUpdate === "restrict" || other.onUpdate === "noAction";
+      if (asks && other.parentTableId !== key.parentTableId) continue;
+      if (other.onUpdate !== "follow" && other.onUpdate !== "cascade") return "cascade";
+      linked.add(other);
+    }
+  return "follow";
+}
+
+/**
  * The index that finds the children of a foreign key: the one built for it, or, for one that is NOT
  * ENFORCED, any that holds every row with a reference by its first columns. Null if there is none.
  */
