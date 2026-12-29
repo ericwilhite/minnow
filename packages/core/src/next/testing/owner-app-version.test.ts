@@ -13,6 +13,7 @@ import { PROTOCOL_VERSION } from "../owner/protocol.js";
 import { OwnershipLostError } from "../storage/contract.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FullStorageWorld, type Tab, type TabOptions } from "./full-storage.test-support.js";
+import { Page as Window } from "./superseded-page.test-support.js";
 
 let world: FullStorageWorld;
 let tabs: Tab[];
@@ -330,6 +331,39 @@ it.each(
     await until(() => next.hosts.length === 1);
     if (what === "the protocol") return; // The worker of these tests speaks this build's.
     await until(() => next.db.status === "ready");
+    await superseded(old);
+  },
+);
+
+it.each(["pagehide", "freeze"] as const)(
+  "%s ends the look at the worker file, and the page looks again when it is back",
+  async (event) => {
+    const old = open({ appVersion: 1 });
+    await old.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+    const window = new Window(world);
+    const next = open({
+      ...{ appVersion: 2, minAppVersion: 2, brokerBoundMs: 500 },
+      lifecycleTarget: window.target,
+    });
+    next.loadMs = 60_000;
+    let ended = 0;
+    next.file = (enough) =>
+      new Promise((resolve) => {
+        enough.addEventListener("abort", () => resolve(ended++ < 0));
+      });
+    void next.db.ready().catch(() => undefined);
+    await until(() => next.starts === 1);
+    // The page has asked for the file by now.
+    await sleep(700);
+    expect([next.running, ended]).toEqual([1, 0]);
+    (event === "freeze" ? window.document : window).dispatchEvent(new Event(event));
+    await sleep(500);
+    expect([next.running, ended, next.starts]).toEqual([0, 1, 1]);
+    await old.db.execute("INSERT INTO t VALUES (1)");
+    next.loadMs = 0;
+    const back = event === "freeze" ? window.document : window;
+    back.dispatchEvent(new Event(event === "freeze" ? "resume" : "pageshow"));
+    await next.db.execute("ALTER TABLE t RENAME COLUMN id TO number");
     await superseded(old);
   },
 );
