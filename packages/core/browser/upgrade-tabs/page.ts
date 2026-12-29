@@ -154,19 +154,20 @@ export function runTab(driver: Driver): void {
     addEventListener("pagehide", () => navigator.sendBeacon("/unanswered", tab));
   if (config.background === true)
     Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
-  emit("load");
-  void (async () => {
-    for (;;) {
+  const open = async () => {
+    while (!stopped) {
       try {
         await driver.open(config, emit);
+        emit("open");
         break;
       } catch (error) {
         emit("error", failure("open", error));
         await sleep(250);
       }
     }
-    emit("open");
     void read();
     if (config.work === "write" || config.work === "transaction") void write();
-  })();
+  };
+  emit("load");
+  void open();
 }
