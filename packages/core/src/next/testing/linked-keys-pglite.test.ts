@@ -20,7 +20,8 @@
  *
  * There is one exception: two foreign keys take a column from two keys of the parent, and a child has
  * another parent row by each. Then an order that Minnow cannot make up for is refused: with 23505, or by
- * the action that finds the child too early. (Two parent tables: crossed-keys-pglite.test.ts.)
+ * the action that finds the child too early. (Two parent tables: crossed-keys-pglite.test.ts.) The same
+ * holds with one parent row where the column is UNIQUE and another table references it (docs, sql/dml.mdx).
  *
  * Limits: no rows that swap their keys. Where all linked keys move the children along, Minnow may move
  * a child as a whole: there it may accept what PostgreSQL refuses. PostgreSQL has no key that follows
@@ -283,6 +284,15 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
       });
       /** A row takes a key, and the other keys of the two rows are not the same: 23505 in this order. */
       const crossed = shift > 0 && passed.length > 0;
+      /** The columns of p that give x its value. g references x, so two of them can mean 23505 too. */
+      const sources = new Set(
+        keys.flatMap(({ columns, to, action, enforced }) => {
+          const at = columns.indexOf("x");
+          const writes = !enforced || (action !== "NO ACTION" && action !== "RESTRICT");
+          return at < 0 || !writes || to === "q (k)" ? [] : [to.slice(3, -1).split(", ")[at]];
+        }),
+      );
+      const twice = unique && passed.length > 0 && sources.size > 1;
       /** Each enforced reference to p has its parent row. */
       const intact = ([parents = [], moved = []]: readonly Rows[]): boolean =>
         moved.every((row) =>
@@ -307,22 +317,17 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
             ? same.some((each) => JSON.stringify(each.rows) === JSON.stringify(rows))
             : same.length > 0;
         if (whole && !found) {
-          // A UNIQUE reference that two keys of the parent write.
-          const twice = unique && passed.length > 0;
-          expect(["ok", "23503", ...(twice ? ["23505"] : [])], about).toContain(state);
+          // Another child may keep the value of a UNIQUE reference.
+          const taken = unique && passed.length > 0;
+          expect(["ok", "23503", ...(taken ? ["23505"] : [])], about).toContain(state);
           if (state === "ok") expect(intact(rows), about).toBe(true);
           continue;
         }
-        // UNIQUE, and written by two foreign keys: refused whatever the other keys do (docs, sql/dml.mdx).
-        const writers = keys.filter(
-          ({ columns, action }) =>
-            columns.includes("x") && (action === null || action === "CASCADE"),
-        );
-        if (unique && passed.length > 0 && writers.length > 1 && state === "23505") continue;
         if (crossed && state === "23505") {
           reach.reach("a key is passed along, refused for the order of the rows");
           continue;
         }
+        if (twice && state === "23505") continue;
         expect(same.length, about).toBeGreaterThan(0);
         if (state !== "ok") continue;
         if (!found) expect(rows, about).toEqual(same[0]?.rows);
@@ -532,6 +537,34 @@ it.each(["SET NULL", "SET DEFAULT", "NO ACTION", "RESTRICT"])(
     }
   },
 );
+
+/** x takes its value from k and from u. PostgreSQL accepts it too where the row that leaves is first. */
+it("a key passed along to a referenced UNIQUE column that two columns of the parent give its value", async () => {
+  for (const [first, second] of [
+    [1, 2],
+    [2, 1],
+  ] as const) {
+    const setup: Text[] = [
+      P,
+      withoutClause(
+        (clause) =>
+          `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, FOREIGN KEY (x, y) REFERENCES p (k, u)${clause}, FOREIGN KEY (x) REFERENCES p (u)${clause}, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE NO ACTION)`,
+      ),
+      `INSERT INTO p VALUES (${String(first)}, ${String(first)}0, ${String(first)}0), (${String(second)}, ${String(second)}0, ${String(second)}0)`,
+      "INSERT INTO c VALUES (1, 10, 10), (2, 20, 20)",
+      withoutClause(
+        (clause) => `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause})`,
+      ),
+      "INSERT INTO g VALUES (1, 10), (2, 20)",
+    ];
+    const key = "CASE id WHEN 1 THEN 20 ELSE 1020 END";
+    const sql = `UPDATE p SET k = ${key}, u = ${key}`;
+    const expected = await postgresRuns(pg, setup, sql, ["p", "c", "g"]);
+    expect(expected.state).toBe(first === 1 ? "23505" : "ok");
+    for (const way of WAYS)
+      expect(await minnowRuns(way, setup, sql, ["p", "c", "g"]), way).toMatchObject(expected);
+  }
+});
 
 /** The pair (k, u) of row 2 is not taken, only its k, and x alone is UNIQUE. */
 it("a key passed along to a UNIQUE column that is a part of the foreign key", async () => {

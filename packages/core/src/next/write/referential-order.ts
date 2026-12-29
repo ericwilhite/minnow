@@ -307,8 +307,9 @@ function refusalsOf({ key, does, child, assigned, filled }: Step): number {
  * others: they reach the children of different keys. RESTRICT does not see that a row which took the
  * key brought its children along, and a default may be a key that moves.
  */
-function staysApart({ onDelete, onUpdate }: ForeignKeyDef): boolean {
-  return onDelete !== "restrict" && onDelete !== "setDefault" && onUpdate !== "setDefault";
+function staysApart(key: ForeignKeyDef): boolean {
+  const { onDelete } = key;
+  return onDelete !== "restrict" && onDelete !== "setDefault" && updateAction(key) !== "setDefault";
 }
 
 /** Whether what `step` does to a row of its table depends on `other` having met that row first. */
