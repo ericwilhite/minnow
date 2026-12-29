@@ -164,6 +164,7 @@ export class RegistryFollowing {
   #keys: Float64Array | null = null;
   #groups: Array<{ command: CommandToken | null; heads: Float64Array }> = [];
   #meetsMoves: boolean | null = null;
+  readonly #movedInParts = new Map<number, boolean>();
   constructor(scope: RegistryFollowingScope) {
     scope.signal.throwIfAborted();
     if (!Number.isSafeInteger(scope.rootId) || scope.rootId < 1) invalid();
@@ -203,17 +204,38 @@ export class RegistryFollowing {
    */
   updateActionOf(child: TableDef, fk: ForeignKeyDef): ForeignKeyDef["onUpdate"] {
     const action = updateActionOf(child, fk);
-    return action === "follow" && this.#isInTurn ? "cascade" : action;
+    return action === "follow" && (this.#isInTurn || this.#isMovedInParts(fk)) ? "cascade" : action;
+  }
+  #isMovedInParts(fk: ForeignKeyDef): boolean {
+    let known = this.#movedInParts.get(fk.id);
+    if (known === undefined) this.#movedInParts.set(fk.id, (known = this.#movesInParts(fk)));
+    return known;
+  }
+  /**
+   * Whether two foreign keys of the parent write the key that `fk` references, or one whose own key
+   * moves so. Its children then go along with each: found once for the whole statement, they would miss
+   * the key between the two.
+   */
+  #movesInParts(fk: ForeignKeyDef, below: ReadonlySet<number> = new Set()): boolean {
+    if (below.has(fk.id)) return false;
+    const parent = this.scope.catalog.table(fk.parentTableId) ?? invalid(),
+      { columnIds } = parent.indexes.find(({ id }) => id === fk.parentIndexId) ?? invalid(),
+      writers = parent.foreignKeys.filter(
+        (key) => !asks(updateAction(key)) && key.columnIds.some((id) => columnIds.includes(id)),
+      ),
+      seen = new Set([...below, fk.id]);
+    return writers.length > 1 || writers.some((key) => this.#movesInParts(key, seen));
   }
   /**
    * The keys of a table that a row must leave before another one takes them: those with actions that
-   * write children which a trigger body can meet.
+   * write children which a trigger body can meet. `deletes`: the statement may delete a row and give
+   * its key to another one, so the actions of the DELETE have an order too, whatever key they go by.
    */
-  passedKeys(tableId: number): readonly number[] {
+  passedKeys(tableId: number, deletes: boolean): readonly number[] {
     if (!this.#isInTurn) return [];
     const keys = this.scope.catalog.tables.flatMap((child) =>
       child.foreignKeys.flatMap((fk) =>
-        fk.parentTableId === tableId && !asks(this.updateActionOf(child, fk))
+        fk.parentTableId === tableId && (deletes || !asks(this.updateActionOf(child, fk)))
           ? [fk.parentIndexId]
           : [],
       ),

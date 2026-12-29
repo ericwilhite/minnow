@@ -47,6 +47,8 @@ const code = async (work: Promise<unknown>): Promise<unknown> =>
     (error: unknown) => (error as { sqlState?: unknown }).sqlState,
   );
 const swap = "UPDATE p SET r = 3 - r WHERE r IN (1, 2)";
+/** Row 2 takes key 1 from row 1. With a trigger that writes p, two rows cannot swap (docs, sql/triggers.mdx). */
+const handOn = "UPDATE p SET r = CASE r WHEN 1 THEN 9 ELSE 1 END WHERE r IN (1, 2)";
 
 /** The rows of the forwards table in a snapshot, whose summary leaves them out. */
 function storedForwards(bytes: Uint8Array): number {
@@ -147,7 +149,7 @@ it("a key taken back and left in one statement leads to its row", async () => {
     swap,
     `CREATE TRIGGER onward AFTER UPDATE ON c FOR EACH ROW BEGIN
        UPDATE p SET r = 5 WHERE NEW.r = 1 AND r = 1; END`,
-    swap,
+    handOn,
   );
   expect(await rows("SELECT * FROM c")).toEqual([[5, 1]]);
   expect(await db.resolveKeys("c", [[1, 1], [2, 1]])).toEqual([[5, 1], [5, 1]]); // prettier-ignore
@@ -166,13 +168,13 @@ it("a key taken back and left in one statement is found by itself alone", async 
     swap,
     `CREATE TRIGGER onward AFTER UPDATE ON c FOR EACH ROW BEGIN
        UPDATE p SET r = 5 WHERE NEW.r = 1 AND r = 1; END`,
-    swap,
+    handOn,
   );
   expect(await rows("SELECT * FROM c")).toEqual([[5, 1]]);
   expect(await db.resolveKeys("c", [[1, 1], [2, 1]])).toEqual([[5, 1], [5, 1]]); // prettier-ignore
 });
 
-it("a trigger body may name a key that its statement has just retired, or given back", async () => {
+it("a trigger body may name a key that its statement has just retired", async () => {
   await run(
     "CREATE TABLE p (r INT PRIMARY KEY)",
     "CREATE TABLE c (r INT REFERENCES p (r) ON UPDATE CASCADE, line INT, PRIMARY KEY (r, line))",
@@ -188,10 +190,12 @@ it("a trigger body may name a key that its statement has just retired, or given 
     "UPDATE p SET r = 6 WHERE r = 5",
   );
   expect(await rows("SELECT * FROM audit ORDER BY at")).toEqual([[6, 5], [6, 6]]); // prettier-ignore
-  await run("DELETE FROM audit", "UPDATE p SET r = 8 - r WHERE r IN (2, 6)");
-  expect(await rows("SELECT * FROM audit ORDER BY at")).toEqual([[6, 2], [2, 6]]); // prettier-ignore
-  await run("UPDATE p SET r = 8 - r WHERE r IN (2, 6)");
-  expect(await rows("SELECT * FROM lines")).toEqual(Array.from({ length: 4 }, () => [6, 1]));
+  // Its reference moves too, so rows cannot swap their keys (docs, sql/triggers.mdx).
+  await expect(run("UPDATE p SET r = 8 - r WHERE r IN (2, 6)")).rejects.toMatchObject({
+    sqlState: "0A000",
+  });
+  expect(await rows("SELECT * FROM audit ORDER BY at")).toEqual([[6, 5], [6, 6]]); // prettier-ignore
+  expect(await rows("SELECT * FROM lines")).toEqual(Array.from({ length: 2 }, () => [6, 1]));
 });
 
 it(

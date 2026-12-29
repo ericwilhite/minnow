@@ -735,8 +735,13 @@ written by 0.x or a beta are refused and left unchanged.
   actions and triggers as `UPDATE`; before, one that changed a key failed with `0A000` when a foreign key
   names an `ON UPDATE` action. When a statement changes the keys of several rows, `AFTER` triggers that
   look up child rows by the old or the new key now find those of their own row; before, they could
-  change or delete the children of another row. Rows cannot swap keys when a trigger reads or writes the
-  references to them (`0A000`). Two rows can also swap their keys when their table references itself and
+  change or delete the children of another row. The triggers of the child tables now also run in
+  PostgreSQL's order, among each other and beside those of the changed table. Rows cannot swap keys when
+  the [order of the triggers can show](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows)
+  (`0A000`). A `MERGE` that inserts a row with a key that another row leaves now runs the triggers of
+  the row that leaves it first. A reference without an `ON UPDATE` clause to a key of two columns, which
+  move through a foreign key each, no longer fails with `23503` when a trigger fires. Two rows can also
+  swap their keys when their table references itself and
   a child table has the reference in its own key; before, this failed with `23505`. A `MERGE` that
   deletes a row and gives its key to another row now fails with `0A000` when an `ON DELETE` action has to
   change children of the deleted row; before, it could keep or change the wrong child rows. An

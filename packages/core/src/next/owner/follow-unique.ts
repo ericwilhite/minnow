@@ -1,6 +1,8 @@
-/** Implicit follow owns uniqueness of its captured original children until group completion.
- * Nested RI/reference work still runs. Membership and accepted versions share the root's
- * paged directory; no target-count-sized resident collection or per-group file exists. */
+/**
+ * A foreign key that follows moves the children of all parent rows at once, so two of them may have one
+ * unique key for a while: their versions are linked in the root's paged directory, and checked when the
+ * whole group has moved. Nothing else writes that table meanwhile (moving-references.ts).
+ */
 import { updateAction, type CatalogView } from "../access/catalog.js";
 import type { CommandToken, ReferentialEntry } from "../access/statement-command.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -9,11 +11,9 @@ import { SpillCorruptionError } from "../spill/contract.js";
 import type { AcceptedCommandRow } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryFollowing } from "./registry-following.js";
-import type { RegistryTargets } from "./registry-targets.js";
 import type { NativeCommandChecks } from "./command-checks.js";
 
-const MEMBERS = 17,
-  DEFERRED = 18;
+const DEFERRED = 18;
 const EVENTS = ["insert", "update", "delete"] as const;
 interface Group {
   command: CommandToken | null;
@@ -28,8 +28,7 @@ export interface NativeFollowUniqueScope {
   readonly frames: number;
   readonly catalog: CatalogView;
   readonly directory: RegistryDirectory;
-  readonly following: Pick<RegistryFollowing, "group" | "require">;
-  readonly targets: Pick<RegistryTargets, "rows" | "resolve">;
+  readonly following: Pick<RegistryFollowing, "group">;
   readonly checks: Pick<NativeCommandChecks, "verifyUnique">;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
@@ -94,7 +93,6 @@ export class NativeFollowUnique {
     this.#pending = pending;
     return pending;
   }
-  /** Register ALL original identities before any group member's BEFORE/body/write. */
   begin(entry: ReferentialEntry, signal: AbortSignal): Promise<boolean> {
     return this.#work(signal, async () => {
       if (
@@ -120,79 +118,41 @@ export class NativeFollowUnique {
           slot.table = table.id;
           slot.head = slot.tail = slot.count = 0;
         }
-        const range = await this.scope.following.require(member.id, signal);
-        for await (const row of this.scope.targets.rows(range, signal)) {
-          this.#check(signal);
-          if (row.tableId !== table.id) invalid();
-          const block = Math.floor(row.originalId / 1024),
-            bit = row.originalId % 1024,
-            at = Math.floor(bit / 8),
-            mask = 1 << (bit % 8),
-            record = this.#record ?? invalid();
-          await this.scope.directory.get(MEMBERS, block, record, slot.id);
-          this.#check(signal);
-          record[at] = (record[at] ?? 0) | mask;
-          await this.scope.directory.put(MEMBERS, block, record, slot.id);
-          this.#check(signal);
-          await this.scope.checkpoint();
-        }
       }
       if (found) this.#depth++;
       return found;
     });
   }
-  /** Only original follow members qualify; unrelated child-table writes keep their
-   * ordinary per-action/command checks. Every accepted version is linked, including a
-   * nested rewrite whose original command will retire before this group completes. */
+  /** Links a version of a child for `finish`; false: it is of no table whose rows are moving. */
   defer(row: AcceptedCommandRow, signal: AbortSignal): MaybePromise<boolean> {
     this.#check(signal);
-    if (
-      row.newRowId === null ||
-      !this.#groups.some((g, i) => i < this.#depth && g.table === row.tableId)
-    )
-      return false;
+    const group = this.#groups.find((g, i) => i < this.#depth && g.table === row.tableId);
+    if (row.newRowId === null || !group) return false;
     return this.#work(signal, async () => {
-      const original = await this.scope.targets.resolve(row.tableId, row.newRowId ?? invalid());
+      const record = this.#record ?? invalid(),
+        v = viewOf(record);
+      record.fill(0);
+      v.setFloat64(8, row.command.id, true);
+      v.setFloat64(16, row.command.frameId, true);
+      v.setFloat64(24, row.tableId, true);
+      v.setUint8(32, EVENTS.indexOf(row.event));
+      v.setFloat64(40, row.newRowId ?? -1, true);
+      v.setFloat64(48, row.oldRowId ?? -1, true);
+      v.setFloat64(56, this.scope.rootId, true);
+      v.setFloat64(64, row.images.row, true);
+      v.setFloat64(72, group.id, true);
+      await this.scope.directory.put(DEFERRED, row.images.row, record, group.id);
       this.#check(signal);
-      if (!original) return false;
-      for (let i = 0; i < this.#depth; i++) {
-        const group = this.#groups[i] ?? invalid();
-        if (group.table !== row.tableId) continue;
-        const record = this.#record ?? invalid(),
-          bit = original.originalId % 1024;
-        await this.scope.directory.get(
-          MEMBERS,
-          Math.floor(original.originalId / 1024),
-          record,
-          group.id,
-        );
+      if (group.tail) {
+        if (!(await this.scope.directory.get(DEFERRED, group.tail, record, group.id))) corrupt();
         this.#check(signal);
-        if (((record[Math.floor(bit / 8)] ?? 0) & (1 << (bit % 8))) === 0) continue;
-        record.fill(0);
-        const v = viewOf(record);
-        v.setFloat64(8, row.command.id, true);
-        v.setFloat64(16, row.command.frameId, true);
-        v.setFloat64(24, row.tableId, true);
-        v.setUint8(32, EVENTS.indexOf(row.event));
-        v.setFloat64(40, row.newRowId ?? -1, true);
-        v.setFloat64(48, row.oldRowId ?? -1, true);
-        v.setFloat64(56, this.scope.rootId, true);
-        v.setFloat64(64, row.images.row, true);
-        v.setFloat64(72, group.id, true);
-        await this.scope.directory.put(DEFERRED, row.images.row, record, group.id);
+        v.setFloat64(0, row.images.row, true);
+        await this.scope.directory.put(DEFERRED, group.tail, record, group.id);
         this.#check(signal);
-        if (group.tail) {
-          if (!(await this.scope.directory.get(DEFERRED, group.tail, record, group.id))) corrupt();
-          this.#check(signal);
-          viewOf(record).setFloat64(0, row.images.row, true);
-          await this.scope.directory.put(DEFERRED, group.tail, record, group.id);
-          this.#check(signal);
-        } else group.head = row.images.row;
-        group.tail = row.images.row;
-        if (!Number.isSafeInteger(++group.count)) invalid();
-        return true;
-      }
-      return false;
+      } else group.head = row.images.row;
+      group.tail = row.images.row;
+      if (!Number.isSafeInteger(++group.count)) invalid();
+      return true;
     });
   }
   /** Check current live accepted versions before any deferred user observer runs. */

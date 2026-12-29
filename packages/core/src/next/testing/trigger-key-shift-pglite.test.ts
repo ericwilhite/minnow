@@ -72,6 +72,7 @@ const BODIES = {
   deletes: (k: string) => `DELETE FROM l WHERE x = ${k}`,
   inserts: (k: string) => `INSERT INTO l VALUES (100 + OLD.id, ${k}, 7)`,
   "leaves the references alone": (k: string) => `UPDATE l SET n = n * 3 + ${k} WHERE id = OLD.id`,
+  "notes the key": (k: string) => `INSERT INTO log VALUES (OLD.id, ${k}, 0)`,
 } as const;
 const DOES = [
   "reads",
@@ -82,6 +83,7 @@ const DOES = [
   "deletes",
   "inserts",
   "leaves the references alone",
+  "notes the key",
 ] as const;
 const SHAPES = ["fresh keys", "down", "up", "chain", "circle"] as const;
 /** What happens to a row of p: its new key, or null for a row that is deleted. */
@@ -159,7 +161,7 @@ describe.each(seedsFor("next-trigger-key-shift", [0x7e01, 0x7e02, 0x7e03]))("see
       /** Where no body can tell, a circle is allowed. */
       const isApart = shape === "circle" && !isNested && chance(0.3);
       for (const name of names) {
-        const kind = isApart ? "leaves the references alone" : one(DOES);
+        const kind = isApart ? "notes the key" : one(DOES);
         does.add(kind);
         const k = one(["OLD.k", "OLD.k", "NEW.k"] as const);
         rest.push(trigger(name, "AFTER UPDATE ON p", BODIES[kind](k)));
@@ -243,10 +245,8 @@ describe.each(seedsFor("next-trigger-key-shift", [0x7e01, 0x7e02, 0x7e03]))("see
         }
 
       const taken = new Set(list.map(([, k]) => k));
-      const meets = [...does].some((kind) => kind !== "leaves the references alone");
-      /** A body that changes only n still fires the trigger that logs the reference. */
-      const tells =
-        meets || heard.has("grandchildren") || heard.has("other children") || heard.has("UPDATE");
+      const meets = [...does].some((kind) => kind !== "notes the key");
+      const tells = meets || heard.has("grandchildren") || heard.has("other children");
       /** Native commands run it, which have neither ON CONFLICT nor queries of their own. */
       const nested = heard.size > 0;
       const beyond = nested && (form === "ON CONFLICT" || does.has("reads"));

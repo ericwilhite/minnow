@@ -1,16 +1,21 @@
 /**
- * Whether a trigger body of a statement can meet a reference that the statement moves.
+ * Whether a statement that moves references must do so row by row, because its triggers could tell.
  *
  * PostgreSQL's AFTER queue holds, for each changed parent row, its foreign-key actions among its
  * triggers, and then the next row's. A body that looks up children by an old or a new key sees those of
- * the rows before it moved, and the others not yet. Moving the children of all parent rows at once is
- * faster and lets rows swap their keys. It gives the same rows only where no body can tell.
+ * the rows before it moved, and the others not yet; and the triggers of the children, which the actions
+ * fire, have their places among all others. Moving the children of all parent rows at once is faster and
+ * lets rows swap their keys, but it changes that order.
  *
- * The answer follows from the definitions. It is "yes" wherever they do not prove a "no".
+ * So the answer is "yes" as soon as a trigger can fire, unless the order provably does not show: the
+ * parts of the statement (its own writes with the foreign-key actions, and each trigger with all that
+ * follows from its bodies) then share no table that one of them writes, and no sequence. Two of them may
+ * add rows to one table.
  */
 import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
-import type { TriggerBody, TriggerEvent } from "../access/trigger-def.js";
+import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import type { PhysicalPlan } from "../ir/ir.js";
+import { sequencesMeet, sequenceUse } from "./sequence-order.js";
 
 export interface Write {
   readonly tableId: number;
@@ -18,147 +23,213 @@ export interface Write {
   /** The columns an UPDATE assigns; null: any. */
   readonly assigned: readonly number[] | null;
 }
+/** Null for a body that is nested too deep to run. */
+type PlanOf = (body: TriggerBody) => PhysicalPlan | null;
 
-interface Caused extends Write {
-  /** Who wrote it: the statement, one of its own BEFORE bodies, or another body; or their actions. */
-  readonly by: "statement" | "early body" | "body";
+/** The tables and the sequences that a part of a statement uses. */
+interface Part {
+  /** Tables with new rows, with changed or deleted ones, and those it reads. */
+  readonly adds: Set<number>;
+  readonly changes: Set<number>;
+  readonly reads: Set<number>;
+  readonly sequences: { readonly advanced: Set<number>; readonly read: Set<number> };
 }
-
-const NONE: ReadonlySet<number> = new Set();
 
 /** `own`: what the statement itself may do to its table. */
 export function bodyMeetsMoves(
   catalog: CatalogView,
   own: readonly Write[],
-  planOf: (body: TriggerBody) => PhysicalPlan,
+  planOf: PlanOf,
 ): boolean {
-  const writes: Caused[] = own.map((write) => ({ ...write, by: "statement" }));
-  /** The bodies that run once references may have moved. */
-  const bodies = new Set<TriggerBody>();
-  /** Per table, the columns that an ON UPDATE action writes, and those computed from them. */
-  const moving = new Map<number, Set<number>>();
+  const asked = new Set<string>();
+  /** For a statement, and for each one that its bodies run: that has a queue of its own. */
+  const meets = (writes: readonly Write[]): boolean => {
+    const name = writes.map(nameOf).join(";");
+    if (asked.has(name)) return false;
+    asked.add(name);
+    const { part, moves, fired } = statementOf(catalog, writes);
+    const parts = [part];
+    for (const [trigger, { isSplit, isEarly }] of fired) {
+      if (!moves || isEarly) continue;
+      const of = triggerOf(catalog, trigger, planOf);
+      // Different actions of one round fire it: their order is not that of the rows either.
+      if (isSplit && meet(of, of)) return true;
+      if (parts.some((other) => meet(of, other))) return true;
+      parts.push(of);
+    }
+    return [...fired.keys()].some(({ statements }) =>
+      statements.some((body) => planOf(body) !== null && meets([writeOf(body)])),
+    );
+  };
+  return meets(own);
+}
+
+/** A write of a statement, or of one of its foreign-key actions. */
+interface Step {
+  readonly write: Write;
+  /** Whether more than one chain of foreign keys leads to it. */
+  readonly isSplit: boolean;
+}
+
+interface Fired {
+  /** More than one chain of foreign keys leads to it in one round. */
+  readonly isSplit: boolean;
+  /** A BEFORE trigger of the statement's own rows: it runs ahead of all actions. */
+  readonly isEarly: boolean;
+}
+
+/** The writes of a statement and its foreign-key actions, without what the triggers do that they fire. */
+function statementOf(
+  catalog: CatalogView,
+  own: readonly Write[],
+): {
+  readonly part: Part;
+  /** It moves references, or it may delete a row whose key another one takes. */
+  readonly moves: boolean;
+  readonly fired: ReadonlyMap<TriggerDef, Fired>;
+} {
+  const part = emptyPart();
+  const fired = new Map<TriggerDef, Fired>();
+  const isMixed = own.some(({ event }) => event === "delete") && own.length > 1;
+  let moves = false;
+  /** By the write that leads to each and the foreign key; the statement's own have no key. */
+  let steps = new Map<string, Step>(own.map((write) => [nameOf(write), { write, isSplit: false }]));
+  let isOwn = true;
   const seen = new Set<string>();
-  // (The walk meets what it adds.)
-  for (const write of writes) {
-    const { tableId, event, by } = write;
-    const name = `${by}:${String(tableId)}:${event}:${write.assigned?.join() ?? ""}`;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const table = tableOf(catalog, tableId);
-    for (const { timing, statements } of firedBy(catalog, write))
-      for (const body of statements) {
-        // Those of the statement's own rows run before any action does.
-        const isEarly = by === "statement" && timing === "before" && tableId === own[0]?.tableId;
-        if (!isEarly) bodies.add(body);
-        writes.push({
-          tableId: body.targetTableId,
-          event: body.kind,
-          assigned: body.kind === "update" ? body.assignedColumnIds : null,
-          by: isEarly ? "early body" : "body",
+  // The queue works in rounds: what the actions of one lead to is the next. Rows that reference their
+  // own table can go on, so it ends where a round leads to nothing new.
+  while (steps.size > 0) {
+    const round = [...steps].map(([name, { isSplit }]) => `${name}:${String(isSplit)}`).sort();
+    if (seen.has(round.join())) break;
+    seen.add(round.join());
+    const next = new Map<string, Step>();
+    for (const [name, { write, isSplit }] of steps) {
+      const others = [...steps].filter(([other]) => other !== name);
+      const isShared = ({ tableId, event }: Write): boolean =>
+        tableId === write.tableId && event === write.event;
+      for (const trigger of firedBy(catalog, write)) {
+        const known = fired.get(trigger);
+        fired.set(trigger, {
+          isSplit:
+            isSplit || known?.isSplit === true || others.some(([, other]) => isShared(other.write)),
+          isEarly: isOwn && trigger.timing === "before",
         });
       }
-    if (event === "insert") continue;
-    for (const { child, columnIds, action } of actionsOf(catalog, table, write)) {
-      if (action === "restrict" || action === "noAction") continue;
-      if (event === "delete" && action === "cascade") {
-        writes.push({ tableId: child.id, event: "delete", assigned: null, by });
-        continue;
-      }
-      const assigned = withGenerated(child, columnIds);
-      writes.push({ tableId: child.id, event: "update", assigned, by });
-      if (event === "delete") continue;
-      let columns = moving.get(child.id);
-      if (columns === undefined) moving.set(child.id, (columns = new Set()));
-      for (const id of assigned) columns.add(id);
+      const actions = new Map(touch(catalog, part, write).map((each) => [each.key, each.write]));
+      if (actions.size > 0 && (write.event === "update" || isMixed)) moves = true;
+      for (const [key, caused] of actions)
+        next.set(key, { write: caused, isSplit: isSplit || next.has(key) });
     }
+    steps = next;
+    isOwn = false;
   }
-  if (moving.size === 0) return false;
-
-  const movingOf = (tableId: number): ReadonlySet<number> => moving.get(tableId) ?? NONE;
-  const moves = (tableId: number, columnIds: readonly number[]): boolean =>
-    columnIds.some((id) => movingOf(tableId).has(id));
-  for (const body of bodies) {
-    if (
-      moves(
-        body.targetTableId,
-        body.columns.map(({ columnId }) => columnId),
-      )
-    )
-      return true;
-    // (Its plan reads the target for the rows it changes, too.)
-    const readsRows = /\bselect\b/iu.test(body.sql);
-    if (readsRows && tablesOf(planOf(body)).some((id) => movingOf(id).size > 0)) return true;
-  }
-  // What a body wrote, and what followed from it.
-  for (const write of writes) {
-    if (write.by !== "body") continue;
-    const { tableId, event } = write;
-    const table = tableOf(catalog, tableId);
-    const assigned = write.assigned === null ? null : withGenerated(table, write.assigned);
-    const assigns = (columnIds: readonly number[]): boolean =>
-      event === "insert" || assigned === null || columnIds.some((id) => assigned.includes(id));
-    if (event === "insert" && movingOf(tableId).size > 0) return true;
-    if (
-      firedBy(catalog, write).some(({ statements }) =>
-        statements.some(({ bindings }) =>
-          moves(
-            tableId,
-            bindings.map(({ columnId }) => columnId),
-          ),
-        ),
-      )
-    )
-      return true;
-    if (event !== "insert")
-      for (const { child, columnIds } of actionsOf(catalog, table, write))
-        if (moves(child.id, columnIds)) return true;
-    if (event === "delete") continue;
-    // The rules that an INSERT or UPDATE is held to.
-    if (assigned !== null && moves(tableId, assigned)) return true;
-    if (table.checks.some(({ columnIds }) => moves(tableId, columnIds))) return true;
-    if (
-      table.indexes.some(
-        ({ unique, columnIds }) => unique && assigns(columnIds) && moves(tableId, columnIds),
-      )
-    )
-      return true;
-    for (const { enforced, columnIds, parentTableId, parentIndexId } of table.foreignKeys) {
-      if (!enforced || !assigns(columnIds)) continue;
-      const key = tableOf(catalog, parentTableId).indexes.find(({ id }) => id === parentIndexId);
-      if (key !== undefined && moves(parentTableId, key.columnIds)) return true;
-    }
-  }
-  return false;
+  return { part, moves, fired };
 }
+
+/** What a trigger does, with the triggers and the foreign-key actions that follow. */
+function triggerOf(catalog: CatalogView, trigger: TriggerDef, planOf: PlanOf): Part {
+  const part = emptyPart();
+  const writes: Write[] = [];
+  const seen = new Set<string>();
+  const run = ({ statements }: TriggerDef): void => {
+    for (const body of statements) {
+      const plan = planOf(body);
+      if (plan === null) continue;
+      // (A plain INSERT names its target only to add to it.)
+      if (body.kind !== "insert" || /\b(?:select|match)\b/iu.test(body.sql))
+        for (const id of tablesOf(plan)) part.reads.add(id);
+      const { advanced, read } = sequenceUse(plan, catalog);
+      for (const id of advanced) part.sequences.advanced.add(id);
+      for (const id of read) part.sequences.read.add(id);
+      writes.push(writeOf(body));
+    }
+  };
+  run(trigger);
+  // (The walk meets what it adds.)
+  for (const write of writes) {
+    if (seen.has(nameOf(write))) continue;
+    seen.add(nameOf(write));
+    for (const each of firedBy(catalog, write)) run(each);
+    for (const { write: caused } of touch(catalog, part, write)) writes.push(caused);
+  }
+  return part;
+}
+
+/**
+ * Enters what a write and its rules use, and gives the foreign-key actions that write in turn. Foreign
+ * keys from the same columns to the same key have one name: the action of the first leaves no row to
+ * the others.
+ */
+function touch(catalog: CatalogView, part: Part, write: Write) {
+  const { event, assigned } = write;
+  const table = tableOf(catalog, write.tableId);
+  (event === "insert" ? part.adds : part.changes).add(table.id);
+  if (event !== "delete")
+    for (const { enforced, parentTableId } of table.foreignKeys)
+      if (enforced) part.reads.add(parentTableId);
+  if (event === "insert") return [];
+  return catalog.tables.flatMap((child) =>
+    child.foreignKeys.flatMap((fk) => {
+      if (fk.parentTableId !== table.id || (event === "delete" && !fk.enforced)) return [];
+      const key = table.indexes.find(({ id }) => id === fk.parentIndexId);
+      const changes = key?.columnIds.some(
+        (id) =>
+          assigned === null ||
+          assigned.includes(id) ||
+          // An assignment may move any generated column.
+          table.columns.some((column) => column.id === id && column.generatedSql !== null),
+      );
+      if (event === "update" && changes === false) return [];
+      const action = event === "delete" ? fk.onDelete : updateAction(fk);
+      part.reads.add(child.id);
+      if (action === "restrict" || action === "noAction") return [];
+      const next: Write =
+        event === "delete" && action === "cascade"
+          ? { tableId: child.id, event, assigned: null }
+          : { tableId: child.id, event: "update", assigned: fk.columnIds };
+      const way = action === "follow" ? "cascade" : action;
+      const { parentTableId, parentIndexId, columnIds } = fk;
+      const name = [child.id, columnIds.join(), parentTableId, parentIndexId, event, way].join(":");
+      return [{ key: name, write: next }];
+    }),
+  );
+}
+
+const emptyPart = (): Part => ({
+  adds: new Set(),
+  changes: new Set(),
+  reads: new Set(),
+  sequences: { advanced: new Set(), read: new Set() },
+});
+
+const share = (a: ReadonlySet<number>, b: ReadonlySet<number>): boolean =>
+  [...a].some((id) => b.has(id));
+
+const disturbs = ({ adds, changes }: Part, other: Part): boolean =>
+  share(adds, other.reads) ||
+  share(changes, other.adds) ||
+  share(changes, other.changes) ||
+  share(changes, other.reads);
+
+const meet = (a: Part, b: Part): boolean =>
+  disturbs(a, b) || disturbs(b, a) || sequencesMeet(a.sequences, b.sequences);
+
+const nameOf = ({ tableId, event, assigned }: Write): string =>
+  `${String(tableId)}:${event}:${assigned?.join() ?? ""}`;
+
+const writeOf = (body: TriggerBody): Write => ({
+  tableId: body.targetTableId,
+  event: body.kind,
+  assigned: body.kind === "update" ? body.assignedColumnIds : null,
+});
+
+const firedBy = ({ triggers }: CatalogView, { tableId, event }: Write): TriggerDef[] =>
+  triggers.filter((trigger) => trigger.tableId === tableId && trigger.event === event);
 
 function tableOf(catalog: CatalogView, id: number): TableDef {
   const table = catalog.table(id);
   if (table === undefined) throw new TypeError("Missing table of a trigger body");
   return table;
-}
-
-const firedBy = ({ triggers }: CatalogView, { tableId, event }: Write) =>
-  triggers.filter((trigger) => trigger.tableId === tableId && trigger.event === event);
-
-/** An assignment may move any generated column. */
-const withGenerated = (table: TableDef, columnIds: readonly number[]): readonly number[] => [
-  ...columnIds,
-  ...table.columns.filter(({ generatedSql }) => generatedSql !== null).map(({ id }) => id),
-];
-
-/** The foreign keys that an UPDATE or DELETE of rows of `table` calls on. */
-function actionsOf(catalog: CatalogView, table: TableDef, { event, assigned }: Write) {
-  const columns = assigned === null ? null : withGenerated(table, assigned);
-  return catalog.tables.flatMap((child) =>
-    child.foreignKeys.flatMap((fk) => {
-      if (fk.parentTableId !== table.id) return [];
-      const { columnIds } = fk;
-      if (event === "delete") return fk.enforced ? [{ child, columnIds, action: fk.onDelete }] : [];
-      const key = table.indexes.find(({ id }) => id === fk.parentIndexId);
-      const changes = columns === null || key?.columnIds.some((id) => columns.includes(id));
-      return changes === true ? [{ child, columnIds, action: updateAction(fk) }] : [];
-    }),
-  );
 }
 
 /** The tables that a plan names. */

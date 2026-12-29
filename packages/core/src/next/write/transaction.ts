@@ -165,6 +165,7 @@ import {
   actionPlan,
   canBatchSetNull,
   deleteOrderWork,
+  EarlyInsertRefusal,
   earlyKeyRefusal,
   followersOf,
   keysOfParent,
@@ -3032,7 +3033,8 @@ export class StatementImpl implements Statement {
   /**
    * The order in which the rows of one statement could have been changed one by one, by their places
    * in `written` (each has the foreign keys of one row): a row that leaves a key before the one that
-   * takes it, and otherwise as they are. Refuses the statement where there is none (`earlyKeyRefusal`).
+   * takes it, and otherwise as they are. Refuses the statement where there is none (`earlyKeyRefusal`), or
+   * where it inserted a row that took a key early (`EarlyInsertRefusal`).
    */
   leaversFirst(written: readonly References[]): MaybePromise<Int32Array> {
     return this.guard(async () => {
@@ -3081,9 +3083,9 @@ export class StatementImpl implements Statement {
             leavers.push(place);
             rest.push(first[taker] ?? -1);
             first[taker] = leavers.length - 1;
-          } else if (check.next !== null && (ids[place] === -1 || holder < need(ids[place])))
-            // An inserted row waits for none.
-            throw refused(check);
+          } else if (check.next === null || ids[place] === -1 || holder < need(ids[place]))
+            // An inserted row, which has no place here.
+            throw new EarlyInsertRefusal(need(catalog.table(check.parentTableId)));
         }
       const order = new Int32Array(written.length);
       let count = 0;

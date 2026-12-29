@@ -1966,8 +1966,9 @@ export const NATIVE_FOLLOW_VISITED_REACH = [
 ] as const;
 
 export const FOLLOW_NESTED_AFTER_REACH = [
-  "swap",
-  "rotation",
+  "a swap is refused",
+  "a rotation is refused",
+  "free keys as in PostgreSQL",
   "first position",
   "middle position",
   "last position",
@@ -1975,11 +1976,10 @@ export const FOLLOW_NESTED_AFTER_REACH = [
   "resident",
   "group23505 before nested22012",
   "immutable nested images FIFO",
-  "mid-swap RI uniqueness waits",
+  "mid-swap uniqueness waits",
   "nested follow membership overlap",
   "nested explicit RI",
   "nested RI visible to next body",
-  "deferred nested versions checked",
   "explicit PG action unchanged",
   "zero native charge",
   "body expression reads immediate RI",
@@ -2156,7 +2156,7 @@ export const NATIVE_BODY_SIZING_REACH = [
 export const FOLLOW_NESTED_BOUNDARY_REACH = [
   "published",
   "resident",
-  "nonmember immediate uniqueness",
+  "a rotation beside a body that writes the children is refused",
   "spent budget preserved",
   "depth after completed group",
   "atomic rollback",

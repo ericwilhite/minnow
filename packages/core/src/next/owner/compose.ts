@@ -21,6 +21,7 @@ import {
   triggerBatchTuning,
   triggerBatchWork,
 } from "./trigger-batches.js";
+import { EarlyInsertRefusal } from "../write/referential-order.js";
 import { ActionsTogetherError, StatementImpl, type RowLimit } from "../write/transaction.js";
 import { inspectReply, type OwnedAdminReply } from "./admin-reply.js";
 import { resolveKeys } from "./resolve-keys.js";
@@ -2864,9 +2865,14 @@ class ComposedSession implements EngineSession {
         try {
           return await byRow(hookTables, plan.root, plan);
         } catch (error) {
-          // It keeps what AFTER triggers need in memory; the path below writes it out.
+          // It keeps what AFTER triggers need in memory; the path below writes it out. That can also
+          // insert the rows of a MERGE after the ones whose keys they take.
           context.signal.throwIfAborted();
-          if (!(error instanceof MemoryAdmissionError) || error === rowLimit?.refusal) throw error;
+          const isElsewhere =
+            error instanceof MemoryAdmissionError
+              ? error !== rowLimit?.refusal
+              : error instanceof EarlyInsertRefusal;
+          if (!isElsewhere) throw error;
           await run.execution?.settled?.().catch(() => undefined);
           run.execution = null;
         }

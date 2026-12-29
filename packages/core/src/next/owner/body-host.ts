@@ -69,7 +69,7 @@ export interface NativeBodyHostScope {
   readonly targets: RegistryTargets;
   readonly checks: Pick<NativeCommandChecks, "parentKeyHolder">;
   /** The keys of a table that a row must leave before another one takes them (registry-following.ts). */
-  passedKeys(tableId: number): readonly number[];
+  passedKeys(tableId: number, deletes: boolean): readonly number[];
   readonly charge: ByteCharge;
   readonly query: PrepaidQueryScope;
   readonly execution: Omit<
@@ -569,10 +569,10 @@ export class NativeBodyHost implements TriggerBodyHost {
   }
   /** The keys that one row of the input may take from another. */
   async #passedKeys(frame: Frame, tableId: number): Promise<readonly number[]> {
-    const leaves = clausesOf(frame.program).some(
-      ({ kind }) => kind === "update" || kind === "delete",
-    );
-    const keys = leaves && frame.count > 1 ? this.scope.passedKeys(tableId) : [];
+    const kinds = new Set(clausesOf(frame.program).map(({ kind }) => kind)),
+      leaves = kinds.has("update") || kinds.has("delete"),
+      deletes = kinds.has("delete") && (kinds.has("update") || kinds.has("insert"));
+    const keys = leaves && frame.count > 1 ? this.scope.passedKeys(tableId, deletes) : [];
     if (keys.length === 0) return keys;
     const record = this.#record ?? invalid();
     for (let offset = 0; offset < frame.count; offset++) {

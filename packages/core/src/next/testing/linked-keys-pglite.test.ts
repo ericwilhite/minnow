@@ -278,11 +278,11 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         expect(state === "ok" || state.startsWith("23"), `${state}: ${label}`).toBe(true);
       const accepted = expected.some(({ state }) => state === "ok");
       const unchecked = keys.some(({ action, enforced }) => !enforced && action === null);
-      /** All of a group move a child along: PostgreSQL may refuse what is between two of them. */
+      /** All of a group move a child along: PostgreSQL may refuse what is between two of them (docs, sql/dml.mdx). */
       const whole = groups.some((group) => {
         const acting = group.filter(({ to }) => to !== "q (k)");
         const moves = acting.every(({ action }) => action === null || action === "CASCADE");
-        return moves && acting.some(({ action }) => action === null) && acting.length > 1;
+        return moves && acting.length > 1;
       });
       /** A row takes a key, and the other keys of the two rows are not the same: 23505 in this order. */
       const crossed = shift > 0 && passed.length > 0;
@@ -462,10 +462,11 @@ it.each([
 ])("a key %s does not keep rows from swapping their keys", async (_, other) => {
   const setup: Text[] = [
     P,
-    `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, n INT DEFAULT 0, ${FOLLOWS}, ${other})`,
+    `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, ${FOLLOWS}, ${other})`,
     ROWS,
     "INSERT INTO c (id, x, y) VALUES (1, 10, 10), (2, 20, 20)",
-    "CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN UPDATE c SET n = n + 1 WHERE id = OLD.id; END",
+    "CREATE TABLE log (id INT)",
+    "CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN INSERT INTO log VALUES (OLD.id); END",
   ];
   for (const way of WAYS) {
     const { state, rows } = await minnowRuns(way, setup, "UPDATE p SET k = 30 - k WHERE id < 3", [
@@ -474,8 +475,8 @@ it.each([
     expect(state, way).toBe("ok");
     expect(rows, way).toEqual([
       [
-        [1, 20, 10, 1],
-        [2, 10, 20, 1],
+        [1, 20, 10],
+        [2, 10, 20],
       ],
     ]);
   }

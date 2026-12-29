@@ -77,8 +77,8 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
   in the same cases.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
-- A statement whose rows swap keys, when a trigger body reads or writes the references that follow these
-  keys. See [when a statement changes the keys of several rows](#when-a-statement-changes-the-keys-of-several-rows).
+- A statement whose rows swap keys, when the order of its triggers can show: see
+  [below](#when-a-statement-changes-the-keys-of-several-rows).
 
 ## Execution order & foreign-key actions
 
@@ -108,11 +108,26 @@ END;
 When one row takes the key of another, Minnow runs the triggers of the row that leaves the key first.
 PostgreSQL refuses the statement (`23505`) if it meets the rows in another order.
 
-Rows that swap their keys have no such order. A swap works when no trigger can tell. When a trigger body
-reads or writes the references to these keys, the statement fails with SQLSTATE `0A000` and changes
-nothing: a lookup by a key could find the children of either row. The same happens when an `INSERT ...
-ON CONFLICT` or a `MERGE` inserts a row with a key before another row has left it. Give the rows keys
-that no row had before.
+Rows that swap their keys have no such order. A swap works only when the order of the triggers cannot
+show. So it fails with SQLSTATE `0A000`, and changes nothing, when a trigger does one of these:
+
+- It reads or writes a table that the statement or another of its triggers also writes. The statement
+  writes the table it names and the child tables whose references move or are cleared. Adding a row
+  with a foreign key reads the table it references.
+- It takes a value from a sequence or an identity column that another of its triggers also uses.
+
+This counts all triggers that the statement fires, also those of the child tables. A trigger of a child
+table counts twice if two foreign keys move its rows. Triggers that only add rows with values from
+`OLD` and `NEW` to a log do not stop a swap.
+
+The same happens when an `INSERT ... ON CONFLICT` inserts a row with a key before another row has left
+it. A `MERGE` inserts such a row after the other one has left its key.
+
+Instead, give the rows free keys, which no row has or had, in a statement of their own. No trigger
+stops that, for one row or many. To swap two keys anyway, drop the trigger, swap them, and create the
+trigger again. A swap in steps through a free key does not work: the keys that the first step leaves are
+[old keys](/docs/sql/changing-keys#what-the-old-key-does), and no row can take them for 10 days, unless
+you turn old keys off with `keyForwardRetentionMs: 0`.
 
 ## Nesting depth & safety
 

@@ -91,13 +91,19 @@ export const reusedKeyRefusal = (parent: TableDef, child: TableDef): Unsupported
 
 /**
  * Rows of a statement take each other's keys in a circle, or an inserted row takes one before it is
- * free, and a trigger body can meet the children (owner/moving-references.ts): it could not tell those
- * of the one row from those of the other. PostgreSQL refuses every order of the rows (23505).
+ * free, and the order of the triggers can show (owner/moving-references.ts). There is none to follow:
+ * PostgreSQL refuses every order of the rows (23505).
  */
 export const earlyKeyRefusal = (table: TableDef): UnsupportedPlanError =>
-  new UnsupportedPlanError(
-    `a statement that gives a row of table "${table.name}" the key of another row before that key is free, such as rows that swap their keys, while a trigger reads or writes rows that reference table "${table.name}": give the rows keys that no row had before`,
-  );
+  new UnsupportedPlanError(earlyKey(table));
+const earlyKey = (table: TableDef): string =>
+  `a statement that gives a row of table "${table.name}" the key of another row before that key is free, such as rows that swap their keys, while the order of its triggers can show: a trigger reads or writes a table that the statement or another trigger writes, or shares a sequence with one. Give the rows free keys, which no row has or had, in a statement of their own`;
+/** The same for a row that the statement inserts. A MERGE may still have an order (owner/compose.ts). */
+export class EarlyInsertRefusal extends UnsupportedPlanError {
+  constructor(table: TableDef) {
+    super(earlyKey(table));
+  }
+}
 
 interface KeyOfParent {
   readonly child: TableDef;

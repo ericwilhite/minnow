@@ -469,7 +469,6 @@ export class NativeCommandRoot {
           catalog,
           directory,
           following,
-          targets,
           checks,
           charge,
           signal,
@@ -523,7 +522,7 @@ export class NativeCommandRoot {
         rows,
         targets,
         checks,
-        passedKeys: (tableId) => following.passedKeys(tableId),
+        passedKeys: (tableId, deletes) => following.passedKeys(tableId, deletes),
         charge,
         signal,
         abortRoot: (r) => this.#abort(r),
@@ -564,7 +563,7 @@ export class NativeCommandRoot {
     return bodyMeetsMoves(
       catalog,
       ownWrites(root.root),
-      (body) => runners.find((runner) => runner.body === body)?.plan ?? invalid("missing body"),
+      (body) => runners.find((runner) => runner.body === body)?.plan ?? null,
     );
   }
   async #checkpoint() {

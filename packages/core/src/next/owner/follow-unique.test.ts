@@ -41,8 +41,7 @@ for (const seed of seedsFor("next-follow-unique-allocation", [0xb709, 0xb70a]))
           frames,
           catalog: new MemoryCatalog().view,
           directory,
-          following: { group: unused, require: unused },
-          targets: { rows: unused, resolve: unused },
+          following: { group: unused },
           checks: { verifyUnique: unused },
           charge: {
             allocate: (n) => {

@@ -127,7 +127,13 @@ export function followScript(
             table: "audit",
             timing: "AFTER",
             event: "INSERT",
-            commands: ["UPDATE tally SET v=v+COALESCE(NEW.n,0) WHERE id=1"],
+            // (Triggers of both tables get here. A swap or a rotation is refused where they change one
+            // row in turn: docs, sql/triggers.mdx. Rows that they add do not tell.)
+            commands: [
+              self || mode === "shift"
+                ? "UPDATE tally SET v=v+COALESCE(NEW.n,0) WHERE id=1"
+                : "INSERT INTO c_log VALUES('N',NEW.n,NULL,NULL)",
+            ],
           },
         ]
       : []),
