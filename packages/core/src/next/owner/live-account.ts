@@ -32,6 +32,9 @@ export class LiveAccount {
   #waking = false;
   /** Deliveries at work: those that do not wait for room. */
   #working = 0;
+  get working(): number {
+    return this.#working;
+  }
   /** A delivery is at work until `ended`. */
   started(): void {
     this.#working++;

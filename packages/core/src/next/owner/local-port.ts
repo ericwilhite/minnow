@@ -9,6 +9,12 @@ export interface ProtocolPort {
   close(): void;
 }
 
+/** Gives up a connection. Without the word, its owner would serve it until the owner ends. */
+export function leave(port: ProtocolPort): void {
+  port.postMessage({ t: "bye" });
+  port.close();
+}
+
 /** The message being posted with exclusive ownership: a `LocalPort` delivers it without a copy. */
 let ownedInFlight: object | null = null;
 

@@ -2,11 +2,12 @@
  * Who owns a database, how clients reach the owner, when the owner steps down, and how builds of
  * different protocol versions settle who stays.
  *
- * ## Locks (all Web Locks, exclusive)
+ * ## Locks (all Web Locks)
  * | Name                         | Held by                                     | While                        |
  * | ---------------------------- | ------------------------------------------- | ---------------------------- |
  * | `minnow:<db>`                | the owner worker (`storage/fence.ts`)       | it holds the store's handles |
  * | `minnow:<db>:host`           | the owner (stolen from the page that won)    | the owner runs               |
+ * | `minnow:<db>:host:<ownerId>` | the owner                                   | it has the host lock         |
  * | `minnow:<db>:client:<id>`    | a client                                    | it has pins or `live` requests |
  *
  * - Hosts (`canHost`): a page, which starts a dedicated owner worker (the package's owner entry),
@@ -16,19 +17,40 @@
  *   not the lock, is the fence: the lock frees 2 ms–2 s before the handle, so the successor opens
  *   with bounded retry (`acquireFenced`), and a frozen owner blocks takeover until it thaws or is
  *   discarded (`OwnerUnresponsiveError`).
- * - The host lock is the election. It is requested (queued, never `ifAvailable`) only by a client
- *   that is eligible to host (`canHost`) and currently needs an owner: it has requests in flight or
- *   is connecting. So the queue is empty when no one is waiting (pages keep bfcache), a dead host
- *   is replaced by the first waiter at once (no silence deadline), and a live host's lock blocks a
- *   waiting page, which exempts it from Chrome's Energy Saver freezing exactly when it matters.
- *   A waiter whose work completes aborts its request.
+ * - The host lock is the election. It is requested only by a client that is eligible to host
+ *   (`canHost`) and currently needs an owner, and only if it is free (`ifAvailable`). Whoever finds
+ *   it taken waits for the owner's own lock instead (`:host:<ownerId>`), while it has requests in
+ *   flight or is connecting. So nobody waits when there is nothing to do (pages keep bfcache), a
+ *   dead host is replaced at once (no silence deadline), and a live host's lock blocks a waiting
+ *   page, which exempts it from Chrome's Energy Saver freezing exactly when it matters.
  * - The liveness lock is held only while the client has snapshot pins (cursors, transactions) or
  *   requests sent with `live: true`, plus `LIVENESS_IDLE_RELEASE_MS` of idle hysteresis so a
  *   request loop does not pay a lock round trip per request. A permanent lock would cost Firefox
  *   bfcache, and Safari drops locks on bfcache suspension anyway. The owner watches a client's
  *   lock (a queued request) only while it holds that client's pins or live requests; the grant
  *   means the client is gone: the owner releases at once, cancels its live requests and drops its
- *   pins. A client back from bfcache expects `SessionLostError` and reconnects.
+ *   pins. A client back from bfcache looks whether it still has the lock before it does anything
+ *   else, and starts a new session if not (connector.ts `#checkLiveness`).
+ *
+ * ### A page that stops
+ * An open `alert()`, a debugger or a long task stops a page without a word, for as long as it takes.
+ * A lock that it waits for is granted to it all the same, and stays with it. So a page waits for no
+ * lock that anyone else needs. Its workers run on, except in WebKit: an owner there is frozen.
+ *
+ * | Lock                          | Asked for by                             | A grant to a page that stops |
+ * | ----------------------------- | ---------------------------------------- | ---------------------------- |
+ * | `minnow:<db>`, `minnow-owner:…`, `minnow-gate:…` | the owner, as it opens the store | keeps everyone out; only a page that opens the database without a worker (`MinnowDatabase.open`) can |
+ * | `minnow:<db>:host`            | a page, if it is free                    | others take it from the page when no owner has begun for `stoppedHostTiming.ms` |
+ * | `minnow:<db>:host`            | the owner worker, from its page (`steal`) | a worker: it runs on        |
+ * | `minnow:<db>:host`            | a deletion (queued, bounded)             | taken from it like a page's; it then finds the store in use |
+ * | `minnow:<db>:host:<ownerId>`  | that owner, alone                        | a worker: it runs on         |
+ * | `minnow:<db>:host:<ownerId>`  | whoever waits for its end (`shared`)     | nobody: the next owner has another id |
+ * | `minnow:<db>:start:…`         | the page whose owner worker starts, a new name every second | nobody: the others see that the name stays, and count its time from then |
+ * | `minnow:<db>:client:<id>`     | that client, alone                       | nobody                       |
+ * | `minnow:<db>:client:<id>`     | the owner worker (`shared`)              | a worker: it runs on         |
+ *
+ * A shared grant is no sign of life: whoever looks at the locks skips those (web-locks.ts
+ * `ownLocks`). A page that stops in the middle of a deletion keeps the others out until it goes on.
  *
  * ## Reaching the owner: the broker
  * - BroadcastChannel cannot carry a MessagePort (probe), so a SharedWorker brokers ports
@@ -49,13 +71,26 @@
  * - The broker uses its own `BROKER_PROTOCOL` (importing only constants/types from `election.js`), so builds that share it share
  *   one SharedWorker (same script URL). Its `instance` announcement carries `v`, and it answers a
  *   message with no `v` or one it cannot read with `versionMismatch` (its supported range) at
- *   once, never by silence: a context on the other side of a broker format change fails fast
- *   (`OwnerUnreachableError` naming both versions) instead of after `BROKER_REQUEST_BOUND_MS`. The owner tab's own client skips the broker: it talks to
- *   its owner worker over a MessageChannel it creates.
- * - Without a broker (`openBroker: null`, or no SharedWorker on old Chrome Android) a context can
- *   host but cannot reach another host. It waits for a held host lock at most
- *   `NO_BROKER_HOST_WAIT_MS` (a stepping-down owner lets go within it), then fails with
- *   `OwnerUnreachableError` naming the missing broker. The broker entry is
+ *   once, never by silence. A client whose broker speaks only later versions goes on as one
+ *   without a broker (below); if it finds no owner either, a newer build has the database and the
+ *   page is superseded. A broker that never says a word is given up after two attempts, and the
+ *   client goes on without one too. One that speaks only earlier versions is an `OwnerUnreachableError` naming
+ *   both. The owner tab's own client skips the broker: it talks to its owner worker over a
+ *   MessageChannel it creates.
+ * - Without a shared broker: no broker at all (`openBroker: null`, a browser with no SharedWorker,
+ *   `sharedWorkerMissing`, WebKit, `sharedWorkerHarmful`, or a broker of a later format), or
+ *   another one than the owner's. A SharedWorker is found
+ *   by its script's URL, and a bundler puts a content hash in it, so tabs of two builds may use
+ *   two brokers, and the owner registers only with its own. The client then asks the owner
+ *   itself: `SkewSignal` `connect` on the BroadcastChannel, naming a channel made for this
+ *   connection. The owner answers there with its id, and that channel carries the protocol
+ *   (`ChannelPort`). It needs no file of the other build. Every message is copied, so a brokered
+ *   port is faster and stays the first choice: an owner names its broker instance (`owner`), and
+ *   a client whose own broker that is waits for the registration instead.
+ *   The client asks only while another context holds the host lock, asks again when an owner
+ *   announces itself, and elects itself as soon as the lock is free. With no broker, no answer
+ *   within `NO_BROKER_HOST_WAIT_MS` (no BroadcastChannel, an owner that hangs or still starts) is
+ *   an `OwnerUnreachableError` naming the missing broker. The broker entry is
  *   `owner/entries/broker.ts`. An app may supply its own `Broker` (a service worker works, same
  *   round trip, probe table 3).
  *
@@ -80,20 +115,36 @@
  *   event, follows the same release protocol. Abrupt destruction may leave no time for it; relaxed
  *   commits acknowledged since the last flush may then be lost, as on power loss. Clients resend
  *   unanswered requests to the next owner (exactly-once through the ledger).
- * - A host returning (`pageshow`, `resume`, `visible`) does nothing: it is a client again and
- *   elects lazily on its next request.
+ * - A host returning (`pageshow`, `resume`, `visible`) is a client again, and elects lazily on its
+ *   next request. An owner that lost its locks without a word (WebKit) writes nothing more: the
+ *   store checks the epoch in each publication (IndexedDB), or its handles are exclusive (OPFS).
  *
  * ## Version skew (`compareProtocolRanges`)
  * - The owner refuses a `hello` whose protocol range shares no version with its own
  *   (protocol.ts "Version skew"); overlapping ranges negotiate the highest common version.
- * - A newer client asks the owner to step aside (`SkewSignal` `supersede` on the BroadcastChannel
- *   `minnow:<db>`). The owner steps down with reason `superseded`; its clients (the older build)
- *   are superseded and reload, at most once a minute (0.19's `whenSuperseded`). The newer client
- *   then elects itself.
- * - An older client is superseded at once and never hosts again in that page.
+ * - The newest build hosts. A client that may host and finds an owner with a lower
+ *   `ENGINE_VERSION`, or one it shares no protocol with, asks it to step aside (`SkewSignal`
+ *   `supersede` on the BroadcastChannel `minnow:<db>`), once per owner. Only a strictly newer build
+ *   asks, so builds never hand the database back and forth.
+ * - The asked owner finishes what it started (server.ts `handOver`), holds everything else for the
+ *   next owner, and steps down with reason `superseded`, naming its `Successor`. A client that
+ *   shares a protocol with the successor connects again, and leaves the election to the client
+ *   that asked for `HANDOVER_YIELD_MS`. One that does not waits too: the next owner refuses it, and
+ *   only then it is superseded and never hosts again in that page. If the client that asked cannot
+ *   host after all (`cannotHost`), the older tabs take the database back.
+ * - A client that would end older tabs (they share no protocol, or `minAppVersion`) asks only once
+ *   its own worker file has loaded and run (connector.ts `#mayReplace`).
+ * - When the newest build's last tab closes, an older one hosts again.
+ * - The app's own versions work the same way (server.ts `tooOldFor`): a `hello` whose
+ *   `minAppVersion` the host page or a connected tab does not meet makes the owner hand over, and
+ *   the next owner refuses the tabs below it. Nothing an old version of the app started is left running
+ *   when the new one's first statement runs. The number is not stored: once every tab that sends
+ *   it has closed, an old one can use the database again.
  * - A newer client whose broker cannot see a live owner (the older build uses another broker
  *   script) finds it by asking on the BroadcastChannel (`whoOwns`), then sends `supersede`.
  */
+
+import type { Successor } from "./protocol.js";
 
 /** One attempt of a client's broker request waits this long before it is sent again. */
 export const BROKER_REQUEST_TIMEOUT_MS = 1_000;
@@ -109,6 +160,22 @@ export const randomId = (): string => {
   crypto.getRandomValues(bytes);
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
+
+/** A client that asked an older owner to step aside looks this often whether it has. */
+export const HANDOVER_RETRY_MS = 100;
+/**
+ * How long the other clients leave the election to the one that asked the owner to leave, unless it
+ * says before that it `cannotHost`, or is gone (`Successor.clientId`).
+ */
+export const HANDOVER_YIELD_MS = 2_000;
+/**
+ * What an owner that hands over waits for: a transaction or cursor whose caller asks nothing of
+ * it, `idleMs`; anything that runs, `runningMs` (a large batch write must not be lost to a
+ * deploy); a commit past its commit point, always. Shorter in tests.
+ */
+export const handoverTiming = { idleMs: 3_000, runningMs: 10_000 };
+/** How long clients wait for an owner that is handing over before they report it unreachable. */
+export const HANDOVER_BOUND_MS = 60_000;
 
 /** The broker message format version, independent of `PROTOCOL_VERSION`. */
 export const BROKER_PROTOCOL = 1;
@@ -145,25 +212,43 @@ export function brokerMismatchReason(supportedMin: unknown, supportedMax: unknow
 
 /**
  * How long a page waits for its owner worker to step down gracefully (drain, close its session,
- * release its lease) before it terminates the worker anyway. The storage
- * backend drains for up to 500 ms and gives aborted transactions up to 1 s to settle. Allow
- * another 500 ms for owner work/session close and scheduling margin; never cut release short.
- * `close()` counts it from when no relaxed commit is owed any more (connector.ts `OwnerHandle`).
+ * release its lease) before it terminates the worker anyway; `close()` counts from when no relaxed
+ * commit is owed any more (connector.ts `OwnerHandle`). One OPFS flush can block the worker for
+ * seconds while other work keeps the disk busy, and it cannot say so: to the page it looks like a
+ * worker that hangs. So this is as long as other contexts can wait (`BROKER_REQUEST_BOUND_MS`), and
+ * longer than an owner that does run takes: `STEP_DOWN_DRAIN_MS`, `STEP_DOWN_CLOSE_MS`, and the
+ * 1.5 s that the storage backend gives transactions to settle.
  */
-export const STEP_DOWN_BOUND_MS = 3_000;
+export const STEP_DOWN_BOUND_MS = 10_000;
 /**
- * How long a context with no broker waits for a host lock that another context holds before it
- * fails with `OwnerUnreachableError`. Without a broker a context reaches only an owner it starts
- * itself, so the wait helps only while a holder steps down, which takes at most
- * `STEP_DOWN_BOUND_MS` unless slow storage still stores its relaxed commits; twice that leaves
- * scheduling margin. It bounds the wait for the lock alone, never this context's own owner startup
- * after the grant.
+ * How long a context with no broker waits while another context holds the host lock and does not
+ * answer, before it fails with `OwnerUnreachableError`. A live owner answers at once, so the wait
+ * helps while a holder steps down, or while it starts; the rest is scheduling margin.
+ * It never bounds this context's own owner startup after the grant.
  */
-export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
-/** Maximum wait for owner tasks and engine close before proceeding to lease release. */
+export const NO_BROKER_HOST_WAIT_MS = STEP_DOWN_BOUND_MS + 3_000;
+/**
+ * How long a client waits for an owner that is registered with another broker instance to register
+ * with the client's own (one that replaced a broker that died without a word), before it asks the
+ * owner itself. With two builds, whose brokers have different URLs, that never comes.
+ */
+export const OTHER_BROKER_WAIT_MS = 200;
+/** How long an owner that steps down lets running tasks go on before it proceeds to lease release. */
 export const STEP_DOWN_DRAIN_MS = 500;
+/**
+ * How long an owner that makes way keeps its locks once it told its clients for whom: one that sees
+ * them free first would host again, and so on for each new owner.
+ */
+export const MAKES_WAY_NOTICE_MS = 20;
+/** How long its engine may then take to close, before it releases the lease all the same. */
+export const STEP_DOWN_CLOSE_MS = 6_000;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
+/**
+ * How long an owner keeps a connection that has not said `hello`: longer than its client waits for
+ * the answer. A tab that closed, or gave up, before the port reached it says nothing. Shorter in tests.
+ */
+export const helloTiming = { boundMs: 2 * HANDSHAKE_TIMEOUT_MS };
 /**
  * Short handshake probe timeout when the broker hands back a port to an owner already proven
  * silent past `SILENT_PROBES_LIMIT`: lets a live owner whose old port dropped welcome at once,
@@ -178,9 +263,33 @@ export const LIVENESS_IDLE_RELEASE_MS = 1_000;
 /** A live subscription whose update is unacknowledged this long is dropped (`liveEnded`). */
 export { LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 
+/** The phase that an owner worker reports first, before it has its own lock. */
+export const WORKER_STARTED = "worker started";
+/**
+ * Until then a page cannot tell a file that loads slowly from a worker that hangs, or that the
+ * browser ended, unless it can fetch the file too (connector.ts `OwnerHandle.file`). To end it is to
+ * load the file from its first byte again, so each try gets twice the time of the one before: from
+ * `BROKER_REQUEST_BOUND_MS` up to this many times that.
+ */
+export const LONGEST_FIRST_WORD = 8;
+
 /** Lock and channel names. `db` is the database name the app opened. */
 export const ownerLockName = (db: string): string => `minnow:${db}`;
 export const hostLockName = (db: string): string => `minnow:${db}:host`;
+/** Held by one owner for as long as it lives, and asked for by those who wait for its end. */
+export const ownerAliveLockName = (db: string, ownerId: string): string =>
+  `${hostLockName(db)}:${ownerId}`;
+/**
+ * Held by the page that has the host lock while its owner worker starts, `beat` by beat: a page that
+ * stopped has the same one for long. It also names how many ms the worker has for its first word.
+ */
+export const startLockName = (
+  db: string,
+  firstWordMs: number,
+  ownerId: string,
+  beat: number,
+): string => `${startLockPrefix(db)}${String(firstWordMs)}:${ownerId}:${String(beat)}`;
+export const startLockPrefix = (db: string): string => `minnow:${db}:start:`;
 export const clientLockName = (db: string, clientId: string): string =>
   `minnow:${db}:client:${clientId}`;
 export const skewChannelName = (db: string): string => `minnow:${db}`;
@@ -197,6 +306,38 @@ export function openChannel(name: string): BroadcastChannel | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * An owner's first message on the channel a client named (`connect`): it serves the client there,
+ * or it cannot read the client's `v` and names what it reads.
+ */
+export type LinkAnswer =
+  | { readonly t: "linked"; readonly v: number; readonly ownerId: string }
+  | Extract<BrokerMessage, { readonly t: "versionMismatch" }>;
+
+/**
+ * Whether opening the broker failed only because this browser has no SharedWorker (Samsung
+ * Internet, Opera Mobile, Safari on iOS 15): then this context works without a broker. Any other
+ * failure, a bad script URL included, is the application's to see.
+ */
+export function sharedWorkerMissing(error: unknown): boolean {
+  return (
+    typeof SharedWorker === "undefined" &&
+    error instanceof Error &&
+    (error.name === "ReferenceError" || error.name === "TypeError") &&
+    error.message.includes("SharedWorker")
+  );
+}
+
+/**
+ * Whether this is WebKit (Safari, and every browser on iOS), where a page must not use a
+ * SharedWorker: when the tab that opened it first closes, WebKit can freeze every other tab that
+ * uses it, or start their pages again (webkit-sharedworker.md). No code in those tabs can help.
+ */
+export function sharedWorkerHarmful(): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Tells WebKit by any browser's name.
+  return typeof navigator !== "undefined" && navigator.vendor === "Apple Computer, Inc.";
 }
 
 // --- Broker ------------------------------------------------------------------------------------
@@ -333,6 +474,8 @@ export type SkewSignal =
       /** The oldest protocol the owner speaks; absent means `protocol`. */
       readonly minProtocol?: number;
       readonly build: string;
+      /** The owner's `ENGINE_VERSION`; absent means 0. */
+      readonly engine?: number;
       readonly ownerId: string;
       /**
        * The owner's fence epoch (storage/contract.ts `OwnerLease.epoch`: strictly increasing
@@ -340,18 +483,40 @@ export type SkewSignal =
        * owner's; an older build that sends none is treated as epoch 0.
        */
       readonly epoch?: number;
+      /** The broker instance the owner registers with, null without a broker, absent if not known yet. */
+      readonly broker?: string | null;
+      /** The oldest version of the app that it welcomes; absent means any. */
+      readonly minAppVersion?: number;
+      /** This answers a `whoOwns`: no news to anyone else. */
+      readonly answer?: true;
     }
   /**
-   * From a newer client: owners whose newest protocol is below the client's oldest
-   * (`minProtocol`, absent means `protocol`) step aside. An owner whose range overlaps the
-   * client's keeps owning: they can talk.
+   * From a client of a newer build: an owner with a lower `engine`, or whose newest protocol is
+   * below the client's oldest, steps aside. Any other owner keeps owning.
    */
-  | { readonly t: "supersede"; readonly protocol: number; readonly minProtocol?: number }
+  | ({ readonly t: "supersede" } & Successor)
+  /**
+   * From an owner that begins to step aside: its locks may be free before its `stepDown` arrives,
+   * and the election is `clientId`'s to win.
+   */
+  | { readonly t: "makesWay"; readonly clientId?: string }
+  /**
+   * From a client that shares no broker with the owner: the owner answers on the BroadcastChannel
+   * `link` (`LinkAnswer`) and serves it there. `v` is the client's `BROKER_PROTOCOL`, which
+   * covers the messages that make a connection, by a broker or by a channel, and the numbering
+   * of `ChannelPort`; the protocol's own range is in `hello`, as on any port.
+   */
+  | { readonly t: "connect"; readonly v: number; readonly link: string }
   /**
    * From the page hosting a hung owner: it terminated that worker, so a successor can start once
    * the browser has freed the worker's locks. Older builds ignore it.
    */
-  | { readonly t: "terminated"; readonly ownerId: string };
+  | { readonly t: "terminated"; readonly ownerId: string }
+  /**
+   * From a client that asked the owner to step aside and whose own owner then did not start: the
+   * others need not leave the election to it any longer (`HANDOVER_YIELD_MS`).
+   */
+  | { readonly t: "cannotHost" };
 
 export function compareProtocol(
   client: number,

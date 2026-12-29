@@ -1,4 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
+import type { Snapshot } from "../access/snapshot.js";
 import { abortable } from "../exec/pipeline.js";
 import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 import { idleGarbageOverBound } from "./idle-garbage.js";
@@ -18,6 +19,15 @@ import { checkpointFtsMutations } from "./fts-mutation-checkpoint.js";
 import { ftsReplayCoverage } from "./fts-replay.js";
 import { FTS_PUBLICATION_MINIMUM_BYTES } from "./fts-minimum.js";
 import type { FtsWriteRenderer } from "../access/fts-write.js";
+import {
+  KEY_FORWARDS_TABLE,
+  KEY_FORWARDS_TABLE_ID,
+  type KeyForwards,
+} from "../access/key-forwards.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
+import { keyChanges } from "./key-changes.js";
+import { brokenKeyForwards } from "./key-forward-check.js";
+import { forwardsAt } from "./key-forwards.js";
 import { compatibleFtsRenderer, stableFtsRenderer, type FtsClaimSeal } from "./fts-renderer.js";
 import {
   prepareFtsInserts,
@@ -172,7 +182,12 @@ export type EngineInput = OpenWritePathInput & {
     readonly beforeDropPublish?: () => boolean;
   };
 };
-import { CatalogChangeError, type IndexDef, type TableDef } from "../access/catalog.js";
+import {
+  CatalogChangeError,
+  type CatalogView,
+  type IndexDef,
+  type TableDef,
+} from "../access/catalog.js";
 import { FROZEN_MEMTABLE_CAP_BYTES, MAX_LSN, PENDING_BASE } from "../access/snapshot.js";
 import type { Space, SpacePin, ByteBudget } from "../access/space.js";
 import type { TableRules } from "../access/modify.js";
@@ -191,6 +206,7 @@ import {
   type Durability,
   type ExtentDeltaResult,
   type ExtentDeltaSink,
+  type BrokenKeyForwardReport,
   type IntegrityReport,
   type InvalidIndexReport,
   type OpenWritePathInput,
@@ -845,6 +861,10 @@ export class ReplayMemoryError extends MemoryAdmissionError {
   }
 }
 
+/** Key forwards `compact()` looks at in one transaction. */
+const CLEARED_FORWARDS = 16_384;
+const NO_TABLE_RULES: TableRules = { check: () => null, generate: () => undefined };
+
 export class WritePathImpl implements WritePath, EngineHooks {
   #ftsRenderer: FtsWriteRenderer | null = null;
   #ftsPending: { transaction: number; ref: BlobRef; lsn: number; invalidated: boolean } | null =
@@ -1280,6 +1300,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#beforeFundPins = input.tuning?.beforeFundPins ?? null;
     this.#stageFault = input.tuning?.stageFault ?? null;
     this.#now = input.options.now ?? Date.now;
+    this.forwarding = {
+      retentionMs: input.options.keyForwardRetentionMs ?? 0,
+      now: () => this.#now(),
+    };
     this.#signal = input.options.signal;
     ownedOrNone(this.#signal)?.addEventListener("abort", this.#abortCommit, { once: true });
     // One shared composite per open (next/signals.ts `sharedSignal`), never a listened-on
@@ -3006,6 +3030,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   async #replayRows(effect: Extract<BodyEffect, { kind: "rows" }>, lsn: number): Promise<void> {
+    if (effect.tableId === KEY_FORWARDS_TABLE_ID && !this.#tables.has(effect.tableId))
+      await this.#replayStep(0, () => {
+        this.ensureForwards();
+      });
     const def = this.#catalog.table(effect.tableId);
     const state = this.#tables.get(effect.tableId);
     if (def === undefined || state === undefined)
@@ -3993,6 +4021,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
     });
   }
 
+  readonly forwarding: NonNullable<EngineHooks["forwarding"]>;
+
+  /** Not undone by a rollback: the empty table is as good as none. */
+  ensureForwards(): void {
+    if (!this.#tables.has(KEY_FORWARDS_TABLE_ID))
+      this.createTableState(KEY_FORWARDS_TABLE, KEY_FORWARDS_TABLE_ID);
+  }
+
+  /** The tables of `catalog` that have storage: its own, and the built-in one once it is used. */
+  #storedTables(catalog: CatalogView, state: WriteState = this.#state): readonly TableDef[] {
+    return state.tables.has(KEY_FORWARDS_TABLE_ID)
+      ? [...catalog.tables, KEY_FORWARDS_TABLE]
+      : catalog.tables;
+  }
+
   createTableState(def: TableDef | null, tableId: number): void {
     if (def === null) {
       this.#tables.delete(tableId);
@@ -4899,7 +4942,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return (
       metadata +
       this.#lifetimeReaderBytes() +
-      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
+      (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.rekeyBytes) +
       (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0))
     );
   }
@@ -5835,26 +5878,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
         : (known?.need ?? this.#stepNeed(bytes, growth));
     if (!this.#headroom(need)) return false;
     if (step !== undefined) this.#holdNeed(need, true);
-    return true;
-  }
-
-  /**
-   * Holds `bytes` more beside the admitted step's hold, or beside a native command's prepared row
-   * step (`WriteCredits.extendRowStep`), when the governor grants them at once: never a wait, so
-   * a live re-key capture (`#reserveRekeys` in write/transaction.ts) can skip its work if they do
-   * not fit now. False when they do not fit now, or no step is admitted.
-   */
-  reserveBeside(bytes: number): boolean {
-    if (bytes <= 0) return true;
-    this.#check();
-    if (this.#stepHold === null) return this.#credits.extendRowStep(bytes);
-    const rows = this.#credits.rows;
-    const held = Math.max(0, this.#credits.rowWaitFloor - rows.allocated - rows.loaned);
-    if (!this.#headroom(held + bytes)) return false;
-    const previous = this.#stepHold;
-    this.#stepHold = this.#credits.holdRowsWhileWaiting(held + bytes);
-    this.#stepNeedAt = null;
-    previous();
     return true;
   }
 
@@ -6857,6 +6880,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#catalogHistory.splice(0, last + 1);
   }
 
+  readonly keyChanges = keyChanges;
+
+  get followsKeys(): boolean {
+    return this.forwarding.retentionMs !== 0;
+  }
+
+  get hasKeyForwards(): boolean {
+    return this.followsKeys && this.#tables.has(KEY_FORWARDS_TABLE_ID);
+  }
+
+  keyForwards(snapshot: Snapshot): KeyForwards | null {
+    if (!(snapshot instanceof SnapshotImpl)) throw new TypeError("Not a snapshot of this database");
+    // Asked for every read: without a stored forward nothing is made.
+    if (!this.followsKeys || !snapshot.state.tables.has(KEY_FORWARDS_TABLE_ID)) return null;
+    const forwards = forwardsAt(snapshot);
+    return forwards.any ? forwards : null;
+  }
+
   pin(options: PinOptions = {}): SnapshotImpl {
     this.#checkReadable();
     const bound = this.#readBound(options.atLeastLsn ?? 0);
@@ -7138,6 +7179,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#ftsPending.lsn === 0
     )
       this.#ftsUnclaimed = true;
+    this.#changes?.discard(tx);
     this.#releaseRollbackPins();
     this.#holder = null;
     this.#credits.holderChain.transactionOpen = false;
@@ -7594,7 +7636,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       reclaimable +
       (older.length === 0 ? 0 : this.#blockedStateBytes(older)) +
       readers +
-      (this.#changes?.listenerBytes ?? 0);
+      (this.#changes?.listenerBytes ?? 0) +
+      (this.#changes?.imageBytes ?? 0);
     return Math.max(
       kept,
       this.#credits.metadata.allocated - this.#metadataLifetimeBytes() - finite,
@@ -7699,8 +7742,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #changes: ChangeFeed | null = null;
-  get liveRekeys(): boolean {
-    return this.#changes !== null;
+  /** The feed, once somebody watches it. */
+  get watched(): ChangeFeed | null {
+    return this.#changes;
   }
   /** Lazily funded before registration; the native writer is the only publication authority. */
   get changes(): ChangeFeed {
@@ -8680,6 +8724,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal.throwIfAborted();
     const invalidIndexes: InvalidIndexReport[] = [];
     const corruptIndexes: CorruptIndexReport[] = [];
+    const brokenForwards: BrokenKeyForwardReport[] = [];
     let checkedTables = 0;
     let checkedIndexes = 0;
 
@@ -8710,6 +8755,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         storageError,
         invalidIndexes,
         corruptIndexes,
+        brokenKeyForwards: [],
         issues,
         checkedTables,
         checkedIndexes,
@@ -8770,14 +8816,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
           storageError,
           invalidIndexes,
           corruptIndexes,
+          brokenKeyForwards: [],
           issues,
           checkedTables,
           checkedIndexes,
         };
       }
-      for (const def of snapshot.catalog.tables) {
+      for (const def of this.#storedTables(snapshot.catalog, snapshot.state)) {
         signal.throwIfAborted();
-        checkedTables++;
+        const listed = def.id !== KEY_FORWARDS_TABLE_ID;
+        if (listed) checkedTables++;
         if (!snapshot.state.tables.has(def.id)) {
           issues.push(`Missing table state for catalog table "${def.name}" (id ${String(def.id)})`);
           for (const index of def.indexes) {
@@ -8797,7 +8845,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const table = snapshot.internalTable(def.id);
         for (const index of def.indexes) {
           signal.throwIfAborted();
-          checkedIndexes++;
+          if (listed) checkedIndexes++;
           if (index.invalid === true) {
             invalidIndexes.push({
               table: def.name,
@@ -8815,6 +8863,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
           );
         }
       }
+      // Forwards are read through the indexes just compared.
+      if (corruptIndexes.length === 0) {
+        try {
+          for (const broken of await brokenKeyForwards(snapshot, signal))
+            brokenForwards.push(broken);
+        } catch (error) {
+          if (!(error instanceof StoreCorruptionError)) throw error;
+          issues.push(error.message);
+        }
+        for (const { table, tableId, problem, forwards } of brokenForwards)
+          issues.push(
+            `${String(forwards)} key forwards of table ${table === null ? String(tableId) : `"${table}"`} are broken (${problem})`,
+          );
+      }
     } finally {
       snapshot?.release();
       for (const grant of grants) grant.close();
@@ -8827,6 +8889,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       storageError,
       invalidIndexes,
       corruptIndexes,
+      brokenKeyForwards: brokenForwards,
       issues,
       checkedTables,
       checkedIndexes,
@@ -8893,7 +8956,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       verifyRawBlob(ref.extent.offset + ref.offset, ref.length, ref.checksum, label);
 
     try {
-      for (const def of snapshot.catalog.tables) {
+      for (const def of this.#storedTables(snapshot.catalog, snapshot.state)) {
         signal.throwIfAborted();
         if (!snapshot.state.tables.has(def.id)) continue;
         const table = snapshot.internalTable(def.id);
@@ -12937,11 +13000,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  /** Statements that record forwards clear a few expired ones each; this clears them all. */
+  async #clearExpiredForwards(signal: AbortSignal | undefined): Promise<void> {
+    const work = signal === undefined ? {} : { signal };
+    while (this.#tables.has(KEY_FORWARDS_TABLE_ID)) {
+      const tx = await this.begin(work);
+      try {
+        const statement = tx.statement({ rules: () => NO_TABLE_RULES, ...work });
+        const more = (await statement.moves?.cleanUp(CLEARED_FORWARDS)) === true;
+        await statement.end();
+        await tx.commit(null);
+        if (!more) return;
+      } finally {
+        tx.rollback();
+      }
+    }
+  }
+
   async #compact(options: CompactOptions): Promise<CompactReport> {
     this.#check();
     const signal = options.signal;
     signal?.throwIfAborted();
     const bytesBefore = this.#space.stats.dataBytes;
+    if (options.tableName === undefined) await this.#clearExpiredForwards(signal);
     const touchedTables = new Set<number>();
     let groupsDropped = 0;
     let groupsRewritten = 0;
@@ -12980,7 +13061,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           throw new CatalogChangeError(`Table "${options.tableName}" does not exist`, "42P01");
         targets.push(def.id);
       } else {
-        for (const def of this.#catalog.tables) targets.push(def.id);
+        for (const def of this.#storedTables(this.#catalog)) targets.push(def.id);
       }
 
       // Phase 0: Flush dirty tables (pending-index tables first) and sync catalog changes so
@@ -13260,7 +13341,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         !this.#halted &&
         signal?.aborted !== true;
       const report = {
-        tablesCompacted: touchedTables.size,
+        tablesCompacted: [...touchedTables].filter((id) => id < RESERVED_TABLE_IDS).length,
         groupsDropped,
         groupsRewritten,
         groupsCreated,
@@ -13331,6 +13412,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#scheduleMerge();
       this.#scheduleGroupCompaction();
     }
+  }
+
+  /** Key forwards are read one at a time, and each read of a gzip page inflates all of it. */
+  #gzips(table: TableDef): boolean {
+    return this.#compactionPolicy.gzip && table.id !== KEY_FORWARDS_TABLE_ID;
   }
 
   /** Effective byte cap per compacted output group, bounded by governorCap / 16 so scans fit on tight caps. */
@@ -13756,7 +13842,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               targetGroupRows: this.#compactionPolicy.targetGroupRows,
               maxGroupBytes: this.#effectiveMaxGroupBytes(),
               requireGroupReduction,
-              gzip: this.#compactionPolicy.gzip,
+              gzip: this.#gzips(def),
               encodeDelta: (keyDelta, chk, ws, w, out) =>
                 encodeDelta(keyDelta, Infinity, null, chk, ws, w, out),
               outputs,
@@ -14323,7 +14409,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             budget: this.#metadataBudget,
             def,
             group: expectedGroup,
-            gzip: this.#compactionPolicy.gzip,
+            gzip: this.#gzips(def),
             check: () => this.#check(),
             ...(signal === undefined ? {} : { signal }),
           });
@@ -15324,7 +15410,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const tables: TableRoot[] = [];
     const entryStates = new Map<number, TableState>();
     const entryGenerations = new Map<number, number>();
-    for (const def of catalog.tables) {
+    for (const def of this.#storedTables(catalog)) {
       // A pending TRUNCATE's table: its committed state (the root never carries a truncate that
       // is uncommitted or not yet durable), as of the cut.
       const state = carriers.get(def.id);

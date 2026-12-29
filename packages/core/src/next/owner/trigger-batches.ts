@@ -431,7 +431,7 @@ export class TriggerBatches implements TableRowTriggers {
         if (!ordered.has(at)) columns[at] = await kernels.rows.numbered(cell, batch, null);
       tuples.push(columns);
     }
-    const writer = statement.table(target.table.id);
+    const writer = statement.table(target.table.id, { inBody: true });
     const write = async (columns: readonly Vector[], length: number): Promise<void> => {
       triggerBatchWork.writes++;
       await writer.insert({ length, selection: null, columns }, null);
@@ -708,7 +708,11 @@ export class TriggerBatches implements TableRowTriggers {
           part.map((slot) => locators[slot] ?? 0),
         );
       if (updated.length > 0) {
-        const writer = statement.table(target.table.id, { ...options, assigned: target.state });
+        const writer = statement.table(target.table.id, {
+          ...options,
+          assigned: target.state,
+          inBody: true,
+        });
         const rows = storeOf(stateTypes, Math.min(BATCH_ROWS, updated.length));
         for (let from = 0; from < updated.length; from += BATCH_ROWS) {
           const part = updated.slice(from, from + BATCH_ROWS);

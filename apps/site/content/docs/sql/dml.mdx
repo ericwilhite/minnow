@@ -154,7 +154,7 @@ A read transaction or cursor that started before the `TRUNCATE` keeps seeing the
 
 ## Rekeying offline records
 
-When an offline-first app creates rows with temporary client IDs (like `'tmp:42'`) and later receives permanent IDs from a server, you can rekey them cleanly with a regular `UPDATE`:
+An app that works offline creates rows with temporary keys (like `'tmp:42'`) and gets permanent ones from a server later. Change the key with an ordinary `UPDATE`:
 
 ```sql
 UPDATE orders
@@ -162,17 +162,9 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. Generated columns are computed again, and `CHECK`s are checked again, in the parent and in every child. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+All rows that reference the order change in the same commit, and for 10 days the old key still finds the row: `WHERE order_id = 'tmp:42'` returns the order with its new key. A child row that is added later with the old key is stored with the new one.
 
-To find the child rows, Minnow uses an index that starts with the referencing column. An enforced foreign key always has one. A `NOT ENFORCED` key does not get one by itself: without it, each `UPDATE` of a key reads that column of the child table and skips the parts that cannot hold the old key. For a child table with hundreds of thousands of rows, create the index:
-
-```sql
-CREATE INDEX shipments_order ON shipments (order_id)
-```
-
-A `NOT ENFORCED` key does not stop another tab from adding a child row with the old key after the `UPDATE`. That row keeps the old key, and there is no error.
-
-After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
+See [Changing primary keys](/docs/sql/changing-keys) for the rules, for keys held outside the database, and for a server row that is already there.
 
 ### When two foreign keys write one column
 
@@ -199,19 +191,29 @@ A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPD
 - a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
 - the paths start from different columns of the changed table, or their shared columns are only a part of its key. One example is an `UPDATE` that moves several projects to another tenant when one table references both the tasks and the members of a project. A key column counts as changed when `SET` names it, also when its value stays the same, so leave out key columns you do not change.
 
-Change the rows one at a time instead. To swap two IDs, use a third one that is free:
+A `NOT ENFORCED` foreign key counts as one that follows, whatever its `ON UPDATE` says.
+
+Change the rows one at a time instead, and give each row a key that no row had before:
 
 ```sql
 UPDATE tenants SET id = 3 WHERE id = 1;
-UPDATE tenants SET id = 1 WHERE id = 2;
-UPDATE tenants SET id = 2 WHERE id = 3;
+UPDATE tenants SET id = 4 WHERE id = 2;
 ```
 
-This check follows foreign keys only, not what a trigger writes. Suppose a child column references two tables, and a trigger on the first one changes the key in the second one too. Then do not let one row take the key of another in the same `UPDATE`: a child row could end with the wrong key, without an error. Change the rows one at a time.
+`1` and `2` are now [old keys](/docs/sql/changing-keys#what-the-old-key-does): they still find their rows, and no
+row can take them (`23505`). They are free again [after 10 days](/docs/sql/changing-keys#how-long-old-keys-work).
+So two rows cannot swap their keys in such a schema, unless you turn old keys off with
+`keyForwardRetentionMs: 0`. Then swap them in three steps, through a third key that is free.
+
+A trigger can change the second key instead: a child column references two tables, and a trigger on the first one changes the key in the second one too. Then one row can take the key of another in the same `UPDATE`, but rows cannot swap their keys (`0A000`): see [when a statement changes the keys of several rows](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows).
 
 One more case can fail, with `23503` and nothing changed: an `UPDATE` of several rows where a table references the changed table without an `ON UPDATE` clause, and also reaches it through other tables whose keys have `ON UPDATE CASCADE`, and one of these tables has a trigger. Write these keys in one form, all with `CASCADE` or all without a clause.
 
+Timing also matters when a table references two others over a shared column, both get their keys from the changed table, and one of the two foreign keys has `NO ACTION` or `RESTRICT`. PostgreSQL checks such a key at its turn, row by row. A key without an `ON UPDATE` clause moves its rows for all changed rows at once, so the check can come earlier or later here. If an `UPDATE` changes several rows, and the keys differ in form or one row takes the key that another one leaves, it can fail with `23503` or `23001` where PostgreSQL accepts it, or work where PostgreSQL refuses it. When it works, all references are intact; when it fails, nothing is changed. An `UPDATE` of one row is not affected.
+
 Two foreign keys can also share a column and reference different keys of one parent table, such as `(x)` and `(x)`, or `(x, y)` and `(y, z)`. If one of them has `SET NULL`, `SET DEFAULT`, `NO ACTION`, or `RESTRICT`, an `UPDATE` fails with `23505`, or with the code of the foreign key, when the row that takes the key of another one is changed first. PostgreSQL refuses that order of rows for every key. A child column that is `UNIQUE`, takes its value from two foreign keys, and is itself referenced can fail with `23505` whatever the actions are, when one row takes the key that another leaves.
+
+If two such keys share only some of their columns, such as `(x, z)` and `(y, z)`, and both have `CASCADE` or no clause, an `UPDATE` can work here that PostgreSQL refuses with `23503`. PostgreSQL checks the row after the first key has moved `z` and before the second one has. Minnow checks the references when the statement ends, and all of them are intact then.
 
 ## Bulk writes without SQL parsing
 

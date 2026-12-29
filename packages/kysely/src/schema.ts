@@ -58,6 +58,8 @@ type MinnowJsonTraversalRoot<TValue> = [DeclaredJsonShape<TValue>] extends [neve
   ? TValue
   : DeclaredJsonShape<TValue> | Extract<TValue, null>;
 
+type DecodedTimestamp<TDecoding> = TDecoding extends { readonly timestamp: "Date" } ? Date : string;
+
 type DecodedSelectValue<
   TColumn,
   TDecoding extends MinnowResultDecoding | undefined,
@@ -72,7 +74,7 @@ type DecodedSelectValue<
         : DeclaredJsonShape<ColumnMetadata<TColumn>["select"]>
       : ColumnMetadata<TColumn>["select"]
     : ColumnMetadata<TColumn>["select"] extends Date
-      ? string
+      ? DecodedTimestamp<TDecoding>
       : ColumnMetadata<TColumn>["select"];
 
 type SelectValue<TColumn, TDecoding extends MinnowResultDecoding | undefined> = TColumn extends {
@@ -477,16 +479,19 @@ type MinnowCastDataType =
   | "decimal"
   | `decimal(${number}, ${number})`
   | "date"
+  | MinnowCastTimestampType
+  | "time"
+  | "uuid"
+  | "json"
+  | "jsonb";
+
+type MinnowCastTimestampType =
   | "datetime"
   | `datetime(${number})`
   | "timestamp"
   | `timestamp(${number})`
   | "timestamptz"
-  | `timestamptz(${number})`
-  | "time"
-  | "uuid"
-  | "json"
-  | "jsonb";
+  | `timestamptz(${number})`;
 
 type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType extends "boolean"
   ? boolean
@@ -495,17 +500,7 @@ type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType exte
       bigint
     : TDataType extends "integer" | "smallint" | "real" | "double precision"
       ? number
-      : TDataType extends "date"
-        ? string
-        : TDataType extends
-              | "datetime"
-              | `datetime(${number})`
-              | "timestamp"
-              | `timestamp(${number})`
-              | "timestamptz"
-              | `timestamptz(${number})`
-          ? string
-          : string;
+      : string;
 
 type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDataType extends
   "json" | "jsonb"
@@ -517,7 +512,9 @@ type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDa
     ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
       ? number
       : string
-    : MinnowCastBaseOutput<TDataType>;
+    : TDataType extends MinnowCastTimestampType
+      ? DecodedTimestamp<DatabaseResultDecoding<DB>>
+      : MinnowCastBaseOutput<TDataType>;
 
 type MinnowCastOutput<DB, TB extends keyof DB, RE, TDataType extends MinnowCastDataType> =
   HasMinnowColumns<DB> extends true

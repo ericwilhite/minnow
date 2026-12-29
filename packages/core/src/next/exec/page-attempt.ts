@@ -6,7 +6,9 @@
  * An attempt is optional. Its rows take only room nobody asked for, in the budget of the rows a
  * statement keeps (exec/cte-rows.ts), and are given back when anyone needs memory and nobody is
  * reading them. The plan runs beside its statement, which holds memory, so it never waits for any.
- * Whenever the rows are not kept, the page runs.
+ * Whenever the rows are not kept, the page runs. So the plan also ends where a scan should take the
+ * place of many lookups and has no memory (`ScanRefused`), unless their rows are a small part of the
+ * table: a row at a time, they would take longer than the page.
  *
  * ## Errors
  * The page might never have met an error of the attempt. So an error only ends the attempt, and a
@@ -23,6 +25,7 @@ import { wideBytes } from "./cte-rows.js";
 import { ColumnStore } from "./column-store.js";
 import { DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { nullParameter } from "./parameters.js";
+import { ScanRefused } from "./errors.js";
 import { drive, type Operator, type SourceItem, type Transfer } from "./pipeline.js";
 import { preparationGovernor, PreparationWouldWait } from "./preparation.js";
 import type { RowsBudget } from "./work-queue.js";
@@ -201,6 +204,7 @@ async function computeRows(
   );
   runtime.inheritInitPlans(parent, referencedSlots);
   runtime.runsWithin(parent, () => [grant]);
+  runtime.optional = true;
   runtime.atomicResult(result, 0);
   runtime.resultGrant(result);
   runtime.resultAllocator(deferredResultAllocator(result, parent.signal));
@@ -257,6 +261,7 @@ function isWhole(attempt: PageAttempt, runtime: QueryRuntime, rows: number): boo
 function endsAttempt(error: unknown): boolean {
   return (
     error instanceof RowsRefused ||
+    error instanceof ScanRefused ||
     error instanceof PreparationWouldWait ||
     error instanceof NestedInitPlanWouldWait ||
     error instanceof MinnowError

@@ -6,7 +6,7 @@
  * The two agree unless a BEFORE trigger's bodies use a sequence the command's own rows use too:
  * PostgreSQL then hands its values out in turn (`rowsMeetSequences`).
  */
-import { followsOnly, type CatalogView, type TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
@@ -103,6 +103,26 @@ function defaultUsesSequence(table: TableDef, columnIds: readonly number[]): boo
 }
 
 /**
+ * The sequences that DEFAULT of these columns may use: each one whose name stands in the stored text,
+ * and all of them if none does.
+ */
+export function defaultSequences(
+  { sequences }: CatalogView,
+  table: TableDef,
+  columnIds: readonly number[],
+): number[] {
+  return table.columns
+    .filter(({ id }) => columnIds.includes(id) && defaultUsesSequence(table, [id]))
+    .flatMap(({ identitySequence, defaultSql }) => {
+      if (identitySequence !== null) return [identitySequence];
+      const named = sequences.filter(({ name }) =>
+        defaultSql?.includes(name.replaceAll("'", "''")),
+      );
+      return (named.length > 0 ? named : sequences).map(({ id }) => id);
+    });
+}
+
+/**
  * Whether the BEFORE triggers of `plan`'s rows, with everything their bodies fire in turn, use a
  * sequence that the statement's input uses too (what it computes for a row later, such as the
  * assignments of ON CONFLICT, is in turn anyway). `lowered` answers null for a body that cannot
@@ -151,8 +171,8 @@ export function rowsMeetSequences(
     for (const child of catalog.tables)
       for (const reference of child.foreignKeys) {
         if (reference.parentTableId !== tableId) continue;
-        if (!reference.enforced && (event === "delete" || !followsOnly(reference))) continue;
-        const action = event === "delete" ? reference.onDelete : reference.onUpdate;
+        if (!reference.enforced && event === "delete") continue;
+        const action = event === "delete" ? reference.onDelete : updateAction(reference);
         if (action === "noAction" || action === "restrict") continue;
         if (action === "setDefault" && defaultUsesSequence(child, reference.columnIds)) return true;
         pending.push({

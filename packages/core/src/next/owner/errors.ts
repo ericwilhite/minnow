@@ -75,6 +75,7 @@ import {
   UnsupportedEncodingError,
   UnsupportedPlanError,
 } from "../errors.js";
+import type { Key } from "./api.js";
 export interface WireError {
   name: string;
   message: string;
@@ -391,18 +392,32 @@ export class CancelledError extends MinnowError {
 }
 
 /**
- * A newer build of the app owns the database, or is taking it over: this client's build can no
- * longer talk to it. In `whenSuperseded: "reload"` mode the page reloads (at most once a minute);
- * otherwise every call fails with this until the page reloads. (0.19: `StorageConnectionClosedError`
- * with `reason: "superseded"`.)
+ * A newer build of the app has the database, and this page's build can no longer use it. With
+ * `whenSuperseded: "reload"` the page reloads by itself, never in a loop; every call fails with
+ * this until then.
  */
 export class SupersededError extends MinnowError {
   readonly code = "MINNOW_SUPERSEDED";
   override readonly name = "SupersededError";
-  readonly ownerProtocol: number;
-  constructor(ownerProtocol: number) {
-    super("A newer build of this app owns the database; reload the page");
-    this.ownerProtocol = ownerProtocol;
+  /**
+   * - `protocol`: the newer build runs the database, and the two share no wire protocol version.
+   * - `storedFormat`: the newer build stored the database in a format this one cannot read.
+   * - `appVersion`: the newer build does not work beside this version of the app (`minAppVersion`).
+   * - `workerUnavailable`: this page has to run the database itself and cannot: its worker file no
+   *   longer loads (a deploy removed it, or the browser is offline), or is of another build. If
+   *   the `cause` names older tabs, the page tries again by itself.
+   */
+  readonly reason: "protocol" | "storedFormat" | "appVersion" | "workerUnavailable";
+  /** Nothing of the call that failed with this was stored. */
+  readonly effect = "none";
+  constructor(reason: SupersededError["reason"], options?: ErrorOptions) {
+    super(
+      reason === "workerUnavailable"
+        ? "The database worker of this page's build cannot be loaded any more; reload the page"
+        : `A newer build of this app ${reason === "storedFormat" ? "has stored" : "runs"} the database; reload the page`,
+      options,
+    );
+    this.reason = reason;
   }
 }
 
@@ -451,6 +466,26 @@ export class OwnerUnreachableError extends MinnowError {
     this.sequence = options.sequence ?? null;
     this.effect = effect;
     this.detail = detail;
+  }
+}
+
+/**
+ * `mergeKey` found no row for one of its keys, after following forwards. Nothing was written.
+ * SQLSTATE P0002, PostgreSQL's no_data_found.
+ */
+export class MissingKeyError extends MinnowError {
+  readonly code = "MINNOW_MISSING_KEY";
+  override readonly sqlState = "P0002";
+  override readonly name = "MissingKeyError";
+  readonly tableName: string;
+  readonly key: Key;
+  /** Which argument named no row. */
+  readonly argument: "from" | "to";
+  constructor(tableName: string, key: Key, argument: "from" | "to") {
+    super(`No row of "${tableName}" has the key that mergeKey was given as "${argument}"`);
+    this.tableName = tableName;
+    this.key = key;
+    this.argument = argument;
   }
 }
 
@@ -508,10 +543,12 @@ export class SavepointNotFoundError extends MinnowError {
  * - `steppingDown`: this owner is leaving; the client reconnects through the broker.
  * - `superseded`: a newer build owns (or is taking) the database.
  * - `staleGeneration`: the hello belongs to a connection that already ended.
+ * - `olderTabs`: a tab is open that is too old for this client's `minAppVersion`.
  * A `databaseReplaced` refusal is not a `ConnectionRefusedError`: the client fails its calls with
  * `DatabaseReplacedError` instead.
  */
-export type ConnectionRefusedReason = "version" | "steppingDown" | "superseded" | "staleGeneration";
+export type ConnectionRefusedReason =
+  "version" | "steppingDown" | "superseded" | "staleGeneration" | "olderTabs";
 
 /**
  * The owner refused the connection (protocol.ts `refused`): another protocol version, or the
@@ -637,6 +674,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],
   ["OwnerUnreachableError", OwnerUnreachableError],
+  ["MissingKeyError", MissingKeyError],
   ["ClientClosedError", ClientClosedError],
   ["TransactionIdleTimeoutError", TransactionIdleTimeoutError],
   ["InFailedTransactionError", InFailedTransactionError],

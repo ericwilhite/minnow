@@ -3,11 +3,11 @@
  *
  * Law: extensions/live-queries.mdx. "Your subscribers hear only of results that changed. After a
  * commit that changes nothing your query selects … `getSnapshot()` returns the same object … and no
- * subscriber is called." With `key`, "Minnow preserves object references for unchanged rows". A key
- * that moved is told through `keyChanges` too, to a query of that `table`.
+ * subscriber is called." With `key`, "Minnow preserves object references for unchanged rows". This
+ * holds for a commit that gives rows outside the result another key too: `onKeyChanges` tells it.
  *
  * The oracle keeps the table itself: it knows which rows and which keys each commit changed. The
- * owner sends nothing for a commit that changed neither the result nor a key of a table it reads.
+ * owner sends nothing for a commit that did not change the result.
  */
 import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
@@ -26,7 +26,7 @@ const reach = createReach("live queries whose result stays", [
   "a key moved outside the result",
   "a row outside the result went away",
   "a key of a joined table moved",
-  "a write of more rows than the feed names one by one",
+  "a write of many rows",
 ]);
 afterAll(() => reach.assertReached());
 
@@ -71,7 +71,7 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
       const kinds: Array<[string, LiveStoreOptions<Row>]> = [
         ["plain", {}],
         ["keyed", { key: "id" }],
-        ["keyed, told of moved keys", { key: "id", table: "t" }],
+        ["keyed, with its table", { key: "id", table: "t" }],
         ["joined", { key: "id", table: "t" }],
       ];
       const calls = kinds.map(() => 0);
@@ -104,8 +104,6 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
         const from = random() < 0.4 ? int(SHOWN, 120) : int(1, 120);
         const hit = [...table.keys()].filter((id) => id >= from && id < from + rows);
         const range = `id >= ${String(from)} AND id < ${String(from + rows)}`;
-        let moved = false,
-          joined = false;
         const kind = int(0, 6);
         if (kind <= 1) {
           await client.query(`UPDATE t SET hidden = hidden + 1 WHERE ${range}`);
@@ -119,7 +117,6 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
           await client.query(`UPDATE t SET id = ${String(to)} WHERE id = ${String(id)}`);
           table.set(to, table.get(id) ?? 0);
           table.delete(id);
-          moved = true;
           reach.reach(
             id < SHOWN ? "a key moved inside the result" : "a key moved outside the result",
           );
@@ -133,7 +130,6 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
             await tx.execute("UPDATE u SET id = id + 1000");
           });
           table.delete(hit[0]);
-          joined = true;
           reach.reach("a key of a joined table moved");
         } else {
           await client.query(`INSERT INTO t VALUES (${String(next)}, 0, 0)`);
@@ -144,8 +140,7 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
         if (hit.length > 0 && hit.every((id) => id >= SHOWN))
           reach.reach("a write to rows the query leaves out");
         if (changed) reach.reach("a selected value changed");
-        if (hit.length > 10 && kind <= 2)
-          reach.reach("a write of more rows than the feed names one by one");
+        if (hit.length > 10 && kind <= 2) reach.reach("a write of many rows");
         await publicationTurn();
         await until(quiet);
         await publicationTurn();
@@ -153,20 +148,16 @@ for (const seed of seedsFor("next-live-unchanged", [122701, 122702, 122703, 1227
           const where = `${name}, step ${String(step)}, kind ${String(kind)}, ${range}`;
           const now = stores[at]?.getSnapshot().rows ?? [];
           expect(now, where).toEqual(after);
-          // Too many rows for the feed to name reset a keyed query: its rows are new objects.
-          if (name !== "plain" && hit.length <= 4) {
+          if (name !== "plain") {
             const kept = new Map(objects[at]?.map((row) => [row.id, row]));
             for (const row of now)
               if (kept.get(row.id)?.n === row.n)
                 expect(row === kept.get(row.id), `${where}, row ${String(row.id)}`).toBe(true);
           }
-          const told = at >= 2 && moved;
-          if (!changed && !told) expect(calls[at], where).toBe(0);
-          else expect(calls[at], where).toBe(1);
+          expect(calls[at], where).toBe(changed ? 1 : 0);
           calls[at] = 0;
         }
-        if (!changed && !moved)
-          expect(sent, `messages, kind ${String(kind)}, ${range}`).toBe(joined ? 1 : 0);
+        if (!changed) expect(sent, `messages, kind ${String(kind)}, ${range}`).toBe(0);
         sent = 0;
       }
     } finally {

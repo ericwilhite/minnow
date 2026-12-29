@@ -13,7 +13,7 @@
  * row by row, by name (`REFERENTIAL_TRIGGER`). What a turn's own writes call for waits behind all
  * that waits already, as in PostgreSQL's one queue of a statement's AFTER triggers.
  */
-import { followsOnly, type CatalogView, type TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import { UnsupportedPlanError } from "../exec/errors.js";
@@ -28,7 +28,7 @@ import {
   slotIndex,
   validAt,
 } from "../exec/kernels/vectors.js";
-import { completeWrite, writeShape } from "../exec/modify-returning.js";
+import { completeWrite, followedRows, writeShape } from "../exec/modify-returning.js";
 import type { RowTriggerHooks } from "../exec/row-hooks.js";
 import { SORT_ROW_VIEW_BYTES } from "../exec/sort-row.js";
 import type { StatementRules } from "../exec/statement-rules.js";
@@ -42,6 +42,7 @@ import type { References, StatementImpl, Unchecked } from "../write/transaction.
 import { SnapshotImpl } from "../write/view.js";
 import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import { compareNames } from "./command-reach.js";
+import { bodyMeetsMoves } from "./moving-references.js";
 import { resultColumn } from "../lower/result.js";
 import { frameByteLength, type FramePayload } from "../exec/result.js";
 import { StreamDictionaries, type WireDictionary } from "./frame.js";
@@ -63,7 +64,7 @@ interface Write {
 }
 
 /** What the statement itself may do to its table's rows. */
-function ownWrites({ tableId, kind, assigned, onConflict, merge }: Modify): Write[] {
+export function ownWrites({ tableId, kind, assigned, onConflict, merge }: Modify): Write[] {
   const write = (event: TriggerEvent, columns: readonly number[] | null = null): Write => ({
     tableId,
     event,
@@ -162,9 +163,9 @@ export function rowHookTables(
         }
         const index = table.indexes.find(({ id }) => id === reference.parentIndexId);
         if (index?.columnIds.some(moves) === false) continue;
-        if (!reference.enforced && !followsOnly(reference)) continue;
-        if (reference.onUpdate !== "follow" && !actions && needsActions()) return null;
-        if (reference.onUpdate !== "restrict" && reference.onUpdate !== "noAction") assigns();
+        const action = updateAction(reference);
+        if (action !== "follow" && !actions && needsActions()) return null;
+        if (action !== "restrict" && action !== "noAction") assigns();
       }
   }
   return [...tables];
@@ -313,6 +314,10 @@ export interface RowTriggerOptions extends Omit<BodyRowsRequest, "signal"> {
 
 const NOTHING_UNCHECKED: Unchecked = { suspects: 0, children: 0, parents: 0 };
 
+const NO_REFERENCES: References = { parents: [], children: [], sorted: true };
+
+/** What sorting the noted entries by row takes for each. */
+const LEAVERS_FIRST_BYTES = 96;
 /** What one noted AFTER body costs beside its values' text. */
 const NOTED_BYTES = 96;
 const NOTED_VALUE_BYTES = 40;
@@ -499,6 +504,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       }
       const writer = statement.table(body.targetTableId, {
         inputView: ownView,
+        inBody: true,
         assigned: root.assigned,
         onRepeat: root.onRepeat,
       });
@@ -519,14 +525,15 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
             one.rows[0] = batch.selection?.rows[k] ?? k;
             const own = { ...batch, selection: one };
             count += await rules.writeOwn(written.id, generated, async (complete) => {
-              const { columns } = await completeWrite(shape, own, complete);
+              const followed = await followedRows(writer, shape, own, root.assigned);
+              const { columns } = await completeWrite(shape, own, complete, followed);
               return rules.withPrevalidated(written.id, async () =>
                 writer[kind]({ ...own, columns }, null),
               );
             });
           }
         } else {
-          const { columns } = await completeWrite(shape, batch, null);
+          const { columns } = await completeWrite(shape, batch, null, null);
           count = await writer[kind]({ ...batch, columns }, null);
         }
         if (count > 0 && kind !== "insert") statement.noteFtsMutation(written.id, kind);
@@ -545,6 +552,25 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
   const note = async (entry: (typeof noted)[number], bytes: number): Promise<void> => {
     if (!memory.allocate(bytes)) await take(bytes);
     noted.push(entry);
+  };
+  /** Where the entries of each written row start. */
+  const starts: number[] = [];
+  /** Sorts `noted` by row: one that left a key before the one that took it. */
+  const leaversFirst = async (): Promise<void> => {
+    const rows = starts.map((start, n) => noted.slice(start, starts[n + 1]));
+    const bytes = LEAVERS_FIRST_BYTES * noted.length;
+    await take(bytes);
+    try {
+      const references = rows.map(
+        (entries) =>
+          entries.find((entry): entry is References => !("body" in entry)) ?? NO_REFERENCES,
+      );
+      const order = await statement.leaversFirst(references);
+      noted.length = 0;
+      for (const place of order) for (const entry of rows[place] ?? []) noted.push(entry);
+    } finally {
+      memory.free(bytes);
+    }
   };
   /** The foreign keys of the row just written wait for their turn. */
   const noteReferences = async (): Promise<void> => {
@@ -589,6 +615,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     after: async (event, oldRow, newRow) => {
       let references = true;
+      starts.push(noted.length);
       for (const { name, statements } of triggersFor(event, "after")) {
         if (references && compareNames(name, REFERENTIAL_TRIGGER) > 0) {
           references = false;
@@ -609,6 +636,12 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       // A row took a key before another one left it, which PostgreSQL refuses. Row by row, the
       // children of the first would go along with the second: only together each finds its own.
       let together = statement.unchecked().suspects > 0;
+      // Where a body can meet the children, that would show: the rows then have their turns as if they
+      // had been changed in an order that PostgreSQL accepts.
+      if (together && bodyMeetsMoves(statement.catalog, ownWrites(target), planOf)) {
+        await leaversFirst();
+        together = false;
+      }
       if (together) for (const entry of noted) if (!("body" in entry)) statement.putBack(entry);
       const inTurn = !together;
       if (inTurn)
@@ -627,7 +660,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           await statement.settle(NOTHING_UNCHECKED);
         }
       }
-      noted.length = 0;
+      noted.length = starts.length = 0;
     },
     get grants() {
       return memory.grant === null ? [] : [memory.grant];
@@ -637,7 +670,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {
-      noted.length = 0;
+      noted.length = starts.length = 0;
       closePrograms();
       memory.close();
     },

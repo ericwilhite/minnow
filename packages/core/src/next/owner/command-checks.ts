@@ -698,16 +698,17 @@ export class NativeCommandChecks {
       return key !== null && (await this.#matches(table.id, index, key, 1, stop)) !== 0;
     });
   }
-  /** The row that holds the parent key `row` left, by its native ID; null when none does. */
+  /** The row that holds the parent key `row` left, or gets, by its native ID; null when none does. */
   parentKeyHolder(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
+    side: "old" | "new" = "old",
   ): Promise<number | null> {
     return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        key = await this.#key(row, index, index.columnIds, stop, "old");
+        key = await this.#key(row, index, index.columnIds, stop, side);
       if (key === null || (await this.#matches(table.id, index, key, 1, stop)) === 0) return null;
       return this.#out?.[0] ?? invalid();
     });

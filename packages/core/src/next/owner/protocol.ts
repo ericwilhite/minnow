@@ -1,5 +1,5 @@
 import { MinnowError } from "../../minnow-error.js";
-import type { RekeyEffect } from "../access/changes.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { SnapshotOp } from "./snapshot-api.js";
 /**
  * The owner/client wire protocol: every message that crosses the MessagePort between a client
@@ -212,8 +212,18 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - Optional features are named capabilities (`PROTOCOL_CAPABILITIES`). The `welcome` carries the
  *   intersection of the owner's and the client's lists; a side uses a capability only when it is
  *   in that intersection.
- * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
- *   superseded and reloads.
+ * - The newest build runs the database, also when the ranges overlap: a client with a higher
+ *   `engine` than its owner's asks it to step aside (election.ts `SkewSignal`). The owner then
+ *   names the `Successor` in `refused` and `stepDown`, and starts nothing new: it answers each
+ *   request it does not start with `held`. Each client decides for itself whether it can follow.
+ * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
+ *   reason means "connect again".
+ * - Tabs that share no protocol version still have to hand the database over. What they use for
+ *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, `bye`, the messages and
+ *   names in election.ts, how each lock is asked for, the `minnow:*` messages between a page and
+ *   its worker (host.ts), and the reload note (superseded-page.ts). `frozen-wire.test-support.ts`
+ *   lists each field as 1.0.0 sends it; `owner-frozen-wire.test.ts` and
+ *   `owner-frozen-broker.test.ts` hold this build to it.
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
@@ -247,7 +257,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  */
 import type { PhysicalType } from "../types.js";
 import type { WireError } from "./errors.js";
-import type { FramePayload, WireInputColumn } from "./frame.js";
+import type { FramePayload, WireFlat, WireInputColumn } from "./frame.js";
 import type { LiveResultBytes } from "./live-bytes.js";
 
 /** A session's transaction state as the owner reports it. */
@@ -266,8 +276,9 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
  * further past `resolvedThrough` than the window: an owner without it refuses such a request.
  *
- * 13 has the owner count what a client will keep for a live result (`Done.liveSize`, `Live.size`):
- * a client cannot show a result of an owner that does not say it.
+ * 13 has the calls that resolve and merge keys, and sends the changed primary keys before the live
+ * results of their commit. The owner also counts what a client will keep for a live result
+ * (`Done.liveSize`, `Live.size`): a client cannot show a result of an owner that does not say it.
  */
 export const PROTOCOL_VERSION = 13;
 /**
@@ -366,6 +377,33 @@ export interface Hello {
   readonly maxProtocol?: number;
   /** The optional features this client supports (`PROTOCOL_CAPABILITIES`); absent means none. */
   readonly capabilities?: readonly string[];
+  /** The client's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
+  /** The app's own version, and the oldest one it still works beside; absent means 0. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /**
+   * This client does not know that it could run the database, so the owner must not make way for
+   * its `minAppVersion`: while the owner's page or a connected tab is too old for it, the owner
+   * refuses this `hello` with `olderTabs`. Absent means false: the owner makes way.
+   */
+  readonly waits?: boolean;
+}
+
+/** The newer build an owner makes way for or, where that is the app's, that a client is too old for. */
+export interface Successor {
+  /** The newest and the oldest protocol it speaks. */
+  readonly protocol: number;
+  readonly minProtocol: number;
+  /** Its `ENGINE_VERSION`. */
+  readonly engine: number;
+  /** The oldest version of the app that may still use the database; absent means any. */
+  readonly minAppVersion?: number;
+  /**
+   * The client that asked. It holds its liveness lock (election.ts `clientLockName`) until it has
+   * an owner again: the others leave the election to it for no longer than that.
+   */
+  readonly clientId?: string;
 }
 
 export interface RequestHeader {
@@ -500,7 +538,8 @@ export interface WriteRequest extends RequestHeader {
   readonly t: "write";
   readonly session: SessionId;
   readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
+  /** `merge` is `mergeKey`: `keys` holds two rows, the source and the target, and nothing else. */
+  readonly op: "insert" | "upsert" | "update" | "delete" | "merge";
   /**
    * Input column names, parallel to `columns`. For `delete`, the primary key columns only. For
    * `update`, the primary key columns plus the columns to set.
@@ -508,6 +547,11 @@ export interface WriteRequest extends RequestHeader {
   readonly names: readonly string[];
   readonly columns: readonly WireInputColumn[];
   readonly rowCount: number;
+  /**
+   * For `update`: the primary keys of the rows to change, one input column per key column in key
+   * order. `names` may then hold key columns: they are new values.
+   */
+  readonly keys?: readonly WireInputColumn[];
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
   /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
@@ -516,6 +560,20 @@ export interface WriteRequest extends RequestHeader {
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
 }
+
+/** What a batch write asks for, apart from its transport. */
+export type BatchWrite = Pick<
+  WriteRequest,
+  | "table"
+  | "op"
+  | "names"
+  | "columns"
+  | "rowCount"
+  | "keys"
+  | "ignoreConflicts"
+  | "conflictWhere"
+  | "returning"
+>;
 
 /**
  * Subscribes to a query: the first reply is its result (`rows`/`done`, kept open), then `live`
@@ -528,6 +586,21 @@ export interface SubscribeRequest extends RequestHeader {
   readonly params: readonly WireValue[];
 }
 
+/**
+ * Opens the connection's stream of key changes (rekeys and merges, every table), one at most:
+ * answered with `keyChangesOpened`, then `keyChanges` for the commits that recorded some, each
+ * acknowledged with `liveAck` (`version`: its `through`). A client that shows key changes with live
+ * results opens it before it subscribes. Ends with `cancel { close: true }`, `liveEnded` or `error`.
+ */
+export interface KeyChangesOpenRequest extends RequestHeader {
+  readonly t: "keyChangesOpen";
+  /**
+   * The last ordinal this client delivered from the same database: later changes that are still
+   * stored are sent first. Omit it to start with the next commit, and after `databaseReplaced`.
+   */
+  readonly after?: number;
+}
+
 /** Catalog and administration calls whose reply is a structured-clone `value`. */
 export interface AdminRequest extends RequestHeader {
   readonly t: "admin";
@@ -537,14 +610,33 @@ export interface AdminRequest extends RequestHeader {
   readonly args: readonly WireValue[];
 }
 
+/** Administration that reads what a SQL session sees; every other op names no session. */
+const SESSION_ADMIN_OPS = ["describeCatalog", "explain", "resolveKeys"] as const;
+export type SessionAdminOp = (typeof SESSION_ADMIN_OPS)[number];
+export const isSessionAdminOp = (op: string): op is SessionAdminOp =>
+  (SESSION_ADMIN_OPS as readonly string[]).includes(op);
+
+/**
+ * The value of `resolveKeys`, whose args are the table and the keys (composite ones as arrays). A
+ * key in no part names no row and comes back as it was given.
+ */
+export interface ResolvedKeys {
+  /** The primary key's columns. */
+  readonly columns: readonly WireColumnMeta[];
+  /** `rows`: positions among the keys given; `columns`: their current keys. */
+  readonly parts: ReadonlyArray<{
+    readonly rows: Uint32Array;
+    readonly columns: readonly WireFlat[];
+  }>;
+}
+
 /**
  * The administrative surface (devtools, Kysely introspection). Each op's argument and value shape
  * is fixed by its client method in api.ts. Snapshot export streams through `rows` frames of bytes.
  */
 export type AdminOp =
   | SnapshotOp
-  | "describeCatalog"
-  | "explain"
+  | SessionAdminOp
   | "catalog"
   | "storageStats"
   | "memoryStats"
@@ -562,6 +654,7 @@ export type Request =
   | EndRequest
   | WriteRequest
   | SubscribeRequest
+  | KeyChangesOpenRequest
   | AdminRequest;
 
 export interface Cancel {
@@ -600,7 +693,7 @@ export interface Liveness {
 
 /**
  * The client has taken live update `version` of subscription `target`: its frames are released
- * and one more update may follow.
+ * and one more update may follow. For the stream of key changes, `version` is the `through` it took.
  */
 export interface LiveAck {
   readonly t: "liveAck";
@@ -652,6 +745,8 @@ export interface Welcome {
   /** The negotiated capabilities: those both sides listed, in the owner's order. */
   readonly capabilities?: readonly string[];
   readonly build: string;
+  /** The owner's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
   /** Random per owner worker; changes on every election. */
   readonly ownerId: string;
   /** The storage fence epoch this owner holds. */
@@ -672,17 +767,26 @@ export interface Refused {
    * - `version`: the client's and the owner's protocol ranges are disjoint; `ownerProtocol` (the
    *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
-   * - `superseded`: a newer build owns (or is taking) the database; this client must reload.
+   * - `superseded`: the owner makes way for `successor`. A client that shares a protocol with it
+   *   connects again; one that does not is refused by the next owner, and must reload then.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
+   * - `olderTabs`: only for a `hello` that `waits`.
    */
   readonly reason:
-    "version" | "steppingDown" | "superseded" | "staleGeneration" | "databaseReplaced";
+    | "version"
+    | "steppingDown"
+    | "superseded"
+    | "staleGeneration"
+    | "databaseReplaced"
+    | "olderTabs";
   /** The newest version the owner speaks. */
   readonly ownerProtocol: number;
   /** The oldest version the owner speaks; absent means `ownerProtocol`. */
   readonly ownerMinProtocol?: number;
   readonly ownerBuild: string;
+  /** With `superseded`. */
+  readonly successor?: Successor;
 }
 
 /** Output column metadata, sent once per statement (or omitted, see `knownColumnsVersion`). */
@@ -720,7 +824,6 @@ export interface StatementSummary {
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;
-  /** The session's transaction state after the request, like PostgreSQL's ReadyForQuery. */
   /**
    * The session's transaction state after the request, like PostgreSQL's ReadyForQuery: `failed`
    * after an error inside it (25P02 until it ends), `timedOut` after the idle timeout.
@@ -758,8 +861,9 @@ export interface Done {
   /** Initial live result acknowledgement token; the request slot itself is settled. */
   readonly liveVersion?: number;
   readonly liveReset?: boolean;
+  /** As on `Live`. */
+  readonly keysThrough?: number;
   readonly liveSize?: LiveResultBytes;
-  readonly keyChanges?: readonly RekeyEffect[];
   readonly t: "done";
   readonly seq: number;
   readonly columns: readonly WireColumnMeta[] | null;
@@ -821,7 +925,18 @@ export interface Failure {
  */
 export interface Live {
   readonly reset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /**
+   * The ordinal of the last key change its snapshot shows. The connection's `keyChanges` stream has
+   * sent everything up to it before this message, so the key changes of this result are those after
+   * the `keysThrough` of the last result the client installed. They are complete also with `reset`.
+   */
+  readonly keysThrough?: number;
+  /**
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys
+   * that rows got since the last acknowledged result, so that a keyed diff can name a `rekey`. A
+   * merge is not in it: no row got a key.
+   */
+  readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */
   readonly lsn?: number;
   readonly t: "live";
@@ -836,6 +951,30 @@ export interface Live {
   readonly size: LiveResultBytes;
   readonly columns: readonly WireColumnMeta[] | null;
   readonly frames: readonly FramePayload[];
+}
+
+/**
+ * The answer to `keyChangesOpen`: every change after `through` will be sent. When `through` is above
+ * the `after` asked for, the changes in between have expired: the client goes on from `through` and
+ * reports nothing for the gap. When it is below, the client lowers its watermark to it.
+ */
+export interface KeyChangesOpened {
+  readonly t: "keyChangesOpened";
+  readonly seq: number;
+  readonly through: number;
+}
+
+/**
+ * Key changes in ordinal order, complete through `through` (live-keys.ts `readKeyChanges`). A commit
+ * with many comes in several parts. They precede the live results that show the same commit.
+ */
+export interface KeyChangesUpdate {
+  readonly t: "keyChanges";
+  readonly seq: number;
+  readonly through: number;
+  /** Changes before `through` expired before they were sent: `runs` is empty. */
+  readonly gap: boolean;
+  readonly runs: readonly KeyChangeRun[];
 }
 
 export interface LiveEnded {
@@ -864,15 +1003,30 @@ export interface SessionAborted {
 export interface StepDown {
   readonly t: "stepDown";
   readonly reason: "freeze" | "pagehide" | "hidden" | "superseded" | "closing" | "lockLost";
+  /**
+   * The highest request `seq` the owner read on this connection. One first sent on it after that
+   * never arrived. Absent means unknown.
+   */
+  readonly through?: number;
+  /** With `superseded`, as in `Refused`. */
+  readonly successor?: Successor;
+}
+
+/**
+ * The owner makes way for a newer build and did not start this request: nothing of it took effect
+ * on this connection. It gets no other answer here; the client sends it to the next owner.
+ */
+export interface Held {
+  readonly t: "held";
+  readonly seq: number;
 }
 
 /**
  * A coordination diagnostic with this context and SessionLostError(effect unknown) means lease
- * release did not settle. Clients fail pending calls before reconnecting and suggest a reload.
+ * release did not settle. Clients fail pending calls before reconnecting.
  * This uses the existing diagnostic wire shape; it is not a successful commit acknowledgement.
  */
-export const LEASE_RELEASE_FAILURE_CONTEXT =
-  "lease.release: outcome unknown; reload this page before continuing";
+export const LEASE_RELEASE_FAILURE_CONTEXT = "lease.release: outcome unknown";
 
 /** The context of the diagnostic an owner sends its clients while storage is full. */
 export const STORAGE_FULL_CONTEXT =
@@ -905,9 +1059,12 @@ export type OwnerMessage =
   | Reply
   | Live
   | LiveEnded
+  | KeyChangesOpened
+  | KeyChangesUpdate
   | Alive
   | SessionAborted
   | StepDown
+  | Held
   | Diagnostic
   | DatabaseReplaced
   | { readonly t: "connectionReset" };
@@ -932,6 +1089,7 @@ const CLIENT_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
   "cancel",
   "release",
@@ -951,6 +1109,7 @@ const HEADER_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
 ]);
 
@@ -1086,6 +1245,11 @@ export function parseClientMessage(value: unknown): ClientMessage {
     throw new ProtocolError("Prepare text must be a string");
   if (kind === "subscribe" && typeof (value as { text?: unknown }).text !== "string")
     throw new ProtocolError("Subscribe text must be a string");
+  if (kind === "keyChangesOpen") {
+    const { after } = value as { after?: unknown };
+    if (after !== undefined && !(Number.isSafeInteger(after) && (after as number) >= 0))
+      throw new ProtocolError("keyChangesOpen needs an ordinal or none");
+  }
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {

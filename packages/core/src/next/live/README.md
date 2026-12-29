@@ -1,8 +1,7 @@
 # Live-query runtime
 
-This directory implements reactive SQL subscriptions on the owner (`runtime.ts`, `state.ts`,
-`rows.ts`) and their receiving state cells consumed by `owner/live-store.ts`. The key changes it
-follows are recorded by `write/live-rekeys.ts`.
+This directory implements reactive SQL subscriptions on the owner (`runtime.ts`, `key-stream.ts`,
+`state.ts`, `rows.ts`) and their receiving state cells consumed by `owner/live-store.ts`.
 
 ## Execution and delivery
 
@@ -43,24 +42,27 @@ follows are recorded by `write/live-rekeys.ts`.
 - Results are compared by value, since a commit can move a value to another place in the frames.
 - The owner keeps no result, only a 128-bit fingerprint of its encoded frames
   (`live/fingerprint.ts`), and sends no result with the fingerprint of the one before it, whatever
-  rows were written or deleted meanwhile. The exception is a key that moved in a table the query
-  reads: its notice goes out also when no row of the result changed.
+  rows were written or deleted meanwhile. That holds for rows that got other keys
+  too: the stream below tells of them, and the next result says that it shows them (`keysThrough`).
 - The page (`sameLiveResult`, `live/equal.ts`, tested by `testing/live-equal.test.ts`) does not decode
   a result equal to the last it installed: a ready store keeps its snapshot, version included, and
   notifies nobody; after loading or an error it publishes the same rows again.
 - `LiveStore.refresh()` of a ready store shows no `"loading"`. A failover does.
 
-## Rekey continuity
+## Key changes
 
-- Accepted `UPDATE` OLD/NEW primary-key images and `DELETE` retirement markers flow through
-  rollback-owned undo metadata (at most 128 KiB per transaction; feed retains at most 64 records
-  and 256 KiB across commits).
-- Covered gaps emit exact ordered rekey notices so `LiveRows` preserves row identity across key
-  updates. Catalog publications, uncovered gaps, owner failovers, and snapshot replacement emit an
-  explicit full reset; rekeys are never inferred by pairing unrelated deletes and inserts.
-- A result that stays as it is goes out all the same when a key of its tables moved, or may have moved
-  in a commit the feed cannot tell row by row (`ChangeFeed.movedSince`): as a reset then, which a query
-  with `table` always shows.
+- **Stream:** a connection that asks for them (`keyChangesOpen`) gets every key change of every table
+  once and in order, read from the stored forwards (`key-stream.ts`). So a rekey of any size is
+  complete, and a page that reconnects goes on after the last ordinal it delivered. When some have
+  expired, the owner says where the stream goes on.
+- **Order:** a live result names the last key change it shows (`keysThrough`), and is sent after it.
+- **Backpressure:** past 1 MiB of unacknowledged parts the stream waits, and the results of its
+  connection wait with it.
+- **Queries that name a key** depend on the forwards too: they run again when a commit writes some.
+- **Without forwards** (`keyForwardRetentionMs: 0`) nothing is streamed. The change feed then keeps
+  the keys that commits changed (64 commits and 1 MiB at most, open transactions included), so that a
+  result can say which of its rows have a new key. Past that, and after a catalog change, an owner
+  failover or a snapshot replacement, results start over (`reset`).
 
 ## Memory bounds and snapshot replacement
 

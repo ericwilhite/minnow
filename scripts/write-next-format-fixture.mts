@@ -69,7 +69,11 @@ crypto.getRandomValues = (<T extends ArrayBufferView | null>(array: T): T => {
   return array;
 }) as typeof crypto.getRandomValues;
 const FROZEN_NOW = Date.UTC(2026, 11, 1);
-Date.now = () => FROZEN_NOW;
+let now = FROZEN_NOW;
+Date.now = () => now;
+/** 50 years: the forwards of `FROZEN_NOW` stay active, and one of 1971 has expired. */
+const KEY_FORWARD_RETENTION_MS = 50 * 365 * 86_400_000;
+const EXPIRED_NOW = Date.UTC(1971, 0, 1);
 
 // ---------------------------------------------------------------------------------------------
 // The dataset.
@@ -159,6 +163,37 @@ const ROWS = [
   "INSERT INTO tickets (note) VALUES ('first'), ('second'), ('third')",
 ];
 
+/** Longer than a key that is stored in line: its forward holds a digest. */
+const LONG_PATH = `${"folder/".repeat(50)}file.txt`;
+
+/**
+ * Changed primary keys, one of every kind that is stored (access/key-forwards.ts). Compacted, so
+ * these are read from groups; those of `KEY_TAIL` are replayed from the log.
+ */
+const KEYS = [
+  "CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT NOT NULL)",
+  `CREATE TABLE account_lines (account_id INT REFERENCES accounts (id), line INT, note TEXT,
+    PRIMARY KEY (account_id, line))`,
+  "CREATE TABLE files (path TEXT PRIMARY KEY, size INT NOT NULL)",
+  `INSERT INTO accounts VALUES (-4, 'four'), (1, 'one'), (2, 'two'), (3, 'three'), (5, 'five'),
+    (6, 'six'), (7, 'seven'), (8, 'eight')`,
+  "INSERT INTO account_lines VALUES (1, 1, 'one'), (3, 1, 'three'), (5, 1, 'five'), (6, 2, 'six')",
+  `INSERT INTO files VALUES ('${LONG_PATH}', 10)`,
+];
+const KEY_CHANGES = [
+  "UPDATE accounts SET id = 40 WHERE id = -4",
+  // The end of the first forward moves.
+  "UPDATE accounts SET id = 41 WHERE id = 40",
+  // A child takes another key, and gets the first one back.
+  "UPDATE accounts SET id = 3 - id WHERE id IN (1, 2)",
+  "UPDATE accounts SET id = 3 - id WHERE id IN (1, 2)",
+  `UPDATE files SET path = 'short.txt' WHERE path = '${LONG_PATH}'`,
+];
+const KEY_TAIL = [
+  "UPDATE accounts SET id = 30 WHERE id = 3",
+  "UPDATE accounts SET id = 42 WHERE id = 41",
+];
+
 /** Committed after the flush, so these stay in the log: the reopen replays them. */
 const TAIL = [
   `INSERT INTO kinds (${KINDS_COLUMNS}) VALUES
@@ -197,6 +232,14 @@ async function settleFlush(db: MinnowDatabase): Promise<void> {
 
 /** Writes the whole dataset: schema and rows, a flushed bulk table, then a committed log tail. */
 async function writeDataset(db: MinnowDatabase): Promise<WriterStats> {
+  for (const sql of KEYS) await db.execute(sql);
+  // Its forward is cleared away by those that `KEY_CHANGES` records.
+  now = EXPIRED_NOW;
+  await db.execute("UPDATE accounts SET id = 80 WHERE id = 8");
+  now = FROZEN_NOW;
+  for (const sql of KEY_CHANGES) await db.execute(sql);
+  await db.mergeKey("accounts", 5, 6);
+  await db.compact();
   for (const sql of SCHEMA) await db.execute(sql);
   for (const sql of ROWS) await db.execute(sql);
   await db.execute("INSERT INTO blobs VALUES (1, $1), (2, 'small')", [largeValue()]);
@@ -207,7 +250,11 @@ async function writeDataset(db: MinnowDatabase): Promise<WriterStats> {
   // The memtable froze full; the next write lands in a new one and the frozen one flushes.
   await db.execute("INSERT INTO bulk VALUES (-1)");
   await settleFlush(db);
-  for (const sql of TAIL) await db.execute(sql);
+  for (const sql of [...TAIL, ...KEY_TAIL]) await db.execute(sql);
+  // The last one: recording another would clear it away.
+  now = EXPIRED_NOW;
+  await db.execute("UPDATE accounts SET id = 70 WHERE id = 7");
+  now = FROZEN_NOW;
   const stats = await db.storageStats();
   if (stats.levelZeroRuns < 1) throw new Error("No flushed groups");
   if (stats.memtableBytes === 0) throw new Error("No log tail");
@@ -278,6 +325,7 @@ const shim = new MemoryOpfs();
 const opfsLocks = new SimLocks();
 const openOpfs = async () =>
   MinnowDatabase.open({
+    keyForwardRetentionMs: KEY_FORWARD_RETENTION_MS,
     backend: (
       await chooseBackend(
         databaseName,
@@ -309,6 +357,7 @@ const summary = readSnapshotSummary(snapshot);
 reseed();
 const factory = new IDBFactory();
 const idbDb = await MinnowDatabase.open({
+  keyForwardRetentionMs: KEY_FORWARD_RETENTION_MS,
   backend: (await chooseBackend(databaseName, { indexedDB: factory }, new SimLocks())).backend,
 });
 const idbStats = await writeDataset(idbDb);

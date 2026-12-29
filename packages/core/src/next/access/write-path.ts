@@ -213,6 +213,7 @@ import type { ChangeFeed } from "./changes.js";
  * 6. ready.
  */
 import type { MaybePromise } from "./key-index.js";
+import type { KeyChanges } from "./key-changes.js";
 import type { CommitFrameBody } from "../format/log-frame.js";
 import type { RequestLedger } from "../format/ledger.js";
 import type { HolderChain, LentHoldings, MemoryGovernor } from "../memory/governor.js";
@@ -222,6 +223,7 @@ import type { StatValue } from "../types.js";
 import type { Int64Values } from "../vector/vector.js";
 import type { CatalogView } from "./catalog.js";
 import type { Statement, StatementOptions } from "./modify.js";
+import type { KeyForwards } from "./key-forwards.js";
 import type { Snapshot } from "./snapshot.js";
 import type { ExtentList } from "../storage/extent-list.js";
 import type { ExtentRef } from "../storage/extents.js";
@@ -254,6 +256,8 @@ export interface BeginOptions {
 export interface WritePath {
   /** Native committed effects; optional only for legacy test doubles. */
   readonly changes?: ChangeFeed;
+  /** Rekeys and merges with a stored forward; absent on test doubles without them. */
+  readonly keyChanges: KeyChanges;
   /** Durable database incarnation. Ordinary owner changes/checkpoints preserve it. */
   readonly databaseId: bigint;
   /** Owner installs renderer2; missing capability makes writes invalidate, never reinterpret cells. */
@@ -304,6 +308,15 @@ export interface WritePath {
 
   /** A read snapshot (synchronous, O(1)). The caller releases it. */
   pin(options?: PinOptions): Snapshot;
+  /**
+   * The forwards stored at a snapshot of this write path; null when there are none, or this owner
+   * follows none (`keyForwardRetentionMs` 0).
+   */
+  keyForwards(snapshot: Snapshot): KeyForwards | null;
+  /** Whether it follows old keys at all (`keyForwardRetentionMs` above 0). */
+  readonly followsKeys: boolean;
+  /** Whether a snapshot may have some: false in a database that never changed a key. */
+  readonly hasKeyForwards: boolean;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
@@ -515,10 +528,25 @@ export interface CorruptIndexReport extends InvalidIndexReport {
   readonly orphanEntries: number | null;
 }
 
+/** Broken key forwards of one table (a forward leads from a rekeyed row's old key to its current one). */
+export interface BrokenKeyForwardReport {
+  /** The table whose keys are forwarded, or null when the catalog has no such table. */
+  readonly table: string | null;
+  readonly tableId: number;
+  /**
+   * `live-key`: a stored row holds the retired key, so the key names two rows. `unknown-table`: the
+   * table was dropped. `unreadable`: the stored keys do not fit the table's primary key, or a
+   * forward leads to itself.
+   */
+  readonly problem: "live-key" | "unknown-table" | "unreadable";
+  /** How many forwards of the table have this problem. */
+  readonly forwards: number;
+}
+
 export interface IntegrityReport {
   /**
-   * True when no defect was found: in the storage audit, if it ran (`storageChecked`), the catalog
-   * or the indexes.
+   * True when no defect was found: in the storage audit, if it ran (`storageChecked`), the catalog,
+   * the indexes or the key forwards.
    */
   readonly ok: boolean;
   /** Physical and extent-space audit result (`space.audit()`). */
@@ -534,6 +562,8 @@ export interface IntegrityReport {
   readonly invalidIndexes: readonly InvalidIndexReport[];
   /** Valid indexes whose entries disagree with live table rows, or whose pages are damaged. */
   readonly corruptIndexes: readonly CorruptIndexReport[];
+  /** Stored key forwards that contradict their table; any makes `ok` false. */
+  readonly brokenKeyForwards: readonly BrokenKeyForwardReport[];
   /** Human-readable summary of every detected issue (empty when `ok` is true). */
   readonly issues: readonly string[];
   readonly checkedTables: number;
@@ -584,8 +614,13 @@ export interface CompactReport {
 
 export interface WritePathOptions {
   readonly durability: Durability;
-  /** Device clock in ms (the ledger's clock); injectable for tests. */
+  /** Device clock in ms (the ledger's and the key forwards' clock); injectable for tests. */
   readonly now?: () => number;
+  /**
+   * How long the old key of a rekeyed or merged row leads to it, in ms. 0 (the default): no key is
+   * followed and none is recorded; stored forwards still keep up with their rows.
+   */
+  readonly keyForwardRetentionMs?: number;
   readonly signal?: AbortSignal;
 }
 

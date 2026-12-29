@@ -18,6 +18,7 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { createReach, OPTIONAL_PROBE_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { setPlanSizingCacheEnabled } from "../exec/plan-sizing-cache.js";
 import type { Governor, Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { PrepaidQueryGovernor } from "../owner/prepaid-query.js";
@@ -28,6 +29,7 @@ vi.setConfig({ testTimeout: 60_000 });
 afterEach(() => {
   vi.restoreAllMocks();
   rowHooksTuning.enabled = true;
+  setPlanSizingCacheEnabled(true);
 });
 
 const MiB = 1024 * 1024;
@@ -234,6 +236,27 @@ it.each(seeds)(
   },
 );
 
+it("does not keep the plan that a refused probe left", async () => {
+  const store = await open(64 * MiB);
+  try {
+    const check = await fill(store.db, 1500, 1500, 400);
+    await writeOut(store.path);
+    let refuse = true;
+    const probes = watchProbes(store.governor, () => refuse);
+    await check("aggregate", "refused");
+    expect(probes.mostCharges, "the probe was refused").toBe(1);
+    refuse = false;
+    probes.probes = 0;
+    await check("aggregate", "with room again");
+    expect(probes.probes, "the statement asks again").toBeGreaterThan(0);
+    probes.probes = 0;
+    await check("aggregate", "the plan is kept");
+    expect(probes.probes, "a complete answer is kept").toBe(0);
+  } finally {
+    await store.close();
+  }
+});
+
 // A read that finds no room ends the probe, whichever charge it is: never an error, and never a
 // wrong answer from half a probe. A statement may size itself several times, with a probe each
 // time: one refused after another succeeded leaves nothing of the plan the first one chose.
@@ -294,6 +317,8 @@ it.each(["recent rows", "dictionary pages", "plain pages"] as const)(
         const n = what === "charge" ? charge : probe;
         return after ? n >= refused : n === refused;
       });
+      // The size of a plan is kept while its tables stay the same, and then no probe is made.
+      setPlanSizingCacheEnabled(false);
       await all("nothing refused");
       const most = probes.mostCharges;
       expect(most, "the probe charges what it reads").toBeGreaterThan(0);

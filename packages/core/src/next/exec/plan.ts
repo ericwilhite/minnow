@@ -903,6 +903,7 @@ function retryInitPlan(
 
 function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   let pending: Promise<void> | null = null;
   return {
     get reclassifiesTransfers() {
@@ -912,6 +913,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       pending = null;
       try {
         return sink.push(batch, transfer);
@@ -947,6 +949,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   const base = counted(runtime, rel, sink);
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
@@ -963,6 +966,7 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       runtime.readBoundary();
       profile.rowsOut += count;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       const consumer = sink.pageConsumer;
       if (!consumer) throw new Error("Page consumer changed after preflight");
       return consumer.consumePages(columns, rows, count, columnsMap);
@@ -6836,6 +6840,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
     };
     let choicesReady = false;
+    /** A probe had no memory: the choice made without its answer is for this run only. */
+    let probeRefused = false;
     const chooseAggregates = () => runSliced(choose(), new Slice(Infinity), () => undefined);
     const choose = function* (): SlicedJob<void> {
       const selectedPercentiles = new Map<number, { bound: PercentileBound; minimum: number }>();
@@ -6922,6 +6928,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 read,
                 runtime.signal,
                 `query#${String(runtime.request.queryId)}/aggregate-domain-planning`,
+                undefined,
+                undefined,
+                () => (probeRefused = true),
               ),
             );
             if (proof !== null) {
@@ -8424,6 +8433,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               !pressuredRetry &&
               runtime.sourceView() === runtime.view
             ) {
+              // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+              // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
               preRetainStamps = captureTableStamps(
                 runtime.view,
                 runtime.view.catalog,
@@ -8445,6 +8456,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       runtime.setHasMemorySegmentScan(hasMemorySegmentScan);
       if (
         canUsePlanSizingCache &&
+        !probeRefused &&
         !pressuredRetry &&
         !lastSized.overCap &&
         !lastSized.tightHeadroom &&
@@ -8459,6 +8471,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
       ) {
         if (retainedTables.size === 0 && preRetainStamps === null) {
+          // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+          // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
           preRetainStamps =
             runtime.sourceView() === runtime.view
               ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)

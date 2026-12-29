@@ -31,6 +31,7 @@ import {
   type PhysicalType,
 } from "../types.js";
 import {
+  compileWithViews,
   isLateralRewriteModeForced,
   withConstEvaluator,
   withLateralRewriteContext,
@@ -63,7 +64,7 @@ import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
-import { parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
+import { frontEndCatalog, parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
 import {
   captureCatalogDeclarations,
   catalogDeclarations,
@@ -519,8 +520,12 @@ function volatileViews(catalog: CatalogView): ReadonlySet<string> {
 
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
+  const { views } = frontEndCatalog(context.catalog);
   return compileWithVolatileRelations(volatileViews(context.catalog), () =>
-    withUndeterminedCollations(() => lowerStatementText(text, context)),
+    compileWithViews(
+      (name) => views.has(name) || views.has(name.toLowerCase()),
+      () => withUndeterminedCollations(() => lowerStatementText(text, context)),
+    ),
   );
 }
 

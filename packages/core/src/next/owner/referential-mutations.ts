@@ -2,7 +2,7 @@
  * Full OLD inputs are sealed before any mutation;
  * child BEFORE runs inline, while child AFTER appends through the caller's hooks. */
 import type { StatementImpl } from "../write/transaction.js";
-import { followsOnly, updateActionOf, type CatalogView } from "../access/catalog.js";
+import { type CatalogView } from "../access/catalog.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -125,11 +125,11 @@ export class NativeReferentialMutations {
         for (const fk of table.foreignKeys) {
           if (fk.id !== entry.fkId || fk.parentTableId !== parent.tableId) continue;
           if (
-            (!fk.enforced && !(entry.event === "parentUpdate" && followsOnly(fk))) ||
+            (!fk.enforced && entry.event !== "parentUpdate") ||
             (entry.event === "parentDelete"
               ? fk.onDelete
               : entry.event === "parentUpdate"
-                ? updateActionOf(table, fk)
+                ? scope.following.updateActionOf(table, fk)
                 : null) !== entry.kind
           )
             throw new TypeError("RI mode differs from catalog");
@@ -248,7 +248,7 @@ export class NativeReferentialMutations {
             check();
             if (!isChild) continue;
           }
-          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal);
+          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal, "row");
           check();
         }
         // PG's SET DEFAULT action also checks the OLD parent key after its child

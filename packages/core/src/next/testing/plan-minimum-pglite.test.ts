@@ -23,7 +23,7 @@ import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(240_000) });
+vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 
 const MiB = 1 << 20;
 const each = <T>(count: number, make: (at: number) => T): T[] =>

@@ -61,6 +61,22 @@ SharedWorker:
 port while asks are in flight, it rotates immediately to `#freshBrokerPort()`, and retires old
 broker ports by clearing `onmessage = null` instead of calling `.close()`.
 
+## What a page cannot work around
+
+Closing the tab that opened the SharedWorker first can also take the other tabs with it:
+
+- **Frozen.** If the worker files are served with `Cache-Control: immutable`, the main thread of
+  every other tab stops for good. WebKit 2336 on macOS: 3 of 3 runs with three tabs, also on pages
+  without the isolation headers; 0 of 3 with `no-store`, and 0 of 3 without a SharedWorker.
+- **Started again.** If the closing tab still has a request open (analytics on `pagehide`), WebKit
+  ends the page processes of the other tabs, and their pages load again. Build 2336; fixed by
+  WebKit commit 900818e2cd.
+
+So `connectClient` uses no broker in WebKit (`sharedWorkerHarmful`, election.ts), and tabs reach the
+owner over a BroadcastChannel. That was no slower there: 1 ms for a point query and 18-32 ms for
+200,000 rows either way, and a waiting tab had the next owner after 0.5 s instead of 1.0 s. The
+handling above stays for a page that wires `OwnerConnector` to a broker itself, and for tests.
+
 ## Repro
 
 Minimal steps to reproduce without Minnow:

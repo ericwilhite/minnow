@@ -42,6 +42,8 @@ for (const seed of seedsFor("next-live-refresh-generated", [
   0x2a022,
   0x2a024,
   0x2a029,
+  980004,
+  980006,
 ]))
   it(`every refresh ends, and what it leaves is current or says why not (seed ${String(seed)})`, async () => {
     reach.beginHistory();
@@ -243,11 +245,23 @@ for (const seed of seedsFor("next-live-refresh-generated", [
             });
           }
         } else {
-          await db.execute(
-            `INSERT INTO t SELECT i, ${values("w", step + 2)} FROM generate_series(1, 300) g(i)
-             ON CONFLICT (id) DO UPDATE SET ${names.map((name) => `${name} = excluded.${name}`).join(", ")}`,
-          );
-          write("w", step + 2, 300);
+          const written = await db
+            .execute(
+              `INSERT INTO t SELECT i, ${values("w", step + 2)} FROM generate_series(1, 300) g(i)
+               ON CONFLICT (id) DO UPDATE SET ${names.map((name) => `${name} = excluded.${name}`).join(", ")}`,
+            )
+            .then(
+              () => true,
+              (error: unknown) => {
+                // The open cursor may leave a write too little: then it says so, and changes nothing.
+                if (cursor === null || !(error instanceof MemoryAdmissionError)) throw error;
+                expect(error.message).toContain("cursors waiting for their caller keep");
+                expect(error).toMatchObject({ overCap: false });
+                expect(error.bytes).toBeGreaterThan(error.capacity);
+                return false;
+              },
+            );
+          if (written) write("w", step + 2, 300);
         }
         await ends(runs);
         const now = stats();

@@ -4,13 +4,13 @@
  * here, and runs either fresh-worker page-stream passes or a persistent owner-API series.
  */
 import { payloadBytes } from "../src/next/owner/frame.js";
-import { ProtocolClient } from "../src/next/owner/client.js";
+import { ExportClient } from "../src/next/testing/export-client.js";
 import type { BuildResult, ExportPass, ExportRequest } from "./next-export-worker.js";
 
 const DIR = "wide";
 let built: BuildResult | null = null;
 let seriesWorker: Worker | null = null;
-let seriesOwner: ProtocolClient | null = null;
+let seriesOwner: ExportClient | null = null;
 let nextRequest = 1;
 
 async function withWorker<T>(request: ExportRequest): Promise<T> {
@@ -118,7 +118,7 @@ async function withWorker<T>(request: ExportRequest): Promise<T> {
     if (request.op === "series-open") {
       seriesWorker = worker;
       if (results) {
-        seriesOwner = new ProtocolClient();
+        seriesOwner = new ExportClient();
         await seriesOwner.connect(results.port1);
       }
     }

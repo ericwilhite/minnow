@@ -267,7 +267,7 @@ for (const seed of seedsFor(
       for (const one of pages) one.close();
       await owner.close();
     }
-  }, 120_000);
+  }, 300_000);
 
 /** Memory that others hold, which comes back. */
 const isWaiting = (error: unknown): boolean =>

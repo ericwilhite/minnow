@@ -1,7 +1,7 @@
 /** Charged static preparation reach. It contains catalog identities, never affected rows.
  * Root/body budgets are 1/0/-1; RI keeps its budget. Terminal matching definitions are
  * discovered by the controller at runtime without preparing their unreachable bodies. */
-import type { CatalogView, TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { TriggerDef } from "../access/trigger-def.js";
 import type { WriteEvent } from "../access/statement-command.js";
 import type { Rel } from "../ir/ir.js";
@@ -198,8 +198,7 @@ export class NativeCommandReach {
                     : !this.#moves(table, fk.parentIndexId, columnStart))
                 )
                   continue;
-                const mode = event === "delete" ? fk.onDelete : fk.onUpdate;
-                if (!fk.enforced && mode !== "follow") continue;
+                const mode = event === "delete" ? fk.onDelete : updateAction(fk);
                 events++;
                 if (mode === "cascade")
                   this.#push(child.id, event, budget, event === "update" ? fk.columnIds : null);

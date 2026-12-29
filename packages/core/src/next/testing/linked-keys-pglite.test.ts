@@ -5,13 +5,14 @@
  * Law: PostgreSQL runs the ON UPDATE actions parent row by parent row, and for each row in the order in
  * which the foreign keys were made. Each action finds the children by the old key as the actions before
  * it left them. A key without a clause, which has the children follow in Minnow, does what ON UPDATE
- * CASCADE does in PostgreSQL. That holds for two keys that share no column too, where a third one links
+ * CASCADE does in PostgreSQL, and so does one that is NOT ENFORCED, whatever its clause (docs,
+ * sql/changing-keys.mdx). That holds for two keys that share no column too, where a third one links
  * them.
  *
  * Generated: the keys, over one or two of three columns, each with any ON UPDATE mode or none, some NOT
- * ENFORCED; a reference that is UNIQUE or not, with a grandchild; UPDATE, UPDATE ... FROM and MERGE of
- * one to three parent rows, some of which take the key that another one leaves; triggers; each of the
- * engine's three ways.
+ * ENFORCED; a reference that is UNIQUE or not, with a grandchild by a key that is enforced or not;
+ * UPDATE, UPDATE ... FROM and MERGE of one to three parent rows, some of which take the key that another
+ * one leaves; triggers; each of the engine's three ways.
  *
  * PostgreSQL checks unique keys row by row. Where a row takes the key of another, it accepts only the
  * orders in which that one leaves first. Minnow checks when the statement ends, so it has to end as
@@ -19,7 +20,8 @@
  *
  * There is one exception: two foreign keys take a column from two keys of the parent, and a child has
  * another parent row by each. Then an order that Minnow cannot make up for is refused: with 23505, or by
- * the action that finds the child too early. (Two parent tables: crossed-keys-pglite.test.ts.)
+ * the action that finds the child too early. (Two parent tables: crossed-keys-pglite.test.ts.) The same
+ * holds with one parent row where the column is UNIQUE and another table references it (docs, sql/dml.mdx).
  *
  * Limits: no rows that swap their keys. Where all linked keys move the children along, Minnow may move
  * a child as a whole: there it may accept what PostgreSQL refuses. PostgreSQL has no key that follows
@@ -76,14 +78,15 @@ const REFERENCES = [
 interface Key {
   readonly columns: readonly string[];
   readonly to: string;
-  /** Null: without a clause, so that the children follow. */
+  readonly clause: (typeof ACTIONS)[number] | null;
+  /** Null: the children follow, without a clause and wherever the key is NOT ENFORCED. */
   readonly action: (typeof ACTIONS)[number] | null;
   readonly enforced: boolean;
 }
 const share = (a: Key, b: Key): boolean => a.columns.some((column) => b.columns.includes(column));
-/** The keys that act, in groups linked by shared columns. */
+/** The keys, in groups linked by shared columns. */
 const linked = (keys: readonly Key[]): Key[][] => {
-  const left = new Set(keys.filter(({ enforced, action }) => enforced || action === null));
+  const left = new Set(keys);
   const groups: Key[][] = [];
   for (const key of left) {
     const group = [key];
@@ -125,18 +128,22 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         for (let n = 0; n < size; n++) {
           const [columns, to] = one(REFERENCES);
           const action = chance(0.5) ? null : one(ACTIONS);
-          keys.push({ columns: columns.split(", "), to, action, enforced: !chance(0.1) });
+          const enforced = !chance(0.1);
+          keys.push({
+            columns: columns.split(", "),
+            to,
+            clause: action,
+            action: enforced ? action : null,
+            enforced,
+          });
         }
       } while (linked(keys).every((group) => group.length < 2));
       const groups = linked(keys);
-      const text = ({ columns, to, action, enforced }: Key, n: number): Text => {
+      const text = ({ columns, to, clause, action, enforced }: Key, n: number): Text => {
         const head = `CONSTRAINT f${String(n)} FOREIGN KEY (${columns.join(", ")}) REFERENCES ${to}`;
-        const unchecked = enforced ? "" : " NOT ENFORCED";
-        if (action === null) return withoutClause((clause) => head + (clause || unchecked));
-        // Not enforced, a named action does nothing.
         return [
-          `${head} ON UPDATE ${action}${unchecked}`,
-          enforced ? `${head} ON UPDATE ${action}` : "",
+          `${head}${clause === null ? "" : ` ON UPDATE ${clause}`}${enforced ? "" : " NOT ENFORCED"}`,
+          `${head} ON UPDATE ${action ?? "CASCADE"}`,
         ];
       };
 
@@ -167,6 +174,8 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         before = id;
       }
       const unique = chance(0.35);
+      /** No enforced key references c: its keys still are what the grandchildren are found by. */
+      const loose = unique && chance(0.5);
       const standard = chance(0.8) ? ` DEFAULT ${String(count * 10)}` : "";
       const table = (postgres: boolean): string =>
         `CREATE TABLE c (id INT PRIMARY KEY, x INT${standard}${unique ? " UNIQUE" : ""}, y INT${standard}, z INT${standard}, ${keys
@@ -197,11 +206,11 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
       const data = [`INSERT INTO c VALUES ${children.map(tuple).join(", ")}`];
       if (unique) {
         const clause = one(["", " ON UPDATE CASCADE", " ON UPDATE SET NULL"]);
+        const reference = "CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)";
         setup.push(
-          withoutClause(
-            (follows) =>
-              `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause || follows})`,
-          ),
+          loose
+            ? [`${reference}${clause} NOT ENFORCED)`, `${reference} ON UPDATE CASCADE)`]
+            : withoutClause((follows) => `${reference}${clause || follows})`),
         );
         data.push("INSERT INTO g SELECT id, x FROM c");
         tables.push("g");
@@ -269,14 +278,37 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         expect(state === "ok" || state.startsWith("23"), `${state}: ${label}`).toBe(true);
       const accepted = expected.some(({ state }) => state === "ok");
       const unchecked = keys.some(({ action, enforced }) => !enforced && action === null);
-      /** All of a group move a child along: PostgreSQL may refuse what is between two of them. */
+      /** All of a group move a child along: PostgreSQL may refuse what is between two of them (docs, sql/dml.mdx). */
       const whole = groups.some((group) => {
         const acting = group.filter(({ to }) => to !== "q (k)");
         const moves = acting.every(({ action }) => action === null || action === "CASCADE");
-        return moves && acting.some(({ action }) => action === null) && acting.length > 1;
+        return moves && acting.length > 1;
       });
       /** A row takes a key, and the other keys of the two rows are not the same: 23505 in this order. */
       const crossed = shift > 0 && passed.length > 0;
+      /** The columns of p that give x its value. g references x, so two of them can mean 23505 too. */
+      const sources = new Set(
+        keys.flatMap(({ columns, to, action, enforced }) => {
+          const at = columns.indexOf("x");
+          const writes = !enforced || (action !== "NO ACTION" && action !== "RESTRICT");
+          return at < 0 || !writes || to === "q (k)" ? [] : [to.slice(3, -1).split(", ")[at]];
+        }),
+      );
+      const twice = unique && passed.length > 0 && sources.size > 1;
+      /**
+       * A reference that only checks shares a column with one that moves: its check can come earlier or
+       * later than in PostgreSQL (docs, sql/dml.mdx). So of two reasons to refuse the other one is found.
+       */
+      const timed = groups.some((group) => {
+        const checks = (key: Key) =>
+          key.enforced && (key.action === "NO ACTION" || key.action === "RESTRICT");
+        const acting = group.filter(({ to }) => to !== "q (k)");
+        return acting.some(
+          (key) => checks(key) && acting.some((other) => !checks(other) && share(key, other)),
+        );
+      });
+      if (twice && loose)
+        reach.reach("a key is passed along to a column of two sources, referenced by a loose key");
       /** Each enforced reference to p has its parent row. */
       const intact = ([parents = [], moved = []]: readonly Rows[]): boolean =>
         moved.every((row) =>
@@ -301,14 +333,20 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
             ? same.some((each) => JSON.stringify(each.rows) === JSON.stringify(rows))
             : same.length > 0;
         if (whole && !found) {
-          // A UNIQUE reference that two keys of the parent write.
-          const twice = unique && passed.length > 0;
-          expect(["ok", "23503", ...(twice ? ["23505"] : [])], about).toContain(state);
+          // Another child may keep the value of a UNIQUE reference.
+          const taken = unique && passed.length > 0;
+          expect(["ok", "23503", ...(taken ? ["23505"] : [])], about).toContain(state);
           if (state === "ok") expect(intact(rows), about).toBe(true);
           continue;
         }
         if (crossed && state === "23505") {
           reach.reach("a key is passed along, refused for the order of the rows");
+          continue;
+        }
+        if (twice && state === "23505") continue;
+        if (timed && changed.length > 1 && !accepted && !found && state !== "ok") {
+          expect(["23001", "23503"], about).toContain(state);
+          reach.reach("refused in both, for another reason");
           continue;
         }
         expect(same.length, about).toBeGreaterThan(0);
@@ -441,10 +479,11 @@ it.each([
 ])("a key %s does not keep rows from swapping their keys", async (_, other) => {
   const setup: Text[] = [
     P,
-    `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, n INT DEFAULT 0, ${FOLLOWS}, ${other})`,
+    `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, ${FOLLOWS}, ${other})`,
     ROWS,
     "INSERT INTO c (id, x, y) VALUES (1, 10, 10), (2, 20, 20)",
-    "CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN UPDATE c SET n = n + 1 WHERE id = OLD.id; END",
+    "CREATE TABLE log (id INT)",
+    "CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN INSERT INTO log VALUES (OLD.id); END",
   ];
   for (const way of WAYS) {
     const { state, rows } = await minnowRuns(way, setup, "UPDATE p SET k = 30 - k WHERE id < 3", [
@@ -453,8 +492,8 @@ it.each([
     expect(state, way).toBe("ok");
     expect(rows, way).toEqual([
       [
-        [1, 20, 10, 1],
-        [2, 10, 20, 1],
+        [1, 20, 10],
+        [2, 10, 20],
       ],
     ]);
   }
@@ -517,6 +556,49 @@ it.each(["SET NULL", "SET DEFAULT", "NO ACTION", "RESTRICT"])(
         else expect({ state, rows }, way).toEqual(accepted);
         if (state !== "ok") expect(rows, way).toEqual(before);
       }
+    }
+  },
+);
+
+/**
+ * x takes its value from k and from u. PostgreSQL accepts it too where the row that leaves is first. A
+ * key that is NOT ENFORCED moves its children and is looked up as any other (`loose`).
+ */
+it.each([
+  ["no key", []],
+  ["the key of the grandchild", ["g"]],
+  ["one of the two keys", ["c"]],
+])(
+  "a key passed along to a referenced UNIQUE column that two columns of the parent give its value, NOT ENFORCED: %s",
+  async (_, loose) => {
+    const follows = (table: string): readonly [minnow: string, postgres: string] => [
+      loose.includes(table) ? " NOT ENFORCED" : "",
+      " ON UPDATE CASCADE",
+    ];
+    const c = ([clause, other]: readonly [string, string]): string =>
+      `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, FOREIGN KEY (x, y) REFERENCES p (k, u)${other}, FOREIGN KEY (x) REFERENCES p (u)${clause}, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE NO ACTION)`;
+    const g = (clause: string): string =>
+      `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause})`;
+    const [cMinnow, cPostgres] = follows("c");
+    const [gMinnow, gPostgres] = follows("g");
+    for (const [first, second] of [
+      [1, 2],
+      [2, 1],
+    ] as const) {
+      const setup: Text[] = [
+        P,
+        [c([cMinnow, ""]), c([cPostgres, cPostgres])],
+        `INSERT INTO p VALUES (${String(first)}, ${String(first)}0, ${String(first)}0), (${String(second)}, ${String(second)}0, ${String(second)}0)`,
+        "INSERT INTO c VALUES (1, 10, 10), (2, 20, 20)",
+        [g(gMinnow), g(gPostgres)],
+        "INSERT INTO g VALUES (1, 10), (2, 20)",
+      ];
+      const key = "CASE id WHEN 1 THEN 20 ELSE 1020 END";
+      const sql = `UPDATE p SET k = ${key}, u = ${key}`;
+      const expected = await postgresRuns(pg, setup, sql, ["p", "c", "g"]);
+      expect(expected.state).toBe(first === 1 ? "23505" : "ok");
+      for (const way of WAYS)
+        expect(await minnowRuns(way, setup, sql, ["p", "c", "g"]), way).toMatchObject(expected);
     }
   },
 );

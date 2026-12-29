@@ -71,6 +71,20 @@ function splitBefore(sql: string, keyword: string): string[] {
   return [sql.slice(0, at), sql.slice(at + 1)];
 }
 
+const CREATE_ORDERS = [
+  `CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, store_id INTEGER,
+    channel TEXT, status TEXT, payment_method TEXT, item_count INTEGER, subtotal NUMERIC,
+    discount NUMERIC, tax NUMERIC, shipping NUMERIC, total NUMERIC, placed_at TIMESTAMPTZ)`,
+  `CREATE TABLE order_items (order_item_id INTEGER PRIMARY KEY,
+    order_id INTEGER REFERENCES orders (order_id) NOT ENFORCED, product_id INTEGER, quantity INTEGER,
+    unit_price NUMERIC, discount NUMERIC, line_total NUMERIC)`,
+];
+
+const CUSTOMERS_AND_ORDERS = [
+  "CREATE TABLE customers (customer_id INTEGER PRIMARY KEY)",
+  "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers (customer_id), status TEXT)",
+];
+
 const documentedSqlCases: DocumentedSqlCase[] = [
   // sql/ddl.mdx (11 blocks)
   { file: "sql/ddl.mdx", block: 1 },
@@ -123,7 +137,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     block: 11,
     setup: ["CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, country TEXT)"],
   },
-  // sql/dml.mdx (15 blocks)
+  // sql/dml.mdx (14 blocks)
   {
     file: "sql/dml.mdx",
     block: 1,
@@ -228,18 +242,23 @@ const documentedSqlCases: DocumentedSqlCase[] = [
       "INSERT INTO orders VALUES ('tmp:42')",
     ],
   },
+  { file: "sql/dml.mdx", block: 13, split: (sql) => sql.split(/;\n/) },
   {
     file: "sql/dml.mdx",
-    block: 13,
-    setup: ["CREATE TABLE shipments (shipment_id INTEGER PRIMARY KEY, order_id TEXT)"],
-  },
-  { file: "sql/dml.mdx", block: 14, split: (sql) => sql.split(/;\n/) },
-  {
-    file: "sql/dml.mdx",
-    block: 15,
+    block: 14,
     setup: ["CREATE TABLE tenants (id INT PRIMARY KEY)", "INSERT INTO tenants VALUES (1), (2)"],
     split: (sql) => sql.split(/;\n/),
   },
+  // sql/changing-keys.mdx (3 blocks)
+  ...[1, 2, 3].map<DocumentedSqlCase>((block) => ({
+    file: "sql/changing-keys.mdx",
+    block,
+    setup: [
+      ...CREATE_ORDERS,
+      ...(block === 1 ? [] : ["INSERT INTO orders (order_id, total) VALUES (-1, 21.6)"]),
+    ],
+    ...(block === 1 ? { split: (sql: string) => sql.split("\n\n") } : {}),
+  })),
   // sql/full-text-search.mdx (4 blocks)
   ...[1, 2, 3, 4].map<DocumentedSqlCase>((block) => ({
     file: "sql/full-text-search.mdx",
@@ -250,7 +269,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     ],
     ...(block === 2 ? { split: (sql: string) => splitBefore(sql, "SELECT") } : {}),
   })),
-  // sql/triggers.mdx (4 blocks)
+  // sql/triggers.mdx (5 blocks)
   {
     file: "sql/triggers.mdx",
     block: 1,
@@ -276,6 +295,11 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   {
     file: "sql/triggers.mdx",
     block: 4,
+    setup: CUSTOMERS_AND_ORDERS,
+  },
+  {
+    file: "sql/triggers.mdx",
+    block: 5,
     setup: [
       "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT)",
       "CREATE TABLE order_audit (order_id INTEGER, old_status TEXT, new_status TEXT, changed_at TIMESTAMPTZ)",
@@ -284,16 +308,61 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   },
 ];
 
+it("the guide to changing keys tells what the engine does", async () => {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    await database.migrate(retailDefinition);
+    const [create, change, read] = sqlBlocks(`${docsRoot}/sql/changing-keys.mdx`);
+    for (const statement of [...(create ?? "").split("\n\n"), change ?? ""])
+      await database.execute(statement);
+    expect((await database.query(read ?? "")).tuples()).toEqual([[900001, 21.6]]);
+    expect((await database.query("SELECT order_id FROM order_items")).tuples()).toEqual([[900001]]);
+    expect(await database.resolveKeys("orders", [-1, 7])).toEqual([900001, 7]);
+    await expect(database.execute((create ?? "").split("\n\n")[0] ?? "")).rejects.toMatchObject({
+      sqlState: "23505",
+    });
+  } finally {
+    await database.close();
+  }
+});
+
+it("the guide to triggers tells whose children a trigger finds by a key", async () => {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    for (const statement of [
+      ...CUSTOMERS_AND_ORDERS,
+      "INSERT INTO customers VALUES (1), (2), (3)",
+      "INSERT INTO orders VALUES (10, 1, 'new'), (20, 2, 'new'), (30, 3, 'new')",
+      sqlBlocks(`${docsRoot}/sql/triggers.mdx`)[3] ?? "",
+      "UPDATE customers SET customer_id = customer_id - 1 WHERE customer_id < 3",
+    ])
+      await database.execute(statement);
+    const orders = async () => (await database.query("SELECT * FROM orders ORDER BY 1")).tuples();
+    const changed = [
+      [10, 0, "review"],
+      [20, 1, "review"],
+      [30, 3, "new"],
+    ];
+    expect(await orders()).toEqual(changed);
+    await expect(
+      database.execute("UPDATE customers SET customer_id = 1 - customer_id WHERE customer_id < 2"),
+    ).rejects.toMatchObject({ sqlState: "0A000" });
+    expect(await orders()).toEqual(changed);
+  } finally {
+    await database.close();
+  }
+});
+
 describe("the other SQL guides' examples", () => {
   it("execute every published SQL fence against its required schema", async () => {
     const files = [...new Set(documentedSqlCases.map(({ file }) => file))];
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(34);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(37);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(34);
+    ).toBe(37);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

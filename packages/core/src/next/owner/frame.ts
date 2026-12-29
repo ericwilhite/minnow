@@ -71,7 +71,7 @@ export type WireInputColumn =
 
 /**
  * The client's per-stream dictionaries: deltas applied in frame order, entries kept as the chunks
- * that arrived (no copy by default; explicit recycling exports request compact owned copies). A delta whose `from` is not the dictionary's current size, or a frame
+ * that arrived. A delta whose `from` is not the dictionary's current size, or a frame
  * out of sequence, is a protocol error (a lost or reordered frame): `RangeError`.
  */
 export class StreamDictionaries {
@@ -82,14 +82,13 @@ export class StreamDictionaries {
   }
 
   /** Applies `payload.dictionaries`. Call once per frame, in sequence order, before reading it. */
-  apply(payload: FramePayload, ownDeltas = false): void {
+  apply(payload: FramePayload): void {
     if (payload.sequence !== this.#nextSequence)
       throw new RangeError(
         `Frame ${String(payload.sequence)} arrived, expected ${String(this.#nextSequence)}`,
       );
     this.#nextSequence++;
-    for (const delta of payload.dictionaries)
-      this.#append(ownDeltas ? { ...delta, values: structuredClone(delta.values) } : delta);
+    for (const delta of payload.dictionaries) this.#append(delta);
   }
 
   #append(delta: DictionaryDelta): void {

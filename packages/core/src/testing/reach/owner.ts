@@ -776,15 +776,6 @@ export const NATIVE_PREFIX_WIDE_LIFETIME_REACH = [
   "zero ownership",
 ] as const;
 
-export const FOLLOW_UNIQUE_ALLOCATION_REACH = [
-  "frames1",
-  "frames2",
-  "frames3",
-  "denied before buffers",
-  "granted and released once",
-  "zero native charge",
-] as const;
-
 export const NATIVE_PREFIX_MINIMUM_REACH = [
   "published",
   "resident",

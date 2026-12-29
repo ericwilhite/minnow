@@ -96,6 +96,30 @@ const SUITES: Suite[] = [
     name: "next-live-queries-generated",
     file: "packages/core/src/next/testing/live-queries-generated.test.ts",
   },
+  {
+    name: "next-live-too-large-rekey",
+    file: "packages/core/src/next/testing/live-too-large-rekey-generated.test.ts",
+  },
+  {
+    name: "next-live-key-stream",
+    file: "packages/core/src/next/testing/live-key-stream.test.ts",
+  },
+  {
+    name: "next-mutable-keys",
+    file: "packages/core/src/next/testing/mutable-keys-generated.test.ts",
+  },
+  {
+    name: "next-mutable-keys-designs",
+    file: "packages/core/src/next/testing/mutable-keys-designs.test.ts",
+  },
+  {
+    name: "next-mutable-keys-live",
+    file: "packages/core/src/next/testing/mutable-keys-live.test.ts",
+  },
+  {
+    name: "next-mutable-keys-off",
+    file: "packages/core/src/next/testing/mutable-keys-off-pglite.test.ts",
+  },
   { name: "next-native-credit", file: "packages/core/src/next/memory/native-credit.test.ts" },
   {
     name: "next-referential-batches",
@@ -114,6 +138,18 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/merge-children-pglite.test.ts",
   },
   {
+    name: "next-upsert-unique-pglite",
+    file: "packages/core/src/next/testing/upsert-unique-pglite.test.ts",
+  },
+  {
+    name: "next-merge-rekey-pglite",
+    file: "packages/core/src/next/testing/merge-rekey-pglite.test.ts",
+  },
+  {
+    name: "next-merge-rekey",
+    file: "packages/core/src/next/testing/merge-rekey-generated.test.ts",
+  },
+  {
     name: "next-reused-key",
     file: "packages/core/src/next/testing/reused-key-pglite.test.ts",
   },
@@ -126,12 +162,24 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/linked-keys-pglite.test.ts",
   },
   {
+    name: "next-trigger-key-shift",
+    file: "packages/core/src/next/testing/trigger-key-shift-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-rounds",
+    file: "packages/core/src/next/testing/trigger-rounds-pglite.test.ts",
+  },
+  {
     name: "next-crossed-keys",
     file: "packages/core/src/next/testing/crossed-keys-pglite.test.ts",
   },
   {
     name: "next-constraint-names",
     file: "packages/core/src/next/testing/constraint-names-pglite.test.ts",
+  },
+  {
+    name: "next-rekey-paths",
+    file: "packages/core/src/next/testing/rekey-paths-pglite.test.ts",
   },
   {
     name: "next-trigger-body-rows",
@@ -197,10 +245,6 @@ const SUITES: Suite[] = [
     name: "next-live-snapshot-import",
     file: "packages/core/src/next/testing/live-snapshot-import.test.ts",
   },
-  {
-    name: "next-live-column-codec",
-    file: "packages/core/src/next/testing/live-column-codec.test.ts",
-  },
   { name: "next-live-row-binary", file: "packages/core/src/next/live/rows-binary.test.ts" },
   { name: "next-live-row-identity", file: "packages/core/src/next/live/rows-identity.test.ts" },
   { name: "next-live-row-backing", file: "packages/core/src/next/live/rows-backing.test.ts" },
@@ -247,6 +291,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
   },
   {
+    name: "interaction-simulator-rekeying-constraints",
+    file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
+  },
+  {
     name: "interaction-simulator-schema",
     file: "packages/core/src/testing/interaction-simulator-schema.test.ts",
   },
@@ -276,6 +324,7 @@ const SUITES: Suite[] = [
     name: "next-compaction-generated",
     file: "packages/core/src/next/testing/compaction-generated.test.ts",
   },
+  { name: "next-write-key-moves", file: "packages/core/src/next/write/key-moves.test.ts" },
   { name: "next-write-merges", file: "packages/core/src/next/write/merge.test.ts" },
   {
     name: "next-write-extent-deltas",

@@ -27,8 +27,8 @@ const COMMON: readonly InteractionReachState[] = [
 ];
 /**
  * The states each family's seeds must reach; faults, crashes and index-path explains do not run
- * here. Rekeying plans are judged against PostgreSQL's behaviour: the engine keeps no key
- * forwards (the driver's `keyForwarding: false`), so a retired key reads nothing.
+ * here. Rekeying plans run without key forwards (the driver's `keyForwarding: false`), so a
+ * retired key reads nothing; testing/interaction-simulator-rekeying.test.ts runs them with forwards.
  */
 const DECLARED: Readonly<Record<string, readonly InteractionReachState[]>> = {
   base: COMMON,

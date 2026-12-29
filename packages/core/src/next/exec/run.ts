@@ -566,6 +566,8 @@ export class QueryRuntime {
    * `InnerPlanRefused`, and is computed before this plan takes memory of its own (`computeFirst`).
    */
   startsOver = false;
+  /** Nothing needs this plan: it may end (`ScanRefused`) instead of taking a slow way. */
+  optional = false;
   #beside(slot: number, work: Promise<void>): Promise<void> {
     return work.catch((error: unknown) => {
       if (!refusedMemory(error)) throw error;
@@ -849,6 +851,20 @@ export class QueryRuntime {
         this.request.governor.servableNow?.(this.waitingHoldings(), true) ?? Infinity,
       ) - this.resultRoomWanted
     );
+  }
+  #countsResult: number | null | undefined;
+  /** The node whose rows are the result's, which a sort still collects (`ResultRoom.expects`). */
+  get countsResult(): number | null {
+    if (this.#countsResult !== undefined) return this.#countsResult;
+    let node = this.plan.root;
+    while (node.op === "project") node = node.input;
+    return (this.#countsResult =
+      this.request.resultRoom?.expects !== undefined &&
+      node.op === "sort" &&
+      node.limit === null &&
+      node.offset === null
+        ? node.input.id
+        : null);
   }
   /** The part of an admission that asks for that room beside the `plan` bytes; null for none. */
   #resultRoomPart(plan: number): AdmissionPart | null {

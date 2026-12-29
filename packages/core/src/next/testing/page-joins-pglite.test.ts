@@ -12,7 +12,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createReach, PAGE_JOINS_REACH, PAGE_SUBQUERIES_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  PAGE_JOINS_REACH,
+  PAGE_REFUSED_SCANS_REACH,
+  PAGE_SUBQUERIES_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { observeIndexReads } from "../exec/index-access.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
@@ -441,6 +446,106 @@ describe("pages whose rows several subqueries choose", () => {
   );
 });
 
+/**
+ * Runs `sql` in `mebibytes`. `refused` counts the scans in place of many lookups that found no
+ * memory in the attempts of `plan`. With `refuse`, none of those finds any. `byKey` counts the rows
+ * that lookups read, but for those of small batches.
+ */
+async function withMemory(sql: string, plan: PhysicalPlan, mebibytes: number, refuse = false) {
+  const governor = new Governor(mebibytes * 1024 * 1024);
+  const tried = new Set(
+    (plan.pageAttempts ?? []).flatMap((attempt) => operators(attempt.plan)).map(({ id }) => id),
+  );
+  let refused = 0;
+  const admit = governor.tryAdmit.bind(governor);
+  vi.spyOn(governor, "tryAdmit").mockImplementation((options) => {
+    const [, id] = /\/keyLookup-filter#(\d+)$/.exec(options.label) ?? [];
+    const scan = id !== undefined && tried.has(Number(id));
+    const grant = scan && refuse ? null : admit(options);
+    if (scan && grant === null) refused += 1;
+    return grant;
+  });
+  let byKey = 0;
+  observeIndexReads({ take: (rows) => ((byKey += rows), rows), read: () => undefined });
+  try {
+    const result = await stored.execute(sql, [], undefined, governor);
+    if (!("batches" in result)) throw new Error("no rows");
+    return { rows: text(oracleRows(result)), steps: governor.activity, refused, byKey };
+  } finally {
+    observeIndexReads(null);
+  }
+}
+
+/**
+ * An attempt at a page runs beside its statement, in the memory that one leaves. A lookup of many
+ * keys is a scan if there is memory for it. Without, an attempt may look up a small part of the
+ * table, a 16th, and ends where there is more: one by one, those rows would cost more than the page.
+ */
+describe("pages whose attempts find no memory for a scan", () => {
+  it.each(seedsFor("next-page-refused-scans", [0xa2e1, 0xa2e2]))(
+    "agree with PostgreSQL and look up a small part of the table (seed %i)",
+    { timeout: 240_000 },
+    async (seed) => {
+      const reach = createReach<(typeof PAGE_REFUSED_SCANS_REACH)[number]>(
+        "page attempts without scans",
+        PAGE_REFUSED_SCANS_REACH,
+      );
+      const pages = fc.record({
+        conditions: fc.shuffledSubarray([1, 3, 6, 7], { minLength: 2, maxLength: 3 }),
+        values: fc.shuffledSubarray([0, 1], { minLength: 1 }),
+        order: fc.constantFrom("o.id", "o.id DESC", "o.at, o.id"),
+        limit: fc.constantFrom(5, 10, 20, 50, 120, 400),
+      });
+      await fc.assert(
+        fc.asyncProperty(pages, async ({ conditions, values, order, limit }) => {
+          reach.beginHistory();
+          const sql = `SELECT ${["o.id", ...values.map((k) => `${String(VALUES[k])} AS v${String(k)}`)].join(", ")} FROM mi AS o
+            WHERE ${conditions.map((k) => CONDITIONS[k]).join(" AND ")} ORDER BY ${order} LIMIT ${String(limit)}`;
+          const { plan } = stored.prepare(sql);
+          const usual = await withMemory(sql, plan, 256);
+          const { rows, refused, byKey } = await withMemory(sql, plan, 256, true);
+          expect(rows, sql).toEqual(text(await postgres(sql)));
+          expect(byKey, sql).toBeLessThanOrEqual(usual.byKey + (refused * MESSAGES) / 16);
+          const outcome = outcomeOf(stored, plan);
+          if (refused === 0) reach.reach("no scan");
+          else if (outcome === "tried and kept") reach.reach("a small part looked up");
+          else if (outcome === "tried and too few") reach.reach("ended");
+        }),
+        { seed, numRuns: 40 },
+      );
+      reach.assertReached();
+    },
+  );
+
+  // A list of keys that is too long for the cap leaves a lookup without any: it reads every row.
+  it("do not look up the whole table without keys", async () => {
+    const sql = `SELECT o.id FROM mi AS o
+      WHERE (SELECT count(*) FROM mi AS l WHERE l.id = o.id AND l.at <= o.at) > 0
+        AND (SELECT max(l.at) FROM mi AS l WHERE l.id = o.id AND l.n IS NOT NULL) >= 0 ORDER BY o.id LIMIT 1500`;
+    const { plan } = stored.prepare(sql);
+    const { rows, refused, byKey } = await withMemory(sql, plan, 64, true);
+    expect(rows).toEqual(text(await postgres(sql)));
+    expect(refused).toBeGreaterThan(0);
+    expect(byKey).toBeLessThanOrEqual(MESSAGES / 16);
+  });
+
+  // Between 66 and 86 MiB the statement leaves its attempt no memory for a scan.
+  it("take about as many steps at every cap", async () => {
+    const sql = `SELECT o.id, ${String(VALUES[0])} AS v FROM mi AS o
+      WHERE ${[3, 6].map((k) => CONDITIONS[k]).join(" AND ")} ORDER BY o.id LIMIT 200`;
+    const { plan } = stored.prepare(sql);
+    const usual = await withMemory(sql, plan, 128);
+    let ended = 0;
+    for (let cap = 66; cap <= 90; cap += 4) {
+      const { rows, steps, refused } = await withMemory(sql, plan, cap);
+      expect(rows).toEqual(usual.rows);
+      expect(steps, `${String(cap)} MiB`).toBeLessThanOrEqual(3 * usual.steps);
+      ended += refused;
+    }
+    expect(ended).toBeGreaterThan(0);
+  });
+});
+
 describe("the work of a page over joins", () => {
   /** The most rows an operator gave for `sql`. */
   async function most(sql: string, governor?: Governor): Promise<number> {
@@ -470,14 +575,6 @@ describe("the work of a page over joins", () => {
     const governor = new Governor(TIGHT_CAP);
     vi.spyOn(governor, "tryAdmit").mockReturnValue(null);
     expect(await most(sql, governor)).toBeLessThanOrEqual(CHATS);
-    // More keys than their readers have room for are left out, and the rows are the same.
-    const all = sql.replace("LIMIT 20", "LIMIT 300");
-    expect(await most(all)).toBeLessThan(MESSAGES * 0.7);
-    expect(await most(all, governor)).toBeGreaterThan(MESSAGES * 0.9);
-    const refused = await stored.execute(all, [], undefined, governor);
-    const given = await stored.execute(all);
-    if (!("batches" in refused) || !("batches" in given)) throw new Error("no rows");
-    expect(text(oracleRows(refused))).toEqual(text(oracleRows(given)));
   });
 
   // The conditions after it and the column read the rows of a condition, so the page's own plan

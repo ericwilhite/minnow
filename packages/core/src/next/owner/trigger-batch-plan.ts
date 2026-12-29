@@ -35,7 +35,7 @@
  * asked for references. What depends on the keys themselves is decided there.
  */
 import {
-  followsOnly,
+  updateAction,
   type CatalogView,
   type ForeignKeyDef,
   type IndexDef,
@@ -338,10 +338,9 @@ function rowWrites(catalog: CatalogView, root: Modify): Reach {
           if (key.onDelete === "setDefault") explicit = true;
         } else {
           if (columns?.some((id) => write.assigned.has(id)) === false) continue;
-          if (!key.enforced && !followsOnly(key)) continue;
-          if (key.onUpdate !== "follow" && needsActions) explicit = true;
+          if (updateAction(key) !== "follow" && needsActions) explicit = true;
         }
-        const action = removed ? key.onDelete : key.onUpdate;
+        const action = removed ? key.onDelete : updateAction(key);
         if (action === "restrict" || action === "noAction") {
           asked.add(child.id);
           continue;

@@ -18,6 +18,9 @@
  * reference; a trigger body that writes the children after or before an action does, with a generated
  * reference or one it sets. No way may leave a reference without its parent.
  *
+ * Without key forwarding (`keyForwardRetentionMs: 0`): the statements name keys that rows left,
+ * which forwarding follows and PostgreSQL does not find.
+ *
  * Limits: Minnow checks the unique keys of one write after it wrote all its rows, so a CHECK of a
  * later row is named before a repeated key of an earlier one, among the statement's own rows and,
  * by native commands, among the children of one parent row: neither has both here. A key without
@@ -45,6 +48,8 @@ type State = Parameters<typeof reach.reach>[0];
 afterAll(() => {
   reach.assertReached();
 });
+
+const open = () => MinnowDatabase.open({ backend: new MemoryBackend(), keyForwardRetentionMs: 0 });
 
 // One for each seed: PGlite answers 54001 to anything after some hundred refused statements.
 let pg: PGlite;
@@ -117,7 +122,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
 
     for (let history = 0; history < 60; history++) {
       reach.beginHistory();
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      const db = await open();
       const ran: string[] = [];
       const label = (): string =>
         `seed ${String(seed)} history ${String(history)}\n${ran.join(";\n")}`;
@@ -381,7 +386,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
       const postgres = await outcome(pg.query(sql));
       const label = `seed ${String(seed)} history ${String(history)}\n${[...setup, ...(fired ? [trigger] : []), sql].join(";\n")}`;
       for (const way of WAYS) {
-        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        const db = await open();
         for (const text of setup.slice(1)) await db.execute(text);
         if (fired) await db.execute(`${trigger} BEGIN ${body}; END`);
         expect(await by(way, () => outcome(db.execute(sql))), `${way}: ${label}`).toEqual(postgres);
@@ -468,7 +473,7 @@ for (const seed of seedsFor("next-referential-first-rule", [0xfc01, 0xfc02, 0xfc
         "state" in end && early ? { ...end, rule: "" } : end;
       const databases: Array<readonly [Way, MinnowDatabase]> = [];
       for (const way of plain && fired ? WAYS.slice(0, 2) : WAYS) {
-        const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+        const db = await open();
         for (const sql of ran) await db.execute(sql);
         databases.push([way, db]);
       }
@@ -549,7 +554,7 @@ it("does not ask for a reference that an UPDATE sets to what it was", async () =
   );
   expect(await outcome(pg.query(sql))).toEqual({ rows: 1 });
   for (const way of WAYS) {
-    const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    const db = await open();
     for (const text of setup) await db.execute(text);
     await db.execute(`${trigger} BEGIN ${body}; END`);
     expect(await by(way, () => outcome(db.execute(sql))), way).toEqual({ rows: 1 });
@@ -595,7 +600,7 @@ it.each([
       );
     expect(await outcome(pg.query(sql))).toEqual({ state: "23503", rule: "k1" });
     for (const way of WAYS) {
-      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      const db = await open();
       for (const text of setup) await db.execute(text);
       if (body !== null) await db.execute(`${trigger} BEGIN ${body}; END`);
       const end = await by(way, () => outcome(db.execute(sql)));
