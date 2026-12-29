@@ -1634,7 +1634,9 @@ class GrantImpl implements Grant {
     this.stepKeep = keep;
     setTimeout(() => {
       this.stepKeep = null;
-      if (keep.asked) this.release(0);
+      // Whoever asked looks again. Nothing is released: with a loan in use there may be less than
+      // nothing to release.
+      if (keep.asked && !this.closed) this.#giveBack(0);
     }, 0);
   }
 
