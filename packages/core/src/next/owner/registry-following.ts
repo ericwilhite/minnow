@@ -515,10 +515,13 @@ export class RegistryFollowing {
       return (await this.#read(entry, stop)) ?? invalid();
     });
   }
-  /** One omitted-update follow group is a statement-end uniqueness unit. Packets and
-   * captured original targets spill in shared storage; no per-row resident list exists. */
-  async *group(id: number, signal: AbortSignal): AsyncIterable<ReferentialEntry> {
-    const start = await this.#work(signal, async (stop) => {
+  /** Whether this entry moves the children of its group: the first one to have its turn does. */
+  async startsGroup(id: number, signal: AbortSignal): Promise<boolean> {
+    return (await this.#groupOf(id, signal)) !== null;
+  }
+  /** Null once the group has moved. */
+  #groupOf(id: number, signal: AbortSignal) {
+    return this.#work(signal, async (stop) => {
       const entry = await this.scope.commands.resolveReferential(id);
       this.#foreignKey(entry);
       if (!(await this.#read(entry, stop))) invalid();
@@ -529,6 +532,11 @@ export class RegistryFollowing {
       if (head.getUint8(120) !== 0 || head.getFloat64(104, true) !== leader) corrupt();
       return { leader, tail: head.getFloat64(112, true), command: entry.commandId, fk: entry.fkId };
     });
+  }
+  /** One omitted-update follow group is a statement-end uniqueness unit. Packets and
+   * captured original targets spill in shared storage; no per-row resident list exists. */
+  async *group(id: number, signal: AbortSignal): AsyncIterable<ReferentialEntry> {
+    const start = await this.#groupOf(id, signal);
     if (!start) return;
     let cursor = start.leader;
     for (;;) {

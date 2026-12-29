@@ -173,32 +173,34 @@ describe.each(seedsFor("next-trigger-rounds", [0x7f01, 0x7f02, 0x7f03]))("seed %
         ),
       );
 
-      const event = (table: Table): string =>
-        table === "m" && deletes && onDelete === " ON DELETE CASCADE" ? "DELETE" : "UPDATE";
+      // Without triggers that fire others, a MERGE goes another way through the engine.
+      const onlyOfP = inserts && chance(0.5);
+      const events = (table: Table): readonly string[] => {
+        if (table === "m" && deletes && onDelete === " ON DELETE CASCADE") return ["DELETE"];
+        if (table !== "p" || !isMerge) return ["UPDATE"];
+        const both = [inserts ? "INSERT" : "UPDATE", deletes ? "DELETE" : "UPDATE"];
+        return onlyOfP || chance(0.5) ? both : [one(both)];
+      };
       const shared = chance(0.6) ? one(OF_ANY) : null;
       const fired: Array<readonly [table: Table, timing: "BEFORE" | "AFTER", kind: Kind]> = [];
       for (const table of ["p", "l", "m", "g"] as const) {
-        if (!chance(table === "g" ? 0.35 : 0.65)) continue;
+        if (onlyOfP ? table !== "p" : !chance(table === "g" ? 0.35 : 0.65)) continue;
         if (asks && (table === "l" || table === "g")) continue;
-        const other = one([...OF_NEXT, ...OF_CHILDREN, ...(deletes ? OF_CHILDREN : [])]);
-        const kind = table === "p" && chance(0.4) ? other : (shared ?? one(OF_ANY));
-        const isBefore = table === "p" ? !taken && !deletes && chance(0.15) : chance(0.45);
-        fired.push([table, isBefore ? "BEFORE" : "AFTER", kind]);
-      }
-      for (const [table, timing, kind] of fired) {
-        const name = one([`"A1_${table}"`, `zz_${table}`]);
-        const own =
-          table === "p" && isMerge
-            ? one([inserts ? "INSERT" : "UPDATE", deletes ? "DELETE" : "UPDATE"])
-            : event(table);
-        const body = BODIES[kind](table);
-        rest.push(
-          trigger(
-            name,
-            `${timing} ${own} ON ${table}`,
-            own === "INSERT" ? body.replaceAll("OLD.", "NEW.") : body,
-          ),
-        );
+        for (const event of events(table)) {
+          const other = one([...OF_NEXT, ...OF_CHILDREN, ...(deletes ? OF_CHILDREN : [])]);
+          const kind = table === "p" && chance(0.4) ? other : (shared ?? one(OF_ANY));
+          const isBefore = table === "p" ? !taken && !deletes && chance(0.15) : chance(0.45);
+          const timing = isBefore ? "BEFORE" : "AFTER";
+          const body = BODIES[kind](table);
+          fired.push([table, timing, kind]);
+          rest.push(
+            trigger(
+              `"${one(["A1", "zz"])}_${table}_${event}"`,
+              `${timing} ${event} ON ${table}`,
+              event === "INSERT" ? body.replaceAll("OLD.", "NEW.") : body,
+            ),
+          );
+        }
       }
 
       const names = ["p", "l", "m", "g", "common", "taken", "log"];
@@ -215,8 +217,12 @@ describe.each(seedsFor("next-trigger-rounds", [0x7f01, 0x7f02, 0x7f03]))("seed %
         const listed = inserts
           ? [values[0], `(5, ${String(10 + by)})`, values[2], `(6, ${String(30 + by)})`]
           : values;
+        const inserted = "WHEN NOT MATCHED THEN INSERT (id, k, n) VALUES (s.i, s.v, s.i)";
+        const matched = !inserts
+          ? "WHEN MATCHED AND s.v IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET k = s.v"
+          : `WHEN MATCHED THEN ${deletes ? "DELETE" : "UPDATE SET k = s.v"} ${inserted}`;
         const change = isMerge
-          ? `MERGE INTO p USING (VALUES ${rows.map((id) => listed[id - 1]).join(", ")}) s(i, v) ON p.id = s.i WHEN MATCHED AND s.v IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET k = s.v${inserts ? " WHEN NOT MATCHED THEN INSERT (id, k, n) VALUES (s.i, s.v, s.i)" : ""}`
+          ? `MERGE INTO p USING (VALUES ${rows.map((id) => listed[id - 1]).join(", ")}) s(i, v) ON p.id = s.i ${matched}`
           : `UPDATE p SET k = CASE id ${when} END${byTwo ? `, kk = CASE id ${when} END + 5` : ""}`;
         const setup: Text[] = [
           ...tables,
@@ -308,6 +314,13 @@ describe.each(seedsFor("next-trigger-rounds", [0x7f01, 0x7f02, 0x7f03]))("seed %
           if (below.length > 0) reach.reach("a circle that no body can tell");
           continue;
         }
+        const isEarly = [1, 3].some(
+          (id) => order.findIndex((n) => n === id) > order.findIndex((n) => n === id + 1),
+        );
+        if (onlyOfP && !isApart && isEarly)
+          reach.reach(
+            `rows inserted before their keys are free, ${deletes ? "of deleted rows" : "of moved rows"}`,
+          );
         if (below.length === 0) continue;
         reach.reach(`${shape}, ${way}`);
         if (byTwo && kinds.some((kind) => kind !== "notes the row"))

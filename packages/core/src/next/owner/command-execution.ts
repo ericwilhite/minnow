@@ -18,7 +18,6 @@ import type { NativeCommandChecks } from "./command-checks.js";
 import type { RegistryImages } from "./registry-images.js";
 import type { RegistryCommands } from "./registry-commands.js";
 import type { RegistryFollowing } from "./registry-following.js";
-import type { NativeFollowUnique } from "./follow-unique.js";
 
 function invalid(): never {
   throw new TypeError("Invalid native command execution");
@@ -38,9 +37,10 @@ export interface NativeCommandExecutionScope {
   >;
   /** Capture original follow identities after uniqueness, before named AFTER work. New
    * accepted rows on an existing token need a fresh checkpoint; completed ranges never re-probe. */
-  readonly following: Pick<RegistryFollowing, "prepare" | "wrote" | "movesPending" | "close">;
-  /** Concrete root supplies original-member deferral; absent only in callback-only fixtures. */
-  readonly followUnique?: NativeFollowUnique;
+  readonly following: Pick<
+    RegistryFollowing,
+    "prepare" | "wrote" | "movesPending" | "startsGroup" | "close"
+  >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
   /** Synchronous root-owned AbortController.abort, never a recursive close/rollback.
@@ -223,7 +223,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       "unique",
       async (row, s) => {
         if (row.newRowId !== null) this.scope.following.wrote(row.tableId);
-        if (!(await this.scope.followUnique?.defer(row, s))) await checks.verifyUnique(row, s);
+        await checks.verifyUnique(row, s);
       },
       signal,
     );
@@ -300,8 +300,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       let grouped = false;
       try {
         if (entry.kind === "follow") {
-          if (hooks.followGroup && !this.scope.followUnique) invalid();
-          grouped = (await this.scope.followUnique?.begin(entry, stop)) ?? false;
+          grouped = await this.scope.following.startsGroup(entry.id, stop);
           if (grouped) hooks.followGroup?.(command, "begin", entry.triggerBudget);
         }
         await this.scope.runReferential(entry, hooks, stop);
@@ -309,7 +308,6 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         // Never cache this by token: this action may have added new child work.
         if (this.#waits(entry)) await this.scope.following.prepare(command, stop);
         else await this.#prepare(command, false, stop);
-        if (grouped) await this.scope.followUnique?.finish(command, stop);
         this.#check(stop);
         await commands.retireReferential(entry.id);
       } finally {
@@ -335,7 +333,6 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       }
       await Promise.allSettled(this.#jobs.filter((job) => job !== null));
       for (const close of [
-        () => scope.followUnique?.close(),
         () => scope.following.close(),
         () => scope.images.close(),
         () => scope.checks.close(),

@@ -824,6 +824,8 @@ export const TRIGGER_ROUNDS_REACH = [
   "rows inserted with the keys of moved rows, as it chooses",
   "rows inserted with the keys of moved rows, row by row",
   "rows inserted with the keys of moved rows, native commands",
+  "rows inserted before their keys are free, of deleted rows",
+  "rows inserted before their keys are free, of moved rows",
   "a key that no action goes by, as it chooses",
   "a key that no action goes by, row by row",
   "a key that no action goes by, native commands",
