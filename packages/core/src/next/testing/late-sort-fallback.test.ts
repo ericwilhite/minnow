@@ -33,21 +33,21 @@ function stringifyRows(value: unknown): string {
 }
 
 describe("unified reservation fallback for wide Top-N plans", () => {
-  it("runs nested json_agg, ARRAY, scalar/outer aggregates, GROUP BY, and expanding projections beside an open cursor at 34..38 MiB", async () => {
+  it("runs nested json_agg, ARRAY, scalar/outer aggregates, GROUP BY, and expanding projections beside an open cursor at 34..58 MiB", async () => {
     reach.beginHistory();
     const forms: ReadonlyArray<readonly [string, string, readonly number[], number]> = [
       ["plain", `${BASE_TOP_N} 40`, [], 38],
       ["param", `${BASE_TOP_N} $1`, [40], 38],
       ["expr", `SELECT s.*, upper(s.c0) AS up FROM (${BASE_TOP_N} 40) s ORDER BY s.id`, [], 38],
       ["json", `SELECT (SELECT json_agg(z) FROM (${BASE_TOP_N} 4) z) AS j`, [], 34],
-      ["array", `SELECT ARRAY(SELECT ${CAT_LEN} FROM (${BASE_TOP_N} 40) z) AS a`, [], 42],
-      ["sum", `SELECT (SELECT sum(${CAT_LEN}) FROM (${BASE_TOP_N} 40) z) AS s`, [], 42],
+      ["array", `SELECT ARRAY(SELECT ${CAT_LEN} FROM (${BASE_TOP_N} 40) z) AS a`, [], 58],
+      ["sum", `SELECT (SELECT sum(${CAT_LEN}) FROM (${BASE_TOP_N} 40) z) AS s`, [], 48],
       ["aggTop", `SELECT count(*) AS n, sum(${CAT_LEN}) AS s FROM (${BASE_TOP_N} 40) z`, [], 34],
       [
         "groupTop",
         `SELECT id % 7 AS g, sum(${CAT_LEN}) AS s FROM (${BASE_TOP_N} 40) z GROUP BY 1 ORDER BY 1`,
         [],
-        42,
+        48,
       ],
       ["jsonTop", `SELECT json_agg(z) AS j FROM (${BASE_TOP_N} 4) z`, [], 34],
       ["concat", `SELECT z.*, z.c0 || z.c1 AS cc FROM (${BASE_TOP_N} 40) z ORDER BY id`, [], 38],
@@ -91,7 +91,7 @@ describe("unified reservation fallback for wide Top-N plans", () => {
       fbCounts[kind]++;
     };
     try {
-      for (const capMiB of [34, 38, 42] as const) {
+      for (const capMiB of [34, 38, 48, 58] as const) {
         const capForms = forms.filter(([, , , targetCap]) => targetCap === capMiB);
         if (capForms.length === 0) continue;
         const db = await MinnowDatabase.open({
