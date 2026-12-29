@@ -692,6 +692,7 @@ export function chooseExpansion(
     const canCache =
       cacheablePlan &&
       isPlanSizingCacheEnabled() &&
+      !runtime.leastJoins &&
       runtime.request.input === undefined &&
       runtime.request.governor.capBytes -
         runtime.request.governor.reserveBytes -

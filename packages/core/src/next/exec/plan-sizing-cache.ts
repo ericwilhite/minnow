@@ -44,6 +44,8 @@ export interface TableStamp {
 
 export interface PlanSizingEvent {
   readonly hit: boolean;
+  readonly leastJoins: boolean;
+  readonly hasFallback: boolean;
   readonly cacheEntries: number;
   readonly io: number;
   readonly progress: number;

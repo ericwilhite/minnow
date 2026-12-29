@@ -7413,6 +7413,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
       const canUsePlanSizingCache =
         isPlanSizingCacheEnabled() &&
+        !runtime.leastJoins &&
         runtime.request.endsByItself === true &&
         !fts.enabled &&
         !(cteTableSources.size > 0 && jsonGroupSources.size > 0) &&
@@ -7431,6 +7432,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (!hasPlanSizingObserver()) return;
         notifyPlanSizingObserver({
           hit,
+          leastJoins: runtime.leastJoins,
+          hasFallback: fallback !== null,
           cacheEntries: planSizingCache.get(runtime.view.pages)?.length ?? 0,
           io: ioVal,
           progress: progressVal,

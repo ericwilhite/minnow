@@ -10,6 +10,7 @@ import fc from "fast-check";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { createExecutor } from "../exec/create.js";
 import type { ParameterValue, PreparedPlan } from "../exec/executor.js";
 import {
   MAX_PLAN_SIZING_ENTRIES,
@@ -17,8 +18,9 @@ import {
   setPlanSizingObserver,
   type PlanSizingEvent,
 } from "../exec/plan-sizing-cache.js";
+import { QueryRuntime } from "../exec/run.js";
 import { directChunkReads } from "../exec/scan.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { rules } from "../write/test-support.js";
@@ -46,6 +48,10 @@ const reach = createReach("plan sizing cache", [
   "prepared statement miss after mutation",
   "live query refresh",
   "cache bounded at max entries",
+  "late full cached",
+  "late least bypasses cache after refusal",
+  "ordinary full after step-down",
+  "ordinary least bypasses cache",
 ]);
 
 afterAll(() => reach.assertReached());
@@ -145,6 +151,8 @@ function sameBoundBytes(
 function sameSizingEvent(a: PlanSizingEvent | null, b: PlanSizingEvent | null): boolean {
   if (a === null || b === null) return a === b;
   return (
+    a.leastJoins === b.leastJoins &&
+    a.hasFallback === b.hasFallback &&
     a.io === b.io &&
     a.progress === b.progress &&
     a.documentsProgress === b.documentsProgress &&
@@ -170,6 +178,8 @@ function assertSizingMatches(cached: RunOutcome, fresh: RunOutcome, context: str
   expect(cached.event.cacheEntries, `${context}: bounded cache size`).toBeLessThanOrEqual(
     MAX_PLAN_SIZING_ENTRIES,
   );
+  expect(cached.event.leastJoins, `${context}: leastJoins`).toBe(fresh.event.leastJoins);
+  expect(cached.event.hasFallback, `${context}: hasFallback`).toBe(fresh.event.hasFallback);
   expect(cached.event.io, `${context}: io`).toBe(fresh.event.io);
   expect(cached.event.progress, `${context}: progress`).toBe(fresh.event.progress);
   expect(cached.event.documentsProgress, `${context}: documentsProgress`).toBe(
@@ -805,6 +815,352 @@ describe("plan sizing cache differential verification", () => {
       setPlanSizingObserver(null);
       setPlanSizingCacheEnabled(true);
       await db.close();
+    }
+  });
+
+  it("never serves a cached size across late/ordinary or full/least forms after refusal or step-down", async () => {
+    reach.beginHistory();
+    const core = await new StorageCore(4096).open();
+    const cols = Array.from({ length: 18 }, (_, i) => `c${String(i)}`);
+    const lateSql = (joins: number, outer: boolean): string => {
+      const rows = `(SELECT s.*, repeat(s.c0, 2) AS made
+        FROM (SELECT * FROM w ORDER BY k, id LIMIT 40) s OFFSET 0) z`;
+      const each = (text: (i: string) => string, sep: string): string =>
+        Array.from({ length: joins }, (_, i) => text(String(i))).join(sep);
+      if (outer) {
+        return `SELECT z.*, l0.b FROM ${rows} ${each(
+          (i) => `LEFT JOIN l2 l${i} ON l${i}.b = z.k + ${i} AND z.made <> 'x${i}'`,
+          " ",
+        )}`;
+      }
+      return `SELECT z.* FROM ${rows} WHERE z.made <> 'x' AND (${each(
+        (i) => `EXISTS (SELECT 1 FROM l WHERE l.b = z.k AND l.a = ${i})`,
+        " OR ",
+      )})`;
+    };
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+    const { reserve, takeLeastJoins } = QueryRuntime.prototype;
+    let queryId = 5000;
+    try {
+      await core.execute(
+        `CREATE TABLE w(id INTEGER PRIMARY KEY, k INTEGER, ${cols.map((c) => `${c} TEXT`).join(", ")})`,
+      );
+      await core.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)");
+      await core.execute("CREATE TABLE l2(id INTEGER PRIMARY KEY, b INTEGER)");
+      await core.execute(
+        `INSERT INTO w SELECT g, g % 10, ${cols
+          .map((_, i) => `repeat('v', g % ${String(i + 3)} * 9) || g`)
+          .join(", ")} FROM generate_series(1, 400) s(g)`,
+      );
+      await core.execute("INSERT INTO l SELECT g, g % 7, g % 9 FROM generate_series(1, 100) s(g)");
+      await core.execute("INSERT INTO l2 SELECT g, g FROM generate_series(1, 100) s(g)");
+
+      const ordinaryExecutor = createExecutor({ lateSort: false });
+      const runWithEvents = async (
+        prepared: PreparedPlan,
+        governor: Governor,
+        cacheEnabled: boolean,
+      ): Promise<{ rows: number; events: PlanSizingEvent[] }> => {
+        const events: PlanSizingEvent[] = [];
+        const snapshot = core.harness.path.pin();
+        setPlanSizingCacheEnabled(cacheEnabled);
+        setPlanSizingObserver((event) => events.push(event));
+        try {
+          const execution = prepared.execute({
+            snapshot,
+            statement: null,
+            parameters: [],
+            statementTime: 0n,
+            governor,
+            spill: core.spill,
+            queryId: queryId++,
+            reads: directChunkReads,
+            sequences: null,
+            sequenceSession: null,
+            returning: "atExecuted",
+            endsByItself: true,
+          });
+          let rows = 0;
+          for (;;) {
+            const frame = await execution.results.next();
+            if (frame === null) break;
+            rows += frame.payload.rowCount;
+            frame.release();
+          }
+          await execution.executed;
+          return { rows, events };
+        } finally {
+          setPlanSizingObserver(null);
+          setPlanSizingCacheEnabled(true);
+          snapshot.release();
+        }
+      };
+
+      // Force a kept full-form entry, then trigger a PreparationWouldWait + regrow overCap refusal
+      // so the second attempt re-enters sizeSources with runtime.leastJoins === true while the
+      // full-form entry is still valid in the cache and servable room is ample.
+      const verifyRefusalBypassesCache = async (
+        label: string,
+        prepared: PreparedPlan,
+        expectedHasFallback: boolean,
+        capMiB: number,
+      ): Promise<{ fullBytes: number; leastBytes: number; rows: number }> => {
+        const cap = capMiB * MIB;
+        const gov1 = new Governor(cap);
+        const warm1 = await runWithEvents(prepared, gov1, true);
+        expect(warm1.events, `${label}: warm1`).toHaveLength(1);
+        expect(warm1.events[0]?.hit, `${label}: warm1 miss`).toBe(false);
+        expect(warm1.events[0]?.hasFallback, `${label}: warm1 hasFallback`).toBe(
+          expectedHasFallback,
+        );
+        expect(warm1.events[0]?.leastJoins, `${label}: warm1 leastJoins`).toBe(false);
+        const fullBytes = warm1.events[0]?.requiredBytes ?? 0;
+        expect(fullBytes, `${label}: fullBytes > 0`).toBeGreaterThan(0);
+
+        const warm2 = await runWithEvents(prepared, gov1, true);
+        expect(warm2.events, `${label}: warm2`).toHaveLength(1);
+        expect(warm2.events[0]?.hit, `${label}: warm2 hit`).toBe(true);
+        expect(warm2.events[0]?.requiredBytes, `${label}: warm2 bytes`).toBe(fullBytes);
+        if (expectedHasFallback) reach.reach("late full cached");
+
+        const runRefusal = async (cacheEnabled: boolean) => {
+          const gov = new Governor(cap);
+          let permBytes = 0;
+          const unregister = gov.registerPermanent(() => permBytes, "perm-held");
+          let grew = false;
+          let releasedAfterLeast = false;
+          const reserveSpy = vi
+            .spyOn(QueryRuntime.prototype, "reserve")
+            .mockImplementation(function (this: QueryRuntime, entries) {
+              if (!grew) {
+                grew = true;
+                const needed = this.requiredBytes(entries);
+                const free = gov.capBytes - gov.usedBytes;
+                const blockBytes = Math.max(0, free - needed + 4096);
+                return (async () => {
+                  const [blocker] = await gov.admitGroup({
+                    label: "blocker",
+                    includesProgress: true,
+                    grants: [{ label: "blocker", minimumBytes: blockBytes, spillable: false }],
+                  });
+                  try {
+                    await reserve.call(this, entries);
+                  } catch (error) {
+                    blocker?.close();
+                    // Simulate lifetime memory growing while preparation restarts so regrow()
+                    // gets MemoryAdmissionError(overCap) and switches the retry to leastJoins.
+                    permBytes = Math.max(0, gov.capBytes - needed + 4096);
+                    throw error;
+                  }
+                  blocker?.close();
+                })();
+              }
+              return reserve.call(this, entries);
+            });
+          const leastSpy = vi
+            .spyOn(QueryRuntime.prototype, "takeLeastJoins")
+            .mockImplementation(function (this: QueryRuntime) {
+              const changed = takeLeastJoins.call(this);
+              if (changed && !releasedAfterLeast) {
+                releasedAfterLeast = true;
+                // Release permanent pressure right after regrow flips leastJoins = true so the
+                // restarted attempt has ample room where the cached full-form entry would pass
+                // applyAndCheckHeadroom if not guarded by !runtime.leastJoins.
+                permBytes = 0;
+              }
+              return changed;
+            });
+          try {
+            const out = await runWithEvents(prepared, gov, cacheEnabled);
+            expect(grew, `${label}: grew`).toBe(true);
+            expect(releasedAfterLeast, `${label}: flipped leastJoins`).toBe(true);
+            return out;
+          } finally {
+            reserveSpy.mockRestore();
+            leastSpy.mockRestore();
+            permBytes = 0;
+            unregister();
+            expect(gov.usedBytes).toBe(0);
+          }
+        };
+
+        const cachedRefusal = await runRefusal(true);
+        const freshRefusal = await runRefusal(false);
+        expect(cachedRefusal.rows, `${label}: refusal rows`).toBe(warm1.rows);
+        expect(freshRefusal.rows, `${label}: fresh refusal rows`).toBe(warm1.rows);
+        expect(
+          cachedRefusal.events.length,
+          `${label}: at least two sizing events`,
+        ).toBeGreaterThanOrEqual(2);
+        const retryEvent = cachedRefusal.events.at(-1);
+        const freshRetryEvent = freshRefusal.events.at(-1);
+        expect(retryEvent, `${label}: retry event`).toBeDefined();
+        expect(freshRetryEvent, `${label}: fresh retry event`).toBeDefined();
+        expect(retryEvent?.hit, `${label}: least retry must not read cache`).toBe(false);
+        expect(retryEvent?.leastJoins, `${label}: retry leastJoins`).toBe(true);
+        expect(retryEvent?.hasFallback, `${label}: retry hasFallback`).toBe(expectedHasFallback);
+        expect(retryEvent?.requiredBytes, `${label}: least bytes < full bytes`).toBeLessThan(
+          fullBytes,
+        );
+        expect(
+          retryEvent !== undefined &&
+            freshRetryEvent !== undefined &&
+            sameSizingEvent(retryEvent, freshRetryEvent),
+          `${label}: least retry matches fresh sizing`,
+        ).toBe(true);
+        if (expectedHasFallback) reach.reach("late least bypasses cache after refusal");
+        else reach.reach("ordinary least bypasses cache");
+
+        // Confirm the least-form run did not write to or overwrite the kept full-form cache entry.
+        const afterLeast = await runWithEvents(prepared, gov1, true);
+        expect(afterLeast.events, `${label}: afterLeast`).toHaveLength(1);
+        expect(afterLeast.events[0]?.hit, `${label}: full cache still intact`).toBe(true);
+        expect(afterLeast.events[0]?.leastJoins, `${label}: full leastJoins false`).toBe(false);
+        expect(afterLeast.events[0]?.requiredBytes, `${label}: full bytes preserved`).toBe(
+          fullBytes,
+        );
+        expect(gov1.usedBytes).toBe(0);
+        return { fullBytes, leastBytes: retryEvent?.requiredBytes ?? 0, rows: warm1.rows };
+      };
+
+      for (const outer of [false, true]) {
+        const sql = lateSql(outer ? 8 : 4, outer);
+        const lowered = core.lowerer.lower(sql, core.context());
+        if (lowered.kind !== "query") throw new Error("expected query plan");
+        const latePrepared = core.executor.prepare(lowered.plan);
+        const ordPrepared = ordinaryExecutor.prepare(lowered.plan);
+
+        // 1 & 2: Late full kept in cache -> refusal -> late least bypasses cache.
+        const lateRes = await verifyRefusalBypassesCache(
+          `late(outer=${String(outer)})`,
+          latePrepared,
+          true,
+          1024,
+        );
+
+        // 3 & 4: Ordinary full kept in cache -> refusal -> ordinary least bypasses cache.
+        const ordRes = await verifyRefusalBypassesCache(
+          `ordinary(outer=${String(outer)})`,
+          ordPrepared,
+          false,
+          1024,
+        );
+        expect(ordRes.rows).toBe(lateRes.rows);
+
+        // 5: Step-down from late plan to ordinary plan (both via refusal and, for outer=true,
+        // while sized via resetSizing): ordinary plan must start with leastJoins=false and match
+        // fresh ordinary sizing, never inheriting late's cached size or leastJoins=true.
+        const stepDownViaRefusal = async (cacheEnabled: boolean) => {
+          const cap = 64 * MIB;
+          const gov = new Governor(cap);
+          const held = await gov.admit({
+            label: "stepdown-held",
+            minimumBytes: 0,
+            spillable: true,
+          });
+          const unregister = gov.registerPermanent(() => held.held, "stepdown-held", held);
+          let grew = false;
+          const reserveSpy = vi
+            .spyOn(QueryRuntime.prototype, "reserve")
+            .mockImplementation(function (this: QueryRuntime, entries) {
+              if (!grew && this.reservationFallback !== null) {
+                grew = true;
+                const needed = this.requiredBytes(entries);
+                const free = gov.capBytes - gov.usedBytes;
+                const maxGrow = gov.capBytes - gov.reserveBytes - gov.usedBytes - 4096;
+                // Leave less than late least form so late is refused even in its least form
+                // and steps down to the ordinary plan.
+                const desiredFree = Math.max(gov.reserveBytes + 4096, needed - 8 * MIB);
+                const grow = Math.min(maxGrow, Math.max(0, free - desiredFree));
+                if (grow > 0) expect(held.tryGrow(grow)).toBe(true);
+              }
+              return reserve.call(this, entries);
+            });
+          try {
+            return await runWithEvents(latePrepared, gov, cacheEnabled);
+          } finally {
+            reserveSpy.mockRestore();
+            unregister();
+            held.close();
+            expect(gov.usedBytes).toBe(0);
+          }
+        };
+        const steppedCached = await stepDownViaRefusal(true);
+        const steppedFresh = await stepDownViaRefusal(false);
+        expect(steppedCached.rows).toBe(lateRes.rows);
+        const ordEvent = steppedCached.events.find((e) => !e.hasFallback);
+        const ordFreshEvent = steppedFresh.events.find((e) => !e.hasFallback);
+        expect(ordEvent, `stepdown(outer=${String(outer)}): ordinary event`).toBeDefined();
+        expect(ordEvent?.leastJoins, `stepdown(outer=${String(outer)}): ordinary full`).toBe(false);
+        expect(
+          ordEvent !== undefined &&
+            ordFreshEvent !== undefined &&
+            sameSizingEvent(ordEvent, ordFreshEvent),
+          `stepdown(outer=${String(outer)}): matches fresh ordinary`,
+        ).toBe(true);
+        reach.reach("ordinary full after step-down");
+
+        if (outer) {
+          // Step-down while sized: late enters leastJoins=true, still exceeds servable, then
+          // finishSized() calls runtime.resetSizing() and runs fallback (ordinary) with leastJoins=false.
+          const runSizedStepDown = async (cacheEnabled: boolean, targetFree: number) => {
+            const cap = 48 * MIB;
+            const gov = new Governor(cap);
+            const held = await gov.admit({ label: "sized-held", minimumBytes: 0, spillable: true });
+            const unregister = gov.registerPermanent(() => held.held, "sized-held", held);
+            expect(held.tryGrow(cap - targetFree)).toBe(true);
+            try {
+              return await runWithEvents(latePrepared, gov, cacheEnabled);
+            } catch (error) {
+              if (error instanceof MemoryAdmissionError) return null;
+              throw error;
+            } finally {
+              unregister();
+              held.close();
+              expect(gov.usedBytes).toBe(0);
+            }
+          };
+          // Sweep free memory between 10 MiB and 28 MiB to hit sized step-down into ordinary full
+          // (and ordinary least when tight) while both caches are warm.
+          let sawSizedOrdFull = false;
+          for (const targetFreeMiB of [26, 22, 18, 14, 11]) {
+            const targetFree = targetFreeMiB * MIB;
+            const sizedCached = await runSizedStepDown(true, targetFree);
+            const sizedFresh = await runSizedStepDown(false, targetFree);
+            if (sizedCached === null || sizedFresh === null) {
+              expect(sizedCached).toBe(sizedFresh);
+              continue;
+            }
+            expect(sizedCached.rows).toBe(lateRes.rows);
+            const ordEv = sizedCached.events.find((e) => !e.hasFallback);
+            const ordFreshEv = sizedFresh.events.find((e) => !e.hasFallback);
+            if (ordEv === undefined) continue;
+            expect(ordFreshEv, `sized(${String(targetFreeMiB)} MiB): fresh ordinary`).toBeDefined();
+            if (ordEv.leastJoins) {
+              expect(ordEv.hit, `sized(${String(targetFreeMiB)} MiB): least must not hit`).toBe(
+                false,
+              );
+              reach.reach("ordinary least bypasses cache");
+            } else {
+              sawSizedOrdFull = true;
+              reach.reach("ordinary full after step-down");
+            }
+            expect(
+              ordFreshEv !== undefined && sameSizingEvent(ordEv, ordFreshEv),
+              `sized(${String(targetFreeMiB)} MiB): ordinary matches fresh`,
+            ).toBe(true);
+          }
+          expect(
+            sawSizedOrdFull,
+            "sized step-down reached ordinary full with leastJoins=false",
+          ).toBe(true);
+        }
+      }
+    } finally {
+      vi.restoreAllMocks();
+      setPlanSizingObserver(null);
+      setPlanSizingCacheEnabled(true);
+      await core.close();
     }
   });
 });
