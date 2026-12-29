@@ -165,6 +165,7 @@ import {
   actionPlan,
   canBatchSetNull,
   deleteOrderWork,
+  earlyKeyRefusal,
   followersOf,
   keysOfParent,
   reusedKeyRefusal,
@@ -2984,32 +2985,133 @@ export class StatementImpl implements Statement {
     }
   }
 
-  /** Whether a row took a key before the row that held it got another one. */
-  async #keysChangeHands(): Promise<boolean> {
+  /**
+   * Finds the first row written with a key of a parent, by its id; Infinity where none is. With the
+   * key a row has now that is the row itself, once the unique keys have been checked.
+   */
+  #keyHolders(): {
+    readonly of: (check: ParentCheck, key: Uint8Array) => Promise<number>;
+    /** The key that the row of an UPDATE has now. */
+    readonly keyNow: (check: ParentCheck) => Uint8Array;
+  } {
     const view = this.current();
     const readerOf = this.#parentReaders();
-    /** The first row written with the key. */
-    const holder = async ({ parentTableId, indexId }: ParentCheck, key: Uint8Array) => {
-      const rows = await readerOf(parentTableId, indexId, view)?.holders(key, false);
-      return rows?.reduce((first, row) => Math.min(first, row), Infinity) ?? Infinity;
+    return {
+      of: async ({ parentTableId, indexId }, key) => {
+        const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
+        if (pause !== undefined) await pause;
+        const reading = readerOf(parentTableId, indexId, view)?.holders(key, false);
+        const rows = await Promise.resolve(reading).catch(this.#checkRefusal);
+        return rows?.reduce((first, row) => Math.min(first, row), Infinity) ?? Infinity;
+      },
+      keyNow: ({ parentTableId, indexId, next }) => {
+        const table = need(this.tx.catalog.table(parentTableId));
+        const { indexById } = tableDefMeta(table);
+        const { columnIds } = need(table.indexes.find(({ id }) => id === indexId));
+        const { vectors, row } = need(next);
+        return this.#keyOf(
+          columnIds.map((id) => need(vectors[need(indexById.get(id))])),
+          row,
+        );
+      },
     };
+  }
+
+  /** Whether a row took a key before the row that held it got another one. */
+  async #keysChangeHands(): Promise<boolean> {
+    const holders = this.#keyHolders();
     for (const check of this.parentChecks) {
       if (check.next === null) continue;
-      const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
-      if (pause !== undefined) await pause;
-      const taker = await holder(check, check.key).catch(this.#checkRefusal);
+      const taker = await holders.of(check, check.key);
       if (taker === Infinity) continue;
-      const table = need(this.tx.catalog.table(check.parentTableId));
-      const { indexById } = tableDefMeta(table);
-      const { columnIds } = need(table.indexes.find(({ id }) => id === check.indexId));
-      const { vectors, row } = check.next;
-      const now = this.#keyOf(
-        columnIds.map((id) => need(vectors[need(indexById.get(id))])),
-        row,
-      );
-      if (taker < (await holder(check, now).catch(this.#checkRefusal))) return true;
+      if (taker < (await holders.of(check, holders.keyNow(check)))) return true;
     }
     return false;
+  }
+
+  /**
+   * The order in which the rows of one statement could have been changed one by one, by their places
+   * in `written` (each has the foreign keys of one row): a row that leaves a key before the one that
+   * takes it, and otherwise as they are. Refuses the statement where there is none (`earlyKeyRefusal`).
+   */
+  leaversFirst(written: readonly References[]): MaybePromise<Int32Array> {
+    return this.guard(async () => {
+      const holders = this.#keyHolders();
+      const { catalog } = this.tx;
+      const acts = ({ parentTableId, indexId, next }: ParentCheck): boolean =>
+        next === null ||
+        followersOf(catalog, parentTableId).some(
+          ({ fk }) =>
+            fk.parentIndexId === indexId && !["restrict", "noAction"].includes(updateAction(fk)),
+        );
+      const refused = ({ parentTableId }: ParentCheck): Error =>
+        earlyKeyRefusal(need(catalog.table(parentTableId)));
+      /** The id that a changed row has now; -1 where all its changed keys are NULL: it took none. */
+      const idNow = async ({ parents }: References): Promise<number> => {
+        for (const check of parents) {
+          if (check.next === null) continue;
+          const { vectors, row } = check.next;
+          const table = need(catalog.table(check.parentTableId));
+          const { columnIds } = need(table.indexes.find(({ id }) => id === check.indexId));
+          const { indexById } = tableDefMeta(table);
+          if (!columnIds.some((id) => isNullAt(need(vectors[need(indexById.get(id))]), row)))
+            return holders.of(check, holders.keyNow(check));
+        }
+        return -1;
+      };
+      /** The changed rows by those ids. */
+      const placeOf = new Map<number, number>();
+      const ids: number[] = [];
+      for (const [place, references] of written.entries()) {
+        const id = await idNow(references);
+        ids.push(id);
+        placeOf.set(id, place);
+      }
+      /** Per row, the ones whose keys it took: a list through `rest`. */
+      const first = new Int32Array(written.length).fill(-1);
+      const leavers: number[] = [];
+      const rest: number[] = [];
+      for (const [place, { parents }] of written.entries())
+        for (const check of parents) {
+          if (!acts(check)) continue;
+          const holder = await holders.of(check, check.key);
+          if (holder === Infinity) continue;
+          const taker = placeOf.get(holder);
+          if (taker !== undefined) {
+            leavers.push(place);
+            rest.push(first[taker] ?? -1);
+            first[taker] = leavers.length - 1;
+          } else if (check.next !== null && (ids[place] === -1 || holder < need(ids[place])))
+            // An inserted row waits for none.
+            throw refused(check);
+        }
+      const order = new Int32Array(written.length);
+      let count = 0;
+      /** 1: waits for a row it took a key from; 2: has its turn. */
+      const state = new Uint8Array(written.length);
+      const waiting: number[] = [];
+      for (let place = 0; place < written.length; place++) {
+        const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
+        if (pause !== undefined) await pause;
+        if (state[place] !== 0) continue;
+        waiting.push(place);
+        for (let row = waiting.at(-1); row !== undefined; row = waiting.at(-1)) {
+          state[row] = 1;
+          const at = first[row] ?? -1;
+          if (at < 0) {
+            state[row] = 2;
+            order[count++] = row;
+            waiting.pop();
+            continue;
+          }
+          first[row] = need(rest[at]);
+          const leaver = need(leavers[at]);
+          if (state[leaver] === 1) throw refused(need(need(written[leaver]).parents[0]));
+          if (state[leaver] === 0) waiting.push(leaver);
+        }
+      }
+      return order;
+    });
   }
 
   /**

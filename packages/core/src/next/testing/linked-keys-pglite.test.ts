@@ -10,9 +10,9 @@
  * them.
  *
  * Generated: the keys, over one or two of three columns, each with any ON UPDATE mode or none, some NOT
- * ENFORCED; a reference that is UNIQUE or not, with a grandchild; UPDATE, UPDATE ... FROM and MERGE of
- * one to three parent rows, some of which take the key that another one leaves; triggers; each of the
- * engine's three ways.
+ * ENFORCED; a reference that is UNIQUE or not, with a grandchild by a key that is enforced or not;
+ * UPDATE, UPDATE ... FROM and MERGE of one to three parent rows, some of which take the key that another
+ * one leaves; triggers; each of the engine's three ways.
  *
  * PostgreSQL checks unique keys row by row. Where a row takes the key of another, it accepts only the
  * orders in which that one leaves first. Minnow checks when the statement ends, so it has to end as
@@ -174,6 +174,8 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         before = id;
       }
       const unique = chance(0.35);
+      /** No enforced key references c: its keys still are what the grandchildren are found by. */
+      const loose = unique && chance(0.5);
       const standard = chance(0.8) ? ` DEFAULT ${String(count * 10)}` : "";
       const table = (postgres: boolean): string =>
         `CREATE TABLE c (id INT PRIMARY KEY, x INT${standard}${unique ? " UNIQUE" : ""}, y INT${standard}, z INT${standard}, ${keys
@@ -204,11 +206,11 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
       const data = [`INSERT INTO c VALUES ${children.map(tuple).join(", ")}`];
       if (unique) {
         const clause = one(["", " ON UPDATE CASCADE", " ON UPDATE SET NULL"]);
+        const reference = "CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)";
         setup.push(
-          withoutClause(
-            (follows) =>
-              `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause || follows})`,
-          ),
+          loose
+            ? [`${reference}${clause} NOT ENFORCED)`, `${reference} ON UPDATE CASCADE)`]
+            : withoutClause((follows) => `${reference}${clause || follows})`),
         );
         data.push("INSERT INTO g SELECT id, x FROM c");
         tables.push("g");
@@ -293,6 +295,8 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
         }),
       );
       const twice = unique && passed.length > 0 && sources.size > 1;
+      if (twice && loose)
+        reach.reach("a key is passed along to a column of two sources, referenced by a loose key");
       /** Each enforced reference to p has its parent row. */
       const intact = ([parents = [], moved = []]: readonly Rows[]): boolean =>
         moved.every((row) =>
@@ -538,33 +542,48 @@ it.each(["SET NULL", "SET DEFAULT", "NO ACTION", "RESTRICT"])(
   },
 );
 
-/** x takes its value from k and from u. PostgreSQL accepts it too where the row that leaves is first. */
-it("a key passed along to a referenced UNIQUE column that two columns of the parent give its value", async () => {
-  for (const [first, second] of [
-    [1, 2],
-    [2, 1],
-  ] as const) {
-    const setup: Text[] = [
-      P,
-      withoutClause(
-        (clause) =>
-          `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, FOREIGN KEY (x, y) REFERENCES p (k, u)${clause}, FOREIGN KEY (x) REFERENCES p (u)${clause}, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE NO ACTION)`,
-      ),
-      `INSERT INTO p VALUES (${String(first)}, ${String(first)}0, ${String(first)}0), (${String(second)}, ${String(second)}0, ${String(second)}0)`,
-      "INSERT INTO c VALUES (1, 10, 10), (2, 20, 20)",
-      withoutClause(
-        (clause) => `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause})`,
-      ),
-      "INSERT INTO g VALUES (1, 10), (2, 20)",
+/**
+ * x takes its value from k and from u. PostgreSQL accepts it too where the row that leaves is first. A
+ * key that is NOT ENFORCED moves its children and is looked up as any other (`loose`).
+ */
+it.each([
+  ["no key", []],
+  ["the key of the grandchild", ["g"]],
+  ["one of the two keys", ["c"]],
+])(
+  "a key passed along to a referenced UNIQUE column that two columns of the parent give its value, NOT ENFORCED: %s",
+  async (_, loose) => {
+    const follows = (table: string): readonly [minnow: string, postgres: string] => [
+      loose.includes(table) ? " NOT ENFORCED" : "",
+      " ON UPDATE CASCADE",
     ];
-    const key = "CASE id WHEN 1 THEN 20 ELSE 1020 END";
-    const sql = `UPDATE p SET k = ${key}, u = ${key}`;
-    const expected = await postgresRuns(pg, setup, sql, ["p", "c", "g"]);
-    expect(expected.state).toBe(first === 1 ? "23505" : "ok");
-    for (const way of WAYS)
-      expect(await minnowRuns(way, setup, sql, ["p", "c", "g"]), way).toMatchObject(expected);
-  }
-});
+    const c = ([clause, other]: readonly [string, string]): string =>
+      `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, y INT, FOREIGN KEY (x, y) REFERENCES p (k, u)${other}, FOREIGN KEY (x) REFERENCES p (u)${clause}, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE NO ACTION)`;
+    const g = (clause: string): string =>
+      `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x)${clause})`;
+    const [cMinnow, cPostgres] = follows("c");
+    const [gMinnow, gPostgres] = follows("g");
+    for (const [first, second] of [
+      [1, 2],
+      [2, 1],
+    ] as const) {
+      const setup: Text[] = [
+        P,
+        [c([cMinnow, ""]), c([cPostgres, cPostgres])],
+        `INSERT INTO p VALUES (${String(first)}, ${String(first)}0, ${String(first)}0), (${String(second)}, ${String(second)}0, ${String(second)}0)`,
+        "INSERT INTO c VALUES (1, 10, 10), (2, 20, 20)",
+        [g(gMinnow), g(gPostgres)],
+        "INSERT INTO g VALUES (1, 10), (2, 20)",
+      ];
+      const key = "CASE id WHEN 1 THEN 20 ELSE 1020 END";
+      const sql = `UPDATE p SET k = ${key}, u = ${key}`;
+      const expected = await postgresRuns(pg, setup, sql, ["p", "c", "g"]);
+      expect(expected.state).toBe(first === 1 ? "23505" : "ok");
+      for (const way of WAYS)
+        expect(await minnowRuns(way, setup, sql, ["p", "c", "g"]), way).toMatchObject(expected);
+    }
+  },
+);
 
 /** The pair (k, u) of row 2 is not taken, only its k, and x alone is UNIQUE. */
 it("a key passed along to a UNIQUE column that is a part of the foreign key", async () => {

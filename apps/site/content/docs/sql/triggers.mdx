@@ -77,6 +77,8 @@ A few forms are not supported yet and fail with SQLSTATE `0A000`:
   in the same cases.
 - A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
   triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
+- A statement whose rows swap keys, when a trigger body reads or writes the references that follow these
+  keys. See [when a statement changes the keys of several rows](#when-a-statement-changes-the-keys-of-several-rows).
 
 ## Execution order & foreign-key actions
 
@@ -88,6 +90,29 @@ Minnow follows PostgreSQL's trigger and referential-action ordering:
    When an `UPDATE` or `DELETE` breaks more than one rule, the error names the first one in this order: row by row, and for each row its foreign keys in the order they were created.
    One step differs from PostgreSQL: among rows that are written together, a broken `CHECK` or `NOT NULL` is named before a repeated unique key, even when the repeated key is in an earlier row.
 4. Trigger names starting with `RI_ConstraintTrigger_` are reserved by the engine (attempting to create one fails with SQLSTATE `42939`).
+
+### When a statement changes the keys of several rows
+
+An `AFTER` trigger may look up child rows by the old or the new key. It sees the order above: the
+children of the rows before it have moved to their new keys, and those of the rows after it have not.
+This trigger runs after the foreign-key action of its row, so it finds the orders of that customer and
+of no other one, also with `UPDATE customers SET customer_id = customer_id - 1`:
+
+```sql
+CREATE TRIGGER review_orders AFTER UPDATE ON customers
+FOR EACH ROW BEGIN
+  UPDATE orders SET status = 'review' WHERE customer_id = NEW.customer_id;
+END;
+```
+
+When one row takes the key of another, Minnow runs the triggers of the row that leaves the key first.
+PostgreSQL refuses the statement (`23505`) if it meets the rows in another order.
+
+Rows that swap their keys have no such order. A swap works when no trigger can tell. When a trigger body
+reads or writes the references to these keys, the statement fails with SQLSTATE `0A000` and changes
+nothing: a lookup by a key could find the children of either row. The same happens when an `INSERT ...
+ON CONFLICT` or a `MERGE` inserts a row with a key before another row has left it. Give the rows keys
+that no row had before.
 
 ## Nesting depth & safety
 

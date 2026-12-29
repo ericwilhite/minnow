@@ -80,6 +80,11 @@ const CREATE_ORDERS = [
     unit_price NUMERIC, discount NUMERIC, line_total NUMERIC)`,
 ];
 
+const CUSTOMERS_AND_ORDERS = [
+  "CREATE TABLE customers (customer_id INTEGER PRIMARY KEY)",
+  "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers (customer_id), status TEXT)",
+];
+
 const documentedSqlCases: DocumentedSqlCase[] = [
   // sql/ddl.mdx (11 blocks)
   { file: "sql/ddl.mdx", block: 1 },
@@ -264,7 +269,7 @@ const documentedSqlCases: DocumentedSqlCase[] = [
     ],
     ...(block === 2 ? { split: (sql: string) => splitBefore(sql, "SELECT") } : {}),
   })),
-  // sql/triggers.mdx (4 blocks)
+  // sql/triggers.mdx (5 blocks)
   {
     file: "sql/triggers.mdx",
     block: 1,
@@ -290,6 +295,11 @@ const documentedSqlCases: DocumentedSqlCase[] = [
   {
     file: "sql/triggers.mdx",
     block: 4,
+    setup: CUSTOMERS_AND_ORDERS,
+  },
+  {
+    file: "sql/triggers.mdx",
+    block: 5,
     setup: [
       "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT)",
       "CREATE TABLE order_audit (order_id INTEGER, old_status TEXT, new_status TEXT, changed_at TIMESTAMPTZ)",
@@ -316,16 +326,43 @@ it("the guide to changing keys tells what the engine does", async () => {
   }
 });
 
+it("the guide to triggers tells whose children a trigger finds by a key", async () => {
+  const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  try {
+    for (const statement of [
+      ...CUSTOMERS_AND_ORDERS,
+      "INSERT INTO customers VALUES (1), (2), (3)",
+      "INSERT INTO orders VALUES (10, 1, 'new'), (20, 2, 'new'), (30, 3, 'new')",
+      sqlBlocks(`${docsRoot}/sql/triggers.mdx`)[3] ?? "",
+      "UPDATE customers SET customer_id = customer_id - 1 WHERE customer_id < 3",
+    ])
+      await database.execute(statement);
+    const orders = async () => (await database.query("SELECT * FROM orders ORDER BY 1")).tuples();
+    const changed = [
+      [10, 0, "review"],
+      [20, 1, "review"],
+      [30, 3, "new"],
+    ];
+    expect(await orders()).toEqual(changed);
+    await expect(
+      database.execute("UPDATE customers SET customer_id = 1 - customer_id WHERE customer_id < 2"),
+    ).rejects.toMatchObject({ sqlState: "0A000" });
+    expect(await orders()).toEqual(changed);
+  } finally {
+    await database.close();
+  }
+});
+
 describe("the other SQL guides' examples", () => {
   it("execute every published SQL fence against its required schema", async () => {
     const files = [...new Set(documentedSqlCases.map(({ file }) => file))];
     const blocksByFile = new Map(
       files.map((file) => [file, sqlBlocks(`${docsRoot}/${file}`)] as const),
     );
-    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(36);
+    expect([...blocksByFile.values()].reduce((count, blocks) => count + blocks.length, 0)).toBe(37);
     expect(
       new Set(documentedSqlCases.map(({ file, block }) => `${file}#${String(block)}`)).size,
-    ).toBe(36);
+    ).toBe(37);
 
     const failures: string[] = [];
     for (const testCase of documentedSqlCases) {

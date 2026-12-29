@@ -42,6 +42,7 @@ import type { References, StatementImpl, Unchecked } from "../write/transaction.
 import { SnapshotImpl } from "../write/view.js";
 import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import { compareNames } from "./command-reach.js";
+import { bodyMeetsMoves } from "./moving-references.js";
 import { resultColumn } from "../lower/result.js";
 import { frameByteLength, type FramePayload } from "../exec/result.js";
 import { StreamDictionaries, type WireDictionary } from "./frame.js";
@@ -63,7 +64,7 @@ interface Write {
 }
 
 /** What the statement itself may do to its table's rows. */
-function ownWrites({ tableId, kind, assigned, onConflict, merge }: Modify): Write[] {
+export function ownWrites({ tableId, kind, assigned, onConflict, merge }: Modify): Write[] {
   const write = (event: TriggerEvent, columns: readonly number[] | null = null): Write => ({
     tableId,
     event,
@@ -313,6 +314,10 @@ export interface RowTriggerOptions extends Omit<BodyRowsRequest, "signal"> {
 
 const NOTHING_UNCHECKED: Unchecked = { suspects: 0, children: 0, parents: 0 };
 
+const NO_REFERENCES: References = { parents: [], children: [], sorted: true };
+
+/** What sorting the noted entries by row takes for each. */
+const LEAVERS_FIRST_BYTES = 96;
 /** What one noted AFTER body costs beside its values' text. */
 const NOTED_BYTES = 96;
 const NOTED_VALUE_BYTES = 40;
@@ -548,6 +553,25 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     if (!memory.allocate(bytes)) await take(bytes);
     noted.push(entry);
   };
+  /** Where the entries of each written row start. */
+  const starts: number[] = [];
+  /** Sorts `noted` by row: one that left a key before the one that took it. */
+  const leaversFirst = async (): Promise<void> => {
+    const rows = starts.map((start, n) => noted.slice(start, starts[n + 1]));
+    const bytes = LEAVERS_FIRST_BYTES * noted.length;
+    await take(bytes);
+    try {
+      const references = rows.map(
+        (entries) =>
+          entries.find((entry): entry is References => !("body" in entry)) ?? NO_REFERENCES,
+      );
+      const order = await statement.leaversFirst(references);
+      noted.length = 0;
+      for (const place of order) for (const entry of rows[place] ?? []) noted.push(entry);
+    } finally {
+      memory.free(bytes);
+    }
+  };
   /** The foreign keys of the row just written wait for their turn. */
   const noteReferences = async (): Promise<void> => {
     const references = statement.takeReferences();
@@ -591,6 +615,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     after: async (event, oldRow, newRow) => {
       let references = true;
+      starts.push(noted.length);
       for (const { name, statements } of triggersFor(event, "after")) {
         if (references && compareNames(name, REFERENTIAL_TRIGGER) > 0) {
           references = false;
@@ -611,6 +636,12 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       // A row took a key before another one left it, which PostgreSQL refuses. Row by row, the
       // children of the first would go along with the second: only together each finds its own.
       let together = statement.unchecked().suspects > 0;
+      // Where a body can meet the children, that would show: the rows then have their turns as if they
+      // had been changed in an order that PostgreSQL accepts.
+      if (together && bodyMeetsMoves(statement.catalog, ownWrites(target), planOf)) {
+        await leaversFirst();
+        together = false;
+      }
       if (together) for (const entry of noted) if (!("body" in entry)) statement.putBack(entry);
       const inTurn = !together;
       if (inTurn)
@@ -629,7 +660,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
           await statement.settle(NOTHING_UNCHECKED);
         }
       }
-      noted.length = 0;
+      noted.length = starts.length = 0;
     },
     get grants() {
       return memory.grant === null ? [] : [memory.grant];
@@ -639,7 +670,7 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
     },
     bodyGrants: () => running?.callerHoldings?.().grants ?? [],
     close: () => {
-      noted.length = 0;
+      noted.length = starts.length = 0;
       closePrograms();
       memory.close();
     },

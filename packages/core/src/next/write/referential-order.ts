@@ -89,6 +89,16 @@ export const reusedKeyRefusal = (parent: TableDef, child: TableDef): Unsupported
     `a statement that deletes a row of table "${parent.name}" and gives its key to another row while table "${child.name}" references the deleted row: delete it in a statement of its own first`,
   );
 
+/**
+ * Rows of a statement take each other's keys in a circle, or an inserted row takes one before it is
+ * free, and a trigger body can meet the children (owner/moving-references.ts): it could not tell those
+ * of the one row from those of the other. PostgreSQL refuses every order of the rows (23505).
+ */
+export const earlyKeyRefusal = (table: TableDef): UnsupportedPlanError =>
+  new UnsupportedPlanError(
+    `a statement that gives a row of table "${table.name}" the key of another row before that key is free, such as rows that swap their keys, while a trigger reads or writes rows that reference table "${table.name}": give the rows keys that no row had before`,
+  );
+
 interface KeyOfParent {
   readonly child: TableDef;
   readonly fk: ForeignKeyDef;

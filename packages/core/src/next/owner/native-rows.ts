@@ -1,6 +1,6 @@
 /** Common admitted primary continuation for root/body/RI writes. Discovery and rule
  * programs are immutable root preparation; no independent governor admission or end. */
-import { updateActionOf, type IndexDef, type TableDef } from "../access/catalog.js";
+import { type IndexDef, type TableDef } from "../access/catalog.js";
 import { layoutOf } from "../types.js";
 import { indexLimitViolation } from "../write/index-limits.js";
 import type {
@@ -17,6 +17,7 @@ import type { Batch, Vector } from "../vector/vector.js";
 import type { StatementImpl } from "../write/transaction.js";
 import type { NativePrimaryAdapter } from "../write/primary-command.js";
 import type { RegistryCommands, AcceptedCommandRow } from "./registry-commands.js";
+import type { RegistryFollowing } from "./registry-following.js";
 import type { RegistryImages } from "./registry-images.js";
 import type { NativeCommandChecks } from "./command-checks.js";
 import type { NativeKeyMoves, RowOrigin } from "./native-key-moves.js";
@@ -61,6 +62,7 @@ export interface NativeRowScope {
   readonly moreRuleRoom?: (() => boolean) | undefined;
   readonly checks: NativeCommandChecks;
   readonly keyMoves: NativeKeyMoves;
+  readonly following: Pick<RegistryFollowing, "updateActionOf">;
   /** Return unused root source/image work credit before entering callbacks or waiting
    * for writer growth. Never returns metadata, live payloads, or protected writer credit. */
   releaseIdleStep(): void;
@@ -430,7 +432,7 @@ export class NativeRows {
           await add(
             fk.id,
             row.event === "delete" ? "parentDelete" : "parentUpdate",
-            row.event === "delete" ? fk.onDelete : updateActionOf(child, fk),
+            row.event === "delete" ? fk.onDelete : scope.following.updateActionOf(child, fk),
           );
         }
   }

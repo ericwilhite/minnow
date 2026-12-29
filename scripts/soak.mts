@@ -154,6 +154,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/linked-keys-pglite.test.ts",
   },
   {
+    name: "next-trigger-key-shift",
+    file: "packages/core/src/next/testing/trigger-key-shift-pglite.test.ts",
+  },
+  {
     name: "next-crossed-keys",
     file: "packages/core/src/next/testing/crossed-keys-pglite.test.ts",
   },

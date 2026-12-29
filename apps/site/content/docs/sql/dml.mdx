@@ -205,7 +205,7 @@ row can take them (`23505`). They are free again [after 10 days](/docs/sql/chang
 So two rows cannot swap their keys in such a schema, unless you turn old keys off with
 `keyForwardRetentionMs: 0`. Then swap them in three steps, through a third key that is free.
 
-This check follows foreign keys only, not what a trigger writes. Suppose a child column references two tables, and a trigger on the first one changes the key in the second one too. Then do not let one row take the key of another in the same `UPDATE`: a child row could end with the wrong key, without an error. Change the rows one at a time.
+A trigger can change the second key instead: a child column references two tables, and a trigger on the first one changes the key in the second one too. Then one row can take the key of another in the same `UPDATE`, but rows cannot swap their keys (`0A000`): see [when a statement changes the keys of several rows](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows).
 
 One more case can fail, with `23503` and nothing changed: an `UPDATE` of several rows where a table references the changed table without an `ON UPDATE` clause, and also reaches it through other tables whose keys have `ON UPDATE CASCADE`, and one of these tables has a trigger. Write these keys in one form, all with `CASCADE` or all without a clause.
 

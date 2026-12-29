@@ -51,9 +51,12 @@ await db.update("orders", {
 });
 ```
 
-All the changes are made together, so rows may also swap keys. Only where a new key reaches one column
-of a child table through two foreign keys, no row can take the key of another (`0A000`): see
-[when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
+All the changes are made together, so rows may also swap keys. There are two exceptions (`0A000`):
+
+- Where a new key reaches one column of a child table through two foreign keys, no row can take the key
+  of another: see [when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
+- Where a trigger reads or writes the references to the keys, rows cannot swap them: see
+  [when a statement changes the keys of several rows](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows).
 
 ## References move with the row
 

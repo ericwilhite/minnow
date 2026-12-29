@@ -24,9 +24,15 @@ import { PrepaidQueryGovernor, type PrepaidQueryScope } from "./prepaid-query.js
 import { nativePlanCatalogCompatible } from "./native-input.js";
 import { rowsMeetSequences, SHARED_SEQUENCE } from "./sequence-order.js";
 import { clauseAt, mergeClauses, type MergeClause } from "./native-merge.js";
+import type { NativeCommandChecks } from "./command-checks.js";
 import type { NativeBodyPrograms, NativeBodyProgram } from "./body-programs.js";
 const INPUT = 12,
-  ROW = 13;
+  ROW = 13,
+  /** By a row's ID, its offset in the input. */
+  OFFSET = 21;
+/** In a ROW record: whether it is written, and the row that waits for it to be. */
+const WRITTEN_AT = 64,
+  WAITING_AT = 72;
 interface Request {
   readonly command: CommandToken;
   readonly plan: PhysicalPlan;
@@ -61,6 +67,9 @@ export interface NativeBodyHostScope {
   readonly prefix: NativePrefixImages;
   readonly rows: NativeRows;
   readonly targets: RegistryTargets;
+  readonly checks: Pick<NativeCommandChecks, "parentKeyHolder">;
+  /** The keys of a table that a row must leave before another one takes them (registry-following.ts). */
+  passedKeys(tableId: number): readonly number[];
   readonly charge: ByteCharge;
   readonly query: PrepaidQueryScope;
   readonly execution: Omit<
@@ -558,6 +567,96 @@ export class NativeBodyHost implements TriggerBodyHost {
       }
     });
   }
+  /** The keys that one row of the input may take from another. */
+  async #passedKeys(frame: Frame, tableId: number): Promise<readonly number[]> {
+    const leaves = clausesOf(frame.program).some(
+      ({ kind }) => kind === "update" || kind === "delete",
+    );
+    const keys = leaves && frame.count > 1 ? this.scope.passedKeys(tableId) : [];
+    if (keys.length === 0) return keys;
+    const record = this.#record ?? invalid();
+    for (let offset = 0; offset < frame.count; offset++) {
+      const { id } = await this.#readRow(frame, offset);
+      if (id === null) continue;
+      record.fill(0);
+      viewOf(record).setFloat64(0, offset, true);
+      await this.scope.directory.put(OFFSET, id, record, frame.input);
+      this.#check();
+    }
+    return keys;
+  }
+  /**
+   * Writes the row at `offset`, and before it each one that still has a key this one takes. In a
+   * circle there is no such order: its first row is then written early, and refused with its actions.
+   */
+  async #leaversFirst(
+    frame: Frame,
+    keys: readonly number[],
+    offset: number,
+    write: (offset: number) => Promise<void>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { directory } = this.scope,
+      record = this.#record ?? invalid(),
+      view = viewOf(record);
+    const mark = async (at: number, change: () => void): Promise<void> => {
+      if (!(await directory.get(ROW, frame.from + at, record))) invalid();
+      change();
+      await directory.put(ROW, frame.from + at, record);
+      this.#check(signal);
+    };
+    for (let at = offset; ;) {
+      await this.#readRow(frame, at);
+      if (view.getUint8(WRITTEN_AT) === 0) {
+        const leaver = await this.#leaverOf(frame, keys, at, signal);
+        if (leaver !== null && leaver !== offset) {
+          const waiting = at;
+          await mark(leaver, () => {
+            view.setFloat64(WAITING_AT, waiting + 1, true);
+          });
+          at = leaver;
+          continue;
+        }
+        await write(at);
+        await mark(at, () => {
+          view.setUint8(WRITTEN_AT, 1);
+        });
+      }
+      if (at === offset) return;
+      await this.#readRow(frame, at);
+      at = view.getFloat64(WAITING_AT, true) - 1;
+    }
+  }
+  /** The offset of a row still to be written that has a key the one at `offset` takes. */
+  async #leaverOf(
+    frame: Frame,
+    keys: readonly number[],
+    offset: number,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    const { directory, checks } = this.scope,
+      record = this.#record ?? invalid(),
+      view = viewOf(record),
+      { id, images, write } = await this.#readRow(frame, offset),
+      { root } = frame.program?.plan ?? invalid();
+    if (images === null || root.op !== "modify") invalid();
+    if (write.kind === "delete") return null;
+    for (const key of keys) {
+      const holder = await checks.parentKeyHolder(
+        { tableId: root.tableId, images },
+        key,
+        signal,
+        "new",
+      );
+      this.#check(signal);
+      if (holder === null || holder === id) continue;
+      if (!(await directory.get(OFFSET, holder, record, frame.input))) continue;
+      const at = view.getFloat64(0, true);
+      await this.#readRow(frame, at);
+      if (view.getUint8(WRITTEN_AT) === 0 && view.getFloat64(WAITING_AT, true) === 0) return at;
+    }
+    return null;
+  }
   applyBodyInput(request: Parameters<TriggerBodyHost["applyBodyInput"]>[0]): Promise<void> {
     return this.#apply(request);
   }
@@ -580,7 +679,8 @@ export class NativeBodyHost implements TriggerBodyHost {
     return this.#work(request.command, async () => {
       const root = request.plan.root;
       if (root.op !== "modify") invalid();
-      for (let offset = 0; offset < frame.count; offset++) {
+      const passed = await this.#passedKeys(frame, root.tableId);
+      const write = async (offset: number): Promise<void> => {
         await this.scope.checkpoint();
         this.#identity(request, frame);
         const row = await this.#readRow(frame, offset);
@@ -602,7 +702,10 @@ export class NativeBodyHost implements TriggerBodyHost {
           request.signal,
           request.body !== null ? "body" : this.scope.statement.takesKeys ? "row" : "statement",
         );
-      }
+      };
+      for (let offset = 0; offset < frame.count; offset++)
+        if (passed.length === 0) await write(offset);
+        else await this.#leaversFirst(frame, passed, offset, write, request.signal);
       this.#identity(request, frame);
       if (frame.terminal) throw frame.terminal;
       frame.phase = "applied";

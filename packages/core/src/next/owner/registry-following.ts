@@ -18,7 +18,7 @@ import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import { crossedKeys, crossedKeysRefusal, doKeysShare } from "../write/crossed-keys.js";
-import { reusedKeyRefusal } from "../write/referential-order.js";
+import { earlyKeyRefusal, reusedKeyRefusal } from "../write/referential-order.js";
 import type { AcceptedCommandRow, RegistryCommands } from "./registry-commands.js";
 import type { RegistryDirectory } from "./registry-directory.js";
 import type { RegistryTargets } from "./registry-targets.js";
@@ -57,6 +57,8 @@ export interface RegistryFollowingScope {
   readonly catalog: CatalogView;
   /** Whether the statement, with its triggers and foreign-key actions, may write the table. */
   readonly writes?: (tableId: number) => boolean;
+  /** Whether a trigger body can meet a reference that moves (moving-references.ts). */
+  readonly meetsMoves?: () => boolean;
   readonly commands: Pick<
     RegistryCommands,
     "verify" | "rowReferentialEntries" | "resolveReferential" | "active"
@@ -161,6 +163,7 @@ export class RegistryFollowing {
   readonly #bytes: number;
   #keys: Float64Array | null = null;
   #groups: Array<{ command: CommandToken | null; heads: Float64Array }> = [];
+  #meetsMoves: boolean | null = null;
   constructor(scope: RegistryFollowingScope) {
     scope.signal.throwIfAborted();
     if (!Number.isSafeInteger(scope.rootId) || scope.rootId < 1) invalid();
@@ -189,6 +192,33 @@ export class RegistryFollowing {
   }
   private get scope(): RegistryFollowingScope {
     return this.#scope ?? invalid();
+  }
+  /** Whether the actions of a parent row must run before the triggers of that row and of later ones. */
+  get #isInTurn(): boolean {
+    return (this.#meetsMoves ??= this.scope.meetsMoves?.() ?? false);
+  }
+  /**
+   * What an UPDATE of a parent key does to the children of `fk`: a key that follows does so for all
+   * parent rows at once, or as CASCADE, row by row, where a trigger body can tell.
+   */
+  updateActionOf(child: TableDef, fk: ForeignKeyDef): ForeignKeyDef["onUpdate"] {
+    const action = updateActionOf(child, fk);
+    return action === "follow" && this.#isInTurn ? "cascade" : action;
+  }
+  /**
+   * The keys of a table that a row must leave before another one takes them: those with actions that
+   * write children which a trigger body can meet.
+   */
+  passedKeys(tableId: number): readonly number[] {
+    if (!this.#isInTurn) return [];
+    const keys = this.scope.catalog.tables.flatMap((child) =>
+      child.foreignKeys.flatMap((fk) =>
+        fk.parentTableId === tableId && !asks(this.updateActionOf(child, fk))
+          ? [fk.parentIndexId]
+          : [],
+      ),
+    );
+    return [...new Set(keys)];
   }
   #check(signal?: AbortSignal): void {
     if (this.#closed) invalid();
@@ -619,7 +649,7 @@ export class RegistryFollowing {
     const above = new Set<number>(),
       keys = [...others, fk].map((key) => ({ table: child, key }));
     for (const { table, key } of keys) {
-      if (updateActionOf(table, key) === "follow") return true;
+      if (this.updateActionOf(table, key) === "follow") return true;
       if (above.has(key.parentTableId)) continue;
       above.add(key.parentTableId);
       const parent = this.scope.catalog.table(key.parentTableId) ?? invalid();
@@ -643,10 +673,16 @@ export class RegistryFollowing {
     const { child, fk } = this.#parentKey(entry),
       { checks, catalog } = this.scope,
       outOfOrder = entry.kind !== "follow" && this.#outOfOrder(child, fk),
-      others = this.#crossed(child, fk);
+      others = this.#crossed(child, fk),
+      parent = catalog.table(row.tableId) ?? invalid();
+    // (RESTRICT writes no child.)
+    if (!first && entry.kind !== "restrict" && this.#isInTurn) {
+      const holder = await checks.parentKeyHolder(row, fk.parentIndexId, signal);
+      this.#check(signal);
+      if (holder !== null && holder < (row.newRowId ?? invalid())) throw earlyKeyRefusal(parent);
+    }
     if (outOfOrder && others.length === 0) return true;
     if (!outOfOrder && first && !this.#leftLateOnce) return false;
-    const parent = catalog.table(row.tableId) ?? invalid();
     for (const key of this.#taken(parent, child, fk, entry.kind === "cascade")) {
       const holder = await checks.parentKeyHolder(row, key.id, signal);
       this.#check(signal);

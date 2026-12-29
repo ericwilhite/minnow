@@ -514,12 +514,16 @@ describe.each(WAYS)("%s", (way) => {
 /**
  * Native commands move the children of one row after those of another. Where rows swap keys, the row
  * that took a key must hold it until the other's children have moved. Where an action or a trigger may
- * write it again, the statement is refused for the unique key, as by PostgreSQL.
+ * write it again, the statement is refused for the unique key, as by PostgreSQL, and where a trigger
+ * can meet the children, for the circle.
  */
 const BOTH = "ON DELETE CASCADE ON UPDATE CASCADE";
-const SWAPS: ReadonlyArray<readonly [name: string, setup: readonly string[], sql: string]> = [
+const SWAPS: ReadonlyArray<
+  readonly [name: string, state: string, setup: readonly string[], sql: string]
+> = [
   [
     "two foreign keys write a child's unique key",
+    "23505",
     [
       "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
       `CREATE TABLE c (id INT PRIMARY KEY, x INT REFERENCES p (k) ${BOTH}, y INT REFERENCES p (u) ${BOTH}, UNIQUE (x, y))`,
@@ -533,6 +537,7 @@ const SWAPS: ReadonlyArray<readonly [name: string, setup: readonly string[], sql
   ],
   [
     "a trigger writes a child's unique key",
+    "0A000",
     [
       "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
       `CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE REFERENCES p (k) ${BOTH})`,
@@ -546,6 +551,7 @@ const SWAPS: ReadonlyArray<readonly [name: string, setup: readonly string[], sql
   ],
   [
     "the statement and an action write one unique key",
+    "23505",
     [
       `CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, a INT UNIQUE REFERENCES p (k) ${BOTH})`,
       `CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES p (a) ${BOTH})`,
@@ -557,11 +563,11 @@ const SWAPS: ReadonlyArray<readonly [name: string, setup: readonly string[], sql
     "UPDATE p SET k = CASE id WHEN 1 THEN 20 WHEN 2 THEN 10 ELSE 30 END, a = CASE id WHEN 1 THEN 20 WHEN 2 THEN NULL ELSE 30 END",
   ],
 ];
-it.each(SWAPS)("a swap by native commands: %s", async (_, statements, sql) => {
+it.each(SWAPS)("a swap by native commands: %s", async (_, refusal, statements, sql) => {
   const setup = ["CREATE TABLE log (id INT)", ...statements];
   const tables = ["p", "g"];
   const { state, before, rows } = await minnow("native commands", setup, sql, tables);
-  expect(state).toBe("23505");
+  expect(state).toBe(refusal);
   expect(rows).toEqual(before);
 });
 

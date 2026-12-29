@@ -94,6 +94,7 @@
     "next-upsert-unique-pglite": [],
     "next-shared-column": [],
     "next-linked-keys": [],
+    "next-trigger-key-shift": [],
     "next-crossed-keys": [],
     "next-constraint-names": [],
     "next-rekey-paths": [],

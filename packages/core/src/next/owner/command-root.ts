@@ -23,6 +23,8 @@ import { RegistryFragments, REGISTRY_FRAGMENT_BYTES } from "./registry-fragments
 import { RegistryImages, REGISTRY_IMAGE_BYTES } from "./registry-images.js";
 import { RegistryCommands, registryCommandBytes } from "./registry-commands.js";
 import { RegistryTargets, REGISTRY_TARGET_BYTES } from "./registry-targets.js";
+import { bodyMeetsMoves } from "./moving-references.js";
+import { ownWrites } from "./row-trigger-hooks.js";
 import { RegistryFollowing, registryFollowingBytes } from "./registry-following.js";
 import { NativePrefixImages, nativePrefixImageBytes } from "./prefix-images.js";
 import { NativeChildInputs, NATIVE_CHILD_INPUT_BYTES } from "./child-inputs.js";
@@ -315,6 +317,7 @@ export class NativeCommandRoot {
           frames: scope.frames,
           catalog,
           writes: (tableId) => scope.tables.some(({ table }) => table.id === tableId),
+          meetsMoves: () => this.#bodyMeetsMoves(),
           commands,
           directory,
           targets,
@@ -420,6 +423,7 @@ export class NativeCommandRoot {
         new NativeRows({
           statement: scope.statement,
           keyMoves,
+          following,
           primary,
           commands,
           images,
@@ -518,6 +522,8 @@ export class NativeCommandRoot {
         prefix,
         rows,
         targets,
+        checks,
+        passedKeys: (tableId) => following.passedKeys(tableId),
         charge,
         signal,
         abortRoot: (r) => this.#abort(r),
@@ -550,6 +556,16 @@ export class NativeCommandRoot {
       (v) => v.close(),
     );
     this.#check();
+  }
+  #bodyMeetsMoves(): boolean {
+    const { catalog, root, triggers } = this.scope;
+    if (root.root.op !== "modify") return false;
+    const runners = triggers.flatMap(({ bodies }) => bodies);
+    return bodyMeetsMoves(
+      catalog,
+      ownWrites(root.root),
+      (body) => runners.find((runner) => runner.body === body)?.plan ?? invalid("missing body"),
+    );
   }
   async #checkpoint() {
     this.signal.throwIfAborted();

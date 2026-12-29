@@ -305,6 +305,7 @@ export async function referentialFixture(
     rows = new NativeRows({
       statement,
       keyMoves,
+      following,
       primary,
       commands,
       images,
@@ -381,6 +382,8 @@ export async function referentialFixture(
       prefix,
       rows,
       targets,
+      checks,
+      passedKeys: (tableId) => following.passedKeys(tableId),
       charge,
       signal,
       abortRoot: (reason) => stop.abort(reason),
