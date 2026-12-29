@@ -32,6 +32,8 @@ import { StorageCore } from "./storage-core.js";
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
 const MIB = 1024 * 1024;
+/** What an aggregate that keeps its least spill buffers saves, at any size of the plan. */
+const SPILL_BUFFERS = 2 * MIB;
 const FROM = {
   "stored values alone": "a WHERE a.k <> 11 AND",
   "a condition over a made value": "a WHERE a.k::text <> 'x' AND",
@@ -168,7 +170,7 @@ it.each(seedsFor("wide-plan-caps", [0x71d1, 0x71d2, 0x71d3, 0x71d4]))(
             if (cap > 512 * MIB) reach.reach("a cap above 512 MiB");
             if (kind === "a made value in the rows") continue;
             expect(bytes, `${where}: reserved`).toBeLessThanOrEqual(
-              Math.max(cap / 16, least * 1.1),
+              Math.max(cap / 16, least * 1.1, least + SPILL_BUFFERS),
             );
             if (bytes > least * 1.1) reach.reach("more than its least with memory free");
           }
