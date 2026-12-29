@@ -183,7 +183,7 @@ function digitAt(text: string | null, index: number): number {
 }
 
 /** Thrown inside a writer when a key would pass its limit or its grant refuses the bytes. */
-class KeyWriterStop extends Error {
+export class KeyWriterStop extends Error {
   constructor(
     readonly reason: "full" | "denied",
     readonly requiredBytes: number,

@@ -2143,8 +2143,8 @@ export class QueryRuntime {
               e.rel,
               e.loanSlot,
               baseline,
-              binding.slotBytes,
-              binding.largestSlot,
+              effectiveSlotBytes,
+              effectiveLargest,
               e.minimum,
             ),
           );
@@ -2178,8 +2178,8 @@ export class QueryRuntime {
               entry.rel,
               entry.loanSlot,
               this.#operatorProgress?.get(entry.rel.id) ?? 0,
-              binding.slotBytes,
-              binding.largestSlot,
+              effectiveSlotBytes,
+              effectiveLargest,
               entryMinimum,
             )
           : 0;
@@ -2205,9 +2205,7 @@ export class QueryRuntime {
       this.#resultProgressOverride === null
         ? Math.max(
             0,
-            this.#fallbackResultStep(binding.logicalBytes ?? binding.bytes, binding.largestSlot) -
-              window -
-              resultProgress,
+            this.#fallbackResultStep(effectiveLogical, effectiveLargest) - window - resultProgress,
           )
         : 0;
     this.#growthSlack = resultSaving;
