@@ -144,9 +144,8 @@ class Entry {
   failed = false;
   session: EngineSession | null = null;
   plan: PlannedStatement | null = null;
-  /** The memory that a run of it takes, about, and what its last one seemed to take. */
+  /** The memory that a run of it takes, about. */
   estimatedBytes = 0;
-  #observedBytes = 0;
   /** The least that a row of a result too large took when it was last measured, or 0. */
   rowBytes = 0;
   /** Runs since then that ended at the number of rows. */
@@ -232,12 +231,11 @@ class Entry {
   }
 
   /**
-   * A run of it ended, and `bytes` more were in use at some time meanwhile. Others that ran beside
-   * it may have taken them, so the smaller of its last two runs counts.
+   * A run of it ended, and `bytes` more were in use at some time meanwhile. That is too little when
+   * others gave some back, and then too many run at once. So the estimate goes down slowly.
    */
   learn(bytes: number): void {
-    this.estimatedBytes = this.#observedBytes === 0 ? bytes : Math.min(this.#observedBytes, bytes);
-    this.#observedBytes = bytes;
+    this.estimatedBytes = Math.max(Math.floor(this.estimatedBytes * 0.95), bytes);
   }
 
   /** A run had the memory it needed, or it is to start at once: refusals count from anew. */
@@ -1067,7 +1065,9 @@ export class LiveRuntime {
       else expected += place.estimate;
       quick += Number(place.entry.quick);
     }
-    const free = usable - used - Math.max(0, expected - Math.max(0, taken));
+    // Beside others none starts whose memory the caches would have to give: the next run would read
+    // the same pages again. One that is alone may take it.
+    const free = usable - this.governor.usedBytes - Math.max(0, expected - Math.max(0, taken));
     for (const { alone } of this.#places) if (alone) return null;
     const most = this.#most(),
       { share } = this.#left();
