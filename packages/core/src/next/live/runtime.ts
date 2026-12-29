@@ -363,7 +363,10 @@ const JOINING_BYTES = 2 * LIVE_FRAME_BYTES;
 const LITTLE_BYTES = 512 * 1024;
 /** After this long a query that other work left no memory runs again, if any came back or not. */
 const REST_MS = 2_000;
-/** After such a try none of them tries for so many times what it took: a fifth of the time at most. */
+/**
+ * After such a try none of the slow ones tries for so many times what it took: a fifth of the time
+ * at most.
+ */
 const REST_TRIES = 4;
 const REST_TRIES_MAX_MS = 30_000;
 /**
@@ -534,7 +537,7 @@ export class LiveRuntime {
   #sent = 0;
   /** When a run last made a frame or ended, or a result was sent or gave its room back. */
   #movedAt = 0;
-  /** Until then no query that rests tries whether the memory it lacks came back. */
+  /** Until then no slow query that rests tries whether the memory it lacks came back. */
   #triesAt = 0;
   /** The errors of queries that did not run, because the results of others had the live share. */
   readonly #waitsInLine = new WeakSet<MemoryAdmissionError>();
@@ -1203,7 +1206,7 @@ export class LiveRuntime {
         if (look) this.#endRest(entry, now);
         this.#enqueue(entry);
         continue;
-      } else if (now < Math.max(short.again, this.#triesAt)) continue;
+      } else if (now < Math.max(short.again, entry.quick ? 0 : this.#triesAt)) continue;
       else if (due) due = false;
       else continue;
       this.#wake(entry);
@@ -1592,7 +1595,7 @@ export class LiveRuntime {
     if (cut || entry.over) return this.#rests(entry, error, place);
     if (!error.overCap) {
       if (!alone || ++entry.alone < TRIES_ALONE) return true;
-    } else if (place !== null && place.asked > 0 && entry.told === null) {
+    } else if (place !== null && place.asked > 0 && (entry.told ?? "in line") === "in line") {
       // What it was refused for good may be the room asked beside its plan. Or its result was
       // measured while others left it only small frames, which take several times as much.
       entry.tries = Math.max(entry.tries, TRIES_BESIDE);
@@ -1626,7 +1629,9 @@ export class LiveRuntime {
       least: now + REST_MS,
       rows: waits ? [] : (place?.rows ?? this.#rowsOf(entry)),
     });
-    if (waits) this.#triesAt = now + Math.min(REST_TRIES_MAX_MS, REST_TRIES * ran);
+    // A quick one takes no time from others, and does not wait for the rest of a slow one.
+    if (waits && !entry.quick)
+      this.#triesAt = Math.max(this.#triesAt, now + Math.min(REST_TRIES_MAX_MS, REST_TRIES * ran));
     this.#watchFreed();
     return false;
   }
