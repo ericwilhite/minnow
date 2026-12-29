@@ -267,8 +267,9 @@ export { LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 export const WORKER_STARTED = "worker started";
 /**
  * Until then a page cannot tell a file that loads slowly from a worker that hangs, or that the
- * browser ended. To end it is to load the file from its first byte again, so each try gets twice
- * the time of the one before: from `BROKER_REQUEST_BOUND_MS` up to this many times that.
+ * browser ended, unless it can fetch the file too (connector.ts `OwnerHandle.file`). To end it is to
+ * load the file from its first byte again, so each try gets twice the time of the one before: from
+ * `BROKER_REQUEST_BOUND_MS` up to this many times that.
  */
 export const LONGEST_FIRST_WORD = 8;
 

@@ -121,6 +121,7 @@ import {
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
+  StoreLockedError,
   StoreQuotaError,
   SupersededError,
   fromWireError,
@@ -154,6 +155,11 @@ export interface OwnerHandle {
    * database opened). Without it, startup reports no progress: it must be ready within one bound.
    */
   progress?(listener: (phase: string) => void): void;
+  /**
+   * Fetches the worker's file too, as a worker tells nothing about its download. True: the file is
+   * there. False: no byte came for `quietMs`, or this page cannot fetch it. `enough` ends it.
+   */
+  file?(enough: AbortSignal, quietMs: number): Promise<boolean>;
   /** Connects `port` to the running owner: how its own page reaches it again without a broker. */
   attachClient?(port: MessagePort): void;
   /** Sends a fresh broker port to the running owner worker (WebKit 26.6 SharedWorker replacement). */
@@ -240,9 +246,10 @@ export interface ConnectorOptions {
  *   cancels outstanding asks, hellos and startup and rejects start() with OwnerUnreachableError.
  *   Startup reports progress within long phases too (host.ts `OwnerHostDeps.progress`:
  *   recovery's yields and log frames), so a long recovery opens. The worker's file reports none
- *   while it loads: a worker that says no first word in time is started again with twice the
- *   time, up to `LONGEST_FIRST_WORD`, before the attempt ends. A page that waits for another
- *   one's worker waits on for as long as that page runs (`startLockName`).
+ *   while it loads: a worker that says no first word in time, and whose file does not come any
+ *   more as far as this page can see (`OwnerHandle.file`), is started again with twice the time,
+ *   up to `LONGEST_FIRST_WORD`, before the attempt ends. A page that waits for another one's
+ *   worker waits on while that page runs (`startLockName`), up to twice that longest time.
  * - `unreachable`: an attempt failed or this context cannot host. onUnreachable is called.
  *   Requests/activity or owner/broker announcements can retry, and after a give-up a timer does
  *   while there are live queries. Waiting SQL has one additional unresponsiveAfterMs deadline
@@ -294,6 +301,8 @@ export const loadTiming = {
   olderTabsMs: 5_000,
   longestMs: 60_000,
 };
+/** So often older tabs leave for a page whose worker then says that it cannot start. */
+const VAIN_TAKEOVERS = 3;
 /** `OwnerConnector.#holderStopped`. Shorter in tests. */
 export const stoppedHostTiming = { ms: 5_000 };
 /** How long after its lock is free an owner worker may take to say why it ended. */
@@ -465,8 +474,8 @@ export class OwnerConnector {
   #olderTabs = false;
   /** Why this page cannot run the database in the place of older tabs. */
   #cannotHost = "";
-  /** Older tabs left for this page, and then its worker said that it cannot start. */
-  #tookOverInVain = false;
+  /** How often older tabs left for this page, and then its worker said that it cannot start. */
+  #vainTakeovers = 0;
   /** Tries of its worker in a row that failed, beside older tabs, and when the next may be. */
   #loadTries = 0;
   #loadAt = 0;
@@ -709,11 +718,11 @@ export class OwnerConnector {
   /**
    * This context starts its own owner: the wall clock pauses until the page has connected to it,
    * and meanwhile the owner must report progress at least every bound, and first within
-   * `#firstWordMs`. Returns the progress listener to give the handle, what rejects if it says no
+   * `#firstWordMs`, or as long as its file still comes (`OwnerHandle.file`). Returns the progress listener to give the handle, what rejects if it says no
    * first word, and `failed`, which charges a failed startup's whole time to the wall budget (a
    * startup that fails the same way each time must not be retried for minutes).
    */
-  #awaitOwnStartup(): {
+  #awaitOwnStartup(started: () => OwnerHandle | null): {
     progressed: (phase: string) => void;
     readonly silent: Promise<never>;
     /** Charges the wall budget from `since` (default: the startup's start) until now. */
@@ -730,16 +739,24 @@ export class OwnerConnector {
       this.#clearAttemptTimer();
       this.#attemptTimer = setTimeout(expire, ms);
     };
+    // Handed to `fetch`, code outside the engine: a plain controller.
+    const enough = new AbortController();
     const silent = new Promise<never>((_, reject) => {
       const ms = this.#firstWordMs();
       arm(ms, () => {
-        reject(new SilentWorkerError(ms));
+        void (async () => {
+          // A file that just came must still be read and run.
+          if (await started()?.file?.(enough.signal, this.#boundMs))
+            await this.#nextRegistration(ms / 3);
+          if (!enough.signal.aborted) reject(new SilentWorkerError(ms));
+        })();
       });
     });
     silent.catch(() => undefined);
     return {
       silent,
       progressed: (last) => {
+        enough.abort();
         const ms = this.#boundMs;
         if (budget.armedAt === null)
           arm(ms, () => {
@@ -751,6 +768,7 @@ export class OwnerConnector {
           });
       },
       failed: (since = startedAt) => {
+        enough.abort();
         budget.remaining = Math.max(0, budget.remaining - (performance.now() - since));
       },
     };
@@ -1240,7 +1258,7 @@ export class OwnerConnector {
       this.#client.waits = true;
       this.#loadTries = this.#loadAt = this.#patienceMs = 0;
       if (this.#hosting !== null) {
-        this.#tookOverInVain = false;
+        this.#vainTakeovers = 0;
         this.#client.asksNobody = (welcome.engine ?? 0) < this.#client.engine;
       }
       this.#fresh = false;
@@ -1297,7 +1315,11 @@ export class OwnerConnector {
 
   /** Throws if the older tabs, which this page would end, must stay for now. */
   async #mayReplace(): Promise<void> {
-    if (this.#client.waits && !(await this.#loads())) throw new OlderTabsError(this.#cannotHost);
+    if (this.#client.waits) {
+      if (!(await this.#loads())) throw new OlderTabsError(this.#cannotHost);
+      // They leave for it: if its start fails again, it must tell them again (`#startEnded`).
+      this.#client.asksNobody = false;
+    }
     this.#client.waits = false;
   }
 
@@ -1305,7 +1327,8 @@ export class OwnerConnector {
    * Whether this page could run the database in the place of older tabs, as far as that shows
    * before they leave: its worker file loads. The worker is given no name of a database, so it
    * ends without touching one. A page whose own owner did not start tries again on the same schedule,
-   * but not if older tabs left for that one: they would leave again and again for nothing.
+   * but if older tabs left for that one, only `VAIN_TAKEOVERS` times, or never if it would fail the
+   * same way again: they would leave again and again for nothing.
    */
   async #loads(): Promise<boolean> {
     const { startOwner } = this.#options;
@@ -1313,11 +1336,11 @@ export class OwnerConnector {
       this.#cannotHost = "this page may not run the database now";
       return false;
     }
-    if (this.#tookOverInVain || performance.now() < this.#loadAt) return false;
+    if (this.#vainTakeovers >= VAIN_TAKEOVERS || performance.now() < this.#loadAt) return false;
     for (let again = true; again;) {
       const { port1, port2 } = new MessageChannel();
-      const own = this.#awaitOwnStartup();
       let handle: OwnerHandle | null = null;
+      const own = this.#awaitOwnStartup(() => handle);
       let loaded = false;
       again = false;
       try {
@@ -1382,19 +1405,19 @@ export class OwnerConnector {
 
   /**
    * Waits for one of `signals`, or an owner to announce itself; true: in vain. Without a broker as
-   * long as an owner that steps down takes to let go, or another page's worker to start, but not
-   * for a page that stopped.
+   * long as an owner that steps down takes to let go, and before that as long as another page's
+   * worker takes to start or to be given up, but not for a page that stopped.
    */
   async #waitForHolder(signals: readonly AbortSignal[]): Promise<boolean> {
     const attempt = this.#attempt?.signal;
     const registeredEpoch = this.#registeredEpoch;
     const retryMs = this.#options.retryMs ?? 1_000;
-    const until =
-      performance.now() + (this.#openBroker !== null ? retryMs : this.#noBrokerWaitMs());
+    const wait = this.#openBroker !== null ? retryMs : this.#noBrokerWaitMs();
+    let until = performance.now() + wait;
     for (;;) {
       if ((await this.#holderStopped()) && this.#mayHost()) return false;
-      const holder = this.#openBroker === null ? this.#idleHolder : null;
-      const left = Math.max(until, holder?.starting ? holder.due : 0) - performance.now();
+      if (this.#openBroker === null && this.#idleHolder?.starting) until = performance.now() + wait;
+      const left = until - performance.now();
       if (left <= 0) return true;
       await this.#nextRegistration(Math.min(retryMs, left, this.#idleHolderDue()), signals);
       if (signals.some((signal) => signal.aborted) || attempt?.aborted === true) return false;
@@ -1450,21 +1473,29 @@ export class OwnerConnector {
   #holdStartLock(ownerId: string): () => void {
     let release: () => void = () => undefined;
     let beat = 0;
+    let ended = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const next = () => {
       const before = release;
       const over = new Promise<void>((resolve) => (release = resolve));
+      // Set from the answer to a lock request: a browser lets a page that is hidden for minutes run
+      // a timer that another timer set only once a minute, also those of `setInterval`.
+      const answered = () => {
+        before();
+        if (!ended) timer = setTimeout(next, stoppedHostTiming.ms / 5);
+      };
       const name = startLockName(this.#options.database, this.#firstWordMs(), ownerId, beat++);
       this.#options.locks
         .request(name, {}, () => {
-          before();
+          answered();
           return over;
         })
-        .catch(before);
+        .catch(answered);
     };
     next();
-    const timer = setInterval(next, stoppedHostTiming.ms / 5);
     return () => {
-      clearInterval(timer);
+      ended = true;
+      clearTimeout(timer);
       release();
     };
   }
@@ -1512,7 +1543,7 @@ export class OwnerConnector {
     const channel = new MessageChannel();
     let handle: OwnerHandle;
     // From here until ready or failure, startup is bounded by its progress (`ConnectorStatus`).
-    const own = this.#awaitOwnStartup();
+    const own = this.#awaitOwnStartup(() => handle);
     let brokerPort: MessagePort | null = null;
     const ownerId = randomId();
     // Asked for in the same turn as the start, so no page can stop between the two.
@@ -1689,7 +1720,11 @@ export class OwnerConnector {
         error instanceof StoreQuotaError
       )
     )
-      this.#tookOverInVain = true;
+      // The older owner may still hold what this one asked for.
+      this.#vainTakeovers =
+        isTerminalStartupError(error) && !(error instanceof StoreLockedError)
+          ? VAIN_TAKEOVERS
+          : this.#vainTakeovers + 1;
     const unloaded = error instanceof WorkerLoadError;
     if (!unloaded)
       this.#loadLater(
@@ -1714,8 +1749,12 @@ export class OwnerConnector {
 
   // ---- without a shared broker ----
 
+  /** An owner that was silent already has as little time to answer as beside a broker. */
   #noBrokerWaitMs(): number {
-    return this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS;
+    const dead = this.#deadOwnerId;
+    return dead !== null && dead !== this.#terminatedOwner?.id
+      ? DEAD_OWNER_HANDSHAKE_MS
+      : (this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS);
   }
 
   /**
@@ -2558,6 +2597,57 @@ export class OwnerConnector {
 }
 
 /**
+ * The worker that `create` makes, and the URL of its file, which `arrives` fetches: a `Worker` does
+ * not tell it. So the class is another one for this call, which must be plain to put back.
+ */
+function created(create: () => Worker): [Worker, string | null] {
+  const own = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+  if (typeof own?.value !== "function" || !own.writable || !own.configurable)
+    return [create(), null];
+  let made = null as Worker | null;
+  let url = "";
+  const value = new Proxy(own.value as typeof Worker, {
+    construct(target, args: ConstructorParameters<typeof Worker>, self) {
+      made = Reflect.construct(target, args, self === value ? target : self) as Worker;
+      url = String(args[0]);
+      return made;
+    },
+  });
+  Object.defineProperty(globalThis, "Worker", { ...own, value });
+  try {
+    const worker = create();
+    return [worker, worker === made ? url : null];
+  } finally {
+    if (globalThis.Worker === value) Object.defineProperty(globalThis, "Worker", own);
+  }
+}
+
+/** `OwnerHandle.file` */
+async function arrives(url: string | null, enough: AbortSignal, quietMs: number): Promise<boolean> {
+  if (url === null || /^(blob|data):/iu.test(url)) return false;
+  const quiet = new AbortController();
+  const end = () => {
+    quiet.abort();
+  };
+  enough.addEventListener("abort", end);
+  // A browser may let this request wait for the end of the worker's own.
+  let timer = setTimeout(end, LONGEST_FIRST_WORD * quietMs);
+  try {
+    // In the default cache mode: it frees a new worker from a download that hangs, in WebKit too.
+    const body = (await fetch(url, { signal: quiet.signal })).body?.getReader();
+    for (;;) {
+      clearTimeout(timer);
+      timer = setTimeout(end, quietMs);
+      if ((await body?.read())?.done !== false) return true;
+    }
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * `StartOwner` for a page: spawns the owner worker (`createWorker`), sends it `minnow:host` and
  * relays lifecycle events; terminating it frees its handles (5–40 ms, storage probe).
  */
@@ -2574,8 +2664,9 @@ export function workerOwner(
       init.brokerPort?.close();
     };
     let worker: Worker;
+    let url: string | null = null;
     try {
-      worker = createWorker();
+      [worker, url] = created(createWorker);
     } catch (error) {
       closeInitPorts();
       throw error;
@@ -2698,6 +2789,7 @@ export function workerOwner(
       progress: (listener) => {
         progressListeners.push(listener);
       },
+      file: (enough, quietMs) => arrives(url, enough, quietMs),
       attachClient: (clientPort) => {
         if (finished) {
           clientPort.close();

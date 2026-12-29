@@ -338,6 +338,62 @@ it.each(["a broker", "no broker"])(
   },
 );
 
+/**
+ * The timers of pages that are hidden for minutes, as Chromium runs them: one that a timer callback
+ * set itself, five times in a row, waits for the next of the browser's rare rounds.
+ */
+function slowTimers(roundMs: number): void {
+  const { setTimeout, setInterval, clearInterval } = globalThis;
+  let chain = 0;
+  const slowed = (run: () => void, ms = 0): ReturnType<typeof setTimeout> => {
+    const link = chain + 1;
+    const wait = link > 5 ? Math.ceil(ms / roundMs) * roundMs : ms;
+    return setTimeout(() => {
+      chain = link;
+      try {
+        run();
+      } finally {
+        chain = 0;
+      }
+    }, wait);
+  };
+  const timers = new Map<unknown, ReturnType<typeof setTimeout>>();
+  globalThis.setTimeout = slowed as typeof setTimeout;
+  globalThis.setInterval = ((run: () => void, ms?: number) => {
+    const again = () => {
+      timers.set(first, slowed(again, ms));
+      run();
+    };
+    const first = slowed(again, ms);
+    return first;
+  }) as typeof setInterval;
+  globalThis.clearInterval = (id) => {
+    clearTimeout(timers.get(id));
+    timers.delete(id);
+    clearInterval(id);
+  };
+  onTestFinished(() => {
+    Object.assign(globalThis, { setTimeout, setInterval, clearInterval });
+  });
+}
+
+it.each(["a broker", "no broker"])(
+  "hidden pages with slowed timers leave the start to the one that began it, with %s",
+  async (broker) => {
+    stoppedHostTiming.ms = 200;
+    slowTimers(1_000);
+    const opened = Array.from({ length: 2 }, () => {
+      // A browser grants a lock in a task of its own, not in the timer that asked for it.
+      const { locks } = new Page(world.registry.context());
+      const tab = open({ locks, ...(broker === "no broker" && { openBroker: null }) });
+      tab.loadMs = 2_500;
+      return tab;
+    });
+    await within(6_000, Promise.all(opened.map(({ db }) => db.ready())));
+    expect(opened.map(({ starts }) => starts).sort()).toEqual([0, 1]);
+  },
+);
+
 it.each(["a broker", "no broker"])(
   "a page stops as its worker file loads, beside three that wait, with %s: only the time of a stopped page",
   async (broker) => {
@@ -358,6 +414,58 @@ it.each(["a broker", "no broker"])(
     expect((await next[0]?.db.query("SELECT id FROM t"))?.rows()).toEqual([{ id: 1 }]);
   },
 );
+
+const LOADS = [1, 3].flatMap((count) =>
+  (["a broker", "no broker"] as const).map((broker) => [count, broker] as const),
+);
+function openLoading(count: number, broker: string, loadMs: number, file: Tab["file"]): Tab[] {
+  stoppedHostTiming.ms = 200;
+  return Array.from({ length: count }, () => {
+    const tab = open({
+      ...{ brokerBoundMs: 800, noBrokerHostWaitMs: 800, unresponsiveAfterMs: 800 },
+      ...(broker === "no broker" && { openBroker: null }),
+    });
+    return Object.assign(tab, { loadMs, file });
+  });
+}
+const startsOf = (opened: readonly Tab[]) => opened.reduce((sum, { starts }) => sum + starts, 0);
+
+it.each(LOADS)(
+  "a worker file that keeps coming is loaded once, however long it takes, in %i tab(s), with %s",
+  async (count, broker) => {
+    const opened = openLoading(count, broker, 5_000, () => sleep(4_200).then(() => true));
+    await within(8_000, Promise.all(opened.map(({ db }) => db.query("SELECT 1"))));
+    expect(startsOf(opened)).toBe(1);
+  },
+);
+
+it.each(
+  LOADS.flatMap(([count, broker]) =>
+    ([false, true] as const).map((there) => [there, count, broker] as const),
+  ),
+)(
+  "a worker that says nothing, its file complete: %s, is started again, in %i tab(s), with %s",
+  async (there, count, broker) => {
+    const opened = openLoading(count, broker, 60_000, () => Promise.resolve(there));
+    await until(() => startsOf(opened) === 1);
+    for (const tab of opened) tab.loadMs = 0;
+    await within(3_000, Promise.all(opened.map(({ db }) => db.query("SELECT 1"))));
+    expect(startsOf(opened)).toBe(2);
+  },
+);
+
+it("a page closes while its worker file loads, with no broker: those that waited for it go on", async () => {
+  stoppedHostTiming.ms = 500;
+  const options = { openBroker: null, noBrokerHostWaitMs: 1_000, retryMs: 50 };
+  const first = open(options);
+  first.loadMs = 60_000;
+  void first.db.ready().catch(() => undefined);
+  await until(() => first.starts === 1);
+  const waiting = [open(options), open(options)].map(({ db }) => db.query("SELECT 1 AS one"));
+  await sleep(1_500);
+  void first.db.close();
+  for (const call of waiting) expect((await within(3_000, call)).rows()).toEqual([{ one: 1 }]);
+});
 
 it.each(
   [1, 2, 4].flatMap((count) =>
@@ -682,7 +790,8 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               const others = runs().filter(({ version }) => version === newest);
               await Promise.all(others.map(write));
               const opened = add(false, current + 1);
-              opened.tab[next.why] = true;
+              if (next.why === "unloaded") opened.tab.unloaded = true;
+              else opened.tab.fails = new Error("This worker cannot start");
               for (let i = 0; i < 3; i++) {
                 await sleep(40);
                 await Promise.all(others.map(write));
@@ -757,7 +866,7 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               if (opened === undefined || !begun()) return;
               const { hosts } = opened.tab;
               const ready = hosts.length;
-              await sleep(2 + next.ms);
+              await sleep(next.ms);
               if (hosts.length === ready) entered.add("a worker ends as it starts");
               opened.tab.kill();
               return;

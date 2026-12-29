@@ -422,3 +422,31 @@ it("another owner that answers the same page, as one that lost the database with
     await Promise.allSettled([second.db.close(), first.db.close()]);
   }
 });
+
+it("an owner that hangs is not waited for a second time as long as one that lets go", async () => {
+  let hung = false;
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class extends BroadcastChannel {
+      override postMessage(message: unknown): void {
+        if (!hung) super.postMessage(message);
+      }
+    },
+  );
+  cleanups.push(() => vi.unstubAllGlobals());
+  const world = new FullStorageWorld({ store: "OPFS", durability: "strict" });
+  const options = { announcements: true, openBroker: null };
+  const first = world.tab(options);
+  await first.db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+  const second = world.tab({ ...options, silenceDeadlineMs: 100, unresponsiveAfterMs: 200 });
+  await second.db.query("SELECT id FROM t");
+  hung = true;
+  const began = performance.now();
+  await expect(second.db.query("SELECT id FROM t")).rejects.toMatchObject({
+    name: "OwnerUnreachableError",
+    effect: "none",
+  });
+  expect(performance.now() - began).toBeLessThan(6_000);
+  hung = false;
+  await Promise.all([first, second].map(({ db }) => db.close()));
+});
