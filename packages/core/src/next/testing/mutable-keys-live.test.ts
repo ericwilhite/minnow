@@ -127,20 +127,30 @@ class Watched {
     const numbers = new Set(rows.map(({ n }) => n));
     const told = (key: unknown): unknown =>
       keyChanges.reduce((at, one) => (one.table === table && one.from === at ? one.to : at), key);
-    /** Rows that go on as another one: its old key leads to them. */
+    if (this.forwarding) {
+      // Of the keys that lead to one new key, exactly one goes on under it.
+      const heirs = new Map<unknown, unknown[]>();
+      for (const from of before.keys())
+        if (told(from) !== from) heirs.set(told(from), [...(heirs.get(told(from)) ?? []), from]);
+      for (const [from, row] of renamed)
+        expect(heirs.get(row[key]), `${label} moves ${show(from)}`).toContain(from);
+      for (const [to, froms] of heirs)
+        if (!before.has(to) && next.some((row) => row[key] === to))
+          expect(froms.filter((from) => renamed.has(from)).length, `${label}: to ${show(to)}`).toBe(
+            1,
+          );
+    }
+    /** Rows that go on as another one. */
     const took = new Set<number>();
     for (const [from, row] of renamed) {
-      const { n } = sure(before.get(from));
-      if (row.n === n || !numbers.has(row.n)) continue;
-      const taken =
-        !next.some((one) => one.n === n) &&
-        keyChanges.some((one) => one.table === table && one.to === from);
-      const own = rows.find((one) => one.n === row.n)?.[key];
-      const swapped = this.forwarding
-        ? told(from) === row[key] && told(own) !== row[key]
-        : renamed.has(own) || next.some((one) => one[key] === own);
-      expect(taken || swapped, `${label} mixes up two rows`).toBe(true);
+      if (row.n === sure(before.get(from)).n || !numbers.has(row.n)) continue;
       took.add(row.n);
+      if (this.forwarding) this.reached("a row that goes on as another one");
+      else {
+        const own = rows.find((one) => one.n === row.n)?.[key];
+        const swapped = renamed.has(own) || next.some((one) => one[key] === own);
+        expect(swapped, `${label} mixes up two rows`).toBe(true);
+      }
     }
     const shown = new Set(next.map((row) => row[key]));
     for (const [from, { n }] of before) {

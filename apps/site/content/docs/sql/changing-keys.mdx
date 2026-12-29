@@ -172,7 +172,8 @@ await stop();
 - It keeps working when another tab takes over the database, and then tells what happened in between.
 - A key that is still in use is not told. For a swap you hear nothing.
 - A merge is told like any other change: from the temporary key to the key it was merged into.
-- A tab that has no contact for longer than old keys are kept does not hear what it missed.
+- A tab that has no contact for longer than old keys are kept does not hear of the changes whose old
+  keys have expired.
 - With [relaxed durability](/docs/engine/transactions#durability--idle-timeout), if a crash loses the
   newest commits, a tab may not hear of key changes that other tabs make before it connects again.
 
