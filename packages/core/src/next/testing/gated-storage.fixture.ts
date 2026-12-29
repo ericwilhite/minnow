@@ -4,7 +4,7 @@ import type { StorageBackend, StoreSession } from "../storage/contract.js";
 /** `backend`; each `operation` of its sessions starts once `before` has settled. */
 export function gatedBackend(
   backend: StorageBackend,
-  operation: "publish" | "writeData",
+  operation: "publish" | "writeData" | "flushLog",
   before: () => Promise<void>,
 ): StorageBackend {
   const gated = (session: StoreSession): StoreSession => {
@@ -14,6 +14,15 @@ export function gatedBackend(
         publish: async (root: Uint8Array) => {
           await before();
           await publish(root);
+        },
+      });
+    }
+    if (operation === "flushLog") {
+      const flushLog = session.flushLog.bind(session);
+      return Object.assign(session, {
+        flushLog: async () => {
+          await before();
+          await flushLog();
         },
       });
     }

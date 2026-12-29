@@ -1005,7 +1005,6 @@ class ComposedEngine implements CatalogOwnerEngine {
     const path = this.#options.writePath;
     const pin = path.pin({ label: "key changes" });
     return {
-      lsn: pin.observedLsn,
       last: () => path.keyChanges.last(pin),
       after: (ordinal, options) => path.keyChanges.after(pin, ordinal, options),
       release: () => {

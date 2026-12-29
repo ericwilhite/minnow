@@ -320,3 +320,15 @@ export const LIVE_SKIP_REACH = [
   "smallCap",
   "restingNotSkipped",
 ] as const;
+
+export const LIVE_SLOW_STORE_REACH = [
+  "IndexedDB",
+  "OPFS",
+  "one tab",
+  "two tabs",
+  "a key changed",
+  "only values changed",
+  "a second writer beside the first one",
+  "a child by the old key",
+  "a run read less than the runtime had heard of",
+] as const;

@@ -79,9 +79,12 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
       }
     };
     const idle = () => {
-      // Maintenance commits too, and tells nobody: that is seen at a look at the clock.
-      if (live.seenLsn !== live.feed.probe()) vi.advanceTimersByTime(1_000);
-      return live.stats.running + live.stats.waiting === 0 && live.seenLsn === live.feed.probe();
+      const { dirty, running, waiting } = live.stats;
+      const heard = live.seenLsn === live.feed.probe();
+      // Maintenance commits too, and tells nobody. And a query runs again only once its key changes,
+      // which found no memory, are sent. Both are seen at a look at the clock.
+      if (!heard || (dirty > 0 && running + waiting === 0)) vi.advanceTimersByTime(1_000);
+      return heard && dirty + running + waiting === 0;
     };
 
     const shape = SHAPES[Math.floor(seed / 2) % SHAPES.length] ?? "sorted rows";
@@ -96,7 +99,23 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
     // The large query's runs, and what happens as the next one has begun.
     let runs = 0,
       cost = 0,
-      meanwhile: (() => Promise<unknown>) | null = null;
+      meanwhile: (() => Promise<unknown>) | null = null,
+      /** The change that has begun, and whether it ended before the run went on. */
+      changing: Promise<unknown> = Promise.resolve();
+    const inTime = { change: false };
+    const { governor } = owner.core.harness;
+    /**
+     * Starts the change. The run goes on once that is committed, or once it waits for memory: that
+     * may be what the run itself holds.
+     */
+    const change = async (begin: () => Promise<unknown>) => {
+      let ended = false;
+      changing = begin().finally(() => (ended = true));
+      // Whoever awaits it hears of an error.
+      changing.catch(() => undefined);
+      await until(() => ended || governor.queued);
+      inTime.change = ended;
+    };
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
       const session = openSession(...args);
@@ -108,9 +127,9 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
         const execution = run(...input);
         const next = execution.results.next.bind(execution.results);
         vi.spyOn(execution.results, "next").mockImplementation(async () => {
-          const change = meanwhile;
+          const begin = meanwhile;
           meanwhile = null;
-          await change?.();
+          if (begin !== null) await change(begin);
           return next();
         });
         return execution;
@@ -217,8 +236,9 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
       meanwhile = move;
       await db.execute("UPDATE t SET v = v || '!' WHERE n = 1");
       await until(() => meanwhile === null);
+      await changing;
       await compare("keys changed while it ran");
-      reach.reach("keys changed during a run that was shown");
+      if (inTime.change) reach.reach("keys changed during a run that was shown");
 
       // It rests half a minute then.
       cost = 3_000;
@@ -231,8 +251,16 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
         void store.refresh();
         refreshed = true;
         await until(() => meanwhile === null);
+        await changing;
         await until(() => status() === "error" && idle());
-        reach.reach("keys changed during a run that was refused");
+        if (inTime.change) reach.reach("keys changed during a run that was refused");
+        else {
+          // The table's number of rows, an estimate, counts those of a statement that has not ended.
+          // A rest that began beside one may end early, once: the one below begins after it.
+          const before = runs;
+          void store.refresh();
+          await until(() => runs > before && status() === "error" && idle());
+        }
       }
       expect(store.getSnapshot()).toMatchObject({
         error: { code: "MINNOW_MEMORY_ADMISSION", overCap: true },
@@ -261,6 +289,7 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
       await pass(3);
       await until(() => status() === "ready");
       await until(() => meanwhile === null);
+      await changing;
       await compare("it fits again");
       if (forwarding) {
         const all = (changes: readonly KeyChange[]) => changes.map(({ from, to }) => [from, to]);
@@ -273,5 +302,5 @@ for (const seed of seedsFor("next-live-too-large-rekey", SEEDS))
       await owner.close();
       clock.mockRestore();
     }
-    expect(owner.core.harness.governor.usedBytes).toBe(0);
+    expect(governor.usedBytes).toBe(0);
   });

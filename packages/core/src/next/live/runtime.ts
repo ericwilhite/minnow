@@ -123,6 +123,8 @@ class Entry {
   retired = false;
   ready: Promise<void> | null = null;
   dirty = true;
+  /** The newest commit the runtime had heard of when something last marked it out of date. */
+  changedLsn = 0;
   /** Since when (`performance.now()`) its subscriber's rows may be out of date. */
   since = performance.now();
   closed = false;
@@ -178,6 +180,8 @@ class Entry {
   rowBytes = 0;
   /** Runs since then that ended at the number of rows. */
   judged = 0;
+  /** The newest commit that the run which measured `rowBytes` saw: a schema change makes it void. */
+  measuredLsn = 0;
   /** Tries since it rests that nothing asked for. */
   unasked = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
@@ -372,8 +376,8 @@ const REST_TRIES_MAX_MS = 30_000;
 /**
  * A query whose result can never fit rests so many times as long as its run took, within these
  * bounds: it takes a tenth of the time at most, however often its tables change. The rest ends
- * early when one of its tables lost this part of its rows, for the result may fit then. Without a
- * change of its tables it rests twice as long each time, up to a minute.
+ * early when one of its tables lost this part of its rows, or the schema changed, for the result may
+ * fit then. Without a change of its tables it rests twice as long each time, up to a minute.
  */
 const REST_RUNS = 10;
 const REST_MAX_MS = 600_000;
@@ -396,6 +400,8 @@ interface Place {
   readonly free: number;
   /** The rows of its tables as it began: those lost meanwhile are lost for its result too. */
   rows: readonly number[] | null;
+  /** The newest commit in its snapshot. */
+  lsn: number;
   /** Since when its subscriber's rows may have been out of date. */
   readonly since: number;
   /** No other live query runs beside it. */
@@ -476,6 +482,8 @@ export class LiveRuntime {
   readonly #poll: ReturnType<typeof setInterval>;
   #used = 0;
   #seen: number;
+  /** The newest of them that may have changed the schema. */
+  #schemaLsn = 0;
   #cancelScheduledTask: (() => void) | null = null;
   #microScheduled = false;
   /** The runs that have a place, and every run, a key stream's too, until its cleanup is done. */
@@ -521,8 +529,12 @@ export class LiveRuntime {
       free: number | null;
       readonly again: number;
       readonly waits: boolean;
-      /** Not before this, and the rows its tables had when it was refused (`#endRest`). */
+      /**
+       * Not before this, and the newest commit it saw and the rows its tables had when it was
+       * refused (`#endRest`).
+       */
       readonly least: number;
+      readonly lsn: number;
       readonly rows: readonly number[];
     }
   >();
@@ -1023,7 +1035,7 @@ export class LiveRuntime {
     const stream = new KeyStream(
       {
         view,
-        durable: (lsn) => engine.durable(lsn),
+        stored: () => engine.durable(this.feed.probe()),
         charge: (bytes) => {
           if (this.#used + bytes > this.#limit || !this.#cache.charge(bytes)) return false;
           this.#used += bytes;
@@ -1058,6 +1070,7 @@ export class LiveRuntime {
     this.#seen = event.lsn;
     if (missed || event.keyChanges) for (const stream of this.#keyStreams) stream.poke();
     if (missed || event.catalog || event.replacement || event.unknown) {
+      if (event.catalog || event.replacement) this.#schemaLsn = event.lsn;
       for (const entry of this.#entries) {
         this.#clearGate(entry);
         this.#dirty(entry);
@@ -1213,12 +1226,19 @@ export class LiveRuntime {
     }
     this.#watchFreed();
   }
-  /** One that can never fit rests no longer once a table it reads lost a good part of its rows. */
+  /**
+   * One that can never fit rests no longer once a table it reads lost a good part of its rows, or
+   * the schema changed: its rows may be narrower now, or it may have another error.
+   */
   #endRest(entry: Entry, now: number): void {
     const short = this.#short.get(entry);
     if (entry.restsUntil === 0 || short === undefined || now < short.least) return;
     const rows = this.#rowsOf(entry);
-    if (!short.rows.some((had, at) => had > 0 && (rows[at] ?? 0) <= had * (1 - FEWER_ROWS))) return;
+    if (
+      this.#schemaLsn <= short.lsn &&
+      !short.rows.some((had, at) => had > 0 && (rows[at] ?? 0) <= had * (1 - FEWER_ROWS))
+    )
+      return;
     entry.restsUntil = entry.unasked = 0;
     entry.invalidate();
   }
@@ -1321,6 +1341,7 @@ export class LiveRuntime {
     entry.queued = true;
   }
   #dirty(entry: Entry): void {
+    entry.changedLsn = this.#seen;
     entry.invalidate();
     if (entry.restsUntil > 0) this.#endRest(entry, performance.now());
     this.#enqueue(entry);
@@ -1497,6 +1518,7 @@ export class LiveRuntime {
           at: now,
           free: this.#unused(),
           rows: null,
+          lsn: this.#seen,
           room,
           bytes: 0,
           // One that was refused also asks for the room that sending and joining take.
@@ -1627,6 +1649,7 @@ export class LiveRuntime {
       again,
       waits,
       least: now + REST_MS,
+      lsn: place?.lsn ?? this.#seen,
       rows: waits ? [] : (place?.rows ?? this.#rowsOf(entry)),
     });
     // A quick one takes no time from others, and does not wait for the rest of a slow one.
@@ -1863,13 +1886,15 @@ export class LiveRuntime {
     place.started = this.#shared;
     try {
       const durable = this.engine.durable(this.feed.probe());
+      let full = false;
       if (durable !== null)
         await this.#storedFor(place, durable).catch((error: unknown) => {
           // Full storage refused that commit: it does not exist, and what does stays readable
           // (access/write-path.ts "Full storage"). The pin below takes the committed state.
           if (!(error instanceof StoreQuotaError)) throw error;
+          full = true;
         });
-      if (this.#plan(place)) await this.#execute(place);
+      if (this.#plan(place, full)) await this.#execute(place);
       const cost = this.#share() - place.started;
       // The first run also plans, and reads what is not in memory yet: it does not make a query dear.
       entry.cost = entry.cost === null ? Math.min(cost, DEAR_MS) : cost;
@@ -1954,11 +1979,14 @@ export class LiveRuntime {
     place.room = bytes;
     this.#used -= room - bytes;
   }
-  /** Pins the committed state and plans the query for it; false when there is nothing to run. */
-  #plan(place: Place): boolean {
+  /**
+   * Pins the committed state and plans the query for it; false when there is nothing to run.
+   * `full`: storage refused the commits it does not have yet, so it never gets them.
+   */
+  #plan(place: Place, full: boolean): boolean {
     const { entry } = place;
     if (entry.closed || this.#closed) return false;
-    // A commit from here on is not in this run: it marks the query again.
+    // A commit that is told of from here on marks the query again.
     entry.dirty = false;
     try {
       const session = this.engine.openSession("live", 0, `live:${String(++this.#id)}`);
@@ -1970,6 +1998,10 @@ export class LiveRuntime {
       // plan through the engine's governor-accounted PlanCache (never retain an unbudgeted plan on
       // Entry).
       session.pinSnapshot();
+      // Under strict durability it shows only what is stored. A commit is told of before that: one
+      // that came while this run waited for storage has marked the query, and is not in this run.
+      place.lsn = full ? this.#seen : (session.snapshotLsn ?? this.#seen);
+      if (entry.changedLsn > place.lsn) entry.invalidate();
       entry.dependenciesKnown = false;
       entry.plan = session.plan(entry.sql);
       if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
@@ -2043,7 +2075,12 @@ export class LiveRuntime {
           },
           expects: (rows) => {
             const bytes = rows * entry.rowBytes;
-            if (entry.judged >= JUDGED_RUNS || bytes <= alone()) return;
+            if (
+              entry.judged >= JUDGED_RUNS ||
+              this.#schemaLsn > entry.measuredLsn ||
+              bytes <= alone()
+            )
+              return;
             entry.judged++;
             throw (refusal = this.#refusal("live query result", bytes, entry.own, undefined, true));
           },
@@ -2137,6 +2174,7 @@ export class LiveRuntime {
       if (over) {
         entry.rowBytes = size.least / size.rows;
         entry.judged = 0;
+        entry.measuredLsn = place.lsn;
       }
       if (left !== undefined) {
         // It is more than there was room for, whatever the count says, unless its frames could have
