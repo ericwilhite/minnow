@@ -3743,8 +3743,9 @@ export class QueryExecution implements Execution {
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
     const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
-    // The plans computed first need the room that the credit would hold.
+    // The plans computed first need the room that the credit holds.
     if (this.#first.size === 0) await regrow();
+    else preparation.returnCredit();
     const fresh = this.#newRuntime();
     fresh.computeFirst(this.#first, regrow);
     this.#runtime = fresh;
@@ -4204,8 +4205,10 @@ export async function runInnerPlan(
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
         await settled();
-        if (first.size > 0) waited = error;
-        else await preparation.regrow(error, parent.signal, holdings);
+        if (first.size > 0) {
+          preparation.returnCredit();
+          waited = error;
+        } else await preparation.regrow(error, parent.signal, holdings);
       }
     }
     preparation?.close();
