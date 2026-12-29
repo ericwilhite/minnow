@@ -20,7 +20,8 @@ import { oracleRows } from "./differential-adapter.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+// A chain of 30 joins under 24 MiB alone takes a minute, and three with coverage.
+vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
