@@ -14,12 +14,15 @@ import { afterAll, expect, it, vi } from "vitest";
 import { until as pollUntil } from "../async.test-support.js";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
-vi.setConfig({ testTimeout: 120_000 });
+vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
 const MIB = 1 << 20;
 const ROWS = 200;
+/** More turns than any history needs to come to rest (at most 66); a slow machine needs no more. */
+const TOO_MANY_TURNS = 1_000;
 const LARGE = `SELECT a.id, b.id AS other, a.v FROM t a CROSS JOIN t b`;
 /** What a live query waits for at the end of a history, and the SQL that brings it there. */
 const STATES = {
@@ -71,14 +74,14 @@ for (const seed of seedsFor(
     });
     /** Turns of the event loop until the runtime has done nothing in 50 of them. */
     const comesToRest = async (what: string) => {
-      const end = real() + 10_000;
       let { turns } = live.stats;
+      const end = turns + TOO_MANY_TURNS;
       for (let still = 0; still < 50; still++) {
         await new Promise((resolve) => setImmediate(resolve));
         const { stats } = live;
         if (stats.turns !== turns || stats.running > 0) still = 0;
         ({ turns } = stats);
-        if (real() > end)
+        if (turns > end)
           throw new Error(`${what}: it goes on without a cause: ${JSON.stringify(stats)}`);
       }
     };
