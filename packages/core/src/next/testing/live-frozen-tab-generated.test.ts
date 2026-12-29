@@ -14,6 +14,7 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { LIVE_PROBE_MS, LIVE_UNACKED_DROP_MS } from "../live/constants.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import { deterministicAdmissionError } from "../memory-values.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
@@ -622,82 +623,96 @@ it("a result that is on its way to its page counts as moving", async () => {
   }
 });
 
-it("a query that others pass again and again says so, however fast their results are taken", async () => {
-  reach.beginHistory();
-  const capBytes = 32 * MIB,
-    rows = 600;
-  // Its result has room beside none of the small ones.
-  const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * 0.85));
-  const here = await openTab(w.owner);
-  const taken: Array<() => void> = [];
-  try {
-    const large = w.watch(here, rows);
-    const small = Array.from({ length: 2 }, (_, at) => {
-      const one: { sent: number | null; ack: () => void } = { sent: null, ack: () => undefined };
-      const handle = w.live.subscribe(
-        `SELECT * FROM t ORDER BY id LIMIT ${String(rows / 3 - at)}`,
-        [],
-        ({ version }) => void (one.sent = version),
-        () => expect.unreachable("a small one has room"),
-        () => undefined,
-        {},
-      );
-      one.ack = () => {
-        const { sent } = one;
-        one.sent = null;
-        if (sent !== null) handle.ack(sent);
-      };
-      taken.push(() => {
-        handle.close();
+for (const fails of ["for another reason", "for good, but only once"] as const)
+  it(`a query that others pass again and again says so, however fast their results are taken, and then its turn fails ${fails}`, async () => {
+    reach.beginHistory();
+    const capBytes = 32 * MIB,
+      rows = 600;
+    // Its result has room beside none of the small ones.
+    const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * 0.85));
+    const here = await openTab(w.owner);
+    const taken: Array<() => void> = [];
+    try {
+      const large = w.watch(here, rows);
+      const small = Array.from({ length: 2 }, (_, at) => {
+        const one: { sent: number | null; ack: () => void } = { sent: null, ack: () => undefined };
+        const handle = w.live.subscribe(
+          `SELECT * FROM t ORDER BY id LIMIT ${String(rows / 3 - at)}`,
+          [],
+          ({ version }) => void (one.sent = version),
+          () => expect.unreachable("a small one has room"),
+          () => undefined,
+          {},
+        );
+        one.ack = () => {
+          const { sent } = one;
+          one.sent = null;
+          if (sent !== null) handle.ack(sent);
+        };
+        taken.push(() => {
+          handle.close();
+        });
+        return one;
       });
-      return one;
-    });
-    const [first, second] = small;
-    if (first === undefined || second === undefined) throw new Error("Two small ones");
-    const sent = (one: typeof first) =>
-      vi.waitFor(() => expect(one.sent).not.toBeNull(), { timeout: 20_000, interval: 2 });
-    await sent(first);
-    first.ack();
-    await sent(second);
-    second.ack();
-    await w.within(20_000, [large], "loading");
-    await w.update(1, rows);
-    // One of the small results is always on its way, none of them for long.
-    const { runs } = w.live.stats;
-    let one = first,
-      other = second,
-      passed = 0;
-    await sent(one);
-    for (let v = 2; v < 40 && large.store.getSnapshot().status === "ready"; v++) {
-      one.ack();
-      await w.update(v, rows);
-      [one, other] = [other, one];
+      const [first, second] = small;
+      if (first === undefined || second === undefined) throw new Error("Two small ones");
+      const sent = (one: typeof first) =>
+        vi.waitFor(() => expect(one.sent).not.toBeNull(), { timeout: 20_000, interval: 2 });
+      await sent(first);
+      first.ack();
+      await sent(second);
+      second.ack();
+      await w.within(20_000, [large], "loading");
+      await w.update(1, rows);
+      // One of the small results is always on its way, none of them for long.
+      const { runs } = w.live.stats;
+      let one = first,
+        other = second,
+        passed = 0;
       await sent(one);
-      await w.pass(500);
-      passed = w.live.stats.runs - runs;
+      for (let v = 2; v < 40 && large.store.getSnapshot().status === "ready"; v++) {
+        one.ack();
+        await w.update(v, rows);
+        [one, other] = [other, one];
+        await sent(one);
+        await w.pass(500);
+        passed = w.live.stats.runs - runs;
+      }
+      const said = () => {
+        const now = large.store.getSnapshot();
+        return now.status === "error" ? String(now.error) : now.status;
+      };
+      expect(said()).toMatch(/other live queries hold for their results/u);
+      // Each of the three may run four times before that.
+      expect(passed).toBeGreaterThan(8);
+      expect(passed).toBeLessThan(24);
+      const { engine } = w.owner;
+      const heard: string[] = [];
+      large.store.subscribe(() => heard.push(said()));
+      if (fails === "for another reason") {
+        // It says that one.
+        const planted = vi.spyOn(engine, "readSet").mockImplementation(() => {
+          throw new MemoryAdmissionError("plan", 2, 1, "needs memory other statements hold");
+        });
+        for (const end of taken.splice(0)) end();
+        for (let at = 0; at < 10 && !said().includes("other statements"); at++) await w.pass(1_000);
+        expect(said()).toMatch(/needs memory other statements hold/u);
+        planted.mockRestore();
+      } else {
+        // What it was refused for may have been the room beside its plan: it has one more try first.
+        const planted = vi.spyOn(engine, "readSet").mockImplementationOnce(() => {
+          throw deterministicAdmissionError("plan", 2, 1, "never fits");
+        });
+        for (const end of taken.splice(0)) end();
+        await vi.waitFor(() => expect(planted).toHaveBeenCalled(), 10_000);
+      }
+      await w.within(10_000, [large], "the others are closed");
+      expect(heard.join()).not.toContain("never fits");
+      w.right();
+      await large.store.close();
+    } finally {
+      vi.restoreAllMocks();
+      for (const end of taken) end();
+      await w.close([here]);
     }
-    const said = () => {
-      const now = large.store.getSnapshot();
-      return now.status === "error" ? String(now.error) : now.status;
-    };
-    expect(said()).toMatch(/other live queries hold for their results/u);
-    // Each of the three may run four times before that.
-    expect(passed).toBeGreaterThan(8);
-    expect(passed).toBeLessThan(24);
-    // Its turn comes, and fails for another reason: it says that one.
-    const planted = vi.spyOn(w.owner.engine, "readSet").mockImplementation(() => {
-      throw new MemoryAdmissionError("plan", 2, 1, "needs memory other statements hold");
-    });
-    for (const end of taken.splice(0)) end();
-    for (let at = 0; at < 10 && !said().includes("other statements"); at++) await w.pass(1_000);
-    expect(said()).toMatch(/needs memory other statements hold/u);
-    planted.mockRestore();
-    await w.within(10_000, [large], "the others are closed");
-    w.right();
-    await large.store.close();
-  } finally {
-    vi.restoreAllMocks();
-    for (const end of taken) end();
-    await w.close([here]);
-  }
-});
+  });

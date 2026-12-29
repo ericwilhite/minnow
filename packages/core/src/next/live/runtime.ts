@@ -1595,7 +1595,7 @@ export class LiveRuntime {
     if (cut || entry.over) return this.#rests(entry, error, place);
     if (!error.overCap) {
       if (!alone || ++entry.alone < TRIES_ALONE) return true;
-    } else if (place !== null && place.asked > 0 && entry.told === null) {
+    } else if (place !== null && place.asked > 0 && (entry.told ?? "in line") === "in line") {
       // What it was refused for good may be the room asked beside its plan. Or its result was
       // measured while others left it only small frames, which take several times as much.
       entry.tries = Math.max(entry.tries, TRIES_BESIDE);
