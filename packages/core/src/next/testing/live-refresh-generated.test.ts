@@ -21,6 +21,7 @@ const reach = createReach("live queries that need all the memory", [
   "sorted by a column without an index",
   "a refresh that was refused and then delivered",
   "a result without room beside an open cursor",
+  "a write beside an open cursor",
   "a result too large for the live share",
   "a plan that does not fit alone",
   "an error beside rows that were shown",
@@ -240,6 +241,7 @@ for (const seed of seedsFor("next-live-refresh-generated", [
               },
             );
           if (written) write("w", step + 2, 300);
+          if (written && cursor !== null) reach.reach("a write beside an open cursor");
         }
         await ends(runs);
         const now = stats();
