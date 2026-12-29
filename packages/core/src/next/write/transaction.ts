@@ -156,6 +156,7 @@ import {
   reusedKeyRefusal,
   type ActionPlan,
 } from "./referential-order.js";
+import { crossedKeys, crossedKeysRefusal, doKeysShare } from "./crossed-keys.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
@@ -1335,6 +1336,8 @@ interface ParentCheck {
   readonly next: {
     readonly vectors: readonly Vector[];
     readonly row: number;
+    /** Whether the UPDATE assigned a column, to this row and the others written with it. */
+    readonly assigns: (columnId: number) => boolean;
   } | null;
 }
 
@@ -2748,6 +2751,7 @@ export class StatementImpl implements Statement {
     };
     if (this.parentChecks.length === 0 && this.triggers?.pending !== true) return verify();
     await this.#refuseCircles();
+    if (this.refusal === null) await this.#refuseCrossed(this.parentChecks);
     const deletes = this.parentChecks.some(({ next }) => next === null);
     const known = deletes ? plan() : null;
     if (this.triggers !== undefined) {
@@ -2901,10 +2905,49 @@ export class StatementImpl implements Statement {
     );
   }
 
+  /**
+   * Refuses the statement if its actions may write one column of a child row over two paths
+   * (crossed-keys.ts). `written`: the rows it wrote itself, before the first action has run.
+   */
+  refuseCrossed(written: readonly References[]): MaybePromise<void> {
+    return this.guard(() => this.#refuseCrossed(written.flatMap(({ parents }) => parents)));
+  }
+
+  async #refuseCrossed(checks: readonly ParentCheck[]): Promise<void> {
+    const first = checks.find(({ next }) => next !== null);
+    if (first === undefined) return;
+    // (A single row has one order.)
+    if (checks.every(({ next, place }) => next === null || place === first.place)) return;
+    if (!doKeysShare(this.tx.catalog)) return;
+    /** By the changed key. */
+    const rows = new Map<number, ParentCheck[]>();
+    const writes = new Set<(columnId: number) => boolean>();
+    for (const check of checks) {
+      if (check.next === null) continue;
+      writes.add(check.next.assigns);
+      const same = rows.get(check.indexId);
+      if (same === undefined) rows.set(check.indexId, [check]);
+      else same.push(check);
+    }
+    const table = need(this.tx.catalog.table(first.parentTableId));
+    const changed = new Set(
+      table.indexes.flatMap(({ id, columnIds }) =>
+        rows.has(id) ? columnIds.filter((one) => [...writes].some((assigns) => assigns(one))) : [],
+      ),
+    );
+    for (const keys of crossedKeys(this.tx.catalog, table, changed)) {
+      const isTaken = keys.row !== null && (await this.#heldKey(rows.get(keys.row) ?? [])) !== null;
+      if (keys.row !== null && !isTaken) continue;
+      // A row that breaks a unique key is refused for that.
+      await this.#verify(this.suspects, []).catch(this.#checkRefusal);
+      throw crossedKeysRefusal(table, keys, isTaken);
+    }
+  }
+
   /** The first changed key that another row holds now. */
-  async #heldKey(): Promise<ParentCheck | null> {
+  async #heldKey(checks: readonly ParentCheck[] = this.parentChecks): Promise<ParentCheck | null> {
     const view = this.current();
-    for (const check of this.parentChecks) {
+    for (const check of checks) {
       if (check.next === null) continue;
       const pause = pauseIfDue(this.#signal === undefined ? undefined : { signal: this.#signal });
       if (pause !== undefined) await pause;
@@ -6345,6 +6388,8 @@ export class TableWriterImpl implements TableWriter {
               referenced: this.#handedOn(columnIds, generate),
               kept: new Set(this.#keptIndexes(columnIds, generate).map((index) => index.id)),
             };
+            const assigns = (columnId: number): boolean =>
+              this.#assigns(columnIds, generate, columnId);
             // Every old version is tombstoned before any new version is inserted (unique-key swaps,
             // trigger and change-feed order, arbiters against old versions rely on it). A delete half
             // whose tombstone keys fit one step runs, with its parent-key checks, in its insert half's
@@ -6362,7 +6407,14 @@ export class TableWriterImpl implements TableWriter {
                   plan.count,
                 ),
                 () => {
-                  this.#parentChecksForChange(removal, columns, rowIds, plan.from, plan.count);
+                  this.#parentChecksForChange(
+                    removal,
+                    columns,
+                    assigns,
+                    rowIds,
+                    plan.from,
+                    plan.count,
+                  );
                 },
               );
             const combined: stepCharges.DeleteStep = { ...removal, combined: true };
@@ -6377,7 +6429,7 @@ export class TableWriterImpl implements TableWriter {
                   rowIds,
                   old,
                   sameKeys: this.#sameKeys(columnIds, generate),
-                  assigns: (columnId) => this.#assigns(columnIds, generate, columnId),
+                  assigns,
                   acts: generate,
                 },
                 slices.length > 1
@@ -6798,6 +6850,7 @@ export class TableWriterImpl implements TableWriter {
   #parentChecksForChange(
     { old, referenced, kept }: stepCharges.DeleteStep,
     next: readonly Vector[],
+    assigns: (columnId: number) => boolean,
     rowIds: readonly number[],
     from = 0,
     take = rowIds.length - from,
@@ -6828,7 +6881,7 @@ export class TableWriterImpl implements TableWriter {
               indexId: index.id,
               key,
               place: need(rowIds[at]),
-              next: { vectors: next, row: at },
+              next: { vectors: next, row: at, assigns },
             });
         }
     }

@@ -611,6 +611,8 @@ export function rowTriggerHooks(options: RowTriggerOptions): RowTriggerHooks {
       let together = statement.unchecked().suspects > 0;
       if (together) for (const entry of noted) if (!("body" in entry)) statement.putBack(entry);
       const inTurn = !together;
+      if (inTurn)
+        await statement.refuseCrossed(noted.flatMap((entry) => ("body" in entry ? [] : [entry])));
       // (The walk meets what the turns add.)
       for (const entry of noted) {
         const pause = pauseIfDue({ signal });

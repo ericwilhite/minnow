@@ -91,6 +91,7 @@
     "next-reused-key": [],
     "next-shared-column": [],
     "next-linked-keys": [],
+    "next-crossed-keys": [],
     "next-constraint-names": [],
     "next-name-scopes": [],
     "next-name-scopes-wide": [],

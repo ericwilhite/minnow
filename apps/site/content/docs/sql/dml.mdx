@@ -138,11 +138,11 @@ The source is a table, a view, or a query. Name its columns after the alias when
 
 One case fails with SQLSTATE `0A000` and changes nothing: a `MERGE` that deletes a row and gives its key to another row, while child rows still reference the deleted row through `ON DELETE CASCADE`, `SET NULL`, or `SET DEFAULT`. The same holds for a child row that such a `MERGE` deletes or clears while its key goes to another child row, when rows of a third table reference it with such an action. Delete the row in a statement of its own first, in the same transaction.
 
-Two more cases differ from PostgreSQL. A `MERGE` that deletes a row and gives another row a key whose child rows then take a `UNIQUE` value of the deleted row's children fails with `23505` and changes nothing; here too, delete the row first. And two foreign keys over one column can reference different keys of the parent table, or two parent tables, so that one child row references two parent rows. When one `UPDATE` changes both, PostgreSQL gives the child row the new key of the parent row that it updated first. Minnow gives it the new key of the parent row that it references through the foreign key declared first; with a trigger on the child table, it can also be the one PostgreSQL takes. The references stay intact either way: when the new key is missing from the other column, the statement fails with `23503` and changes nothing.
+Two more cases differ from PostgreSQL. A `MERGE` that deletes a row and gives another row a key whose child rows then take a `UNIQUE` value of the deleted row's children fails with `23505` and changes nothing; here too, delete the row first. And two foreign keys over one column can reference different keys of the parent table, so that one child row references two parent rows. When one `UPDATE` changes both, PostgreSQL gives the child row the new key of the parent row that it updated first. Minnow gives it the new key of the parent row that it references through the foreign key declared first; with a trigger on the child table, it can also be the one PostgreSQL takes. The references stay intact either way: when the new key is missing from the other column, the statement fails with `23503` and changes nothing.
 
 Take a foreign key over `(x)` and a later one over `(x, y)`, both without `ON UPDATE` or with `CASCADE`. When an `UPDATE` changes both parent columns, PostgreSQL moves `x` first and then refuses the statement with `23503`, as no parent has the new `x` with the old `y`. Minnow can move both columns together and accept the statement. Declare the key over `(x, y)` first if the schema also has to work in PostgreSQL.
 
-Minnow checks unique keys when the statement ends, so one row can take the key that another row of the same `UPDATE` leaves, in any order. One case fails with `23505`, or with the code of the foreign key, and changes nothing: two foreign keys over one column reference different keys of the parent, or two parent tables that the same statement updates, one of them has `SET NULL`, `SET DEFAULT`, `NO ACTION`, or `RESTRICT`, and the row that takes the key is changed first. PostgreSQL refuses that order of rows for every key. Two parent tables that take their keys from the same column of a third table are not affected. A child column that is `UNIQUE`, takes its value from two foreign keys, and is itself referenced can fail with `23505` whatever the actions are, when one row takes the key that another leaves.
+Minnow checks unique keys when the statement ends, so one row can take the key that another row of the same `UPDATE` leaves, in any order. Some schemas with several foreign keys over one column are an exception: see [when two foreign keys write one column](#when-two-foreign-keys-write-one-column).
 
 `ON UPDATE SET DEFAULT` can give a child row the key of a row that the same `MERGE` deletes. Minnow then takes the deleted row as gone before: the statement fails with `23503` and changes nothing, or, when another row took that key, the child row references that one. In PostgreSQL this depends on the order in which the join returns the rows, and the child row can also be deleted or cleared with the deleted row.
 
@@ -173,6 +173,43 @@ CREATE INDEX shipments_order ON shipments (order_id)
 A `NOT ENFORCED` key does not stop another tab from adding a child row with the old key after the `UPDATE`. That row keeps the old key, and there is no error.
 
 After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
+
+### When two foreign keys write one column
+
+A new key can reach one column of a child table over two paths. A schema with tenants often has this shape:
+
+```sql
+CREATE TABLE tenants (id INT PRIMARY KEY);
+CREATE TABLE sites (
+  tenant_id INT REFERENCES tenants (id),
+  site INT,
+  PRIMARY KEY (tenant_id, site)
+);
+CREATE TABLE visits (
+  id INT PRIMARY KEY,
+  tenant_id INT REFERENCES tenants (id),
+  site INT,
+  FOREIGN KEY (tenant_id, site) REFERENCES sites (tenant_id, site)
+);
+```
+
+A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPDATE` can still give one tenant a new ID, or all of them, and all child rows follow. But when it changes several rows and the result could depend on their order, it fails with `0A000` and changes nothing. The error names both foreign keys. That is so when:
+
+- one row takes the key that another changed row had, as when two tenants swap their IDs;
+- a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
+- the paths start from different columns of the changed table, or their shared columns are only a part of its key.
+
+Change the rows one at a time instead. To swap two IDs, use a third one that is free:
+
+```sql
+UPDATE tenants SET id = 3 WHERE id = 1;
+UPDATE tenants SET id = 1 WHERE id = 2;
+UPDATE tenants SET id = 2 WHERE id = 3;
+```
+
+One more case can fail, with `23503` and nothing changed: an `UPDATE` of several rows where a table references the changed table without an `ON UPDATE` clause, and also reaches it through other tables whose keys have `ON UPDATE CASCADE`, and one of these tables has a trigger. Write these keys in one form, all with `CASCADE` or all without a clause.
+
+Two foreign keys can also share a column and reference different keys of one parent table, such as `(x)` and `(x)`, or `(x, y)` and `(y, z)`. If one of them has `SET NULL`, `SET DEFAULT`, `NO ACTION`, or `RESTRICT`, an `UPDATE` fails with `23505`, or with the code of the foreign key, when the row that takes the key of another one is changed first. PostgreSQL refuses that order of rows for every key. A child column that is `UNIQUE`, takes its value from two foreign keys, and is itself referenced can fail with `23505` whatever the actions are, when one row takes the key that another leaves.
 
 ## Bulk writes without SQL parsing
 

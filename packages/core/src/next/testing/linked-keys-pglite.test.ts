@@ -17,9 +17,9 @@
  * orders in which that one leaves first. Minnow checks when the statement ends, so it has to end as
  * PostgreSQL does in one of these orders, whatever the order it changes the rows in.
  *
- * There is one exception: two foreign keys take a column from two keys of the parent, or from two parent
- * tables, and a child has another parent row by each. Then an order that Minnow cannot make up for is
- * refused: with 23505, or by the action that finds the child too early.
+ * There is one exception: two foreign keys take a column from two keys of the parent, and a child has
+ * another parent row by each. Then an order that Minnow cannot make up for is refused: with 23505, or by
+ * the action that finds the child too early. (Two parent tables: crossed-keys-pglite.test.ts.)
  *
  * Limits: no rows that swap their keys. Where all linked keys move the children along, Minnow may move
  * a child as a whole: there it may accept what PostgreSQL refuses. PostgreSQL has no key that follows
@@ -340,115 +340,6 @@ describe.each(seedsFor("next-linked-keys", [0x6c01, 0x6c02, 0x6c03]))("seed %i",
       }
     }
   });
-
-  /** r gives p and q their keys, from one column of its own or from two, and x of c references both. */
-  it.each([4, 5])("foreign keys of one column to two parent tables (part %i)", async (part) => {
-    const random = mulberry32(seed + part * 0x10000);
-    const pick = (n: number): number => Math.floor(random() * n);
-    const one = <T>(values: readonly T[]): T => values[pick(values.length)] as T;
-    const mixed = <T>(values: readonly T[]): T[] => one(orders(values));
-
-    for (let history = 0; history < 25; history++) {
-      reach.beginHistory();
-      const from = one(["k", "u", "u"]);
-      const actions = [null, one(ACTIONS), ...(random() < 0.25 ? [one(ACTIONS)] : [])];
-      if (random() < 0.5) actions[0] = one(ACTIONS);
-      const references = mixed(
-        actions.map((action, n) => ({ action, to: ["p (k)", "q (k)", "r (k)"][n] })),
-      );
-      const unique = random() < 0.5;
-      const values = [10, 20, 30];
-      const ids = [1, 2, 3];
-      let k: number[], u: number[], newK: number[], newU: number[], possible: number[][];
-      do {
-        k = mixed(values);
-        u = mixed(values);
-        newK = mixed([...mixed(values).slice(0, 2), 1010, 1020]).slice(0, 3);
-        newU = random() < 0.7 ? mixed(newK) : mixed([10, 1010, 1020]);
-        const changes = [
-          [k, newK],
-          [u, newU],
-        ] as const;
-        // A row can take a value only after the row that has it.
-        possible = orders(ids).filter((order) =>
-          changes.every(([was, is]) =>
-            is.every((value, taker) => {
-              const holder = was.indexOf(value);
-              return holder < 0 || order.indexOf(holder + 1) <= order.indexOf(taker + 1);
-            }),
-          ),
-        );
-      } while (possible.length === 0);
-      /** Whether a row takes a value that another one had. */
-      const passes = possible.length < orders(ids).length;
-      const children = mixed(values).slice(0, 1 + pick(3));
-      const rows = `VALUES ${children.map((x, n) => tuple([n + 1, x])).join(", ")}`;
-      const setup = (order: readonly number[]): Text[] => [
-        "CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
-        "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE REFERENCES r (k) ON UPDATE CASCADE)",
-        `CREATE TABLE q (id INT PRIMARY KEY, k INT UNIQUE REFERENCES r (${from}) ON UPDATE CASCADE)`,
-        withoutClause(
-          (clause) =>
-            `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 40${unique ? " UNIQUE" : ""}, ${references
-              .map(
-                ({ action, to }) =>
-                  `FOREIGN KEY (x) REFERENCES ${String(to)}${action === null ? clause : ` ON UPDATE ${action}`}`,
-              )
-              .join(", ")})`,
-        ),
-        `CREATE TABLE g (id INT PRIMARY KEY, x INT${unique ? " REFERENCES c (x) ON UPDATE CASCADE" : ""})`,
-        `INSERT INTO r VALUES ${[...order.map((id) => tuple([id, k[id - 1] ?? 0, u[id - 1] ?? 0])), "(4, 40, 40)"].join(", ")}`,
-        "INSERT INTO p SELECT id, k FROM r",
-        `INSERT INTO q SELECT id, ${from} FROM r`,
-        `INSERT INTO c ${rows}`,
-        `INSERT INTO g ${unique ? rows : "VALUES (1, 1)"}`,
-      ];
-      const byRow = (next: readonly number[]): string =>
-        `CASE id ${next.map((value, n) => `WHEN ${String(n + 1)} THEN ${String(value)}`).join(" ")} END`;
-      const sql = `UPDATE r SET k = ${byRow(newK)}, u = ${byRow(newU)} WHERE id < 4`;
-      const tables = ["c", "g", "p", "q"];
-      const expected = [];
-      for (const order of passes ? possible : [ids])
-        expected.push(await postgresRuns(pg, setup(order), sql, tables));
-
-      const whole = actions.every((action) => action === null || action === "CASCADE");
-      for (const way of WAYS) {
-        const { state, before, rows: found } = await minnowRuns(way, setup(ids), sql, tables);
-        const about = `${way}, ${state}, PostgreSQL ${expected.map((each) => each.state).join(" or ")}: seed ${String(seed)} part ${String(part)} history ${String(history)}\n${[...setup(ids).map(inMinnow), sql].join(";\n")}`;
-        if (state !== "ok") expect(found, about).toEqual(before);
-        const same = expected.filter((each) => each.state === state);
-        if (whole) {
-          // A child with two parent rows ends with one of the two (docs, sql/dml.mdx).
-          expect(["ok", "23503", "23505"], about).toContain(state);
-          const [c = [], , p = [], q = []] = found;
-          if (state === "ok")
-            for (const [, x] of c)
-              for (const parent of [p, q])
-                expect(x === null || parent.some(([, key]) => key === x), about).toBe(true);
-          continue;
-        }
-        // Two rows of r may give a child its two parents: an order that PostgreSQL cannot run.
-        if (state !== "ok" && passes && from === "u") {
-          expect(state.startsWith("23"), about).toBe(true);
-          if (expected.some((each) => each.state === "ok"))
-            reach.reach("two parent tables, refused for the order of the rows");
-          continue;
-        }
-        // A UNIQUE reference has two writers.
-        if (state === "23505" && passes && unique) continue;
-        expect(same.length, about).toBeGreaterThan(0);
-        if (state !== "ok") continue;
-        if (!same.some((each) => JSON.stringify(each.rows) === JSON.stringify(found)))
-          expect(found, about).toEqual(same[0]?.rows);
-        if (passes)
-          reach.reach(
-            from === "u"
-              ? "two parent tables, a key is passed along"
-              : "two parent tables, one source, a key is passed along",
-          );
-      }
-    }
-  });
 });
 
 const P = "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE, UNIQUE (k, u))";
@@ -667,81 +558,6 @@ it("a key passed along to a UNIQUE pair that two foreign keys write", async () =
   expect(expected.state).toBe("ok");
   for (const way of WAYS)
     expect(await minnowRuns(way, setup, sql, ["p", "c"]), way).toMatchObject(expected);
-});
-
-/**
- * Row 2 changes first: child 1 takes the 20 that child 2 still has. Row 3 then moves the children off
- * 20 by the other key, of another parent table, and grandchild 1 is not to go with grandchild 2.
- */
-it("a UNIQUE column with keys of two parent tables gives no grandchild a wrong value", async () => {
-  const parent = (name: string, column: string): string =>
-    `CREATE TABLE ${name} (id INT PRIMARY KEY, k INT UNIQUE REFERENCES r (${column}) ON UPDATE CASCADE)`;
-  const setup: Text[] = [
-    "CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
-    parent("p", "k"),
-    parent("q", "u"),
-    "CREATE TABLE c (id INT PRIMARY KEY, x INT UNIQUE, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE SET NULL, FOREIGN KEY (x) REFERENCES q (k) ON UPDATE CASCADE)",
-    "CREATE TABLE g (id INT PRIMARY KEY, x INT REFERENCES c (x) ON UPDATE CASCADE)",
-    "INSERT INTO r VALUES (1, 20, 30), (2, 10, 20), (3, 30, 10)",
-    "INSERT INTO p VALUES (1, 20), (2, 10), (3, 30)",
-    "INSERT INTO q VALUES (1, 30), (2, 20), (3, 10)",
-    "INSERT INTO c VALUES (1, 10), (2, 20)",
-    "INSERT INTO g VALUES (1, 10), (2, 20)",
-  ];
-  const sql =
-    "UPDATE r SET k = CASE id WHEN 1 THEN 1010 WHEN 2 THEN 1020 ELSE 20 END, u = CASE id WHEN 1 THEN 20 WHEN 2 THEN 1010 ELSE 1020 END";
-  for (const way of WAYS) {
-    const { state, before, rows } = await minnowRuns(way, setup, sql, ["c", "g"]);
-    expect(state, way).toBe("23505");
-    expect(rows, way).toEqual(before);
-  }
-});
-
-/** Child 1 has row 1 of p as its parent, and row 2 of q: PostgreSQL clears it where that changes first. */
-it.each([
-  ["SET NULL", null],
-  ["SET DEFAULT", 40],
-])("a child with parents in two tables, by ON UPDATE CASCADE and %s", async (action, value) => {
-  const setup = (order: string): Text[] => [
-    "CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, u INT UNIQUE)",
-    "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE REFERENCES r (k) ON UPDATE CASCADE)",
-    "CREATE TABLE q (id INT PRIMARY KEY, k INT UNIQUE REFERENCES r (u) ON UPDATE CASCADE)",
-    `CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT 40, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE CASCADE, FOREIGN KEY (x) REFERENCES q (k) ON UPDATE ${action})`,
-    `INSERT INTO r VALUES ${order}, (4, 40, 40)`,
-    "INSERT INTO p SELECT id, k FROM r",
-    "INSERT INTO q SELECT id, u FROM r",
-    "INSERT INTO c VALUES (1, 10)",
-  ];
-  const sql =
-    "UPDATE r SET k = CASE id WHEN 1 THEN 20 ELSE 1030 END, u = CASE id WHEN 1 THEN 20 ELSE 1020 END WHERE id < 3";
-  const accepted = await postgresRuns(pg, setup("(2, 20, 10), (1, 10, 20)"), sql, ["c"]);
-  expect(accepted).toEqual({ state: "ok", rows: [[[1, value]]] });
-  for (const way of WAYS) {
-    const { state, before, rows } = await minnowRuns(way, setup("(1, 10, 20), (2, 20, 10)"), sql, [
-      "c",
-    ]);
-    expect(state, way).toBe("23505");
-    expect(rows, way).toEqual(before);
-  }
-});
-
-/** Both parents of a child take their key from one row: the order of the rows does not matter. */
-it("a child with parents in two tables that one row gives their keys", async () => {
-  const setup = (order: string): Text[] => [
-    "CREATE TABLE r (k INT PRIMARY KEY)",
-    "CREATE TABLE p (k INT PRIMARY KEY REFERENCES r (k) ON UPDATE CASCADE)",
-    "CREATE TABLE q (k INT PRIMARY KEY REFERENCES r (k) ON UPDATE CASCADE)",
-    "CREATE TABLE c (id INT PRIMARY KEY, x INT, FOREIGN KEY (x) REFERENCES p (k) ON UPDATE CASCADE, FOREIGN KEY (x) REFERENCES q (k) ON UPDATE SET NULL)",
-    `INSERT INTO r VALUES ${order}`,
-    "INSERT INTO p SELECT k FROM r",
-    "INSERT INTO q SELECT k FROM r",
-    "INSERT INTO c VALUES (1, 10), (2, 20)",
-  ];
-  const sql = "UPDATE r SET k = CASE k WHEN 10 THEN 20 ELSE 1020 END";
-  const expected = await postgresRuns(pg, setup("(20), (10)"), sql, ["c"]);
-  expect(expected.state).toBe("ok");
-  for (const way of WAYS)
-    expect(await minnowRuns(way, setup("(10), (20)"), sql, ["c"]), way).toMatchObject(expected);
 });
 
 /** Only a parent table that the statement writes can move a child off the key it took. */

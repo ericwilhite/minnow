@@ -94,6 +94,9 @@ for (const seed of seedsFor("next-follow-visited-bitmap", [0xb685, 0xb686]))
                   hadInBoth: async () => {
                     throw new Error("No parent key read in ledger bookkeeping proof");
                   },
+                  parentKeyChanged: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
                   missingParentRefusal: async () => {
                     throw new Error("No parent key read in ledger bookkeeping proof");
                   },

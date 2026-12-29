@@ -555,22 +555,25 @@ export class NativeCommandChecks {
   }
 
   /** Unchanged and NULL OLD keys have no RI action. Save equality bytes in prepaid
-   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. */
+   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode.
+   * `columnId`: asks about this column of the key alone. */
   parentKeyChanged(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
+    columnId?: number,
   ): Promise<boolean> {
     return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        old = await this.#key(row, index, index.columnIds, stop, "old"),
+        columnIds = columnId === undefined ? index.columnIds : [columnId],
+        old = await this.#key(row, index, columnIds, stop, "old"),
         previous = this.#previous ?? invalid();
       if (!old) return false;
       if (old.length > previous.length) invalid();
       previous.set(old);
       const length = old.length,
-        next = await this.#key(row, index, index.columnIds, stop, "new");
+        next = await this.#key(row, index, columnIds, stop, "new");
       if (next?.length !== length) return true;
       for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
       return false;
