@@ -85,8 +85,12 @@ for (const [store, count, cache, [file, slow, starts, within]] of [
 ] as const)
   test(`${store}: ${String(count)} new tab(s) work though the worker file ${file}, and ${cache}`, async ({
     context,
+    browserName,
   }) => {
     test.setTimeout(300_000);
+    // Firefox sends the second worker's request 6 s late, as the first download still runs: its
+    // 30 s end just before the file is there, and the third try works.
+    const late = browserName === "firefox" && cache === "may not be fetched by the page";
     await withApp(context, store, current, async (app) => {
       app.site.slow.set(current.worker, slow);
       if (cache === "may be cached") app.site.cacheable.add(current.worker);
@@ -108,8 +112,10 @@ for (const [store, count, cache, [file, slow, starts, within]] of [
       note("requests for its file, s", downloads(app, opened));
       for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
       expect(answered(), "every tab works in the end").toBe(true);
-      expect.soft(app.starts(current), "starts of the worker").toBe(starts);
-      expect.soft(Math.max(...first), "first answer of the last tab").toBeLessThan(within * 1_000);
+      expect.soft(app.starts(current), "starts of the worker").toBe(late ? 3 : starts);
+      expect
+        .soft(Math.max(...first), "first answer of the last tab")
+        .toBeLessThan((late ? 90 : within) * 1_000);
       for (const tab of tabs) expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
       await app.audit("a", [current]);
     });
@@ -192,6 +198,82 @@ for (const store of ["opfs", "indexeddb"] as const) {
           await app.audit("new", [older, next]);
         });
       });
+
+  // No browser under Playwright keeps a page in the back/forward cache, so the events are the test's
+  // own, and the page asks for nothing until it is back, as it runs no code there.
+  for (const [left, back] of [
+    ["pagehide", "pageshow"],
+    ["freeze", "resume"],
+  ] as const)
+    test(`${store}: ${left} ends the look at a slow worker file beside an older tab, and ${back} starts it again`, async ({
+      context,
+      browserName,
+    }) => {
+      test.setTimeout(120_000);
+      await context.addInitScript(() => {
+        const running = new Set<Worker>();
+        Object.assign(window, { running });
+        window.Worker = class extends Worker {
+          constructor(url: string | URL, options?: WorkerOptions) {
+            super(url, options);
+            running.add(this);
+          }
+          override terminate() {
+            running.delete(this);
+            super.terminate();
+          }
+        };
+      });
+      await withApp(context, store, current, async (app) => {
+        await app.open("old", { work: "write", whenSuperseded: "prompt" });
+        await app.answers("old", current);
+        app.site.deploy(otherProtocol);
+        app.site.slow.set(otherProtocol.worker, { ms: 40_000 });
+        const opened = Date.now();
+        const page = await app.open("new");
+        const running = () =>
+          page.evaluate(() => (window as unknown as { running: Set<Worker> }).running.size);
+        const dispatch = (type: string) =>
+          page.evaluate((name) => {
+            (window as TabWindow).minnowTab?.stop();
+            if (name.startsWith("page"))
+              dispatchEvent(new PageTransitionEvent(name, { persisted: true }));
+            else document.dispatchEvent(new Event(name));
+          }, type);
+        // The page requests the file too after 15 s.
+        await page.waitForTimeout(18_000);
+        expect([await running(), app.starts(otherProtocol)]).toEqual([1, 1]);
+
+        await dispatch(left);
+        await page.waitForTimeout(3_000);
+        note("workers that still run in the page that was left", await running());
+        note("requests for its file, s", downloads(app, opened));
+        expect.soft(await running(), "workers of the page that was left").toBe(0);
+        // Firefox and WebKit finish the download of a worker that was ended.
+        const open = app.site.downloads.filter(
+          ({ by, to }) => to === undefined && (by !== "worker" || browserName === "chromium"),
+        );
+        expect.soft(open.length, "requests of the page that was left").toBe(0);
+        await page.waitForTimeout(3_000);
+        expect(app.starts(otherProtocol), "a page that was left starts nothing").toBe(1);
+        note("longest pause of the older tab, ms", longestPause(app, "old", opened));
+        expect(longestPause(app, "old", opened), "pause of the older tab").toBeLessThan(1_000);
+        expect(told(app, "old", opened), "told to the older tab").toEqual([]);
+
+        app.site.slow.delete(otherProtocol.worker);
+        const returned = Date.now();
+        await dispatch(back);
+        await page.evaluate(() => (window as TabWindow).minnowTab?.ids());
+        const ms = Date.now() - returned;
+        note("first answer after the return, ms", ms);
+        // Firefox holds a request back while an older one for the same file still runs.
+        expect(ms, "first answer after the return").toBeLessThan(
+          browserName === "firefox" ? 45_000 : 5_000,
+        );
+        await app.refused("old", "protocol");
+        await app.audit("new", [current]);
+      });
+    });
 
   test(`${store}: a first tab that stops as its worker starts does not hold up the next ones`, async ({
     context,
