@@ -6945,6 +6945,34 @@ export const GROUPING_SET_ROW_REACH = [
   "one repeated set",
 ] as const;
 
+/**
+ * What grouping-set-rows-pglite.test.ts must reach with a primary key in every set, which
+ * determines the other columns of its table.
+ */
+export const GROUPING_SET_KEY_ROWS = [
+  "one table",
+  "an inner join",
+  "a join that uses a column",
+  "an outer join",
+] as const;
+
+export const GROUPING_SET_KEY_COLUMNS = [
+  "a column",
+  "a quoted name",
+  "a column beside a key that a set leaves out",
+  "a whole row",
+  "a column of the other table",
+] as const;
+
+export const GROUPING_SET_KEY_REACH = [
+  ...GROUPING_SET_KEY_ROWS,
+  ...GROUPING_SET_KEY_COLUMNS,
+  "a volatile condition",
+  "a stable condition",
+  "a view with a volatile function that is not read",
+  "a set that leaves out a selected key",
+] as const;
+
 /** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
 export const GROUPING_SET_SUBQUERY_CONDITIONS = [
   "a count",

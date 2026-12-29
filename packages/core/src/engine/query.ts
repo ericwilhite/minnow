@@ -42,6 +42,7 @@ import {
   rememberRowObject,
   rowObjectSource,
   rememberRewrite,
+  rewriteSource,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -153,6 +154,7 @@ import {
   type OptimizeOptions,
 } from "./optimizer.js";
 import { separateAliases } from "./alias-scopes.js";
+import { isPreserved } from "./subquery-places.js";
 import { rejectRepeatedColumnReferences, sourceNames } from "./repeated-columns.js";
 import { boundedJsonText } from "./sql-domains.js";
 
@@ -3606,12 +3608,60 @@ export function expandRowReferences(
   return cloned;
 }
 
+/** Column names of a FROM entry that determine others of it: a primary key and its row. */
+interface KeyDependency {
+  readonly key: readonly string[];
+  readonly columns: readonly string[];
+}
+
+/**
+ * What the keys of a FROM entry determine. The volatile rows of grouping sets hold the columns of
+ * several entries (`shareVolatileRows`), and the key of each still determines its columns there.
+ */
+function keyDependencies(
+  source: TableSource,
+  keyColumns: (table: string) => readonly string[] | undefined,
+  tableColumns: (table: string) => readonly string[] | undefined,
+): KeyDependency[] {
+  if (source.cte?.ofGroups === true) {
+    const { base, joins, select } = source.cte.body;
+    return [base, ...joins].flatMap((entry) => {
+      const outputs = (name: string): string[] =>
+        select.flatMap(({ expression, alias }) => {
+          if (expression.kind !== "column") return [];
+          const parts = columnExprParts(expression);
+          const qualifier = parts?.qualifier ?? (joins.length === 0 ? entry.alias : undefined);
+          return parts?.column === name && qualifier === entry.alias ? [alias] : [];
+        });
+      const rowOf = select.flatMap(({ expression, alias }) =>
+        rowObjectSource(expression) === entry.alias ? [alias] : [],
+      );
+      return keyDependencies(entry, keyColumns, tableColumns).flatMap(({ key, columns }) => {
+        const keys = key.map((name) => outputs(name)[0]);
+        return keys.every((name) => name !== undefined)
+          ? [{ key: keys, columns: [...columns.flatMap(outputs), ...rowOf] }]
+          : [];
+      });
+    });
+  }
+  const plain =
+    source.derived === undefined &&
+    source.union === undefined &&
+    source.windowed === undefined &&
+    source.recursive === undefined &&
+    source.cte === undefined &&
+    source.columnAliases === undefined;
+  const key = plain ? keyColumns(source.table) : undefined;
+  if (key === undefined || key.length === 0) return [];
+  return [{ key, columns: tableColumns(source.table) ?? key }];
+}
+
 /**
  * PostgreSQL's functional-dependency rule (SQL:2003 T301): once a table's whole primary key is
  * in GROUP BY, any other column of that table may appear ungrouped, because the key determines
  * the row. Minnow's executors group by the listed expressions only, so such a column is added
  * to GROUP BY here — the groups are unchanged, since the key already separates every row — and
- * the containment check then accepts it. Only plain table sources with a declared key
+ * the containment check then accepts it. Only the columns of plain tables with a declared key
  * qualify; a derived table exposes no key. Returns the same plan when nothing needed adding.
  */
 export function extendGroupByWithKeyDependents(
@@ -3676,17 +3726,10 @@ export function extendGroupByWithKeyDependents(
     };
     const selectAliases = new Set(block.select.map((item) => item.alias));
     const additions: Expression[] = [];
-    for (const source of sources) {
-      const plain =
-        source.derived === undefined &&
-        source.union === undefined &&
-        source.windowed === undefined &&
-        source.recursive === undefined &&
-        source.columnAliases === undefined;
-      if (!plain) continue;
-      const key = keyColumns(source.table);
-      if (key === undefined || key.length === 0) continue;
-      const columns = tableColumns(source.table) ?? key;
+    const dependencies = sources.flatMap((source) =>
+      keyDependencies(source, keyColumns, tableColumns).map((found) => ({ source, ...found })),
+    );
+    for (const { source, key, columns } of dependencies) {
       const keyGrouped = key.every((column) =>
         block.groupBy.some((expr) => groupMatchesSourceColumn(expr, source, columns, column)),
       );
@@ -3730,9 +3773,12 @@ export function extendGroupByWithKeyDependents(
           for (const read of outsideColumns(expression.block)) collect(read, insideAggregate);
           return;
         }
+        // The MIN of a grouping set's NULL key only keeps it grouped: its columns are read as keys.
         const aggregate =
           insideAggregate ||
-          (expression.kind === "call" && aggregateNames.has(expression.name as AggregateName));
+          (expression.kind === "call" &&
+            aggregateNames.has(expression.name as AggregateName) &&
+            rewriteSource(expression) !== 4);
         childExpressions(expression).forEach((child) => collect(child, aggregate));
       };
       for (const item of block.select) collect(item.expression, false);
@@ -12008,6 +12054,28 @@ function groupsVolatileRows(parts: SelectBlockParts): boolean {
   );
 }
 
+/** Whether a query with grouping sets reads a view with a volatile function. */
+function groupsVolatileViews(parts: SelectBlockParts): boolean {
+  if (volatileRelations === undefined || volatileRelations.size === 0) return false;
+  const names = new Set([...volatileRelations].map((name) => name.toLowerCase()));
+  const reads = (block: CompiledQuery): boolean => {
+    let found = [block.base, ...block.joins].some(({ table }) => names.has(table.toLowerCase()));
+    const visit = (expression: Expression): void => {
+      if (found) return;
+      if (expression.kind === "subquery" || expression.kind === "exists")
+        found = reads(expression.block);
+      else childExpressions(expression).forEach(visit);
+    };
+    forEachBlockExpression(block, visit);
+    forEachNestedBlock(block, (nested) => {
+      found ||= reads(nested);
+    });
+    return found;
+  };
+  const { select, having, orderBy, groupingSets = [] } = parts;
+  return reads({ ...groupedRows(parts), select, having, orderBy, groupBy: groupingSets.flat() });
+}
+
 /**
  * A query with several grouping sets whose rows, keys or aggregated values are volatile, over a
  * shared CTE of its FROM and WHERE. Each set is a query of its own, and PostgreSQL computes the
@@ -12041,6 +12109,17 @@ function shareVolatileRows(
   );
   const alias = mint("grouping sets rows", nextSequence());
   const slots = new Map<string, number>();
+  /** The position a quoted name was bound to, where its entry has the name more than once. */
+  const position = (expression: Expression): ReturnType<typeof rowFieldSource> => {
+    const field = rowFieldSource(expression);
+    const source = sources.find((entry) => entry.alias === field?.qualifier);
+    if (field === undefined || source === undefined) return field;
+    const names = source.columnAliases ?? sourceWildcardColumns(source, lookupCols);
+    const name = names?.[field.ordinal];
+    return name !== undefined && names?.filter((other) => other === name).length === 1
+      ? undefined
+      : field;
+  };
   const column = (expression: Expression): Expression => {
     const field = rowFieldSource(expression);
     const identity = JSON.stringify([encodeQueryIdentity(expression), field ?? null]);
@@ -12067,11 +12146,19 @@ function shareVolatileRows(
     if (aggregated && expressionHasVolatileOrSequenceCall(expression))
       return column(normalize(expression));
     if (expression.kind === "column") {
-      if (rowFieldSource(expression) !== undefined) return column(expression);
+      if (position(expression) !== undefined) return column(expression);
       return isRowColumn(expression) ? column(normalize(expression)) : expression;
     }
-    if (rowObjectSource(expression) !== undefined) {
-      return sourceAliases.has(rowObjectSource(expression) ?? "") ? column(expression) : expression;
+    const row = rowObjectSource(expression);
+    if (row !== undefined) {
+      const at = sources.findIndex((source) => source.alias === row);
+      if (at < 0) return expression;
+      // A row outside the aggregates is grouped by its columns. One of an outer join can be NULL,
+      // which only the row itself says.
+      if (aggregated || !isPreserved(rows, at)) return column(expression);
+      const fields = mapChildExpressions(expression, onRow);
+      rememberJsonCall(fields, "ROW_VALUE");
+      return fields;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       const copy = copyLowered(expression);
@@ -12466,6 +12553,8 @@ function desugarGroupingSets(
             rememberRewrite(5, synth);
             return synth;
           }
+          // Its columns are not the keys, so a whole row keeps the values a set leaves out.
+          if (rowObjectSource(expression) !== undefined) return expression;
           if (expression.kind === "column" && ownership !== undefined) {
             const colParts = columnExprParts(expression);
             if (colParts !== undefined && colParts.qualifier === undefined) {
@@ -13228,10 +13317,7 @@ function lowerSelectBlock(
       return pendingSelectBlock(parts);
     }
     // The rows are computed once then (shareVolatileRows), which needs the columns and the views.
-    if (
-      columnsOf === undefined &&
-      (groupsVolatileRows(parts) || (volatileRelations?.size ?? 0) > 0)
-    ) {
+    if (columnsOf === undefined && (groupsVolatileRows(parts) || groupsVolatileViews(parts))) {
       return pendingSelectBlock(parts);
     }
     const sourceByAlias = new Map(sources.map((source) => [source.alias, source]));

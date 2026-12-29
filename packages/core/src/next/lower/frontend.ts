@@ -624,6 +624,21 @@ function bindQuotedIdentifiers(
   for (const order of plan.orderBy) visit(order.expression, "prefer");
 }
 
+/** Groups `plan` by the columns that a grouped primary key determines, where it reads them. */
+function extendGroupBy(
+  plan: CompiledQuery,
+  front: FrontEndCatalog,
+  columnsOf: (name: string) => readonly string[] | undefined,
+): CompiledQuery {
+  if (front.keys.size === 0) return plan;
+  return extendGroupByWithKeyDependents(
+    plan,
+    (name) => front.keys.get(name),
+    columnsOf,
+    outsideColumns,
+  );
+}
+
 /** Whether `root` refers to a CTE computed once. */
 function holdsSharedCte(root: CompiledQuery): boolean {
   let found = false;
@@ -725,13 +740,9 @@ function prepareTypedQuery(
     ),
   ]);
   if (rowLocking !== undefined) plan.rowLocking = rowLocking;
-  if (front.keys.size > 0)
-    plan = extendGroupByWithKeyDependents(
-      plan,
-      (name) => front.keys.get(name),
-      columnsOf,
-      outsideColumns,
-    );
+  const groupKeyDependents = (query: CompiledQuery): CompiledQuery =>
+    extendGroupBy(query, front, columnsOf);
+  plan = groupKeyDependents(plan);
   let typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
   const nestedOption = options?.nested === true ? { nested: true as const } : undefined;
@@ -745,8 +756,11 @@ function prepareTypedQuery(
   };
   const unbound = plan;
   plan = bindNativePendingSelectShapes(plan, columnsOf, nestedOption, typeOf);
-  if (plan !== unbound) declareNewCtes();
+  const boundLate = plan !== unbound;
+  if (boundLate) declareNewCtes();
   plan = expandRowReferences(plan, columnsOf);
+  // The groups of a query that waited for the schemas exist only now.
+  if (boundLate) plan = groupKeyDependents(plan);
   plan = mergeJoinColumns(plan, columnsOf, typeOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
@@ -892,18 +906,14 @@ function prepareNestedBlock(
   if (front.views.size > 0) b = expandViewsDeep(b);
   bindQuotedIdentifiers(b, columnsOf, null, true);
   rejectRepeatedColumnReferences(b, columnsOf);
-  if (front.keys.size > 0) {
-    b = extendGroupByWithKeyDependents(
-      b,
-      (name) => front.keys.get(name),
-      columnsOf,
-      outsideColumns,
-    );
-  }
+  b = extendGroupBy(b, front, columnsOf);
   const typeOf = (tableName: string, columnName: string): MergedJoinType | undefined =>
     front.columnTypes.get(tableName)?.get(columnName);
+  const unbound = b;
   b = bindNativePendingSelectShapes(b, columnsOf, { nested: true }, typeOf);
+  const boundLate = b !== unbound;
   b = expandRowReferences(b, columnsOf, named);
+  if (boundLate) b = extendGroupBy(b, front, columnsOf);
   b = mergeJoinColumns(b, columnsOf, typeOf);
   b = expandSourceColumnAliases(b, columnsOf);
   b = expandNaturalJoins(b, columnsOf);

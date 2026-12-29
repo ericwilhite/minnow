@@ -477,6 +477,9 @@ written by 0.x or a beta are refused and left unchanged.
     each set. The rows are now computed once.
   - `ROLLUP`, `CUBE`, and `GROUPING SETS` with a repeated column name, such as
     `SELECT region, COUNT(a), COUNT(b)`. The name of the later column ended in hidden characters.
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` that have the primary key of a table in every set and select
+    another column of it, after `JOIN ... USING` or in an expression with a key that a set leaves out.
+    The query was refused with `42803`.
   - `SELECT DISTINCT` of an `EXISTS (SELECT * ...)` with more `EXISTS` inside it.
   - Names that differ only in case, and an alias that is used again inside a subquery or a join.
   - Conditions with a subquery on renamed columns, or on a column with a dot in its name.

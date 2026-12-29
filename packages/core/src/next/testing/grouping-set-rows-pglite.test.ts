@@ -4,12 +4,18 @@
  * once for each set. The numbers of a sequence say which rows a set grouped, and what the sequence
  * gives next says how many were computed. PGlite is the oracle. (Conditions with subqueries:
  * grouping-set-subqueries-pglite.test.ts.)
+ *
+ * A primary key in every set determines the other columns of its table, so they can be selected
+ * ("GROUP BY Clause" in PostgreSQL's SELECT reference), also from rows that are computed once.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import {
+  GROUPING_SET_KEY_COLUMNS,
+  GROUPING_SET_KEY_REACH,
+  GROUPING_SET_KEY_ROWS,
   GROUPING_SET_ROW_REACH,
   GROUPING_SET_ROW_READERS,
   GROUPING_SET_ROW_SOURCES,
@@ -20,6 +26,9 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 type Reached = (typeof GROUPING_SET_ROW_REACH)[number];
 type Source = (typeof GROUPING_SET_ROW_SOURCES)[number];
+type KeyReached = (typeof GROUPING_SET_KEY_REACH)[number];
+type KeyRows = (typeof GROUPING_SET_KEY_ROWS)[number];
+type KeyColumn = (typeof GROUPING_SET_KEY_COLUMNS)[number];
 
 const STATEMENTS = 300;
 const SETUP = [
@@ -27,6 +36,8 @@ const SETUP = [
   "CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER, k INTEGER)",
   "INSERT INTO t SELECT i, i % 4, CASE WHEN i % 7 > 0 THEN i % 3 END FROM generate_series(1, 23) x(i)",
   "INSERT INTO u SELECT i, i % 5, i % 2 FROM generate_series(1, 11) x(i)",
+  'CREATE TABLE w (id INTEGER PRIMARY KEY, n INTEGER, "Mixed" INTEGER, c INTEGER)',
+  "INSERT INTO w SELECT i, i % 3, CASE WHEN i % 5 > 0 THEN i % 2 END, i * 10 FROM generate_series(1, 9) x(i)",
 ];
 /** The rows of `t` in the order of their keys, which the sequence numbers. */
 const ORDERED = "SELECT * FROM t ORDER BY id";
@@ -191,6 +202,73 @@ it.each(seedsFor("next-grouping-set-rows", [0x9c01, 0x9c02]))(
   },
   120_000,
 );
+
+/** FROM, with the rows `x` of `w`, and `y`, whose key is a part of every set as well. */
+const KEY_ROWS: Readonly<Record<KeyRows, string>> = {
+  "one table": "w x",
+  "an inner join": "w x JOIN u y ON y.id = x.id AND y.n > 0",
+  "a join that uses a column": "w x JOIN u y USING (id)",
+  "an outer join": "w x LEFT JOIN u y ON y.id = x.id AND y.n > 1",
+};
+const KEY_COLUMNS: Readonly<Record<KeyColumn, string>> = {
+  "a column": "x.c",
+  "a quoted name": 'x."Mixed"',
+  "a column beside a key that a set leaves out": "x.c + coalesce(x.n, 1000)",
+  "a whole row": "(to_jsonb(x)->>'n')::integer",
+  "a column of the other table": "y.k",
+};
+const keyStatements = fc.record({
+  rows: fc.constantFrom(...GROUPING_SET_KEY_ROWS),
+  columns: fc.uniqueArray(fc.constantFrom(...GROUPING_SET_KEY_COLUMNS), {
+    minLength: 1,
+    maxLength: 3,
+  }),
+  sets: fc.array(fc.subarray(["x.n", 'x."Mixed"']), { minLength: 2, maxLength: 3 }),
+  condition: fc.constantFrom("random() >= 0", "now() > TIMESTAMPTZ '2000-01-01 00:00:00+00'", ""),
+  unread: fc.boolean(),
+});
+
+it.each(seedsFor("next-grouping-set-keys", [0x9c11, 0x9c12]))(
+  "selects the columns that a primary key in every set determines, as PostgreSQL does (seed %i)",
+  async (seed) => {
+    const reach = createReach<KeyReached>("grouping sets with a key", GROUPING_SET_KEY_REACH);
+    const property = fc.asyncProperty(keyStatements, async (drawn) => {
+      const joined = drawn.rows !== "one table";
+      const columns = drawn.columns.filter(
+        (column) => joined || column !== "a column of the other table",
+      );
+      fc.pre(columns.length > 0);
+      reach.beginHistory();
+      const sets = drawn.sets.map(
+        (extra) => `(${["x.id", ...(joined ? ["y.id"] : []), ...extra].join(", ")})`,
+      );
+      const sql = `SELECT x.id, ${columns.map((column) => KEY_COLUMNS[column]).join(", ")}, x.n, count(*) FROM ${KEY_ROWS[drawn.rows]} ${drawn.condition === "" ? "" : `WHERE ${drawn.condition}`} GROUP BY GROUPING SETS (${sets.join(", ")})`;
+      await both("DROP VIEW IF EXISTS unread");
+      if (drawn.unread) await both("CREATE VIEW unread AS SELECT id, random() AS r FROM u");
+      expect(await actual(sql), sql).toEqual(await expected(sql));
+      reach.reach(drawn.rows);
+      for (const column of columns) reach.reach(column);
+      if (drawn.condition.startsWith("random")) reach.reach("a volatile condition");
+      if (drawn.condition.startsWith("now")) reach.reach("a stable condition");
+      if (drawn.unread) reach.reach("a view with a volatile function that is not read");
+      if (drawn.sets.some((extra) => !extra.includes("x.n")))
+        reach.reach("a set that leaves out a selected key");
+    });
+    await fc.assert(property, { seed, numRuns: 150 });
+    await both("DROP VIEW IF EXISTS unread");
+    reach.assertReached();
+  },
+  120_000,
+);
+
+it("refuses a column that no key of every set determines (42803)", async () => {
+  for (const condition of ["TRUE", "random() >= 0"])
+    for (const sets of ["(x.id), (x.n)", '(x.n), (x.n, x."Mixed")']) {
+      const sql = `SELECT x.c, count(*) FROM w x WHERE ${condition} GROUP BY GROUPING SETS (${sets})`;
+      await expect(pg.query(sql), sql).rejects.toMatchObject({ code: "42803" });
+      await expect(db.execute(sql), sql).rejects.toMatchObject({ sqlState: "42803" });
+    }
+});
 
 // PostgreSQL may sort the rows again for a set, and then computes what an aggregate reads again.
 it.each([

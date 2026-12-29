@@ -337,7 +337,7 @@ const allOf = (nodes: readonly Expression[]): Expression | undefined =>
   );
 
 /** Whether every row of the source at `position` is a row of its own, never one of NULLs. */
-function isPreserved(block: CompiledQuery, position: number): boolean {
+export function isPreserved(block: CompiledQuery, position: number): boolean {
   if (block.joins.some((join) => join.full === true)) return false;
   return position === 0 || block.joins[position - 1]?.kind === "inner";
 }
