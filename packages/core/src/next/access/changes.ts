@@ -6,6 +6,17 @@ import type { ByteBudget } from "../storage/extents.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
 import type { KeyChangeRun } from "./key-changes.js";
 import { KEY_FORWARDS_TABLE_ID } from "./key-forwards.js";
+import {
+  LIVE_IMAGE_BYTE_LIMIT,
+  LIVE_IMAGE_ROW_LIMIT,
+  mergeTableRowImages,
+  WatchedColumns,
+  type LiveRowImageBatch,
+  type StatementLiveImages,
+  type TableRowImages,
+} from "./live-images.js";
+
+export type { LiveRowImageBatch, StatementLiveImages, TableRowImages } from "./live-images.js";
 
 /**
  * The keys one statement changed, for live results that follow their rows while no forwards are
@@ -38,6 +49,8 @@ export interface CommittedChange {
   readonly replacement: boolean;
   /** Globally dirty, never an empty set of effects. */
   readonly unknown: boolean;
+  /** Per-table captured row images for watched tables, borrowed until the listener returns. */
+  readonly rowImages?: ReadonlyMap<number, TableRowImages> | null;
 }
 
 // Includes two extra fixed frontiers/events and the single deferred dispatch task.
@@ -113,6 +126,7 @@ export class ChangeFeed {
     keyChanges: false,
     replacement: false,
     unknown: false,
+    rowImages: null as ReadonlyMap<number, TableRowImages> | null,
   };
   readonly #queuedTables: number[] = [];
   readonly #dispatchTables: number[] = [];
@@ -125,6 +139,7 @@ export class ChangeFeed {
     keyChanges: false,
     replacement: false,
     unknown: false,
+    rowImages: null as ReadonlyMap<number, TableRowImages> | null,
   };
   readonly #dispatch = {
     lsn: 0,
@@ -135,7 +150,16 @@ export class ChangeFeed {
     keyChanges: false,
     replacement: false,
     unknown: false,
+    rowImages: null as ReadonlyMap<number, TableRowImages> | null,
   };
+  readonly #watched = new WatchedColumns();
+  #pendingImages: Map<number, TableRowImages> | null = null;
+  #pendingImageBytes = 0;
+  #queuedImages: Map<number, TableRowImages> | null = null;
+  #queuedImageBytes = 0;
+  #dispatchImages: Map<number, TableRowImages> | null = null;
+  #dispatchImageBytes = 0;
+  #heldImageBytes = 0;
   #queuedPublication = false;
   #dispatching = false;
   #cancelTask: (() => void) | null = null;
@@ -143,6 +167,12 @@ export class ChangeFeed {
     this.#cancelTask = null;
     if (this.#closed || !this.#queuedPublication) return;
     this.#copy(this.#queued, this.#dispatch);
+    this.#dispatchImages = this.#queuedImages;
+    this.#dispatchImageBytes = this.#queuedImageBytes;
+    this.#dispatch.rowImages = this.#dispatchImages;
+    this.#queuedImages = null;
+    this.#queuedImageBytes = 0;
+    this.#queued.rowImages = null;
     this.#queuedPublication = false;
     this.#dispatching = true;
     // New registrations cannot join this borrowed event, including replacement callbacks.
@@ -158,6 +188,7 @@ export class ChangeFeed {
         }
       }
     } finally {
+      this.#dropDispatchImages();
       this.#dispatching = false;
       // A reentrant close leaves this borrowed dispatch storage funded until callout returns.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- consumer callout can close the feed.
@@ -221,6 +252,44 @@ export class ChangeFeed {
       if (this.#listeners.delete(cell)) this.budget.free(CHANGE_LISTENER_BYTES);
     };
   }
+  /** Whether any gated live query currently watches at least one table. */
+  get hasWatchedTables(): boolean {
+    return this.#watched.hasWatchedTables;
+  }
+  /** Sorted catalog column IDs watched on `tableId`, or `null` when unwatched. */
+  watchedColumns(tableId: number): readonly number[] | null {
+    return this.#watched.columnsOf(tableId);
+  }
+  /** Registers a gated live query's read columns for `tableId`; returns its unregister callback. */
+  watchColumns(tableId: number, columns: readonly number[]): () => void {
+    return this.#watched.watch(tableId, columns);
+  }
+  /** Bytes currently charged for captured live-query row images across all stages. */
+  get imageBytes(): number {
+    return (
+      this.#heldImageBytes +
+      this.#pendingImageBytes +
+      this.#queuedImageBytes +
+      this.#dispatchImageBytes
+    );
+  }
+  /** Charges `bytes` for captured row images of an open transaction; false means widen to unknown. */
+  holdImages(bytes: number): boolean {
+    if (this.#closed) return false;
+    if (bytes <= 0) return true;
+    try {
+      if (!this.budget.allocate(bytes)) return false;
+    } catch {
+      return false;
+    }
+    this.#heldImageBytes += bytes;
+    return true;
+  }
+  releaseImages(bytes: number): void {
+    if (this.#closed || bytes <= 0) return;
+    this.#heldImageBytes -= bytes;
+    this.budget.free(bytes);
+  }
   /** Surviving undo only. Unknown future kinds conservatively widen, never disappear. */
   prepare(
     owner: unknown,
@@ -228,15 +297,22 @@ export class ChangeFeed {
       readonly kind: string;
       readonly tableId?: number;
       readonly rekeys?: StatementRekeys;
+      readonly liveImages?: StatementLiveImages;
+      readonly liveImageCovered?: boolean;
     }>,
   ): void {
     this.#dropPending();
+    this.#dropPendingImages();
     this.#rekeyReset = false;
     this.#prepared = owner;
     this.#event.tableCount = 0;
     this.#event.catalog = this.#event.replacement = this.#event.unknown = false;
     this.#event.keyChanges = false;
+    this.#event.rowImages = null;
     const rekeys: StatementRekeys[] = [];
+    let liveImages: StatementLiveImages[] | null = null;
+    let uncoveredTables: Set<number> | null = null;
+    const trackImages = this.#watched.hasWatchedTables;
     for (const entry of undo) {
       if (entry.tableId === KEY_FORWARDS_TABLE_ID) {
         this.#event.keyChanges = true;
@@ -247,11 +323,20 @@ export class ChangeFeed {
         else rekeys.push(entry.rekeys);
         continue;
       }
+      if (entry.liveImages !== undefined) {
+        liveImages ??= [];
+        liveImages.push(entry.liveImages);
+        continue;
+      }
       switch (entry.kind) {
         case "rows":
         case "deletes":
           if (entry.tableId === undefined) this.#widen();
           else {
+            if (trackImages && entry.liveImageCovered !== true) {
+              uncoveredTables ??= new Set();
+              uncoveredTables.add(entry.tableId);
+            }
             let found = false;
             for (let i = 0; i < this.#event.tableCount; i++)
               if (this.#tables[i] === entry.tableId) found = true;
@@ -277,9 +362,17 @@ export class ChangeFeed {
       }
     }
     this.#prepareRekeys(rekeys);
+    this.#prepareImages(liveImages, uncoveredTables);
   }
   #widen(): void {
     this.#event.unknown = this.#event.keyChanges = true;
+  }
+  /** Releases prepared state of a commit that aborted before `install`. */
+  discard(owner: unknown): void {
+    if (this.#prepared !== owner) return;
+    this.#dropPending();
+    this.#dropPendingImages();
+    this.#prepared = null;
   }
   /** Only field writes: no allocation, IO, observer callout or validation after publication. */
   install(owner: unknown, lsn: number): void {
@@ -288,7 +381,9 @@ export class ChangeFeed {
       this.#widen();
       this.#event.catalog = true;
       this.#rekeyReset = true;
+      this.#dropPendingImages();
     }
+    this.#event.rowImages = this.#pendingImages;
     if (this.#rekeyReset) {
       this.#floor = lsn;
       this.#dropPending();
@@ -362,6 +457,100 @@ export class ChangeFeed {
     this.#floor = this.#event.lsn;
     this.#dropHistory();
   }
+  #dropPendingImages(): void {
+    if (this.#pendingImageBytes > 0) {
+      this.budget.free(this.#pendingImageBytes);
+      this.#pendingImageBytes = 0;
+    }
+    this.#pendingImages = null;
+    this.#event.rowImages = null;
+  }
+  #dropQueuedImages(): void {
+    if (this.#queuedImageBytes > 0) {
+      this.budget.free(this.#queuedImageBytes);
+      this.#queuedImageBytes = 0;
+    }
+    this.#queuedImages = null;
+    this.#queued.rowImages = null;
+  }
+  #dropDispatchImages(): void {
+    if (this.#dispatchImageBytes > 0) {
+      this.budget.free(this.#dispatchImageBytes);
+      this.#dispatchImageBytes = 0;
+    }
+    this.#dispatchImages = null;
+    this.#dispatch.rowImages = null;
+  }
+  /** Transfers committing transaction row images into `#pendingImages` or frees them immediately. */
+  #prepareImages(
+    entries: readonly StatementLiveImages[] | null,
+    uncoveredTables: ReadonlySet<number> | null,
+  ): void {
+    let heldTransfer = 0;
+    if (entries !== null) {
+      for (const item of entries) {
+        heldTransfer += item.bytes;
+        item.bytes = 0;
+      }
+      this.#heldImageBytes -= heldTransfer;
+    }
+    const discardAll =
+      !this.#watched.hasWatchedTables ||
+      this.#event.catalog ||
+      this.#event.replacement ||
+      this.#event.unknown ||
+      this.#event.tableCount === 0;
+    if (discardAll) {
+      if (heldTransfer > 0) this.budget.free(heldTransfer);
+      return;
+    }
+    const byTable = new Map<
+      number,
+      { batches: LiveRowImageBatch[]; rowCount: number; bytes: number }
+    >();
+    if (entries !== null) {
+      for (const item of entries) {
+        const batch = item.batch;
+        item.batch = null;
+        if (batch === null) continue;
+        let bucket = byTable.get(item.tableId);
+        if (bucket === undefined) {
+          bucket = { batches: [], rowCount: 0, bytes: 0 };
+          byTable.set(item.tableId, bucket);
+        }
+        bucket.batches.push(batch);
+        bucket.rowCount += batch.count;
+        bucket.bytes += batch.bytes;
+      }
+    }
+    const result = new Map<number, TableRowImages>();
+    let keptBytes = 0;
+    for (let i = 0; i < this.#event.tableCount; i++) {
+      const tableId = this.#tables[i];
+      if (tableId === undefined) continue;
+      const bucket = byTable.get(tableId);
+      if (
+        bucket === undefined ||
+        uncoveredTables?.has(tableId) === true ||
+        bucket.rowCount > LIVE_IMAGE_ROW_LIMIT ||
+        bucket.bytes > LIVE_IMAGE_BYTE_LIMIT
+      ) {
+        result.set(tableId, { kind: "unknown" });
+      } else {
+        result.set(tableId, {
+          kind: "rows",
+          batches: bucket.batches,
+          rowCount: bucket.rowCount,
+          bytes: bucket.bytes,
+        });
+        keptBytes += bucket.bytes;
+      }
+    }
+    const freed = heldTransfer - keptBytes;
+    if (freed > 0) this.budget.free(freed);
+    this.#pendingImages = result;
+    this.#pendingImageBytes = keptBytes;
+  }
   /** Takes over what the committing transaction holds. */
   #prepareRekeys(statements: readonly StatementRekeys[]): void {
     let bytes = 0;
@@ -408,11 +597,22 @@ export class ChangeFeed {
   }
   /** After bookkeeping and writer release. One funded task coalesces any publication burst. */
   notify(): void {
-    if (this.#closed) return;
-    if (!this.#queuedPublication) this.#copy(this.#event, this.#queued);
-    else {
+    if (this.#closed) {
+      this.#dropPendingImages();
+      return;
+    }
+    if (!this.#queuedPublication) {
+      this.#copy(this.#event, this.#queued);
+      this.#queuedImages = this.#pendingImages;
+      this.#queuedImageBytes = this.#pendingImageBytes;
+      this.#queued.rowImages = this.#queuedImages;
+      this.#pendingImages = null;
+      this.#pendingImageBytes = 0;
+      this.#event.rowImages = null;
+    } else {
       const into = this.#queued,
         from = this.#event;
+      const priorTableCount = into.tableCount;
       into.lsn = from.lsn;
       into.catalog ||= from.catalog;
       into.keyChanges ||= from.keyChanges;
@@ -427,6 +627,30 @@ export class ChangeFeed {
           else into.tables[into.tableCount++] = id;
         }
       }
+      if (into.catalog || into.replacement || into.unknown) {
+        this.#dropQueuedImages();
+        this.#dropPendingImages();
+      } else if (this.#queuedImages !== null || this.#pendingImages !== null) {
+        if (this.#queuedImages === null) {
+          this.#queuedImages = new Map();
+          for (let j = 0; j < priorTableCount; j++) {
+            const id = into.tables[j];
+            if (id !== undefined) this.#queuedImages.set(id, { kind: "unknown" });
+          }
+        }
+        const freed = mergeTableRowImages(
+          this.#queuedImages,
+          this.#pendingImages,
+          from.tables,
+          from.tableCount,
+        );
+        this.#queuedImageBytes = this.#queuedImageBytes + this.#pendingImageBytes - freed;
+        if (freed > 0) this.budget.free(freed);
+        this.#pendingImages = null;
+        this.#pendingImageBytes = 0;
+        this.#event.rowImages = null;
+        this.#queued.rowImages = this.#queuedImages;
+      }
     }
     this.#queuedPublication = true;
     this.#schedule();
@@ -435,6 +659,7 @@ export class ChangeFeed {
   replace(lsn: number): void {
     if (this.#closed) return;
     this.#dropPending();
+    this.#dropPendingImages();
     this.#dropHistory();
     this.#floor = lsn;
     this.#event.tableCount = 0;
@@ -452,9 +677,17 @@ export class ChangeFeed {
     this.#cancelTask = null;
     this.#queuedPublication = false;
     this.#dropPending();
+    this.#dropPendingImages();
+    this.#dropQueuedImages();
+    if (!this.#dispatching) this.#dropDispatchImages();
     this.#dropHistory();
     this.budget.free(this.#heldBytes);
     this.#heldBytes = 0;
+    if (this.#heldImageBytes > 0) {
+      this.budget.free(this.#heldImageBytes);
+      this.#heldImageBytes = 0;
+    }
+    this.#watched.clear();
     this.budget.free(CHANGE_LISTENER_BYTES * this.#listeners.size);
     if (!this.#dispatching) this.budget.free(CHANGE_FEED_BYTES);
     this.#listeners.clear();

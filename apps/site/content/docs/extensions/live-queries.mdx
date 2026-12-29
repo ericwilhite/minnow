@@ -3,7 +3,7 @@ title: Live queries
 description: Subscribe to SQL queries and get automatic updates whenever underlying tables change — even across tabs.
 ---
 
-A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change to a table your query reads, Minnow re-runs the query on the owner worker and pushes the updated snapshot to every subscriber.
+A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change that can affect your query, Minnow re-runs it on the owner worker and pushes the updated snapshot to every subscriber. Commits whose changed rows cannot affect the query are skipped without re-running it.
 
 ## Creating a live query
 
@@ -48,6 +48,14 @@ Minnow does not cache query results: `db.query()` runs the query each time you c
 Your subscribers hear only of results that changed. After a commit that changes nothing your query selects, or a `store.refresh()` that finds the same result, `getSnapshot()` returns the same object with the same `rows` array, and no subscriber is called. So React does not render again.
 
 `version` is the commit that the current result came from. It does not advance for later commits that leave the result as it is.
+
+### Ordering, ties, and floating-point sums
+
+When a commit only touches rows your query filters out or columns it does not read, Minnow skips re-running the query and keeps the current result. That result is still a valid answer for the new committed state, though running the same query afresh with `db.query()` could differ in ways SQL leaves unspecified:
+
+- **Missing `ORDER BY` or ties:** Rows without an `ORDER BY`, or rows tied on the `ORDER BY` keys, keep their previous order. Add a unique tie-breaker (such as the primary key) to `ORDER BY` if you want a fixed row order.
+- **`LIMIT` without a unique `ORDER BY`:** A `LIMIT` query without a deterministic `ORDER BY` keeps its previously chosen rows across skipped commits rather than picking a different valid subset.
+- **Floating-point sums:** `SUM()` over `DOUBLE PRECISION` or `REAL` keeps its previous rounded value across skipped commits, whereas a fresh run over a different physical row layout can differ in the last bit. Use `NUMERIC` when you need exact sums.
 
 ## Results of one commit appear together
 

@@ -42,7 +42,7 @@ import {
   type CurrentKey,
 } from "./follow-keys.js";
 import { batchInputMinimumBytes } from "../exec/batch-input.js";
-import { keyTypes, tablesInKeys } from "../write/key-forwards.js";
+import { followedReferences, keyTypes, tablesInKeys } from "../write/key-forwards.js";
 import { need } from "../write/bytes.js";
 import {
   constantUses,
@@ -53,6 +53,7 @@ import {
   withViews,
   type FollowedBodies,
   type FollowedBody,
+  type KeyUse,
   type KeyUses,
 } from "../lower/key-uses.js";
 import { forwardsOf, type KeyForwards } from "../access/key-forwards.js";
@@ -178,8 +179,16 @@ import {
 } from "./transaction-modes.js";
 import { RuleCache } from "./rule-cache.js";
 import { PlanCache } from "./plan-cache.js";
+import {
+  bindLiveGate,
+  createLiveGateEvaluator,
+  type BoundLiveGate,
+  type CachedPlanGate,
+} from "../exec/live-gate-eval.js";
 import type {
   EngineSession,
+  LiveGateEvaluator,
+  LiveQueryGate,
   OwnerEngine,
   PlannedStatement,
   Run,
@@ -320,6 +329,8 @@ function deferredRun(columns: readonly WireColumnMeta[], beginning: Promise<Run>
 interface Bound<Lowered> {
   readonly lowered: Lowered;
   readonly params: readonly WireValue[];
+  /** True when at least one key named by this query resolved through a stored forward at its snapshot. */
+  readonly hasForwards?: boolean;
   /** A batch write's rows, when they are not the caller's, and what gives back their memory. */
   readonly input?: BatchInput;
   readonly release?: () => void;
@@ -364,12 +375,29 @@ interface Merged {
 interface Followed {
   readonly statement: PlannedStatement;
   readonly params: readonly WireValue[];
+  readonly hasForwards?: boolean;
 }
 const kindChanged = () => new PlanningError("Statement kind changed after catalog update", "0A000");
-function boundQuery({ statement, params }: Followed): Bound<LoweredQuery> {
+function boundQuery({ statement, params, hasForwards }: Followed): Bound<LoweredQuery> {
   const { lowered } = statement;
   if (lowered.kind !== "query") throw kindChanged();
-  return { lowered, params: boundParameters(statement, params) };
+  return {
+    lowered,
+    params: boundParameters(statement, params),
+    ...(hasForwards === true ? { hasForwards: true } : {}),
+  };
+}
+/** Tables whose key forwards can resolve any key comparison in `uses` (including FK parents). */
+function forwardedTablesOf(catalog: CatalogView, uses: readonly KeyUse[]): ReadonlySet<number> {
+  const roots: number[] = [];
+  for (const { tableId, columnIds } of uses) {
+    roots.push(tableId);
+    const table = catalog.table(tableId);
+    if (table !== undefined) {
+      for (const { parent } of followedReferences(catalog, table, columnIds)) roots.push(parent.id);
+    }
+  }
+  return tablesInKeys(catalog, roots);
 }
 function boundModify({ statement, params }: Followed): Bound<LoweredModify> {
   const { lowered } = statement;
@@ -780,6 +808,29 @@ class ComposedEngine implements CatalogOwnerEngine {
     { readonly catalog: CatalogView; readonly plan: TriggerBatchPlan | null }
   >();
   readonly #triggerBodies = new WeakMap<CatalogView, Map<TriggerBody, PhysicalPlan | null>>();
+  readonly #liveGates = new WeakMap<PhysicalPlan, CachedPlanGate>();
+
+  /** Derives or retrieves the skip gate for `plan` and binds `params`. */
+  liveGate(
+    plan: PhysicalPlan,
+    reads: readonly number[],
+    catalog: CatalogView,
+    params: readonly WireValue[],
+  ): LiveQueryGate | null {
+    return bindLiveGate(plan, reads, catalog, params, this.#liveGates);
+  }
+
+  /** Per-dispatch evaluator for live-query skip gates. */
+  createGateEvaluator(
+    maxRows: number,
+    charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+  ): LiveGateEvaluator {
+    const evaluator = createLiveGateEvaluator(maxRows, charge);
+    return {
+      canSkip: (gate, event) => evaluator.canSkip(gate as BoundLiveGate, event),
+      close: () => evaluator.close(),
+    };
+  }
 
   /** How the row triggers of `plan` run in batches, or null when it runs row by row. */
   triggerBatchPlan(
@@ -1031,10 +1082,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     const uses = this.keyUses(statement, catalog)?.uses ?? [];
     if (uses.length === 0) return lowered.reads;
     // Also before there is a forward: the first one may concern it.
-    const named = tablesInKeys(
-      catalog,
-      uses.map(({ tableId }) => tableId),
-    );
+    const named = forwardedTablesOf(catalog, uses);
     return [...lowered.reads, ...[...named].map(forwardsOf)];
   }
 
@@ -2083,6 +2131,7 @@ class ComposedSession implements EngineSession {
           ? this.#planAt(text, view.catalog, types)
           : this.#engine.lower(text, withViews(view.catalog, views), types),
       params: slots.map(({ value }) => value),
+      hasForwards: true,
     };
   }
 
@@ -2323,6 +2372,7 @@ class ComposedSession implements EngineSession {
       );
     const begin = (active: Bound<LoweredQuery>): Run => {
       let execution: Execution | StartingOver;
+      let activeBound = active;
       const { plan } = active.lowered;
       try {
         execution = executed(active);
@@ -2333,7 +2383,14 @@ class ComposedSession implements EngineSession {
               if (resting) pin = takePin();
               resting = false;
               if (pin.catalog.version !== plan.catalogVersion) return null;
-              return follow?.(pin, false)?.then(executed) ?? executed(bound());
+              const nextFollowed = follow?.(pin, false);
+              if (nextFollowed != null)
+                return nextFollowed.then((next) => {
+                  activeBound = next;
+                  return executed(next);
+                });
+              activeBound = bound();
+              return executed(activeBound);
             },
             rest: () => {
               releasePin();
@@ -2348,7 +2405,22 @@ class ComposedSession implements EngineSession {
         if (inReadOnly) this.#state = "failed";
         return failedRun(error);
       }
-      return this.#runOf(execution, active.lowered, context, releasePin, inReadOnly);
+      const onExecuted =
+        context.onLiveGate === undefined
+          ? undefined
+          : () => {
+              context.onLiveGate?.(
+                activeBound.hasForwards === true
+                  ? null
+                  : this.#engine.liveGate(
+                      activeBound.lowered.plan,
+                      activeBound.lowered.reads,
+                      pin.catalog,
+                      activeBound.params,
+                    ),
+              );
+            };
+      return this.#runOf(execution, active.lowered, context, releasePin, inReadOnly, onExecuted);
     };
     try {
       const followed = follow?.(pin, false) ?? null;
@@ -2374,15 +2446,19 @@ class ComposedSession implements EngineSession {
     context: RunContext,
     release: () => void,
     inReadOnly: boolean,
+    onExecuted?: () => void,
   ): Run {
     const done = execution.executed
       .then(
-        (summary) => ({
-          command: lowered.command,
-          rowCount: summary.rowCount,
-          counts: null,
-          lsn: null,
-        }),
+        (summary) => {
+          onExecuted?.();
+          return {
+            command: lowered.command,
+            rowCount: summary.rowCount,
+            counts: null,
+            lsn: null,
+          };
+        },
         (error: unknown) => closedEarlyOr(error, context, lowered.command),
       )
       .finally(release);

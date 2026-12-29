@@ -401,7 +401,7 @@ describe("LiveRuntime 0-row durability and unchanged-sweep watermark advancement
 
     const delivered: number[] = [];
     const handle = runtime.subscribe(
-      "SELECT id FROM items",
+      "SELECT id, v FROM items",
       [],
       (result) => {
         const count = result.frames.reduce((n, f) => n + f.rowCount, 0);
@@ -462,7 +462,7 @@ describe("LiveRuntime 0-row durability and unchanged-sweep watermark advancement
 
     let deliveries = 0;
     const handle = runtime.subscribe(
-      "SELECT id FROM items WHERE id = 1",
+      "SELECT count(*) FILTER (WHERE id = 1) AS n FROM items",
       [],
       (result) => {
         deliveries++;

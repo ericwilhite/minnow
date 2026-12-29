@@ -85,11 +85,12 @@ for (const seed of seedsFor(
     const pass = async (seconds: number, what: string) => {
       for (let second = 1; second <= seconds; second++) {
         const { runs } = live.stats;
+        const { seenLsn } = live;
         empty = 0;
         ahead += 1_000;
         vi.advanceTimersByTime(1_000);
         await comesToRest(`${what}, second ${String(second)}`);
-        if (live.stats.runs === runs) expect(empty, what).toBe(0);
+        if (live.stats.runs === runs && live.seenLsn === seenLsn) expect(empty, what).toBe(0);
       }
     };
     let held: ReadonlyArray<{ close(): void }> = [];

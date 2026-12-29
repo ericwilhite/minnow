@@ -7179,6 +7179,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#ftsPending.lsn === 0
     )
       this.#ftsUnclaimed = true;
+    this.#changes?.discard(tx);
     this.#releaseRollbackPins();
     this.#holder = null;
     this.#credits.holderChain.transactionOpen = false;
@@ -7635,7 +7636,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       reclaimable +
       (older.length === 0 ? 0 : this.#blockedStateBytes(older)) +
       readers +
-      (this.#changes?.listenerBytes ?? 0);
+      (this.#changes?.listenerBytes ?? 0) +
+      (this.#changes?.imageBytes ?? 0);
     return Math.max(
       kept,
       this.#credits.metadata.allocated - this.#metadataLifetimeBytes() - finite,

@@ -179,6 +179,8 @@ export interface DeletedRows {
   readonly keyBytes: number;
   /** Whether the row ids ascend. */
   readonly ascending: boolean;
+  /** True when live-query row images were captured for this delete step. */
+  liveImageCovered?: boolean;
 }
 
 /** The log bytes of `rows` rows' key lists: each its count, then its keys. */
