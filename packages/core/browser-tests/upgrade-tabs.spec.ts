@@ -8,6 +8,7 @@
  * stored twice.
  */
 import { expect, type Page } from "@playwright/test";
+import { DURABLE_READER_VERSION } from "../dist/next/durable-format.js";
 import { test } from "./fixtures.js";
 import { withApp, type TabWindow } from "./upgrade-tabs-app.js";
 import {
@@ -18,24 +19,39 @@ import {
   type Later,
 } from "./upgrade-tabs-site.js";
 
-/** A later release that stores format 17 and still opens 16; the open raises it, nothing converts. */
+const NOW = DURABLE_READER_VERSION;
+const LATER = NOW + 1;
+const is = (name: string) => new RegExp(String.raw`\b${name}\s*=\s*${String(NOW)}\b`, "u");
+/** A later release with the next stored format, which still opens this one; nothing converts. */
 const LATER_FORMAT: readonly Later[] = [
   {
     module: String.raw`next/durable-format\.js$`,
     replace: [
-      [/\bDURABLE_READER_VERSION\s*=\s*16\b/u, "DURABLE_READER_VERSION=17"],
-      [/\bDURABLE_WRITER_VERSION\s*=\s*16\b/u, "DURABLE_WRITER_VERSION=17"],
-      [/\brequireNativeReaderProfile\(DURABLE_READER_VERSION/gu, "requireNativeReaderProfile(16"],
-      [/\brequireNativeWriterProfile\(DURABLE_WRITER_VERSION/gu, "requireNativeWriterProfile(16"],
-      [/values:\s*\[DURABLE_READER_VERSION\]/gu, "values:[16,DURABLE_READER_VERSION]"],
-      [/values:\s*\[DURABLE_WRITER_VERSION\]/gu, "values:[16,DURABLE_WRITER_VERSION]"],
+      [is("DURABLE_READER_VERSION"), `DURABLE_READER_VERSION=${String(LATER)}`],
+      [is("DURABLE_WRITER_VERSION"), `DURABLE_WRITER_VERSION=${String(LATER)}`],
+      [
+        /\brequireNativeReaderProfile\(DURABLE_READER_VERSION/gu,
+        `requireNativeReaderProfile(${String(NOW)}`,
+      ],
+      [
+        /\brequireNativeWriterProfile\(DURABLE_WRITER_VERSION/gu,
+        `requireNativeWriterProfile(${String(NOW)}`,
+      ],
+      [/values:\s*\[DURABLE_READER_VERSION\]/gu, `values:[${String(NOW)},DURABLE_READER_VERSION]`],
+      [/values:\s*\[DURABLE_WRITER_VERSION\]/gu, `values:[${String(NOW)},DURABLE_WRITER_VERSION]`],
     ],
   },
   {
     module: String.raw`storage/owner-identity\.js$`,
     replace: [
-      [/\bOLDEST_SUPPORTED_READER_VERSION\s*=\s*\w+/u, "OLDEST_SUPPORTED_READER_VERSION=16"],
-      [/\bOLDEST_SUPPORTED_WRITER_VERSION\s*=\s*\w+/u, "OLDEST_SUPPORTED_WRITER_VERSION=16"],
+      [
+        /\bOLDEST_SUPPORTED_READER_VERSION\s*=\s*\w+/u,
+        `OLDEST_SUPPORTED_READER_VERSION=${String(NOW)}`,
+      ],
+      [
+        /\bOLDEST_SUPPORTED_WRITER_VERSION\s*=\s*\w+/u,
+        `OLDEST_SUPPORTED_WRITER_VERSION=${String(NOW)}`,
+      ],
     ],
   },
   {
@@ -43,7 +59,7 @@ const LATER_FORMAT: readonly Later[] = [
     replace: [
       [
         /\basync function upgradeNativeStoreOnOpen\(/u,
-        "async function upgradeNativeStoreOnOpen(input){const report={from:16,to:17,steps:[]};openReports.set(input.session,report);return report}async function unusedUpgrade(",
+        `async function upgradeNativeStoreOnOpen(input){const report={from:${String(NOW)},to:${String(LATER)},steps:[]};openReports.set(input.session,report);return report}async function unusedUpgrade(`,
       ],
     ],
   },
