@@ -23,8 +23,11 @@ import {
   type Segment,
   type TableSnapshot,
 } from "../access/snapshot.js";
+import { ReadDeniedError } from "../access/space.js";
 import type { Grant } from "../memory/governor.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
+import { PageBudgetError } from "../page/reader.js";
+import { taskClock, yieldTask } from "../task.js";
 import type { ScalarExpr, Rel } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
@@ -34,8 +37,11 @@ import {
   BATCH_ROWS,
   type Batch,
   type FlatVector,
+  type Selection,
   type Vector,
 } from "../vector/vector.js";
+import { releaseIdle } from "./admission.js";
+import { nullConstant } from "./column-store.js";
 import { isValidSlot } from "./kernels/vectors.js";
 import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { HashJoin } from "./join.js";
@@ -354,6 +360,25 @@ export function canDirectJoinLookup(
   return rel.right.output.every((col) => DIRECT_FETCH_KINDS.has(col.type.kind));
 }
 
+/** Eligibility for direct unique-index probe-and-emit bypassing HashJoin construction. */
+export function canDirectUniqueJoin(
+  rel: JoinRel,
+  spec: DirectJoinIndexSpec,
+  leftIdentity: boolean,
+  rightIdentity: boolean,
+): boolean {
+  if (!spec.unique) return false;
+  if (rel.kind !== "left" && rel.kind !== "inner") return false;
+  if (rel.residual !== null || (rel.filter ?? null) !== null) return false;
+  if (!leftIdentity || !rightIdentity) return false;
+  if (spec.probeKeyIndexes.length !== rel.leftKeys.length) return false;
+  return rel.nullSafe.every((ns) => !ns);
+}
+
+function isBudgetFallbackError(error: unknown): boolean {
+  return error instanceof ReadDeniedError || error instanceof PageBudgetError;
+}
+
 /** Finds a full-key index on `rel.right` (a plain scan) covered by non-nullSafe join keys. */
 export function findDirectJoinIndex(
   rel: JoinRel,
@@ -594,6 +619,189 @@ function sortAndDedupLocators(buf: Float64Array, count: number): number {
   return write;
 }
 
+async function fetchDirectRows(
+  runtime: QueryRuntime,
+  table: TableSnapshot,
+  spec: DirectJoinIndexSpec,
+  grant: Grant,
+  locators: Float64Array,
+  count: number,
+  charged: { bytes: number },
+): Promise<FlatVector[] | null> {
+  const signal = runtime.signal;
+  const colCount = spec.columns.length;
+  const outCols = new Array<FlatVector>(colCount);
+  const varlenStates = new Array<{ bytes: Uint8Array; used: number } | undefined>(colCount);
+
+  // Group sorted locators by segment index.
+  const runs: Array<{ readonly segIdx: number; readonly start: number; readonly end: number }> = [];
+  for (let i = 0; i < count;) {
+    const segIdx = locatorSegment(locators[i] ?? 0);
+    let j = i + 1;
+    while (j < count && locatorSegment(locators[j] ?? 0) === segIdx) j++;
+    runs.push({ segIdx, start: i, end: j });
+    i = j;
+  }
+
+  for (let c = 0; c < colCount; c++) {
+    const type = spec.outputTypes[c];
+    if (type === undefined) return null;
+    const isVarlen = isDirectVarlen(type);
+    const initVarlen = isVarlen ? Math.min(DIRECT_MAX_VARLEN_BYTES, Math.max(64, count * 16)) : 0;
+    const bytes = fixedAllocBytes(type, count, initVarlen);
+    if (bytes > freeRoom(grant) || !grant.allocate(bytes)) return null;
+    charged.bytes += bytes;
+    const vec = allocDirectFlat(type, count, isDirectInt64(type), initVarlen);
+    outCols[c] = vec;
+    if (isVarlen && vec.data.layout === "varlen") {
+      varlenStates[c] = { bytes: vec.data.bytes, used: 0 };
+    }
+  }
+
+  const openReaders: ChunkPages[] = [];
+  const openedRoots: Array<Held<GroupRoot>> = [];
+  const borrowedSegs: MemorySegment[] = [];
+  let dirs: ReturnType<typeof directoryCacheFor> | null = null;
+  let meta: MetadataReader | null = null;
+
+  try {
+    for (const run of runs) {
+      signal.throwIfAborted();
+      const seg = tableSegmentAt(table, run.segIdx);
+      if (seg === undefined) return null;
+      const runCount = run.end - run.start;
+
+      if (seg.kind === "memory") {
+        if (seg.portableChunk === undefined) return null;
+        const memSeg = seg as MemorySegment & {
+          readonly borrowing?: boolean;
+          endBorrow?: () => void;
+        };
+        const alreadyBorrowing = memSeg.borrowing === true;
+        let borrowed = false;
+        for (let c = 0; c < colCount; c++) {
+          const colId = spec.columns[c];
+          const dst = outCols[c];
+          if (colId === undefined || dst === undefined) return null;
+          const vState = varlenStates[c];
+          let i = run.start;
+          while (i < run.end) {
+            const pos0 = locatorPosition(locators[i] ?? 0);
+            if (pos0 >= seg.rowCount) return null;
+            const chunkIdx = Math.floor(pos0 / MEMORY_CHUNK_ROWS);
+            let j = i + 1;
+            while (j < run.end) {
+              const posJ = locatorPosition(locators[j] ?? 0);
+              if (posJ >= seg.rowCount || Math.floor(posJ / MEMORY_CHUNK_ROWS) !== chunkIdx) break;
+              j++;
+            }
+            const pChunkMaybe = seg.portableChunk(colId, chunkIdx);
+            if (isPromise(pChunkMaybe)) {
+              pChunkMaybe.catch(() => undefined);
+              return null;
+            }
+            if (pChunkMaybe.kind !== "resident") return null;
+            if (!borrowed && !alreadyBorrowing) {
+              borrowed = true;
+              borrowedSegs.push(seg);
+            }
+            for (let k = i; k < j; k++) {
+              const srcRow = locatorPosition(locators[k] ?? 0) - pChunkMaybe.firstRow;
+              if (!copyDirectSlot(pChunkMaybe.vector, srcRow, dst, k, vState, grant, charged))
+                return null;
+            }
+            i = j;
+          }
+        }
+        continue;
+      }
+
+      // Stored group segment.
+      const positions = new Uint32Array(runCount);
+      for (let k = 0; k < runCount; k++) {
+        const pos = locatorPosition(locators[run.start + k] ?? 0);
+        if (pos >= seg.rowCount) return null;
+        positions[k] = pos;
+      }
+      dirs ??= directoryCacheFor(runtime.view.pages);
+      meta ??= new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages));
+      const rootMaybe = meta.groupRoot(seg.group.root, grant);
+      const held = isPromise(rootMaybe) ? await rootMaybe : rootMaybe;
+      openedRoots.push(held);
+      signal.throwIfAborted();
+      const groupCols = held.value.columns;
+
+      for (let c = 0; c < colCount; c++) {
+        const colId = spec.columns[c];
+        const type = spec.outputTypes[c];
+        const dst = outCols[c];
+        if (colId === undefined || type === undefined || dst === undefined) return null;
+        const chunk = groupCols.find((candidate) => candidate.columnId === colId);
+        if (chunk === undefined) return null;
+        const readerMaybe = runtime.request.reads.open(runtime.view.pages, chunk, {
+          budget: grant,
+          ...(dirs === undefined ? {} : { directories: dirs }),
+        });
+        const reader = isPromise(readerMaybe) ? await readerMaybe : readerMaybe;
+        openReaders.push(reader);
+        signal.throwIfAborted();
+        const pages = reader.pagesForRows(positions);
+        if (!pages.every((page) => reader.isLoaded(page))) {
+          const loaded = reader.load(pages);
+          if (isPromise(loaded)) await loaded;
+          signal.throwIfAborted();
+        }
+        if (reader.dictionary === null) {
+          const dict = reader.loadDictionary();
+          if (isPromise(dict)) await dict;
+          signal.throwIfAborted();
+        }
+        if (reader.hasLarge === true && reader.largeValueBytesOf(positions) > 0) return null;
+        const isVarlen = isDirectVarlen(type);
+        const gatherBytes = isVarlen ? reader.gatherBytes(positions) : 0;
+        if (gatherBytes > DIRECT_MAX_VARLEN_BYTES) return null;
+        const firstPage = pages[0] ?? 0;
+        const lastPage = pages[pages.length - 1] ?? 0;
+        const safeInt64 = isDirectInt64(type) && reader.isSafe(firstPage, lastPage + 1);
+        const tmpBytes = fixedAllocBytes(type, runCount, gatherBytes);
+        if (tmpBytes > freeRoom(grant) || !grant.allocate(tmpBytes)) return null;
+        charged.bytes += tmpBytes;
+        const tmp = allocDirectFlat(type, runCount, safeInt64, gatherBytes);
+        reader.gather(positions, tmp);
+        reader.close();
+        const idx = openReaders.indexOf(reader);
+        if (idx >= 0) openReaders.splice(idx, 1);
+
+        const vState = varlenStates[c];
+        for (let k = 0; k < runCount; k++) {
+          if (!copyDirectSlot(tmp, k, dst, run.start + k, vState, grant, charged)) return null;
+        }
+        grant.free(tmpBytes);
+        charged.bytes -= tmpBytes;
+      }
+      held.release();
+      const rIdx = openedRoots.indexOf(held);
+      if (rIdx >= 0) openedRoots.splice(rIdx, 1);
+    }
+
+    for (let c = 0; c < colCount; c++) {
+      const vec = outCols[c];
+      if (vec !== undefined) clearDirectValidityIfAllValid(vec, count);
+    }
+    return outCols;
+  } catch (error) {
+    if (isBudgetFallbackError(error)) return null;
+    throw error;
+  } finally {
+    for (let i = openReaders.length - 1; i >= 0; i--) openReaders[i]?.close();
+    for (let i = openedRoots.length - 1; i >= 0; i--) openedRoots[i]?.release();
+    for (let i = borrowedSegs.length - 1; i >= 0; i--) {
+      const seg = borrowedSegs[i] as (MemorySegment & { endBorrow?: () => void }) | undefined;
+      seg?.endBorrow?.();
+    }
+  }
+}
+
 export interface DirectJoinLookupContext {
   readonly runtime: QueryRuntime;
   readonly join: HashJoin;
@@ -784,180 +992,17 @@ export class DirectJoinLookup {
     charged: { bytes: number },
   ): Promise<Batch | null> {
     const table = this.#table;
-    const { spec, grant, runtime } = this.context;
-    const signal = runtime.signal;
     if (table === null) return null;
-    const colCount = spec.columns.length;
-    const outCols = new Array<FlatVector>(colCount);
-    const varlenStates = new Array<{ bytes: Uint8Array; used: number } | undefined>(colCount);
-
-    // Group sorted locators by segment index.
-    const runs: Array<{ readonly segIdx: number; readonly start: number; readonly end: number }> =
-      [];
-    for (let i = 0; i < count;) {
-      const segIdx = locatorSegment(locators[i] ?? 0);
-      let j = i + 1;
-      while (j < count && locatorSegment(locators[j] ?? 0) === segIdx) j++;
-      runs.push({ segIdx, start: i, end: j });
-      i = j;
-    }
-
-    // Allocate output vectors up front (int64 uses safe unless a source chunk requires bigint).
-    for (let c = 0; c < colCount; c++) {
-      const type = spec.outputTypes[c];
-      if (type === undefined) return null;
-      const isVarlen = isDirectVarlen(type);
-      const initVarlen = isVarlen ? Math.min(DIRECT_MAX_VARLEN_BYTES, Math.max(64, count * 16)) : 0;
-      const bytes = fixedAllocBytes(type, count, initVarlen);
-      if (bytes > freeRoom(grant) || !grant.allocate(bytes)) return null;
-      charged.bytes += bytes;
-      const vec = allocDirectFlat(type, count, isDirectInt64(type), initVarlen);
-      outCols[c] = vec;
-      if (isVarlen && vec.data.layout === "varlen") {
-        varlenStates[c] = { bytes: vec.data.bytes, used: 0 };
-      }
-    }
-
-    const openReaders: ChunkPages[] = [];
-    const openedRoots: Array<Held<GroupRoot>> = [];
-    const borrowedSegs: MemorySegment[] = [];
-    let dirs: ReturnType<typeof directoryCacheFor> | null = null;
-    let meta: MetadataReader | null = null;
-
-    try {
-      for (const run of runs) {
-        signal.throwIfAborted();
-        const seg = tableSegmentAt(table, run.segIdx);
-        if (seg === undefined) return null;
-        const runCount = run.end - run.start;
-
-        if (seg.kind === "memory") {
-          if (seg.portableChunk === undefined) return null;
-          const memSeg = seg as MemorySegment & {
-            readonly borrowing?: boolean;
-            endBorrow?: () => void;
-          };
-          const alreadyBorrowing = memSeg.borrowing === true;
-          let borrowed = false;
-          for (let c = 0; c < colCount; c++) {
-            const colId = spec.columns[c];
-            const dst = outCols[c];
-            if (colId === undefined || dst === undefined) return null;
-            const vState = varlenStates[c];
-            let i = run.start;
-            while (i < run.end) {
-              const pos0 = locatorPosition(locators[i] ?? 0);
-              if (pos0 >= seg.rowCount) return null;
-              const chunkIdx = Math.floor(pos0 / MEMORY_CHUNK_ROWS);
-              let j = i + 1;
-              while (j < run.end) {
-                const posJ = locatorPosition(locators[j] ?? 0);
-                if (posJ >= seg.rowCount || Math.floor(posJ / MEMORY_CHUNK_ROWS) !== chunkIdx)
-                  break;
-                j++;
-              }
-              const pChunkMaybe = seg.portableChunk(colId, chunkIdx);
-              if (isPromise(pChunkMaybe)) {
-                pChunkMaybe.catch(() => undefined);
-                return null;
-              }
-              if (pChunkMaybe.kind !== "resident") return null;
-              if (!borrowed && !alreadyBorrowing) {
-                borrowed = true;
-                borrowedSegs.push(seg);
-              }
-              for (let k = i; k < j; k++) {
-                const srcRow = locatorPosition(locators[k] ?? 0) - pChunkMaybe.firstRow;
-                if (!copyDirectSlot(pChunkMaybe.vector, srcRow, dst, k, vState, grant, charged))
-                  return null;
-              }
-              i = j;
-            }
-          }
-          continue;
-        }
-
-        // Stored group segment.
-        const positions = new Uint32Array(runCount);
-        for (let k = 0; k < runCount; k++) {
-          const pos = locatorPosition(locators[run.start + k] ?? 0);
-          if (pos >= seg.rowCount) return null;
-          positions[k] = pos;
-        }
-        dirs ??= directoryCacheFor(runtime.view.pages);
-        meta ??= new MetadataReader(runtime.view.pages, metadataCachesFor(runtime.view.pages));
-        const rootMaybe = meta.groupRoot(seg.group.root, grant);
-        const held = isPromise(rootMaybe) ? await rootMaybe : rootMaybe;
-        openedRoots.push(held);
-        signal.throwIfAborted();
-        const groupCols = held.value.columns;
-
-        for (let c = 0; c < colCount; c++) {
-          const colId = spec.columns[c];
-          const type = spec.outputTypes[c];
-          const dst = outCols[c];
-          if (colId === undefined || type === undefined || dst === undefined) return null;
-          const chunk = groupCols.find((candidate) => candidate.columnId === colId);
-          if (chunk === undefined) return null;
-          const readerMaybe = runtime.request.reads.open(runtime.view.pages, chunk, {
-            budget: grant,
-            ...(dirs === undefined ? {} : { directories: dirs }),
-          });
-          const reader = isPromise(readerMaybe) ? await readerMaybe : readerMaybe;
-          openReaders.push(reader);
-          signal.throwIfAborted();
-          const pages = reader.pagesForRows(positions);
-          if (!pages.every((page) => reader.isLoaded(page))) {
-            const loaded = reader.load(pages);
-            if (isPromise(loaded)) await loaded;
-            signal.throwIfAborted();
-          }
-          if (reader.dictionary === null) {
-            const dict = reader.loadDictionary();
-            if (isPromise(dict)) await dict;
-            signal.throwIfAborted();
-          }
-          if (reader.hasLarge === true && reader.largeValueBytesOf(positions) > 0) return null;
-          const isVarlen = isDirectVarlen(type);
-          const gatherBytes = isVarlen ? reader.gatherBytes(positions) : 0;
-          if (gatherBytes > DIRECT_MAX_VARLEN_BYTES) return null;
-          const firstPage = pages[0] ?? 0;
-          const lastPage = pages[pages.length - 1] ?? 0;
-          const safeInt64 = isDirectInt64(type) && reader.isSafe(firstPage, lastPage + 1);
-          const tmpBytes = fixedAllocBytes(type, runCount, gatherBytes);
-          if (tmpBytes > freeRoom(grant) || !grant.allocate(tmpBytes)) return null;
-          charged.bytes += tmpBytes;
-          const tmp = allocDirectFlat(type, runCount, safeInt64, gatherBytes);
-          reader.gather(positions, tmp);
-          reader.close();
-          const idx = openReaders.indexOf(reader);
-          if (idx >= 0) openReaders.splice(idx, 1);
-
-          const vState = varlenStates[c];
-          for (let k = 0; k < runCount; k++) {
-            if (!copyDirectSlot(tmp, k, dst, run.start + k, vState, grant, charged)) return null;
-          }
-          grant.free(tmpBytes);
-          charged.bytes -= tmpBytes;
-        }
-        held.release();
-        const rIdx = openedRoots.indexOf(held);
-        if (rIdx >= 0) openedRoots.splice(rIdx, 1);
-      }
-
-      for (let c = 0; c < colCount; c++) {
-        const vec = outCols[c];
-        if (vec !== undefined) clearDirectValidityIfAllValid(vec, count);
-      }
-      return { length: count, selection: null, columns: outCols };
-    } finally {
-      for (let i = openReaders.length - 1; i >= 0; i--) openReaders[i]?.close();
-      for (let i = openedRoots.length - 1; i >= 0; i--) openedRoots[i]?.release();
-      for (let i = borrowedSegs.length - 1; i >= 0; i--) {
-        const seg = borrowedSegs[i] as (MemorySegment & { endBorrow?: () => void }) | undefined;
-        seg?.endBorrow?.();
-      }
-    }
+    const cols = await fetchDirectRows(
+      this.context.runtime,
+      table,
+      this.context.spec,
+      this.context.grant,
+      locators,
+      count,
+      charged,
+    );
+    return cols === null ? null : { length: count, selection: null, columns: cols };
   }
 
   async #buildBatch(batch: Batch): Promise<boolean> {
@@ -983,6 +1028,508 @@ export class DirectJoinLookup {
       return true;
     } finally {
       if (charged.bytes > 0) grant.free(charged.bytes);
+    }
+  }
+}
+
+// --- Direct unique-index probe-and-emit (bypasses HashJoin construction) --------------------
+
+export interface DirectUniqueFallback {
+  readonly join: HashJoin;
+  readonly build: Operator;
+  readonly probe: Operator;
+  readonly whole: () => MaybePromise<void>;
+}
+
+export interface DirectUniqueJoinContext {
+  readonly runtime: QueryRuntime;
+  readonly grant: Grant;
+  readonly fallbackMinimum: number;
+  readonly kind: "left" | "inner";
+  readonly spec: DirectJoinIndexSpec;
+  readonly scan: TableScanRel;
+  readonly downstream: Operator;
+  readonly createFallback: () => DirectUniqueFallback;
+}
+
+type DirectEmitOutcome =
+  | { readonly kind: "fallback" }
+  | { readonly kind: "skip" }
+  | { readonly kind: "emit"; readonly batch: Batch; readonly charged: number };
+
+/**
+ * Direct unique-index probe-and-emit for simple LEFT/INNER joins without residuals or filters.
+ * Probes the right table's unique index for distinct probe keys and scatters matched right columns
+ * directly onto the probe batch without constructing `HashJoin` or copying probe columns. Falls
+ * back lazily to `HashJoin` on probe-budget exhaustion, duplicate locators, tight headroom, or
+ * unsupported storage layouts.
+ */
+export class DirectUniqueJoin {
+  #table: TableSnapshot | null = null;
+  #index: IndexReader | null = null;
+  #liveRows = 0;
+  #probes = 0;
+  #maxProbes = 0;
+  #aborted = false;
+  #fallbackJoin: HashJoin | null = null;
+  #fallbackProbe: Operator | null = null;
+
+  constructor(readonly context: DirectUniqueJoinContext) {}
+
+  get fallbackJoin(): HashJoin | null {
+    return this.#fallbackJoin;
+  }
+
+  get closed(): MaybePromise<void> {
+    return this.#fallbackJoin?.closed;
+  }
+
+  async open(): Promise<void> {
+    const { runtime, grant, fallbackMinimum, spec } = this.context;
+    // Keep the join's admitted minimum reserved until close or HashJoin fallback takes ownership.
+    grant.onReclaimRequest(() => releaseIdle(grant, fallbackMinimum));
+    const table = await runtime.table(spec.tableId, grant);
+    this.#table = table;
+    this.#liveRows = table.liveRowCount;
+    if (this.#liveRows > 0) {
+      this.#index = runtime.view.index(spec.tableId, spec.indexId);
+      this.#maxProbes = Math.min(DIRECT_MAX_PROBES, Math.max(64, Math.floor(this.#liveRows / 4)));
+    }
+  }
+
+  close(): void {
+    this.#table = null;
+    this.#index = null;
+  }
+
+  abort(reason: unknown): void {
+    if (this.#aborted) return;
+    this.#aborted = true;
+    this.#fallbackJoin?.abort(reason);
+    if (this.#fallbackProbe !== null) this.#fallbackProbe.abort(reason);
+    else this.context.downstream.abort(reason);
+  }
+
+  probe(): Operator {
+    const { downstream } = this.context;
+    let pending: Promise<void> | null = null;
+    return {
+      push: (batch: Batch, transfer?: Transfer) => {
+        if (this.#fallbackProbe !== null) return this.#fallbackProbe.push(batch, transfer);
+        const count = batch.selection?.count ?? batch.length;
+        if (count === 0) {
+          transfer?.release();
+          return "ready";
+        }
+        if (this.#liveRows === 0) {
+          if (this.context.kind === "inner") {
+            transfer?.release();
+            return "ready";
+          }
+          const outBatch: Batch = {
+            length: batch.length,
+            selection: batch.selection,
+            columns: [...batch.columns, ...this.#nullCols(batch.length)],
+          };
+          const pushed = downstream.push(outBatch);
+          if (pushed === "blocked") {
+            pending = downstream.ready().finally(() => transfer?.release());
+            return "blocked";
+          }
+          transfer?.release();
+          return "ready";
+        }
+        pending = this.#round(batch).finally(() => transfer?.release());
+        return "blocked";
+      },
+      ready: () => {
+        const round = pending;
+        pending = null;
+        return round ?? (this.#fallbackProbe ?? downstream).ready();
+      },
+      finish: async () => {
+        if (this.#fallbackProbe !== null) await this.#fallbackProbe.finish();
+        else await downstream.finish();
+      },
+      abort: (reason) => {
+        this.abort(reason);
+      },
+    };
+  }
+
+  #nullCols(length: number): Vector[] {
+    return this.context.spec.outputTypes.map((type) => nullConstant(type, length));
+  }
+
+  async #round(batch: Batch): Promise<void> {
+    const { downstream, grant, runtime } = this.context;
+    runtime.signal.throwIfAborted();
+    const outcome = await this.#tryDirectBatch(batch);
+    if (outcome.kind === "skip") return;
+    if (outcome.kind === "emit") {
+      try {
+        if (downstream.push(outcome.batch) === "blocked") await downstream.ready();
+      } finally {
+        if (outcome.charged > 0) grant.free(outcome.charged);
+      }
+      return;
+    }
+    await this.#enterFallback();
+    const fallbackProbe = this.#fallbackProbe;
+    if (fallbackProbe === null) throw new TypeError("Missing fallback join probe");
+    if (fallbackProbe.push(batch) === "blocked") await fallbackProbe.ready();
+  }
+
+  async #enterFallback(): Promise<void> {
+    if (this.#fallbackProbe !== null) return;
+    const { runtime, createFallback } = this.context;
+    runtime.signal.throwIfAborted();
+    const fallback = createFallback();
+    this.#fallbackJoin = fallback.join;
+    this.#fallbackProbe = fallback.probe;
+    if (this.#aborted) {
+      fallback.join.abort(runtime.signal.reason);
+      runtime.signal.throwIfAborted();
+    }
+    const built = fallback.whole();
+    if (isPromise(built)) await built;
+    runtime.signal.throwIfAborted();
+    if (!fallback.join.buildComplete) {
+      const done = fallback.build.finish();
+      if (isPromise(done)) await done;
+    }
+  }
+
+  #extractDistinct(
+    batch: Batch,
+    most: number,
+  ): { readonly keys: Uint8Array[]; readonly rowToDistinct: Int32Array } | null {
+    const { spec, grant } = this.context;
+    const count = batch.selection?.count ?? batch.length;
+    const active = batch.selection?.rows ?? null;
+    const rowToDistinct = new Int32Array(count).fill(-1);
+    const columns = spec.probeKeyIndexes.map((col) => columnOf(batch, col));
+
+    const nonNullRows = new Uint16Array(count);
+    const nonNullPos = new Int32Array(count);
+    let nnCount = 0;
+    for (let k = 0; k < count; k++) {
+      const row = active === null ? k : (active[k] ?? 0);
+      let hasNull = false;
+      for (const col of columns) {
+        if (!isValidSlot(col, row)) {
+          hasNull = true;
+          break;
+        }
+      }
+      if (!hasNull) {
+        nonNullRows[nnCount] = row;
+        nonNullPos[nnCount] = k;
+        nnCount++;
+      }
+    }
+    if (nnCount === 0) return { keys: [], rowToDistinct };
+
+    const room = freeRoom(grant);
+    if (room < 1024) return null;
+    let encoded: KeyBatch;
+    try {
+      encoded = new KeyBatch(grant, Math.min(KEY_BYTES, room), Math.max(256, nnCount * 16));
+    } catch (error) {
+      if (error instanceof RangeError) return null;
+      throw error;
+    }
+    try {
+      const keyCols: KeyColumn[] = columns.map((vector) => ({
+        vector,
+        direction: "asc" as const,
+        nulls: "last" as const,
+      }));
+      const res = encodeKeyBatch(
+        "equality",
+        keyCols,
+        { length: batch.length, selection: { rows: nonNullRows, count: nnCount } },
+        encoded,
+      );
+      if (!res.done || res.encoded !== nnCount) return null;
+
+      const seen = new Map<string, number>();
+      const keys: Uint8Array[] = [];
+      let totalBytes = 0;
+      for (let i = 0; i < nnCount; i++) {
+        const key = encoded.key(i);
+        if (key.length > MAX_KEY_BYTES) return null;
+        let text = "";
+        for (const byte of key) text += String.fromCharCode(byte);
+        let idx = seen.get(text);
+        if (idx === undefined) {
+          totalBytes += key.length;
+          if (totalBytes > KEY_BYTES || keys.length === most) return null;
+          idx = keys.length;
+          seen.set(text, idx);
+          keys.push(Uint8Array.from(key));
+        }
+        rowToDistinct[nonNullPos[i] ?? 0] = idx;
+      }
+      return { keys, rowToDistinct };
+    } finally {
+      encoded.close();
+    }
+  }
+
+  async #probeUniqueKeys(keys: readonly Uint8Array[]): Promise<Float64Array | null> {
+    const index = this.#index;
+    const { grant, runtime } = this.context;
+    const signal = runtime.signal;
+    if (index?.planProbe === undefined) return null;
+    const distinctToLocator = new Float64Array(keys.length).fill(-1);
+    const pair = new Float64Array(2);
+    for (let d = 0; d < keys.length; d++) {
+      signal.throwIfAborted();
+      if ((d & 63) === 63 && taskClock.due()) {
+        await yieldTask();
+        signal.throwIfAborted();
+      }
+      const key = keys[d];
+      if (key === undefined) return null;
+      const plan = index.planProbe(key);
+      if (freeRoom(grant) < plan.minimumBytes) return null;
+      const cursor: IndexCursor = plan.open({ budget: grant, signal });
+      try {
+        let foundLoc = -1;
+        for (;;) {
+          const gotMaybe = cursor.next(pair);
+          const got = isPromise(gotMaybe) ? await gotMaybe : gotMaybe;
+          signal.throwIfAborted();
+          if (got === 0) break;
+          for (let i = 0; i < got; i++) {
+            const loc = pair[i] ?? 0;
+            if (foundLoc === -1) foundLoc = loc;
+            else if (loc !== foundLoc) return null;
+          }
+        }
+        distinctToLocator[d] = foundLoc;
+      } catch (error) {
+        if (isBudgetFallbackError(error)) return null;
+        throw error;
+      } finally {
+        cursor.close();
+      }
+    }
+    return distinctToLocator;
+  }
+
+  #scatterRight(
+    batch: Batch,
+    fetchedCols: readonly FlatVector[],
+    rowToDistinct: Int32Array,
+    distinctToFetched: Int32Array,
+    outCharged: { bytes: number },
+  ): { readonly columns: FlatVector[]; readonly selection: Selection | null } | null {
+    const { spec, grant, kind } = this.context;
+    const count = batch.selection?.count ?? batch.length;
+    const active = batch.selection?.rows ?? null;
+    const length = batch.length;
+    const colCount = spec.columns.length;
+
+    let outSelection: Selection | null = batch.selection;
+    if (kind === "inner") {
+      const matchedRows = new Uint16Array(count);
+      let matchedCount = 0;
+      for (let k = 0; k < count; k++) {
+        const d = rowToDistinct[k] ?? -1;
+        if (d >= 0 && (distinctToFetched[d] ?? -1) >= 0) {
+          matchedRows[matchedCount++] = active === null ? k : (active[k] ?? 0);
+        }
+      }
+      if (matchedCount === 0) return null;
+      outSelection =
+        matchedCount === length && active === null
+          ? null
+          : { rows: matchedRows, count: matchedCount };
+    }
+
+    const outCols = new Array<FlatVector>(colCount);
+    for (let c = 0; c < colCount; c++) {
+      const type = spec.outputTypes[c];
+      const src = fetchedCols[c];
+      if (type === undefined || src === undefined) return null;
+      const sd = src.data;
+      let varlenTotal = 0;
+      if (sd.layout === "varlen") {
+        for (let k = 0; k < count; k++) {
+          const d = rowToDistinct[k] ?? -1;
+          const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+          if (f < 0) continue;
+          if (src.validity !== null && !isValid(src.validity, f)) continue;
+          varlenTotal += (sd.offsets[f + 1] ?? 0) - (sd.offsets[f] ?? 0);
+        }
+        if (varlenTotal > DIRECT_MAX_VARLEN_BYTES) return null;
+      }
+      const safeInt64 = sd.layout === "int64" ? sd.values.repr === "safe" : isDirectInt64(type);
+      const bytes = fixedAllocBytes(type, length, varlenTotal);
+      if (bytes > freeRoom(grant) || !grant.allocate(bytes)) return null;
+      outCharged.bytes += bytes;
+      const dst = allocDirectFlat(type, length, safeInt64, varlenTotal);
+      outCols[c] = dst;
+
+      const dd = dst.data;
+      const dstVal = dst.validity;
+      let allValid = active === null && kind === "left";
+      if (dd.layout === "varlen" && sd.layout === "varlen") {
+        let used = 0;
+        let fillFrom = 0;
+        for (let k = 0; k < count; k++) {
+          const dstRow = active === null ? k : (active[k] ?? 0);
+          while (fillFrom <= dstRow) dd.offsets[fillFrom++] = used;
+          const d = rowToDistinct[k] ?? -1;
+          const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+          if (f < 0 || (src.validity !== null && !isValid(src.validity, f))) {
+            allValid = false;
+            dd.offsets[dstRow + 1] = used;
+            fillFrom = dstRow + 1;
+            continue;
+          }
+          const start = sd.offsets[f] ?? 0;
+          const end = sd.offsets[f + 1] ?? 0;
+          const len = end - start;
+          if (len > 0) dd.bytes.set(sd.bytes.subarray(start, end), used);
+          used += len;
+          dd.offsets[dstRow + 1] = used;
+          fillFrom = dstRow + 1;
+          if (dstVal !== null) setValid(dstVal, dstRow, true);
+        }
+        while (fillFrom <= length) dd.offsets[fillFrom++] = used;
+      } else {
+        for (let k = 0; k < count; k++) {
+          const dstRow = active === null ? k : (active[k] ?? 0);
+          const d = rowToDistinct[k] ?? -1;
+          const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+          if (f < 0 || (src.validity !== null && !isValid(src.validity, f))) {
+            allValid = false;
+            continue;
+          }
+          if (dstVal !== null) setValid(dstVal, dstRow, true);
+          switch (dd.layout) {
+            case "bool":
+            case "i32":
+            case "f32":
+            case "f64":
+              dd.values[dstRow] = (sd as typeof dd).values[f] ?? 0;
+              break;
+            case "int64": {
+              const sv = (sd as typeof dd).values;
+              if (dd.values.repr === "safe") {
+                if (sv.repr !== "safe") return null;
+                dd.values.values[dstRow] = sv.values[f] ?? 0;
+              } else {
+                dd.values.values[dstRow] =
+                  sv.repr === "safe" ? BigInt(sv.values[f] ?? 0) : (sv.values[f] ?? 0n);
+              }
+              break;
+            }
+            case "fixed16":
+              dd.bytes.set((sd as typeof dd).bytes.subarray(f * 16, f * 16 + 16), dstRow * 16);
+              break;
+            default:
+              return null;
+          }
+        }
+      }
+      if (allValid) dst.validity = null;
+    }
+    return { columns: outCols, selection: outSelection };
+  }
+
+  async #tryDirectBatch(batch: Batch): Promise<DirectEmitOutcome> {
+    const table = this.#table;
+    if (table === null) return { kind: "fallback" };
+    const { grant, runtime, spec, scan, kind } = this.context;
+    const remProbes = this.#maxProbes - this.#probes;
+    if (remProbes <= 0) return { kind: "fallback" };
+    const extracted = this.#extractDistinct(batch, remProbes);
+    if (extracted === null) return { kind: "fallback" };
+    const { keys, rowToDistinct } = extracted;
+    if (keys.length === 0) {
+      if (kind === "inner") return { kind: "skip" };
+      return {
+        kind: "emit",
+        batch: {
+          length: batch.length,
+          selection: batch.selection,
+          columns: [...batch.columns, ...this.#nullCols(batch.length)],
+        },
+        charged: 0,
+      };
+    }
+
+    this.#probes += keys.length;
+    const distinctToLocator = await this.#probeUniqueKeys(keys);
+    if (distinctToLocator === null) return { kind: "fallback" };
+
+    const matchedOrder: number[] = [];
+    for (let d = 0; d < keys.length; d++) {
+      if ((distinctToLocator[d] ?? -1) >= 0) matchedOrder.push(d);
+    }
+    const matchedDistinct = matchedOrder.length;
+    if (matchedDistinct === 0) {
+      if (kind === "inner") return { kind: "skip" };
+      return {
+        kind: "emit",
+        batch: {
+          length: batch.length,
+          selection: batch.selection,
+          columns: [...batch.columns, ...this.#nullCols(batch.length)],
+        },
+        charged: 0,
+      };
+    }
+
+    matchedOrder.sort((a, b) => (distinctToLocator[a] ?? 0) - (distinctToLocator[b] ?? 0));
+    const sortedLocators = new Float64Array(matchedDistinct);
+    const distinctToFetched = new Int32Array(keys.length).fill(-1);
+    for (let i = 0; i < matchedDistinct; i++) {
+      const d = matchedOrder[i] ?? 0;
+      sortedLocators[i] = distinctToLocator[d] ?? 0;
+      distinctToFetched[d] = i;
+    }
+
+    const fetchCharged = { bytes: 0 };
+    const outCharged = { bytes: 0 };
+    let keepOut = false;
+    try {
+      const fetchedCols = await fetchDirectRows(
+        runtime,
+        table,
+        spec,
+        grant,
+        sortedLocators,
+        matchedDistinct,
+        fetchCharged,
+      );
+      if (fetchedCols === null) return { kind: "fallback" };
+      const scattered = this.#scatterRight(
+        batch,
+        fetchedCols,
+        rowToDistinct,
+        distinctToFetched,
+        outCharged,
+      );
+      if (scattered === null) return { kind: "fallback" };
+      runtime.profile(scan).rowsOut += matchedDistinct;
+      keepOut = true;
+      return {
+        kind: "emit",
+        batch: {
+          length: batch.length,
+          selection: scattered.selection,
+          columns: [...batch.columns, ...scattered.columns],
+        },
+        charged: outCharged.bytes,
+      };
+    } finally {
+      if (fetchCharged.bytes > 0) grant.free(fetchCharged.bytes);
+      if (!keepOut && outCharged.bytes > 0) grant.free(outCharged.bytes);
     }
   }
 }

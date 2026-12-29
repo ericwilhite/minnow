@@ -103,7 +103,9 @@ import { RowSet } from "./row-set.js";
 import { WorkQueue, workLayout } from "./work-queue.js";
 import {
   canDirectJoinLookup,
+  canDirectUniqueJoin,
   DirectJoinLookup,
+  DirectUniqueJoin,
   findDirectJoinIndex,
   JoinLookup,
   lookupMinimumBytes,
@@ -4815,6 +4817,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           downstream: Operator,
           runtime?: QueryRuntime,
           stops: readonly Stop[] = [],
+          fallbackMinimum = 0,
         ) => {
           const actual = runtime ? starRel(runtime, rel) : rel;
           if (actual.op !== "join") throw new Error("Star join changed operator");
@@ -4836,166 +4839,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 types: rt,
               }
             : keyProjection(rt, actual.rightKeys);
-          const predicateTypes =
-            rel.residual !== null || (rel.filter !== undefined && rel.filter !== null)
-              ? [...lt, ...rt]
-              : lt;
-          const hasVariableLeftKey = lk.exprs?.some(variableWidthExpr) === true;
-          const hasVariableRightKey = rk.exprs?.some(variableWidthExpr) === true;
-          const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
-          const hasVariablePredicate =
-            (rel.residual !== null && variableWidthExpr(rel.residual)) ||
-            (rel.filter !== undefined && rel.filter !== null && variableWidthExpr(rel.filter));
-          const predicateRowHost = hasVariablePredicate
-            ? ensureRowExpressionHost(context.arena, {
-                signal: runtime?.signal,
-                grow: grant ? grantGrow(grant) : undefined,
-              })
-            : null;
-          if (predicateRowHost !== null && grant !== null) {
-            const step = new StepCharge(grant);
-            context.arena.varlenCharge = step;
-            predicateRowHost.useStep(step);
-          }
-          const predicateContext = { ...context, input: predicateTypes };
-          const conditionOptions = {
-            host: predicateRowHost,
-            signal: runtime?.signal,
-            capBytes: runtime?.governor.capBytes,
-            onRefuse:
-              runtime !== undefined && grant !== null
-                ? (need: number): never =>
-                    throwExpressionAdmissionError(
-                      runtime,
-                      grant,
-                      "join predicate",
-                      need,
-                      grant.allocated + need,
-                      Math.max(0, need - allocatableFree(grant)),
-                      false,
-                      0,
-                      false,
-                    )
-                : undefined,
-          };
-          const spec: HashJoinSpec = {
-            oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
-            kind: rel.kind === "cross" ? "inner" : rel.kind,
-            probeTypes: lk.types,
-            buildTypes: rk.types,
-            probeKeys: lk.indexes,
-            buildKeys: rk.indexes,
-            nullSafe: rel.nullSafe,
-            ...(rel.correlated === undefined ? {} : { correlated: rel.correlated }),
-            residual: condition(
-              rel.residual,
-              predicateContext,
-              lt.length,
-              lk.types.length,
-              rt.length,
-              // [NOT] IN tells NULL from FALSE.
-              { ...conditionOptions, threeValued: rel.kind === "mark" },
-            ),
-            range:
-              rel.residual === null || rel.kind === "mark"
-                ? null
-                : joinRangeOf(
-                    rel.residual,
-                    lt.length,
-                    (expr) => compileExpr(expr, predicateContext),
-                    rel.nearest ?? null,
-                  ),
-            either:
-              rel.residual === null || rel.either !== true
-                ? null
-                : joinEitherOf(rel.residual, lt.length, (expr) =>
-                    compileExpr(expr, predicateContext),
-                  ),
-            filter: condition(
-              rel.filter ?? null,
-              predicateContext,
-              lt.length,
-              lk.types.length,
-              rt.length,
-              conditionOptions,
-            ),
-            // Runtime filters are optional acceleration; scans still evaluate every predicate.
-            publishes: [],
-            compact: runtime?.compactJoins.has(rel.id) === true,
-            unusedBuild: unusedOf(actual, lt.length, rt.length, rk.types.length),
-            unusedProbe: unusedOf(actual, 0, lt.length, lk.types.length),
-          };
-          if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
-          const join =
-            runtime === undefined || grant === null
-              ? null
-              : new HashJoin(
-                  spec,
-                  {
-                    grant,
-                    spill: runtime.request.spill,
-                    queryId: runtime.request.queryId,
-                    relId: rel.id,
-                    signal: runtime.signal,
-                    resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
-                  },
-                  phases.get(runtime)?.savedJoins.get(rel.id),
-                );
-          const outputIdentity =
-            rel.kind === "mark" || rel.kind === "semi" || rel.kind === "anti"
-              ? leftIdentity
-              : leftIdentity && rightIdentity;
-          // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
-          // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
-          const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
-          const keyArena = keyCharge !== null ? new OutputArena(keyCharge, BATCH_ROWS) : null;
-          const keyRowHost =
-            keyArena !== null
-              ? new RowExpressionHost(keyArena, {
-                  signal: runtime?.signal,
-                  grow: grant ? grantGrow(grant) : undefined,
-                })
-              : null;
-          let keyGrant: Grant | null = null;
-          const setKeyGrant = (dedicated: Grant) => {
-            keyGrant = dedicated;
-            keyRowHost?.useVariableGrant(dedicated);
-            keyCharge?.useGrant(dedicated);
-          };
-          const keyProgress =
-            runtime !== undefined && grant !== null && keyRowHost !== null
-              ? {
-                  available: () => allocatableFree(keyGrant ?? grant),
-                  signal: runtime.signal,
-                  host: keyRowHost,
-                  releaseIdle: () => {
-                    if (keyGrant !== null) releaseIdle(keyGrant);
-                  },
-                  grow: (bytes: number) =>
-                    growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
-                }
-              : undefined;
-          const buildTarget: Operator =
-            join === null
-              ? DISCARD
-              : runtime === undefined || rel.keySlots === undefined
-                ? join.build
-                : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build);
-          const build =
-            rk.exprs === null
-              ? buildTarget
-              : new ProjectOperator(
-                  rk.exprs,
-                  {
-                    ...context,
-                    arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
-                    input: rt,
-                  },
-                  buildTarget,
-                  hasVariableRightKey ? keyProgress : undefined,
-                );
           const directLookup =
-            join === null ||
             lookup !== null ||
             runtime === undefined ||
             grant === null ||
@@ -5005,64 +4849,273 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             phases.get(runtime)?.savedJoins.has(rel.id) === true
               ? null
               : findDirectJoinIndex(rel, lk.indexes, runtime.view.catalog);
-          const gate =
-            join === null || runtime === undefined
-              ? null
-              : lookup !== null
-                ? lookup.gate(runtime, join, build, lk, () => right(runtime, build, []))
-                : directLookup !== null && grant !== null
-                  ? new DirectJoinLookup({
-                      runtime,
-                      join,
-                      build,
+          const createHashJoin = () => {
+            const predicateTypes =
+              rel.residual !== null || (rel.filter !== undefined && rel.filter !== null)
+                ? [...lt, ...rt]
+                : lt;
+            const hasVariableLeftKey = lk.exprs?.some(variableWidthExpr) === true;
+            const hasVariableRightKey = rk.exprs?.some(variableWidthExpr) === true;
+            const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
+            const hasVariablePredicate =
+              (rel.residual !== null && variableWidthExpr(rel.residual)) ||
+              (rel.filter !== undefined && rel.filter !== null && variableWidthExpr(rel.filter));
+            const predicateRowHost = hasVariablePredicate
+              ? ensureRowExpressionHost(context.arena, {
+                  signal: runtime?.signal,
+                  grow: grant ? grantGrow(grant) : undefined,
+                })
+              : null;
+            if (predicateRowHost !== null && grant !== null) {
+              const step = new StepCharge(grant);
+              context.arena.varlenCharge = step;
+              predicateRowHost.useStep(step);
+            }
+            const predicateContext = { ...context, input: predicateTypes };
+            const conditionOptions = {
+              host: predicateRowHost,
+              signal: runtime?.signal,
+              capBytes: runtime?.governor.capBytes,
+              onRefuse:
+                runtime !== undefined && grant !== null
+                  ? (need: number): never =>
+                      throwExpressionAdmissionError(
+                        runtime,
+                        grant,
+                        "join predicate",
+                        need,
+                        grant.allocated + need,
+                        Math.max(0, need - allocatableFree(grant)),
+                        false,
+                        0,
+                        false,
+                      )
+                  : undefined,
+            };
+            const spec: HashJoinSpec = {
+              oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
+              kind: rel.kind === "cross" ? "inner" : rel.kind,
+              probeTypes: lk.types,
+              buildTypes: rk.types,
+              probeKeys: lk.indexes,
+              buildKeys: rk.indexes,
+              nullSafe: rel.nullSafe,
+              ...(rel.correlated === undefined ? {} : { correlated: rel.correlated }),
+              residual: condition(
+                rel.residual,
+                predicateContext,
+                lt.length,
+                lk.types.length,
+                rt.length,
+                // [NOT] IN tells NULL from FALSE.
+                { ...conditionOptions, threeValued: rel.kind === "mark" },
+              ),
+              range:
+                rel.residual === null || rel.kind === "mark"
+                  ? null
+                  : joinRangeOf(
+                      rel.residual,
+                      lt.length,
+                      (expr) => compileExpr(expr, predicateContext),
+                      rel.nearest ?? null,
+                    ),
+              either:
+                rel.residual === null || rel.either !== true
+                  ? null
+                  : joinEitherOf(rel.residual, lt.length, (expr) =>
+                      compileExpr(expr, predicateContext),
+                    ),
+              filter: condition(
+                rel.filter ?? null,
+                predicateContext,
+                lt.length,
+                lk.types.length,
+                rt.length,
+                conditionOptions,
+              ),
+              // Runtime filters are optional acceleration; scans still evaluate every predicate.
+              publishes: [],
+              compact: runtime?.compactJoins.has(rel.id) === true,
+              unusedBuild: unusedOf(actual, lt.length, rt.length, rk.types.length),
+              unusedProbe: unusedOf(actual, 0, lt.length, lk.types.length),
+            };
+            if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
+            const join =
+              runtime === undefined || grant === null
+                ? null
+                : new HashJoin(
+                    spec,
+                    {
                       grant,
-                      spec: directLookup,
-                      scan: rel.right as Extract<Rel, { op: "scan" }>,
-                      whole: () => right(runtime, build, []),
-                    })
-                  : null;
-          let outputTarget: Operator;
-          if (outputIdentity) {
-            outputTarget = downstream;
-          } else {
-            const output = columns(lk.types).slice(0, lt.length);
-            if (rel.kind === "mark")
-              output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
-            else if (rel.kind !== "semi" && rel.kind !== "anti")
-              for (let c = 0; c < rt.length; c++)
-                output.push({
-                  op: "column",
-                  index: lk.types.length + c,
-                  type: at(rt, c),
-                });
-            const joinTypes =
-              rel.kind === "mark"
-                ? [...lk.types, { kind: "bool" } as const]
-                : rel.kind === "semi" || rel.kind === "anti"
-                  ? lk.types
-                  : [...lk.types, ...rk.types];
-            outputTarget = new ProjectOperator(
-              output,
-              { ...context, input: joinTypes },
+                      spill: runtime.request.spill,
+                      queryId: runtime.request.queryId,
+                      relId: rel.id,
+                      signal: runtime.signal,
+                      resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
+                    },
+                    phases.get(runtime)?.savedJoins.get(rel.id),
+                  );
+            const outputIdentity =
+              rel.kind === "mark" || rel.kind === "semi" || rel.kind === "anti"
+                ? leftIdentity
+                : leftIdentity && rightIdentity;
+            // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
+            // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
+            const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
+            const keyArena = keyCharge !== null ? new OutputArena(keyCharge, BATCH_ROWS) : null;
+            const keyRowHost =
+              keyArena !== null
+                ? new RowExpressionHost(keyArena, {
+                    signal: runtime?.signal,
+                    grow: grant ? grantGrow(grant) : undefined,
+                  })
+                : null;
+            let keyGrant: Grant | null = null;
+            const setKeyGrant = (dedicated: Grant) => {
+              keyGrant = dedicated;
+              keyRowHost?.useVariableGrant(dedicated);
+              keyCharge?.useGrant(dedicated);
+            };
+            const keyProgress =
+              runtime !== undefined && grant !== null && keyRowHost !== null
+                ? {
+                    available: () => allocatableFree(keyGrant ?? grant),
+                    signal: runtime.signal,
+                    host: keyRowHost,
+                    releaseIdle: () => {
+                      if (keyGrant !== null) releaseIdle(keyGrant);
+                    },
+                    grow: (bytes: number) =>
+                      growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
+                  }
+                : undefined;
+            const buildTarget: Operator =
+              join === null
+                ? DISCARD
+                : runtime === undefined || rel.keySlots === undefined
+                  ? join.build
+                  : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build);
+            const build =
+              rk.exprs === null
+                ? buildTarget
+                : new ProjectOperator(
+                    rk.exprs,
+                    {
+                      ...context,
+                      arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
+                      input: rt,
+                    },
+                    buildTarget,
+                    hasVariableRightKey ? keyProgress : undefined,
+                  );
+            const gate =
+              join === null || runtime === undefined
+                ? null
+                : lookup !== null
+                  ? lookup.gate(runtime, join, build, lk, () => right(runtime, build, []))
+                  : directLookup !== null && grant !== null
+                    ? new DirectJoinLookup({
+                        runtime,
+                        join,
+                        build,
+                        grant,
+                        spec: directLookup,
+                        scan: rel.right as Extract<Rel, { op: "scan" }>,
+                        whole: () => right(runtime, build, []),
+                      })
+                    : null;
+            let outputTarget: Operator;
+            if (outputIdentity) {
+              outputTarget = downstream;
+            } else {
+              const output = columns(lk.types).slice(0, lt.length);
+              if (rel.kind === "mark")
+                output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
+              else if (rel.kind !== "semi" && rel.kind !== "anti")
+                for (let c = 0; c < rt.length; c++)
+                  output.push({
+                    op: "column",
+                    index: lk.types.length + c,
+                    type: at(rt, c),
+                  });
+              const joinTypes =
+                rel.kind === "mark"
+                  ? [...lk.types, { kind: "bool" } as const]
+                  : rel.kind === "semi" || rel.kind === "anti"
+                    ? lk.types
+                    : [...lk.types, ...rk.types];
+              outputTarget = new ProjectOperator(
+                output,
+                { ...context, input: joinTypes },
+                downstream,
+              );
+            }
+            const joined = join?.probe(outputTarget);
+            const probeTarget = joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
+            const probe =
+              lk.exprs === null
+                ? probeTarget
+                : new ProjectOperator(
+                    lk.exprs,
+                    {
+                      ...untilStopped(context, stops),
+                      arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
+                      input: lt,
+                    },
+                    probeTarget,
+                    hasVariableLeftKey ? keyProgress : undefined,
+                  );
+            return {
+              join,
+              build,
+              probe,
+              gate,
+              directUnique: null as DirectUniqueJoin | null,
+              spec,
+              keyArena,
+              setKeyGrant,
+              hasVariableKey,
+            };
+          };
+          if (
+            runtime !== undefined &&
+            grant !== null &&
+            directLookup !== null &&
+            canDirectUniqueJoin(rel, directLookup, leftIdentity, rightIdentity)
+          ) {
+            const directUnique = new DirectUniqueJoin({
+              runtime,
+              grant,
+              fallbackMinimum,
+              kind: rel.kind as "left" | "inner",
+              spec: directLookup,
+              scan: rel.right as Extract<Rel, { op: "scan" }>,
               downstream,
-            );
+              createFallback: () => {
+                const built = createHashJoin();
+                if (built.join === null) throw new TypeError("missing fallback execution join");
+                phases.get(runtime)?.joins.set(rel.id, built.join);
+                return {
+                  join: built.join,
+                  build: built.build,
+                  probe: built.join.probe(downstream),
+                  whole: () => right(runtime, built.build, []),
+                };
+              },
+            });
+            return {
+              join: null as HashJoin | null,
+              build: DISCARD,
+              probe: directUnique.probe(),
+              gate: null as JoinLookup | DirectJoinLookup | null,
+              directUnique,
+              spec: null as HashJoinSpec | null,
+              keyArena: null as OutputArena | null,
+              setKeyGrant: () => undefined,
+              hasVariableKey: false,
+            };
           }
-          const joined = join?.probe(outputTarget);
-          const probeTarget = joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
-          const probe =
-            lk.exprs === null
-              ? probeTarget
-              : new ProjectOperator(
-                  lk.exprs,
-                  {
-                    ...untilStopped(context, stops),
-                    arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
-                    input: lt,
-                  },
-                  probeTarget,
-                  hasVariableLeftKey ? keyProgress : undefined,
-                );
-          return { join, build, probe, gate, spec, keyArena, setKeyGrant, hasVariableKey };
+          return createHashJoin();
         };
         let base = 0;
         const measured = measureCompilerBuffers(
@@ -5071,6 +5124,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           BATCH_ROWS,
           (context) => {
             const value = make(context, null, DISCARD);
+            if (value.spec === null) throw new TypeError("missing join spec");
             base = hashJoinMinimumBytes(value.spec);
             compactSavings.set(
               rel.id,
@@ -5106,15 +5160,43 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         ): MaybePromise<void> => {
           const complete = starChoices.get(runtime)?.bound.joins.get(rel.id);
           const saved = runtime.compactJoins.has(rel.id) ? (compactSavings.get(rel.id) ?? 0) : 0;
+          const admittedMin =
+            (complete ?? minimum - saved) + arrayQuantifiedCacheBytes(joinCache, runtime.params);
           return instantiate(
             runtime,
             rel,
             lt,
-            (complete ?? minimum - saved) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
+            admittedMin,
             BATCH_ROWS,
             (context, grant) =>
-              make(context, grant, counted(runtime, rel, downstream), runtime, stops),
-            ({ join, build, probe, gate, keyArena, setKeyGrant, hasVariableKey }) => {
+              make(context, grant, counted(runtime, rel, downstream), runtime, stops, admittedMin),
+            ({ join, build, probe, gate, directUnique, keyArena, setKeyGrant, hasVariableKey }) => {
+              if (directUnique !== null) {
+                runtime.onAbort((reason) => directUnique.abort(reason));
+                runtime.dispose(() => directUnique.closed);
+                return (async () => {
+                  const state = phases.get(runtime);
+                  try {
+                    await directUnique.open();
+                    if (runtime.handingOff) return;
+                    await left(runtime, probe, stops);
+                    const fallback = directUnique.fallbackJoin;
+                    if (fallback !== null) {
+                      const p = fallback.profile,
+                        out = runtime.profile(rel);
+                      out.spilledBytes = p.spilledBytes;
+                      out.spillPasses = p.spillPasses;
+                    }
+                  } catch (error) {
+                    directUnique.abort(error);
+                    await Promise.resolve(directUnique.closed).catch(() => undefined);
+                    throw error;
+                  } finally {
+                    state?.joins.delete(rel.id);
+                    directUnique.close();
+                  }
+                })();
+              }
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));
               runtime.dispose(() => join.closed);
