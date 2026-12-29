@@ -47,7 +47,8 @@ import { OwnedAdminReply } from "./admin-reply.js";
  */
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { Fifo } from "../fifo.js";
-import { LIVENESS_IDLE_RELEASE_MS } from "./election.js";
+import { LIVENESS_IDLE_RELEASE_MS, handoverTiming, helloTiming } from "./election.js";
+import { ENGINE_VERSION } from "./engine-version.js";
 import { beginTask } from "../exec/pipeline.js";
 import { QueryCancelledError } from "../exec/errors.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
@@ -114,6 +115,7 @@ import {
   type Request,
   type StatementSummary,
   type StepDown,
+  type Successor,
   type WireColumnMeta,
 } from "./protocol.js";
 
@@ -149,6 +151,13 @@ export interface OwnerServerOptions {
    * only `protocol` is overridden (a single-version owner, as skew tests expect).
    */
   readonly minProtocol?: number;
+  /** This owner's build (default `ENGINE_VERSION`; other values are for skew tests). */
+  readonly engineVersion?: number;
+  /** The app version of the page that hosts this owner, and the oldest one it works beside. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /** A client came whose app the host page, or a connected tab, is too old for: `handOver`. */
+  readonly makeWay?: (successor: Successor) => void;
   /** The optional features this owner supports (default `PROTOCOL_CAPABILITIES`). */
   readonly capabilities?: readonly string[];
   readonly now?: () => number;
@@ -238,6 +247,8 @@ interface SessionSlot {
   pending: number;
   /** Terminal callback request, reclaimed only after every queued task finished. */
   retireSequence: number | null;
+  /** When its last task ended, while the owner hands over (`Connection.occupied`). */
+  askedAt: number;
   /**
    * Running or queued tasks that are not autocommit DML. While it is zero and the session holds
    * no transaction, a read-only statement need not wait behind the queue (see #bypasses).
@@ -294,6 +305,9 @@ const engineHealthError = (engine: OwnerEngine): Error | null => {
 const lostWith = (request: Request): "result" | "transaction" =>
   request.t === "admin" && request.session === undefined ? "result" : "transaction";
 
+/** How often a handover looks whether everything that had started has ended. */
+const HANDOVER_POLL_MS = 5;
+
 /** The shortest time between two hello-time sweeps of the owner's per-client state. */
 export const HELLO_SWEEP_INTERVAL_MS = 1_000;
 
@@ -307,6 +321,9 @@ export class OwnerServer {
   /** Completion of each executing request, by `clientId:seq`, for `inFlight` admissions. */
   readonly #inFlight = new Map<string, Promise<void>>();
   #steppingDown: StepDown["reason"] | null = null;
+  #successor: Successor | null = null;
+  /** The highest `minAppVersion` heard. Not stored: every owner learns it from its clients. */
+  #minAppVersion: number;
   #fatalReported = false;
   #restorer: Connection | null = null;
   synchronous = 0;
@@ -316,10 +333,16 @@ export class OwnerServer {
     this.#engine = engine;
     this.#options = options;
     this.#now = options.now ?? Date.now;
+    this.#minAppVersion = appVersionOf(options.minAppVersion);
   }
 
   get engine(): OwnerEngine {
     return this.#engine;
+  }
+
+  get protocolRange(): { readonly min: number; readonly max: number } {
+    const { protocol: max = PROTOCOL_VERSION, minProtocol, protocol } = this.#options;
+    return { min: minProtocol ?? (protocol === undefined ? MIN_PROTOCOL_VERSION : max), max };
   }
 
   get options(): OwnerServerOptions {
@@ -328,6 +351,16 @@ export class OwnerServer {
 
   get steppingDown(): StepDown["reason"] | null {
     return this.#steppingDown;
+  }
+
+  /** The oldest version of the app that this owner welcomes. */
+  get minAppVersion(): number {
+    return this.#minAppVersion;
+  }
+
+  /** The newer build this owner makes way for (`handOver`). */
+  get successor(): Successor | null {
+    return this.#successor;
   }
 
   now(): number {
@@ -482,6 +515,40 @@ export class OwnerServer {
   /** When `claimGeneration` last swept the generations and pruned the ledger. */
   #lastHelloSweepAtMs = Number.NEGATIVE_INFINITY;
 
+  /**
+   * What a client of these app versions must make way for, or null if it may connect. If this
+   * page, or a tab that is connected, is too old for it, the owner hands the database over: every
+   * tab then ends what it does and learns whether it may connect again. A client that `waits` is
+   * told `olderTabs` instead, and changes nothing.
+   */
+  tooOldFor(client: {
+    readonly clientId: string;
+    readonly appVersion: number;
+    readonly minAppVersion: number;
+    readonly waits: boolean;
+  }): Successor | "olderTabs" | null {
+    const least = client.minAppVersion;
+    if (least > this.#minAppVersion) {
+      const older =
+        appVersionOf(this.#options.appVersion) < least ||
+        [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least);
+      if (older && client.waits) return "olderTabs";
+      this.#minAppVersion = least;
+      if (older) this.#options.makeWay?.({ ...this.#ownBuild(), clientId: client.clientId });
+    }
+    return this.#successor ?? (client.appVersion < this.#minAppVersion ? this.#ownBuild() : null);
+  }
+
+  #ownBuild(): Successor {
+    const { min, max } = this.protocolRange;
+    return {
+      protocol: max,
+      minProtocol: min,
+      engine: this.#options.engineVersion ?? ENGINE_VERSION,
+      minAppVersion: this.#minAppVersion,
+    };
+  }
+
   /** A newer generation of `clientId` connected: older connections of it end. */
   supersede(clientId: string, generation: number, except: Connection): void {
     for (const connection of this.#connections)
@@ -504,6 +571,20 @@ export class OwnerServer {
       this.#draining.add(connection);
       void connection.drained().then(() => this.#draining.delete(connection));
     }
+  }
+
+  /**
+   * Makes way for `successor`: from now on nothing new starts (`held`) and nobody is welcomed.
+   * Resolves once what had started has ended, or waits for a caller or runs for longer than a
+   * successor waits (`handoverTiming`). A commit past its commit point is
+   * always waited for. The caller then steps down, which cancels the rest with nothing applied.
+   */
+  async handOver(successor: Successor): Promise<void> {
+    this.#successor = successor;
+    const since = performance.now();
+    for (const connection of this.#connections) connection.hold();
+    while ([...this.#connections].some((connection) => connection.occupied(since)))
+      await new Promise((resolve) => setTimeout(resolve, HANDOVER_POLL_MS));
   }
 
   /**
@@ -532,8 +613,7 @@ export class OwnerServer {
   stepDown(reason: StepDown["reason"]): void {
     this.#steppingDown = reason;
     for (const connection of [...this.#connections]) {
-      connection.post({ t: "stepDown", reason });
-      connection.end("stepDown");
+      connection.stepDown(reason);
     }
   }
 
@@ -599,7 +679,13 @@ export class OwnerServer {
   }
 }
 
+/** An app version from outside: a whole number, or 0 for anything else. */
+const appVersionOf = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0;
+
 class Connection {
+  /** The client's (its hello's). */
+  appVersion = 0;
   #databaseId = 0n;
   #drainingForRestore = false;
   #snapshots: SnapshotConnection | undefined;
@@ -643,11 +729,17 @@ class Connection {
     number,
     { reply: OwnedAdminReply<unknown>; live: boolean; postedAt: number }
   >();
+  /** The highest request sequence read (`StepDown.through`). */
+  #through = 0;
+  /** The owner hands over: what has not started waits for the next owner (`hold`). */
+  #leaving = false;
   #aliveTimer: ReturnType<typeof setInterval> | null = null;
   #lastPostAt = 0;
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
+  /** Until its `hello`. */
+  readonly #greeting: ReturnType<typeof setTimeout>;
   #livenessHeld = false;
   #onDrained: (() => void) | null = null;
   #drainWait: Promise<void> | null = null;
@@ -656,6 +748,9 @@ class Connection {
     this.#server = server;
     this.#port = port;
     this.#prepared = server.engine.createPreparedCache();
+    this.#greeting = setTimeout(() => {
+      this.end("bye");
+    }, helloTiming.boundMs);
   }
 
   get sessionCount(): number {
@@ -880,6 +975,7 @@ class Connection {
         this.#protocolFailure(data, new ProtocolError("The first message must be hello"));
         return;
       }
+      clearTimeout(this.#greeting);
       this.#hello(message);
       return;
     }
@@ -919,6 +1015,7 @@ class Connection {
         this.end("bye");
         return;
       default:
+        if (Number.isSafeInteger(message.seq)) this.#through = Math.max(this.#through, message.seq);
         // Apply releases riding on the request first so they free window space for it.
         if (message.releases !== undefined)
           for (const release of message.releases) this.#release(release.target, release.through);
@@ -939,12 +1036,22 @@ class Connection {
       });
   }
 
+  #refuseSuperseded(successor: Successor): void {
+    const { min, max } = this.#server.protocolRange;
+    this.post({
+      t: "refused",
+      reason: "superseded",
+      ownerProtocol: max,
+      ownerMinProtocol: min,
+      ownerBuild: this.#server.options.build,
+      successor,
+    });
+    this.end("refused");
+  }
+
   #hello(hello: Hello): void {
     const server = this.#server;
-    const protocol = server.options.protocol ?? PROTOCOL_VERSION;
-    const minProtocol =
-      server.options.minProtocol ??
-      (server.options.protocol === undefined ? MIN_PROTOCOL_VERSION : protocol);
+    const { min: minProtocol, max: protocol } = server.protocolRange;
     let negotiated: number | null;
     let capabilities: readonly string[];
     try {
@@ -961,8 +1068,12 @@ class Connection {
       return;
     }
     // A refusal is terminal: the connection ends here, whether or not the client says `bye`
-    // (a refused client drops its port, owner/client.ts `#refuseHandshake`). Only disjoint ranges
-    // refuse: an overlap is served at the highest version both speak.
+    // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
+    if (server.successor !== null) {
+      this.#refuseSuperseded(server.successor);
+      return;
+    }
+    // Only disjoint ranges refuse: an overlap is served at the highest version both speak.
     if (negotiated === null) {
       this.post({
         t: "refused",
@@ -977,7 +1088,7 @@ class Connection {
     if (server.steppingDown !== null) {
       this.post({
         t: "refused",
-        reason: server.steppingDown === "superseded" ? "superseded" : "steppingDown",
+        reason: "steppingDown",
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
@@ -1001,7 +1112,31 @@ class Connection {
       this.#protocolFailure(hello, new ProtocolError("Invalid database identity"));
       return;
     }
-    if (hello.databaseId !== null && hello.databaseId !== server.engine.databaseId) {
+    const replaced = hello.databaseId !== null && hello.databaseId !== server.engine.databaseId;
+    const app = {
+      clientId: hello.clientId,
+      appVersion: appVersionOf(hello.appVersion),
+      // A page that must open a new client in any case makes no other tab leave.
+      minAppVersion: replaced ? 0 : appVersionOf(hello.minAppVersion),
+      waits: hello.waits === true,
+    };
+    const successor = server.tooOldFor(app);
+    if (successor === "olderTabs") {
+      this.post({
+        t: "refused",
+        reason: "olderTabs",
+        ownerProtocol: protocol,
+        ownerBuild: server.options.build,
+      });
+      this.end("refused");
+      return;
+    }
+    if (successor !== null) {
+      this.#refuseSuperseded(successor);
+      return;
+    }
+    // Only now: a page that is too old needs a reload, not a new client.
+    if (replaced) {
       this.post({
         t: "refused",
         reason: "databaseReplaced",
@@ -1011,6 +1146,7 @@ class Connection {
       this.end("refused");
       return;
     }
+    this.appVersion = app.appVersion;
     this.#databaseId = server.engine.databaseId;
     if (!server.claimGeneration(hello.clientId, hello.generation)) {
       // A newer connection of this client exists (or existed): this one is stale.
@@ -1037,6 +1173,7 @@ class Connection {
       protocol: negotiated,
       capabilities,
       build: server.options.build,
+      engine: server.options.engineVersion ?? ENGINE_VERSION,
       ownerId: server.options.ownerId,
       epoch: server.options.epoch,
       durability: server.engine.durability,
@@ -1075,6 +1212,7 @@ class Connection {
         ordered: new Set(),
         holder: null,
         retireSequence: null,
+        askedAt: 0,
         timer: new IdleTransactionTimer(timeoutMs, () => {
           created.engine?.expire();
           this.post({ t: "sessionAborted", session: id, reason: "idleTimeout" });
@@ -1148,6 +1286,7 @@ class Connection {
 
   #afterTask(slot: SessionSlot): void {
     slot.pending--;
+    if (this.#leaving) slot.askedAt = performance.now();
     const state = slot.engine?.transaction ?? "idle";
     slot.timer.setOpen(state === "open" || state === "failed");
     slot.timer.end();
@@ -1243,7 +1382,9 @@ class Connection {
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
-      void this.#snapshotRequest(request);
+      if (this.#leaving && this.#snapshots?.active !== true)
+        this.post({ t: "held", seq: request.seq });
+      else void this.#snapshotRequest(request);
       return;
     }
     const session = "session" in request ? (request.session ?? null) : null;
@@ -1624,6 +1765,11 @@ class Connection {
     slot: SessionSlot | null,
     preplanned: PlannedStatement | null = null,
   ): void | Promise<void> {
+    // The owner hands over: only the statements of a transaction that is open still start.
+    if (this.#leaving && (slot?.engine?.transaction ?? "idle") === "idle") {
+      this.post({ t: "held", seq: request.seq });
+      return;
+    }
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request))
@@ -2273,6 +2419,11 @@ class Connection {
       },
       request.after ?? null,
     );
+    // Its admission can retire this peer too, as that of a live query can.
+    if (this.#state === "closed" || this.#server.steppingDown !== null) {
+      stream.close();
+      return;
+    }
     this.#keyStream = { seq, stream };
     this.#watchIfNeeded();
     this.#updateAlive();
@@ -3086,6 +3237,34 @@ class Connection {
     }
   }
 
+  // ---- handing over ----
+
+  /** Starts nothing new from now on (`OwnerServer.handOver`). */
+  hold(): void {
+    this.#leaving = true;
+  }
+
+  /** Whether a handover that began at `since` still waits for something of this connection. */
+  occupied(since: number): boolean {
+    const elapsed = performance.now() - since;
+    const running = elapsed < handoverTiming.runningMs;
+    const callerMayAsk = (idleMs: number) =>
+      running && Math.min(elapsed, idleMs) < handoverTiming.idleMs;
+    for (const [seq, request] of this.#running) {
+      if (request.run?.reachedCommit === true) return true;
+      const stream = request.cursor === true ? this.#streams.get(seq) : undefined;
+      const unread = stream !== undefined && stream.posted.size > 0;
+      if (unread ? callerMayAsk(this.#server.now() - stream.lastActivityMs) : running) return true;
+    }
+    for (const slot of this.#sessions.values())
+      if (
+        (slot.engine?.transaction ?? "idle") !== "idle" &&
+        callerMayAsk(performance.now() - slot.askedAt)
+      )
+        return true;
+    return running && this.#snapshots?.active === true;
+  }
+
   // ---- ending ----
 
   end(
@@ -3095,6 +3274,7 @@ class Connection {
     if (this.#state === "closed") return;
     const silent = this.#server.silentStorage;
     if (silent !== null && keepPort) this.#answerAll(silent);
+    else if (this.#server.successor !== null) this.#answerCutTransactions();
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
@@ -3138,6 +3318,7 @@ class Connection {
       this.#endGeneration(slot);
       if (!slot.busy && slot.bypassing.size === 0) this.#closeSession(slot);
     }
+    clearTimeout(this.#greeting);
     if (this.#aliveTimer !== null) clearInterval(this.#aliveTimer);
     if (this.#sweepTimer !== null) clearInterval(this.#sweepTimer);
     this.#aliveTimer = null;
@@ -3161,6 +3342,24 @@ class Connection {
     for (const [seq, queued] of this.#queued)
       if (!queued.refused && !this.#running.has(seq))
         answer(seq, queued.retry || queued.repeats ? "unknown" : "none");
+  }
+
+  /**
+   * A handover cuts transactions short (`occupied`): their statements that run or wait are answered
+   * here, where it is known that none commits. The next owner could only say that it does not know.
+   */
+  #answerCutTransactions(): void {
+    const answer = (seq: number, session: number | null) => {
+      const engine = session === null ? null : this.#sessions.get(session)?.engine;
+      if ((engine?.transaction ?? "idle") === "idle") return;
+      const error = toWireError(new SessionLostError("transaction", seq, "none"));
+      this.post({ t: "error", seq, error });
+    };
+    for (const [seq, running] of this.#running)
+      if (running.run?.reachedCommit !== true) answer(seq, running.session);
+    for (const [seq, queued] of this.#queued)
+      if (!queued.refused && !queued.retry && !queued.repeats && !this.#running.has(seq))
+        answer(seq, queued.session);
   }
 
   /** A closed connection has drained only after its tasks AND their session cleanup finished. */
@@ -3193,6 +3392,21 @@ class Connection {
     this.#onDrained = null;
   }
 
+  stepDown(reason: StepDown["reason"]): void {
+    this.post(this.#stepDownMessage(reason));
+    this.end("stepDown");
+  }
+
+  #stepDownMessage(reason: StepDown["reason"]): StepDown {
+    const { successor } = this.#server;
+    return {
+      t: "stepDown",
+      reason,
+      through: this.#through,
+      ...(reason === "superseded" && successor !== null ? { successor } : {}),
+    };
+  }
+
   /** The port was retained through release: report uncertainty before asking the client to leave. */
   finishStepDown(reason: StepDown["reason"], error?: unknown): void {
     const lost = quotaRefusal(error);
@@ -3217,7 +3431,7 @@ class Connection {
         [],
       );
     }
-    this.#port.postMessage({ t: "stepDown", reason } satisfies OwnerMessage, []);
+    this.#port.postMessage(this.#stepDownMessage(reason), []);
     this.#port.close?.();
   }
 

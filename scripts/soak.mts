@@ -162,6 +162,10 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/constraint-names-pglite.test.ts",
   },
   {
+    name: "next-rekey-paths",
+    file: "packages/core/src/next/testing/rekey-paths-pglite.test.ts",
+  },
+  {
     name: "next-trigger-body-rows",
     file: "packages/core/src/next/testing/trigger-body-rows-pglite.test.ts",
   },

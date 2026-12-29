@@ -80,17 +80,11 @@ export const crossedKeysRefusal = (
   isTaken: boolean,
 ): UnsupportedPlanError =>
   new UnsupportedPlanError(
-    `a statement that ${isTaken ? `gives a row of table "${table.name}" the key of another one` : `changes the keys of several rows of table "${table.name}"`} while foreign keys "${keys[0]}" and "${keys[1]}" both write column "${column}" of table "${child}": change the rows one at a time`,
+    `a statement that ${isTaken ? `gives a row of table "${table.name}" the key of another one` : `changes the keys of several rows of table "${table.name}"`} while foreign keys "${keys[0]}" and "${keys[1]}" both write column "${column}" of table "${child}": ${isTaken ? "give the rows keys that no row had before" : "change the rows one at a time"}`,
   );
 
-const moves = (fk: ForeignKeyDef): boolean => {
-  const action = updateAction(fk);
-  return action === "follow" || action === "cascade";
-};
-const asks = (fk: ForeignKeyDef): boolean => {
-  const action = updateAction(fk);
-  return action === "restrict" || action === "noAction";
-};
+const moves = (fk: ForeignKeyDef): boolean => ["follow", "cascade"].includes(updateAction(fk));
+const asks = (fk: ForeignKeyDef): boolean => ["restrict", "noAction"].includes(updateAction(fk));
 
 function find(
   catalog: CatalogView,

@@ -365,6 +365,57 @@ export const BROKER_RESTART_STATES = [
   "broker died without a word",
 ] as const;
 
+/** Tabs of builds with their own brokers, engines and protocols (owner-election.test.ts). */
+export const OWNER_BUILD_STATES = [
+  "a tab of another build",
+  "a later build hosts",
+  "three builds at once",
+  "the owner's tab goes, another build's stays",
+  "one engine",
+  "rising engines",
+  "a new protocol",
+  "a new app version",
+  "an older protocol is superseded",
+  "an older app version is superseded",
+] as const;
+
+/** Pages that a newer build leaves behind (owner-superseded-pages.test.ts). */
+export const SUPERSEDED_PAGE_STATES = [
+  "no common protocol",
+  "a later version of the app",
+  "a page whose cache keeps the old build",
+  "a page that reloads into the newer build",
+  "a newer tab that cannot host",
+  "a newer tab waits for the older ones",
+  "a newer tab that waited works",
+  "another old tab takes the database",
+  "a broker that never answers",
+  "a broker of a later build",
+  "no broker",
+  "the server is away",
+  "a frozen page",
+  "one page reloads again",
+] as const;
+
+/** Pages that stop without an event (owner-stopped-page.test.ts). */
+export const STOPPED_PAGE_STATES = [
+  "a connected page stops",
+  "a page that hosts stops",
+  "a page stops as it is granted the host lock",
+  "the host closes beside a stopped page",
+  "a stopped page goes on",
+  "a page leaves",
+  "a page calls as it leaves",
+  "a page comes back",
+  "a worker that runs ends",
+  "a worker ends as it starts",
+  "a worker file loads for longer than a stopped page may have the host lock",
+  "a page of a newer version leaves while its worker starts",
+  "a page of a newer version cannot run the database",
+  "a page is of an older version than another",
+  "a page without a broker",
+] as const;
+
 /** Discovery must finish despite responsive negative replies, failed hellos or stuck startup. */
 export const OWNER_DISCOVERY_STATES = [
   "delayed event-loop turn",
@@ -2928,7 +2979,8 @@ export const SILENT_STORAGE_REACH = [
   "an import in the worker that may be stored",
   "a page that cannot open again",
   "a tab closed beside the owner",
-  "a strict close does not wait",
+  "a strict close on silent storage",
+  "a strict close waited for slow storage",
   "close() said that rows may be lost",
   "closed while the next owner starts",
   "close() waited until the rows were stored",
@@ -3050,7 +3102,9 @@ export const CURSOR_RECONNECT_REACH = [
 export const MUTABLE_KEYS_LIVE_REACH = [
   "a view by an old key",
   "a keyed row under a new key",
+  "a row that goes on as another one",
   "a row merged into another of the result",
+  "a row merged into one that then got another key",
   "several keys retired in one commit",
   "swap",
   "shift",

@@ -94,16 +94,12 @@ for (const seed of seedsFor("next-live-snapshot-import", [8900, 8901])) {
                 onReset(reason) {
                   resets.push(reason);
                   visible = null;
-                  try {
-                    observer
-                      .subscribeLive("SELECT 1", [], {
-                        onResult: () => undefined,
-                        onError: () => undefined,
-                      })
-                      .close();
-                  } catch (error) {
-                    replacementRefusal = error;
-                  }
+                  observer.subscribeLive("SELECT 1", [], {
+                    onResult: () => undefined,
+                    onError: (error) => {
+                      replacementRefusal = error;
+                    },
+                  });
                   if (throwsReset) throw new Error("isolated reset consumer failure");
                 },
                 onError(error) {

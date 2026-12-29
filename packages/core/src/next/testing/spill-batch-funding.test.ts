@@ -536,12 +536,16 @@ describe("spill batch funding and bounded OPFS scratch cache", () => {
       const seedPayloads = seedKeys.map((k) => `s0-${String(k)}-${pad}`);
       await db.insert("big", { columns: { k: seedKeys, payload: seedPayloads } });
 
-      // Upsert overlapping half + new half (~6 MiB total spooled > 4 MiB cache ceiling).
+      // Upsert overlapping half + new half with RETURNING so ModifySpool spools ~6 MiB > 4 MiB cache ceiling.
       const firstKey = 1001;
       const upsertKeys = Array.from({ length: count }, (_, i) => firstKey + i);
       const upsertPayloads = upsertKeys.map((k) => `s1-${String(k)}-${pad}`);
       harness.startRecording();
-      await db.upsert("big", { columns: { k: upsertKeys, payload: upsertPayloads } });
+      await db.upsert(
+        "big",
+        { columns: { k: upsertKeys, payload: upsertPayloads } },
+        { returning: ["k"] },
+      );
       harness.stopRecording();
 
       // Cache overflowed and evicted to real OPFS `spill` cleanly, then reclaimed on close.

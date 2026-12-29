@@ -346,6 +346,43 @@ export class ColumnChunk {
       this.validity = words;
       copied = true;
     }
+    if (rows === null && (from & 31) === 0 && (at & 31) === 0) {
+      const fullWords = count >>> 5;
+      const srcWordBase = from >>> 5;
+      const dstWordBase = at >>> 5;
+      for (let w = 0; w < fullWords; w++) {
+        const srcW = (srcValidity[srcWordBase + w] ?? 0) >>> 0;
+        const dstIdx = dstWordBase + w;
+        const cur = (words[dstIdx] ?? 0) >>> 0;
+        if ((~cur & srcW) !== 0 && !copied) {
+          words = words.slice();
+          this.validity = words;
+          copied = true;
+        }
+        words[dstIdx] = srcW;
+      }
+      for (let k = fullWords << 5; k < count; k++) {
+        const valid = bitValid(srcValidity, from + k);
+        const slot = at + k;
+        const word = slot >>> 5;
+        const bit = 1 << (slot & 31);
+        const cur = words[word] ?? 0;
+        if (valid) {
+          if ((cur & bit) === 0) {
+            if (!copied) {
+              words = words.slice();
+              this.validity = words;
+              copied = true;
+            }
+            words[word] = (cur | bit) >>> 0;
+          }
+        } else {
+          words[word] = (cur & ~bit) >>> 0;
+        }
+      }
+      this.nullCount += nulls;
+      return;
+    }
     for (let k = 0; k < count; k++) {
       const r = rows === null ? from + k : (rows[from + k] ?? 0);
       const valid = bitValid(srcValidity, r);
@@ -441,6 +478,32 @@ export class ColumnChunk {
             }
             break;
           }
+          case "decimal": {
+            const scale = data.scale;
+            if (
+              scale !== null &&
+              data.specials === null &&
+              data.coefficients.repr === "safe" &&
+              this.limbs === null &&
+              this.big === null &&
+              this.specials === null &&
+              (this.scales !== null ||
+                (this.type.kind === "decimal" &&
+                  this.type.scale !== null &&
+                  scale === Math.max(0, this.type.scale)))
+            ) {
+              const dst = need(this.safe);
+              const src = data.coefficients.values;
+              this.#ensureValidRange(at, count);
+              if (rows === null) dst.set(src.subarray(from, to), at);
+              else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+              if (this.scales !== null) this.scales.fill(scale, at, at + count);
+              this.length = at + count;
+              this.#pageBoundsValid = false;
+              return;
+            }
+            break;
+          }
           case "varlen": {
             if (rows === null) this.#appendDenseBytes(data.bytes, data.offsets, from, to);
             else this.#appendSelectedBytes(data.bytes, data.offsets, rows, from, to);
@@ -455,6 +518,22 @@ export class ColumnChunk {
         // Flat vector with validity bitmap: fast bulk path for fixed-width and varlen layouts.
         const countNulls = (): number => {
           let nulls = 0;
+          if (rows === null && (from & 31) === 0) {
+            const fullWords = count >>> 5;
+            const wordBase = from >>> 5;
+            for (let w = 0; w < fullWords; w++) {
+              let inv = ~(srcValidity[wordBase + w] ?? 0);
+              if (inv !== 0) {
+                inv -= (inv >>> 1) & 0x5555_5555;
+                inv = (inv & 0x3333_3333) + ((inv >>> 2) & 0x3333_3333);
+                nulls += (((inv + (inv >>> 4)) & 0x0f0f_0f0f) * 0x0101_0101) >>> 24;
+              }
+            }
+            for (let k = fullWords << 5; k < count; k++) {
+              if (!bitValid(srcValidity, from + k)) nulls++;
+            }
+            return nulls;
+          }
           for (let k = 0; k < count; k++) {
             const r = rows === null ? from + k : (rows[from + k] ?? 0);
             if (!bitValid(srcValidity, r)) nulls++;
@@ -520,6 +599,33 @@ export class ColumnChunk {
             }
             break;
           }
+          case "decimal": {
+            const scale = data.scale;
+            if (
+              scale !== null &&
+              data.specials === null &&
+              data.coefficients.repr === "safe" &&
+              this.limbs === null &&
+              this.big === null &&
+              this.specials === null &&
+              (this.scales !== null ||
+                (this.type.kind === "decimal" &&
+                  this.type.scale !== null &&
+                  scale === Math.max(0, this.type.scale)))
+            ) {
+              const nulls = countNulls();
+              this.#applyValidity(srcValidity, rows, from, to, at, nulls);
+              const dst = need(this.safe);
+              const src = data.coefficients.values;
+              if (rows === null) dst.set(src.subarray(from, to), at);
+              else for (let k = 0; k < count; k++) dst[at + k] = src[rows[from + k] ?? 0] ?? 0;
+              if (this.scales !== null) this.scales.fill(scale, at, at + count);
+              this.length = at + count;
+              this.#pageBoundsValid = false;
+              return;
+            }
+            break;
+          }
           case "varlen": {
             let nulls = 0;
             let extra = 0;
@@ -560,23 +666,31 @@ export class ColumnChunk {
             }
             this.#applyValidity(srcValidity, rows, from, to, at, nulls);
             const bytes = data.bytes;
-            let dst = used;
-            for (let k = 0; k < count; k++) {
-              const r = rows === null ? from + k : (rows[from + k] ?? 0);
-              if (bitValid(srcValidity, r)) {
-                const s = source[r] ?? 0;
-                const e = source[r + 1] ?? 0;
-                const len = e - s;
-                if (len > 0) {
-                  if (len <= 32) {
-                    for (let j = 0; j < len; j++) arena[dst + j] = bytes[s + j] ?? 0;
-                  } else {
-                    arena.set(bytes.subarray(s, e), dst);
+            if (rows === null && extra === (source[to] ?? 0) - (source[from] ?? 0)) {
+              const srcStart = source[from] ?? 0;
+              if (extra > 0) arena.set(bytes.subarray(srcStart, source[to] ?? 0), used);
+              const base = used - srcStart;
+              for (let k = 0; k < count; k++)
+                offsets[at + 1 + k] = base + (source[from + 1 + k] ?? 0);
+            } else {
+              let dst = used;
+              for (let k = 0; k < count; k++) {
+                const r = rows === null ? from + k : (rows[from + k] ?? 0);
+                if (bitValid(srcValidity, r)) {
+                  const s = source[r] ?? 0;
+                  const e = source[r + 1] ?? 0;
+                  const len = e - s;
+                  if (len > 0) {
+                    if (len <= 32) {
+                      for (let j = 0; j < len; j++) arena[dst + j] = bytes[s + j] ?? 0;
+                    } else {
+                      arena.set(bytes.subarray(s, e), dst);
+                    }
+                    dst += len;
                   }
-                  dst += len;
                 }
+                offsets[at + 1 + k] = dst;
               }
-              offsets[at + 1 + k] = dst;
             }
             this.length = at + count;
             this.#pageBoundsValid = false;

@@ -20,6 +20,7 @@ import {
   primaryIndex,
   rowKey,
   sameBytes,
+  type KeyRow,
 } from "../write/key-forwards.js";
 import { followersOf } from "../write/referential-order.js";
 import type { StatementImpl } from "../write/transaction.js";
@@ -29,8 +30,8 @@ import type { WireValue } from "./protocol.js";
 
 /** The two rows, in the columns that the table's key and the references to it name. */
 export interface MergedRows {
-  readonly source: readonly Vector[];
-  readonly target: readonly Vector[];
+  readonly source: KeyRow;
+  readonly target: KeyRow;
 }
 
 export interface MergeUpdate {

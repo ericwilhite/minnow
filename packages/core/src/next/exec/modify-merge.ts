@@ -281,6 +281,7 @@ export class MergeWriter implements Operator {
    * statement's end.
    */
   async #writeTogether(batch: Batch): Promise<boolean> {
+    this.context.arena.assertBatch(batch.length);
     const spec = this.rel.merge;
     const locators = batch.columns[spec?.sourceColumns ?? -1];
     if (spec === undefined || locators?.form !== "flat" || locators.data.layout !== "f64")

@@ -196,6 +196,7 @@ export async function evalPoolWithRetry<T>(
   const { label, signal, arena, pool, grant, host, resolveInitPlan } = options;
   const guard = retryGuard(label);
   let need = 0;
+  let resolvedSlots: Set<number> | null = null;
   for (;;) {
     signal.throwIfAborted();
     try {
@@ -203,6 +204,13 @@ export async function evalPoolWithRetry<T>(
     } catch (error) {
       arena.retireVarlen();
       if (error instanceof DeferredInitPlanError && resolveInitPlan !== undefined) {
+        if (resolvedSlots?.has(error.slot) === true) {
+          throw new Error(
+            `DeferredInitPlanError rethrown after resolving slot ${String(error.slot)}`,
+            { cause: error },
+          );
+        }
+        (resolvedSlots ??= new Set()).add(error.slot);
         await resolveInitPlan(error.slot);
         continue;
       }

@@ -10,14 +10,19 @@ import { Governor } from "../memory/governor.js";
 import { Harness } from "../write/test-support.js";
 import { readKeyChanges } from "../owner/live-keys.js";
 import type { LiveDeliveryInfo } from "../owner/client.js";
+import { ToldKeys } from "../owner/key-history.js";
 
 /** Native notification dispatch is a task after commit bookkeeping. Cross that boundary before
  * interpreting a momentarily idle runtime as completion of the just-committed invalidation. */
 export const publicationTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export const until = (check: () => boolean): Promise<void> => pollUntil(check, 10_000, 2);
+/** For `setup`: key changes are stored, and so are told. */
+export const WITH_FORWARDS = { now: () => Date.now(), retentionMs: 864_000_000 };
 /** For `setup`: no key change is stored. */
 export const WITHOUT_FORWARDS = { now: () => Date.now(), retentionMs: 0 };
+/** Of a delivery that a test makes: it shows no key change. */
+export const NO_KEYS = { keys: ToldKeys.none, install: () => undefined };
 /** The integer keys that a delivery says changed (retention 0). */
 export function changedKeys({ rekeys, reset }: Pick<LiveDeliveryInfo, "rekeys" | "reset">) {
   const changes = rekeys.flatMap((run) => readKeyChanges(run));

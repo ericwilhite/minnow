@@ -780,10 +780,11 @@ export class KeyDelta implements OrderHost {
   }
 
   /**
-   * Validates a strictly ascending batch of five-byte (INT/DATE) or nine-byte (DOUBLE/BIGINT/TIMESTAMP)
-   * keys in normal equality form. Complete unsigned payloads prove order; exactly one byte boundary
-   * check joins prior keys. All validation precedes mutation. Other layouts, duplicates or disorder
-   * use ordinary add.
+   * Validates a strictly ascending batch of keys in normal equality form (fast word paths for
+   * uniform 5-byte INT/DATE and 9-byte DOUBLE/BIGINT/TIMESTAMP keys, plus general variable-length
+   * byte comparison for TEXT and composite keys). Exactly one byte boundary check joins prior
+   * keys, and all validation precedes mutation. Duplicates or disorder return false for ordinary
+   * `addBatch`.
    */
   addOrderedBatch(
     bytes: Uint8Array,
@@ -799,19 +800,26 @@ export class KeyDelta implements OrderHost {
     )
       return false;
     const first = offsets[0] ?? 0;
-    const width = (offsets[1] ?? 0) - first;
-    if (width !== 5 && width !== 9) return false;
+    const firstEnd = offsets[1] ?? 0;
+    const firstWidth = firstEnd - first;
+    if (firstWidth <= 0 || first < 0 || firstEnd > bytes.length) return false;
     const tag = bytes[first];
+    let fixedWidth = firstWidth === 5 || firstWidth === 9 ? firstWidth : 0;
     let contiguous = true;
+    let totalKeyBytes = 0;
+    let maxWidth = firstWidth;
     /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-    if (width === 5) {
+    if (fixedWidth === 5) {
       let previous = -1;
       let expectedStart = first;
       for (let k = 0; k < count; k++) {
         const start = offsets[k] as number,
           end = offsets[k + 1] as number;
-        if (end - start !== 5 || start < 0 || end > bytes.length || bytes[start] !== tag)
-          return false;
+        if (start < 0 || end > bytes.length || bytes[start] !== tag) return false;
+        if (end - start !== 5) {
+          fixedWidth = 0;
+          break;
+        }
         if (start !== expectedStart) contiguous = false;
         expectedStart = end;
         const word =
@@ -823,15 +831,19 @@ export class KeyDelta implements OrderHost {
         if (word <= previous) return false;
         previous = word;
       }
-    } else {
+      if (fixedWidth === 5) totalKeyBytes = count * 5;
+    } else if (fixedWidth === 9) {
       let prevHi = -1;
       let prevLo = 0;
       let expectedStart = first;
       for (let k = 0; k < count; k++) {
         const start = offsets[k] as number,
           end = offsets[k + 1] as number;
-        if (end - start !== 9 || start < 0 || end > bytes.length || bytes[start] !== tag)
-          return false;
+        if (start < 0 || end > bytes.length || bytes[start] !== tag) return false;
+        if (end - start !== 9) {
+          fixedWidth = 0;
+          break;
+        }
         if (start !== expectedStart) contiguous = false;
         expectedStart = end;
         const hi =
@@ -850,6 +862,28 @@ export class KeyDelta implements OrderHost {
         prevHi = hi;
         prevLo = lo;
       }
+      if (fixedWidth === 9) totalKeyBytes = count * 9;
+    }
+    if (fixedWidth === 0) {
+      contiguous = true;
+      totalKeyBytes = 0;
+      maxWidth = 0;
+      let expectedStart = first;
+      let prevStart = 0;
+      let prevEnd = 0;
+      for (let k = 0; k < count; k++) {
+        const start = offsets[k] as number,
+          end = offsets[k + 1] as number;
+        const len = end - start;
+        if (len <= 0 || start < 0 || end > bytes.length || bytes[start] !== tag) return false;
+        if (k > 0 && compareBytes(bytes, prevStart, prevEnd, bytes, start, end) >= 0) return false;
+        if (start !== expectedStart) contiguous = false;
+        expectedStart = end;
+        totalKeyBytes += len;
+        if (len > maxWidth) maxWidth = len;
+        prevStart = start;
+        prevEnd = end;
+      }
     }
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     if (
@@ -860,13 +894,12 @@ export class KeyDelta implements OrderHost {
         this.keyEnd(this.keyCount - 1),
         bytes,
         first,
-        offsets[1] ?? first,
+        firstEnd,
       ) >= 0
     )
       return false;
     const keyBase = this.keyCount;
     const entryBase = this.entryCount;
-    const totalKeyBytes = count * width;
     // Grow all backing arrays once to the exact doubled target (matching deltaAppendBytes peak).
     if (keyBase + count > this._hashes.length) this.#growKeysTo(keyBase + count);
     if ((keyBase + count) * 2 > this._slots.length) {
@@ -898,10 +931,18 @@ export class KeyDelta implements OrderHost {
     const arena = this._arena;
     if (contiguous) {
       arena.set(bytes.subarray(first, first + totalKeyBytes), arenaBase);
-    } else {
+    } else if (fixedWidth > 0) {
       for (let k = 0; k < count; k++) {
         const start = offsets[k] ?? 0;
-        copyRange(arena, arenaBase + k * width, bytes, start, start + width);
+        copyRange(arena, arenaBase + k * fixedWidth, bytes, start, start + fixedWidth);
+      }
+    } else {
+      let dst = arenaBase;
+      for (let k = 0; k < count; k++) {
+        const start = offsets[k] ?? 0;
+        const end = offsets[k + 1] ?? 0;
+        copyRange(arena, dst, bytes, start, end);
+        dst += end - start;
       }
     }
     const slots = this._slots;
@@ -918,18 +959,20 @@ export class KeyDelta implements OrderHost {
     const keyOfs = this._keyOf;
     const computed = this._computed;
     /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    let kStart = arenaBase;
     for (let k = 0; k < count; k++) {
       const start = offsets[k] as number;
-      const end = start + width;
+      const end = fixedWidth > 0 ? start + fixedWidth : (offsets[k + 1] as number);
+      const len = end - start;
       hashKey(bytes, start, end, computed);
       const hash = computed.first | 0;
       const keyIdx = keyBase + k;
       const entry = entryBase + k;
-      const kStart = arenaBase + k * width;
       hashes[keyIdx] = hash;
       bloomHashes[keyIdx] = computed.second | 0;
       keyStarts[keyIdx] = kStart;
-      keyEnds[keyIdx] = kStart + width;
+      kStart += len;
+      keyEnds[keyIdx] = kStart;
       heads[keyIdx] = entry;
       let slot = hash & mask;
       while ((slots[slot] as number) !== 0) slot = (slot + 1) & mask;
@@ -943,7 +986,7 @@ export class KeyDelta implements OrderHost {
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     this._lastPrefix = null;
     this._arenaUsed = arenaBase + totalKeyBytes;
-    if (width > this._maxKeyBytes) this._maxKeyBytes = width;
+    if (maxWidth > this._maxKeyBytes) this._maxKeyBytes = maxWidth;
     this.keyCount = keyBase + count;
     this.entryCount = entryBase + count;
     this.#recordSeq(entryBase, seq);
@@ -2148,9 +2191,56 @@ export class KeyDelta implements OrderHost {
     return range;
   }
 
+  /**
+   * Whether any key ever inserted into this delta could lie in `[low, high]` (byte order).
+   * Compares directly against the arena using cached slot indices, allocating zero memory and
+   * charging no grant — safe to call outside a write step.
+   */
+  overlapsRange(low: Uint8Array, high: Uint8Array): boolean {
+    const count = this.keyCount;
+    if (count === 0) return false;
+    if (this._range !== null && this._rangeKeys === count) {
+      const { min, max } = this._range;
+      return (
+        compareBytes(max, 0, max.length, low, 0, low.length) >= 0 &&
+        compareBytes(min, 0, min.length, high, 0, high.length) <= 0
+      );
+    }
+    const arena = this._arena;
+    const starts = this._keyStart;
+    const ends = this._keyEnd;
+    let min: number;
+    let max: number;
+    if (this._ascendingKeys) {
+      min = 0;
+      max = count - 1;
+    } else {
+      min = this._rangeSlots === 0 ? 0 : this._minSlot;
+      max = this._rangeSlots === 0 ? 0 : this._maxSlot;
+      for (let slot = Math.max(1, this._rangeSlots); slot < count; slot++) {
+        const start = starts[slot] ?? 0;
+        const end = ends[slot] ?? 0;
+        if (compareBytes(arena, start, end, arena, starts[min] ?? 0, ends[min] ?? 0) < 0)
+          min = slot;
+        if (compareBytes(arena, start, end, arena, starts[max] ?? 0, ends[max] ?? 0) > 0)
+          max = slot;
+      }
+      this._minSlot = min;
+      this._maxSlot = max;
+      this._rangeSlots = count;
+    }
+    return (
+      compareBytes(arena, starts[max] ?? 0, ends[max] ?? 0, low, 0, low.length) >= 0 &&
+      compareBytes(arena, starts[min] ?? 0, ends[min] ?? 0, high, 0, high.length) <= 0
+    );
+  }
+
   private _range: { readonly min: Uint8Array; readonly max: Uint8Array } | null = null;
   private _rangeKeys = 0;
   private _rangeBytes = 0;
+  private _minSlot = 0;
+  private _maxSlot = 0;
+  private _rangeSlots = 0;
 
   /**
    * Key slots in key-byte order, each with its entries in (row id, put before tombstone) order,

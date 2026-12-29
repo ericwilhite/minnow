@@ -507,82 +507,86 @@ describe.each([
 );
 
 describe("large-column UPDATE and DELETE size sweep beside live queries and cursors", () => {
-  // KnownReadBytes.total must stay a strict lower bound across all segment counts and row widths:
-  // every statement that succeeds once contention closes must report overCap: false (retryable)
-  // beside live queries or parked cursors, while statements whose known working set exceeds the
-  // usable cap report overCap: true both beside contention and idle.
+  // KnownReadBytes.total / totalFor must stay a strict lower bound across all segment counts and
+  // row widths: every statement that succeeds once contention closes must report overCap: false
+  // (retryable) beside live queries or parked cursors, while statements whose known working set
+  // exceeds the usable cap report overCap: true both beside contention and idle. UPDATE SET n = n + 1
+  // leaves `body` unassigned so TableWriter.#update reads old `body` via readRowColumns and carries
+  // it into the staged new row (2x working set per row).
   it.each([
     {
-      label: "10 x 21 MiB @ 256 MiB UPDATE SET body = NULL",
+      label: "10 x 10.5 MiB (210 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
-      rowSizes: Array<number>(10).fill(21 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(10).fill(Math.round(10.5 * MiB)),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: true,
     },
     {
-      label: "4 x 50 MiB @ 256 MiB UPDATE SET body = NULL beside 3 live queries",
+      label:
+        "4 x 25 MiB (200 MiB working set) @ 256 MiB UPDATE SET n = n + 1 beside 3 live queries",
       cap: undefined,
-      rowSizes: Array<number>(4).fill(50 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(4).fill(25 * MiB),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 3,
       liveBytes: 5 * MiB,
       fits: true,
     },
     {
-      // With readRows() pre-charging its output FlatVector plus <= 1 MiB streaming part (beside
-      // the trailing unflushed memtable chunk), 41 x 5 + 1 x 3 MiB (208 MiB) fits idle while
-      // 43 x 5 + 1 x 3 MiB (218 MiB) exceeds admits.
-      label: "41 x 5 MiB + 1 x 3 MiB @ 256 MiB UPDATE SET body = NULL",
+      // With readRowColumns() pre-charging its output FlatVector plus <= 1 MiB streaming part
+      // (beside the trailing unflushed memtable chunk) and doubling unchanged `body`,
+      // 43 x 2.5 + 1 x 1.5 MiB (218 MiB working set) fits idle and is transient beside a 5 MiB
+      // live query, while 44 x 2.5 + 1 x 1.5 MiB (223 MiB working set) exceeds admits.
+      label: "43 x 2.5 MiB + 1 x 1.5 MiB (218 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
-      rowSizes: [...Array<number>(41).fill(5 * MiB), 3 * MiB],
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: [...Array<number>(43).fill(Math.round(2.5 * MiB)), Math.round(1.5 * MiB)],
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: true,
     },
     {
-      label: "43 x 5 MiB + 1 x 3 MiB @ 256 MiB UPDATE SET body = NULL",
+      label: "44 x 2.5 MiB + 1 x 1.5 MiB (223 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
-      rowSizes: [...Array<number>(43).fill(5 * MiB), 3 * MiB],
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: [...Array<number>(44).fill(Math.round(2.5 * MiB)), Math.round(1.5 * MiB)],
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: false,
     },
     {
-      label: "44 x 5 MiB @ 256 MiB UPDATE SET body = NULL (1 MiB live)",
+      label: "44 x 2.5 MiB (220 MiB working set) @ 256 MiB UPDATE SET n = n + 1 (1 MiB live)",
       cap: undefined,
-      rowSizes: Array<number>(44).fill(5 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(44).fill(Math.round(2.5 * MiB)),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 1 * MiB,
       fits: false,
     },
     {
-      label: "44 x 5 MiB @ 256 MiB UPDATE SET body = NULL (5 MiB live)",
+      label: "44 x 2.5 MiB (220 MiB working set) @ 256 MiB UPDATE SET n = n + 1 (5 MiB live)",
       cap: undefined,
-      rowSizes: Array<number>(44).fill(5 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(44).fill(Math.round(2.5 * MiB)),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: false,
     },
     {
-      label: "5 x 44 MiB @ 256 MiB UPDATE SET body = NULL",
+      label: "5 x 22 MiB (220 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
-      rowSizes: Array<number>(5).fill(44 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(5).fill(22 * MiB),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: false,
     },
     {
-      label: "45 x 5 MiB @ 256 MiB UPDATE SET body = NULL",
+      label: "45 x 2.5 MiB (225 MiB working set) @ 256 MiB UPDATE SET n = n + 1",
       cap: undefined,
-      rowSizes: Array<number>(45).fill(5 * MiB),
-      sql: "UPDATE t SET body = NULL",
+      rowSizes: Array<number>(45).fill(Math.round(2.5 * MiB)),
+      sql: "UPDATE t SET n = n + 1",
       liveCount: 1,
       liveBytes: 5 * MiB,
       fits: false,
@@ -670,17 +674,18 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
     }
   });
 
-  it("1 x 45..54 MiB reopened at 64 MiB matches idle feasibility beside a 5 MiB live query", async () => {
-    // Pre-charged single-copy readRows(): charging both the
-    // exact output FlatVector and <= 1 MiB streaming part places the idle boundary at 49 MiB
-    // (49 + 1 = 50 MiB <= ~50.8 MiB admits), so 45/49 MiB stay transient and succeed after close
-    // while 50..54 MiB report overCap: true both beside the live query and idle.
+  it("1 x 45..54 MiB working set reopened at 64 MiB matches idle feasibility beside a 5 MiB live query", async () => {
+    // Pre-charged readRowColumns(): UPDATE SET n = n + 1 leaves `body` unassigned (2x working set
+    // for `mib / 2` MiB body, charging exact output FlatVector + staged copy + <= 1 MiB streaming
+    // part), so 45/49/50 MiB stay transient and succeed after close while 51..54 MiB report
+    // overCap: true both beside the live query and idle.
     Governor.stallAfterMs = null;
     for (const { mib, fits } of [
       { mib: 45, fits: true },
       { mib: 49, fits: true },
-      { mib: 50, fits: false },
+      { mib: 50, fits: true },
       { mib: 51, fits: false },
+      { mib: 52, fits: false },
       { mib: 53, fits: false },
       { mib: 54, fits: false },
     ]) {
@@ -693,7 +698,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
         await proto.connect(ch.port1);
         const db = new MinnowDatabaseClient(proto, { ready: Promise.resolve() });
         await db.migrate(schema([t]));
-        await db.insert("t", [{ id: 1, n: 0, body: "a".repeat(mib * MiB) }]);
+        await db.insert("t", [{ id: 1, n: 0, body: "a".repeat(Math.round((mib / 2) * MiB)) }]);
         proto.close();
         ch.port1.close();
         ch.port2.close();
@@ -729,7 +734,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
         try {
           const beside = await timed(
             `1x${String(mib)} beside`,
-            db.execute("UPDATE t SET body = NULL"),
+            db.execute("UPDATE t SET n = n + 1"),
           );
           expect(beside.error, `${String(mib)} MiB beside`).toMatchObject(
             fits ? TRANSIENT : DETERMINISTIC,
@@ -739,10 +744,7 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
           });
           await store.close();
           closed = true;
-          const after = await timed(
-            `1x${String(mib)} after`,
-            db.execute("UPDATE t SET body = NULL"),
-          );
+          const after = await timed(`1x${String(mib)} after`, db.execute("UPDATE t SET n = n + 1"));
           if (fits) expect(after.error, `${String(mib)} MiB after`).toBeNull();
           else expect(after.error, `${String(mib)} MiB after`).toMatchObject(DETERMINISTIC);
         } finally {
@@ -755,28 +757,28 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
     }
   });
 
-  it("45 x 5 MiB UPDATE SET body = NULL stays overCap: true before and after an unrelated SELECT", async () => {
-    // Warming PageCache with a SELECT must not let a 225 MiB row read
+  it("23 x 5 MiB (230 MiB working set) UPDATE SET n = n + 1 stays overCap: true before and after an unrelated SELECT", async () => {
+    // Warming PageCache with a SELECT must not let a 230 MiB row-update working set
     // bypass the 256 MiB cap or turn a deterministic overCap: true refusal into a success.
     Governor.stallAfterMs = null;
     const opened = await productionOwner();
     try {
-      await fillWide(opened.db, 45);
-      const before = await timed("before SELECT", opened.db.execute("UPDATE t SET body = NULL"));
+      await fillWide(opened.db, 23);
+      const before = await timed("before SELECT", opened.db.execute("UPDATE t SET n = n + 1"));
       expect(before.error).toMatchObject(DETERMINISTIC);
       const sel = await timed(
         "SELECT warm",
         opened.db.query("SELECT count(*) AS c, max(length(body)) AS m FROM t"),
       );
       expect(sel.error).toBeNull();
-      const after = await timed("after SELECT", opened.db.execute("UPDATE t SET body = NULL"));
+      const after = await timed("after SELECT", opened.db.execute("UPDATE t SET n = n + 1"));
       expect(after.error).toMatchObject(DETERMINISTIC);
     } finally {
       await opened.close();
     }
   });
 
-  it("10 x 21 MiB UPDATE SET body = NULL inside a same-client cursor loop is transient and succeeds after the loop", async () => {
+  it("10 x 10.5 MiB (210 MiB working set) UPDATE SET n = n + 1 inside a same-client cursor loop is transient and succeeds after the loop", async () => {
     // #admitBeside must classify no-progress refusals beside parked cursors as transient
     // (overCap: false) when closing the cursor can free enough memory, matching agents.mdx.
     Governor.stallAfterMs = null;
@@ -784,21 +786,58 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
     try {
       await opened.db.migrate(schema([t]));
       for (let id = 1; id <= 10; id++)
-        await opened.db.insert("t", [{ id, n: 0, body: String(id % 10).repeat(21 * MiB) }]);
+        await opened.db.insert("t", [
+          { id, n: 0, body: String(id % 10).repeat(Math.round(10.5 * MiB)) },
+        ]);
       let inside: { readonly error: unknown; readonly ms: number } | null = null;
       let frames = 0;
       for await (const frame of opened.db.cursor("SELECT id, body FROM t", [], { frameRows: 1 })) {
         void frame;
         if (++frames === 1) {
-          inside = await timed("inside cursor", opened.db.execute("UPDATE t SET body = NULL"));
+          inside = await timed("inside cursor", opened.db.execute("UPDATE t SET n = n + 1"));
         }
       }
       expect(frames).toBe(10);
       expect(inside?.error).toMatchObject(TRANSIENT);
       expect(classifyError(inside?.error)).toMatchObject({ retryable: true });
       expect(
-        (await timed("after cursor", opened.db.execute("UPDATE t SET body = NULL"))).error,
+        (await timed("after cursor", opened.db.execute("UPDATE t SET n = n + 1"))).error,
       ).toBeNull();
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("overwriting wide `body` directly (UPDATE SET body = NULL) now succeeds without reading old `body`", async () => {
+    // Selective old-row reads skip reading columns overwritten by the UPDATE, so statements
+    // that previously refused on 45 x 5 MiB @ 256 MiB or inside a 10 x 21 MiB cursor loop now
+    // succeed cleanly.
+    Governor.stallAfterMs = null;
+    const opened = await productionOwner();
+    try {
+      await fillWide(opened.db, 45);
+      const client = (await opened.connect()).db;
+      const store = client.liveQuery("SELECT length($1) AS l", ["x".repeat(5 * MiB)] as never);
+      await new Promise<void>((resolve) => {
+        store.subscribe(() => {
+          if (store.getSnapshot().status === "ready") resolve();
+        });
+        if (store.getSnapshot().status === "ready") resolve();
+      });
+      try {
+        const res = await timed(
+          "45 x 5 MiB UPDATE SET body = NULL",
+          opened.db.execute("UPDATE t SET body = NULL"),
+        );
+        expect(res.error).toBeNull();
+        expect(res.ms).toBeLessThan(QUICK_MS);
+        const rows = (
+          await opened.db.query("SELECT count(body) AS c, count(*) AS n FROM t")
+        ).rows();
+        expect(rows).toEqual([{ c: 0, n: 45 }]);
+      } finally {
+        await store.close();
+      }
     } finally {
       await opened.close();
     }

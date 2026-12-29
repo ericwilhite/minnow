@@ -11,6 +11,19 @@ export const LEGACY_PARTIAL_TREE_REACH = [
 
 export const LEGACY_HELD_WRITER_REACH = ["held", "closed", "I1 blocked", "I2", "I8"] as const;
 
+export const LEGACY_DELETE_REACH = [
+  "no tab",
+  "opfs asked",
+  "indexeddb asked",
+  "opfs in use",
+  "indexeddb in use",
+  "opfs refused",
+  "indexeddb refused",
+] as const;
+
+/** A 0.x store beside a 1.0 creation that ended early. */
+export const LEGACY_BESIDE_REACH = ["refused", "opened"] as const;
+
 export const LEGACY_REFUSAL_REACH = {
   opfs: ["O5", "O6", "O7", "O8", "O9", "O10", "O11", "O12", "O13", "sync", "no sync", "pre-marker"],
   idb: ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"],
@@ -760,4 +773,37 @@ export const IDB_SCRATCH_CACHE_REACH = [
   "dirty entries flushed to make room for read-ahead",
   "read-ahead clamped above lower dirty entry",
   "read across idbEnd after read-ahead flushed dirty tail",
+] as const;
+
+/** next/storage/idb-bytes.test.ts: what a batch of clears met in the stored records. */
+export const IDB_LAZY_CLEAR_REACH = [
+  "a record reaches into a cleared range where none starts",
+  "a record reaches past a cleared range",
+  "a cleared range holds nothing",
+  "the stored end moves back",
+] as const;
+
+/** next/storage/indexeddb.test.ts: how a data write met those queued before it. */
+export const IDB_WRITE_ORDER_REACH = [
+  "ends inside a write that starts later",
+  "starts inside a write that starts earlier",
+  "covers a whole write",
+  "queued behind a running transaction",
+] as const;
+
+/** next/storage/indexeddb-refused.test.ts: what waited behind the failed transaction. */
+export const IDB_FAILED_QUEUE_REACH = [
+  "log bytes behind it",
+  "data behind it",
+  "a full batch behind it",
+  "refused space",
+  "another failure",
+] as const;
+
+/** next/storage/space.test.ts: the write that failed while a writer sealed its builders. */
+export const FAILED_SEAL_REACH = [
+  "the last partial sector",
+  "whole sectors",
+  "a relocation",
+  "after an empty builder",
 ] as const;

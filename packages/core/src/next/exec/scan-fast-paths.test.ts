@@ -2,7 +2,7 @@
  * Invariant tests for analytical scan, decode, projection, column-store, reader, and index-access
  * fast paths.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { ColumnDef } from "../access/catalog.js";
 import type {
@@ -25,6 +25,7 @@ import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, FlatVector, Selection, Vector } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
+import { ColumnTarget } from "./column-target.js";
 import { ProjectOperator } from "./filter.js";
 import { encodeIndexKey } from "./index-access.js";
 import {
@@ -611,6 +612,86 @@ describe("page parsePage safe-range validation and ChunkReader.loadTogether", ()
     expect(second instanceof Promise).toBe(false);
     r0.close();
     r1.close();
+  });
+
+  it("coalesces dictionary and data page reads across dictionary-encoded columns in ChunkReader.loadTogether", async () => {
+    const space = new MemoryExtentSpace();
+    const colCount = 8;
+    const rowCount = 200;
+    const encoder = new TextEncoder();
+    const expectedText = Array.from({ length: colCount }, (_, c) =>
+      Array.from({ length: rowCount }, (_, r) =>
+        (r + c) % 5 === 0 ? null : `col${String(c)}_val${String((r * 7 + c) % 12)}`,
+      ),
+    );
+    const cols = expectedText.map((values) => ({
+      type: TEXT,
+      values: values.map((v) => (v === null ? null : encoder.encode(v))),
+    }));
+    const written = await writeGroup(cols, { space, batch: rowCount });
+    const readers: ChunkReader[] = [];
+    for (let c = 0; c < colCount; c++) {
+      readers.push(
+        await ChunkReader.open(space, defined(written.group.columns[c]), { budget: UNCHARGED }),
+      );
+    }
+    try {
+      // Every column should be dictionary-encoded.
+      for (const reader of readers) expect(reader.directory.dictionary).not.toBeNull();
+
+      let readCalls = 0;
+      let loadCalls = 0;
+      const origRead = space.read.bind(space);
+      const spySpace = vi.spyOn(space, "read").mockImplementation((refs, opts) => {
+        readCalls += 1;
+        return origRead(refs, opts);
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with receiver
+      const origLoad = ChunkReader.prototype.load;
+      const spyLoad = vi.spyOn(ChunkReader.prototype, "load").mockImplementation(function (
+        this: ChunkReader,
+        pages,
+      ) {
+        loadCalls += 1;
+        return origLoad.call(this, pages);
+      });
+      try {
+        await ChunkReader.loadTogether(readers.map((reader) => ({ reader, pages: [0] })));
+      } finally {
+        spySpace.mockRestore();
+        spyLoad.mockRestore();
+      }
+
+      // All 8 dictionaries and all 8 data pages must coalesce into one shared read with zero
+      // per-column ChunkReader.load() fallbacks.
+      expect(readCalls).toBe(1);
+      expect(loadCalls).toBe(0);
+
+      const targetMemory = { take: () => undefined, give: () => undefined };
+      for (let c = 0; c < colCount; c++) {
+        const reader = defined(readers[c]);
+        expect(reader.isLoaded(0)).toBe(true);
+        expect(reader.dictionary).not.toBeNull();
+        const target = new ColumnTarget(TEXT, 16, targetMemory);
+        const out = target.decode(reader, { from: 0, to: 10 });
+        expect(out.form).toBe("dictionary");
+        if (out.form === "dictionary" && out.dictionary.data.layout === "varlen") {
+          const dict = out.dictionary.data;
+          const decoded = Array.from({ length: 10 }, (_, r) => {
+            const valid =
+              out.validity === null || (((out.validity[r >>> 5] ?? 0) >>> (r & 31)) & 1) === 1;
+            if (!valid) return null;
+            const code = out.codes[r] ?? 0;
+            const start = dict.offsets[code] ?? 0;
+            const end = dict.offsets[code + 1] ?? start;
+            return new TextDecoder().decode(dict.bytes.subarray(start, end));
+          });
+          expect(decoded).toEqual(defined(expectedText[c]).slice(0, 10));
+        }
+      }
+    } finally {
+      for (const reader of readers) reader.close();
+    }
   });
   it("classifies each gathered batch once and reuses it for prefixes, filters, and row demand", async () => {
     // The gather path walks a batch's positions once to decide between a row range and a row

@@ -263,14 +263,17 @@ describe("the stream of key changes", () => {
         await sql("UPDATE p SET id = 6");
         const third = new Page(server).open(seen);
         await until(() => third.opened !== null);
-        expect(third.opened).toBe(last + 1);
+        expect(third.opened).toBe(last);
         await sql("UPDATE p SET id = 7");
         for (const page of [second, ahead, third]) {
           await until(() => page.changes.at(-1)?.to === 7);
           expect(page.gaps).toBe(0);
           page.close();
         }
-        expect(third.changes).toEqual([{ table: "p", from: 6, to: 7 }]);
+        expect(third.changes).toEqual([
+          { table: "p", from: 5, to: 6 },
+          { table: "p", from: 6, to: 7 },
+        ]);
       },
       { now: () => now, retentionMs: 1_000 },
     );

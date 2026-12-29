@@ -4,15 +4,16 @@ import type { Param, Result, Row } from "./api.js";
 import {
   assertSqlArgs,
   ProtocolClient,
-  type ClientLiveOptions,
+  type ClientLiveDelivery,
   type ClientLiveHandle,
   type ClientResult,
 } from "./client.js";
+import { ToldKeys } from "./key-history.js";
 import { readKeyChanges } from "./live-keys.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
 import { sameLiveResult } from "../live/equal.js";
-import { keyChangeBytes, liveMetadataBytes } from "./live-bytes.js";
+import { liveMetadataBytes, rekeyBytes } from "./live-bytes.js";
 import { DeliveredRows } from "./live-source.js";
 import { LiveAccount } from "./live-account.js";
 import { LiveState, type LiveSnapshot } from "../live/state.js";
@@ -53,6 +54,8 @@ interface LiveStoreGcToken {
   readonly account: LiveAccount;
   used: number;
   abort: AbortController | null;
+  /** The key changes of its snapshot. */
+  keys: ToldKeys;
 }
 
 const liveStoreGc =
@@ -62,6 +65,8 @@ const liveStoreGc =
         token.closed = true;
         token.abort?.abort(LIVE_ABORT_REASON);
         token.abort = null;
+        token.keys.release();
+        token.keys = ToldKeys.none;
         const { used } = token;
         token.used = 0;
         token.account.updates(token, null);
@@ -96,13 +101,18 @@ const SMALL_ROOM = 0.25;
 const GROWTH = SMALL_ROOM / 2;
 
 /** What a keyed snapshot says about rows that all stayed as they were. */
-function sameRows<R>(rows: readonly R[], version: number, reset: boolean): RowsSnapshot<R> {
+function sameRows<R>(
+  rows: readonly R[],
+  version: number,
+  reset: boolean,
+  { changes: keyChanges }: ToldKeys,
+): RowsSnapshot<R> {
   return Object.freeze({
     rows,
     version,
     reset,
     changes: Object.freeze([]),
-    keyChanges: Object.freeze([]),
+    keyChanges,
     patch: Object.freeze(
       reset
         ? { type: "reset" as const, rows }
@@ -238,6 +248,7 @@ export class LiveStore<R extends object = Row> {
       account: this.#account,
       used: 0,
       abort: this.#abort,
+      keys: ToldKeys.none,
     };
     this.#state = LiveState.create<R>(this.#budget);
     try {
@@ -331,6 +342,11 @@ export class LiveStore<R extends object = Row> {
     this.#account.used += bytes;
     return true;
   }
+  #showKeys(keys: ToldKeys): void {
+    keys.hold();
+    this.#gcToken.keys.release();
+    this.#gcToken.keys = keys;
+  }
   #free(bytes: number): void {
     this.#used -= bytes;
     this.#gcToken.used = this.#used;
@@ -342,26 +358,14 @@ export class LiveStore<R extends object = Row> {
     if (this.#cell !== cell) {
       this.#cell = cell;
       if (cell.status === "ready") {
-        if (this.#details !== null && this.#result !== null) {
-          this.#snapshot = Object.freeze({
-            ...cell,
-            changes: this.#details.changes,
-            patch: this.#details.patch,
-            keyChanges: this.#details.keyChanges,
-            result: this.#result,
-          });
-        } else if (this.#details !== null) {
-          this.#snapshot = Object.freeze({
-            ...cell,
-            changes: this.#details.changes,
-            patch: this.#details.patch,
-            keyChanges: this.#details.keyChanges,
-          });
-        } else if (this.#result !== null) {
-          this.#snapshot = Object.freeze({ ...cell, result: this.#result });
-        } else {
-          this.#snapshot = cell;
-        }
+        this.#snapshot = Object.freeze({
+          ...cell,
+          keyChanges: this.#gcToken.keys.changes,
+          ...(this.#details === null
+            ? {}
+            : { changes: this.#details.changes, patch: this.#details.patch }),
+          ...(this.#result === null ? {} : { result: this.#result }),
+        });
       } else {
         this.#snapshot = cell;
       }
@@ -458,6 +462,7 @@ export class LiveStore<R extends object = Row> {
       retained = this.#retained,
       diagnostic = this.#diagnostic;
     this.#keyed = null;
+    this.#showKeys(ToldKeys.none);
     this.#retained = 0;
     this.#diagnostic = 0;
     this.#account.updates(this.#gcToken, null);
@@ -559,7 +564,7 @@ export class LiveStore<R extends object = Row> {
     input: ClientResult,
     token: number,
     signal: AbortSignal,
-    delivery: Parameters<ClientLiveOptions["onResult"]>[3],
+    delivery: ClientLiveDelivery,
   ): Promise<void> {
     this.#account.started();
     let way = "leaves room" as Way;
@@ -628,7 +633,7 @@ export class LiveStore<R extends object = Row> {
     input: ClientResult,
     token: number,
     signal: AbortSignal,
-    delivery: Parameters<ClientLiveOptions["onResult"]>[3],
+    delivery: ClientLiveDelivery,
     way: Way,
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
@@ -638,23 +643,21 @@ export class LiveStore<R extends object = Row> {
       delivery.rekeys.every((run) => run.table !== this.#options.table) &&
       sameLiveResult(this.#input, input)
     ) {
-      this.#unchanged(input.summary.lsn ?? 0, delivery.reset);
+      this.#unchanged(input.summary.lsn ?? 0, delivery);
       if (this.#current(token)) this.#settle();
       return;
     }
     const decode = this.#options.decode;
     const result = decodeResult<R>(input);
-    const keyChanges = keyChangeBytes(delivery.rekeys, this.#options.table);
     // The frames are kept for the snapshot's `result`, the rows apart from them.
     const count = delivery.size;
     for (const bytes of Object.values(count) as number[])
       if (!isByteCount(bytes)) throw this.#refusal("live query result", bytes);
-    const kept =
-      STORE_RESULT_BYTES + liveMetadataBytes(input.columns) + keyChanges.kept + count.frames;
+    const kept = STORE_RESULT_BYTES + liveMetadataBytes(input.columns) + count.frames;
     // A transform gets a copy of the frames of its own, and rows of it.
     let bytes =
       kept +
-      keyChanges.work +
+      rekeyBytes(delivery.rekeys) +
       (decode === undefined
         ? 0
         : count.frames +
@@ -715,12 +718,11 @@ export class LiveStore<R extends object = Row> {
       }
       if (!this.#current(token, signal)) return;
       const version = input.summary.lsn ?? 0;
+      const { keys } = delivery;
       const reset = delivery.reset || (way === "anew" && this.#keyed !== null);
-      const { table } = this.#options;
-      const changes = delivery.rekeys
-        .filter((run) => run.table === table)
-        .flatMap((run) => readKeyChanges(run));
       const install = (held: number) => {
+        delivery.install();
+        this.#showKeys(keys);
         this.#free(this.#diagnostic);
         this.#diagnostic = 0;
         this.#free(this.#retained + bytes - held);
@@ -736,7 +738,8 @@ export class LiveStore<R extends object = Row> {
         let previous = this.#keyed.getSnapshot();
         const reconciled = applyLiveRowSource(this.#keyed, open, version, {
           reset,
-          keyChanges: changes,
+          keyChanges: keys.changes,
+          rekeys: delivery.rekeys.flatMap((run) => readKeyChanges(run)),
           staying: (more) => staying(more + kept - this.#retained - bytes),
         });
         const unchanged = reconciled === previous;
@@ -744,7 +747,7 @@ export class LiveStore<R extends object = Row> {
         if (unchanged) {
           // LiveRows reuses its snapshot on equal rows. A new canonical publication must
           // describe an identity transition, rather than re-emitting that old snapshot's diff.
-          this.#details = sameRows(reconciled.rows, version, false);
+          this.#details = sameRows(reconciled.rows, version, false, keys);
         } else this.#details = reconciled;
         if (!this.#current(token, signal)) return;
         install(kept);
@@ -807,10 +810,13 @@ export class LiveStore<R extends object = Row> {
    * A result with the values of the last one. A ready snapshot stays as it is, its version too, and
    * nobody is notified. After loading or an error the same rows are published again.
    */
-  #unchanged(version: number, reset: boolean): void {
+  #unchanged(version: number, delivery: ClientLiveDelivery): void {
     const { status, rows } = this.#state.getSnapshot();
     if (status === "ready") return;
-    if (this.#keyed !== null) this.#details = sameRows(rows, version, reset);
+    const { keys, reset } = delivery;
+    delivery.install();
+    this.#showKeys(keys);
+    if (this.#keyed !== null) this.#details = sameRows(rows, version, reset, keys);
     this.#cell = null;
     this.#snapshot = null;
     this.#state.ready(rows, version, reset, true);
@@ -846,23 +852,34 @@ export class LiveStore<R extends object = Row> {
     let stopped = false,
       dirty = true,
       gap = false,
-      baseline = false;
+      baseline = false,
+      started = false;
+    /** Key changes of the snapshots since the last one it gave. */
+    const told: ToldKeys[] = [];
     const read = (): LiveStoreSnapshot<R> => {
       const snapshot = this.getSnapshot();
       const reset = !baseline || gap;
-      baseline = snapshot.status === "ready";
+      if (snapshot.status !== "ready") {
+        baseline = false;
+        gap = false;
+        return snapshot;
+      }
+      const keyChanges = Object.freeze(told.flatMap(({ changes }) => changes));
+      for (const keys of told.splice(0)) keys.release();
+      baseline = started = true;
       gap = false;
-      if (snapshot.status !== "ready" || !reset || snapshot.reset) return snapshot;
-      // Patches/notices belong to the preceding published ready snapshot. A new or
-      // coalesced iterator has no such baseline; publish the full rows without stale notices.
+      if (!reset || (snapshot.reset && snapshot.keyChanges?.length === keyChanges.length))
+        return snapshot;
+      // A patch belongs to the snapshot before it, which a new or late iterator did not give:
+      // it gives the rows whole, and every key change since the last rows it gave.
       return Object.freeze({
         ...snapshot,
         reset: true,
+        keyChanges,
         ...(snapshot.patch === undefined
           ? {}
           : {
               changes: Object.freeze([]),
-              keyChanges: Object.freeze([]),
               patch: Object.freeze({ type: "reset" as const, rows: snapshot.rows }),
             }),
       });
@@ -876,6 +893,11 @@ export class LiveStore<R extends object = Row> {
       unsubscribe = this.subscribe(() => {
         gap ||= dirty;
         dirty = true;
+        const { keys } = this.#gcToken;
+        if (started && this.#state.getSnapshot().status === "ready" && keys !== ToldKeys.none) {
+          keys.hold();
+          told.push(keys);
+        }
         if (pending !== null) {
           const waiter = pending;
           pending = null;
@@ -893,6 +915,7 @@ export class LiveStore<R extends object = Row> {
       unsubscribe();
       this.#iterators.delete(finish);
       this.#free(1024);
+      for (const keys of told.splice(0)) keys.release();
       pending?.resolve(done);
       pending = null;
     };
@@ -931,6 +954,7 @@ export class LiveStore<R extends object = Row> {
       this.#keyed = null;
       this.#abort = null;
       this.#gcToken.abort = null;
+      this.#showKeys(ToldKeys.none);
       this.#free(this.#retained);
       this.#free(this.#source);
       this.#source = 0;

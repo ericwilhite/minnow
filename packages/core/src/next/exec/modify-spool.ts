@@ -227,3 +227,28 @@ export class ModifySpool implements Operator {
     })());
   }
 }
+
+/**
+ * Streaming handoff for a pure batch insert/upsert that feeds its writer directly without
+ * spooling. Keeps `QueryExecution`'s spool lifecycle (`finish` -> `drain` -> `close`) without
+ * calling `ModifySpool.prototype.push` or allocating spill/store state.
+ */
+export function directModifyHandoff(writer: Operator): {
+  readonly sink: Operator;
+  readonly spool: ModifySpool;
+} {
+  const sink: Operator = {
+    push: (batch, transfer) => writer.push(batch, transfer),
+    ready: () => writer.ready(),
+    finish: () => writer.ready(),
+    abort: (reason) => writer.abort(reason),
+  };
+  const spool = {
+    finish: () => writer.ready(),
+    drain: (target: Operator) => Promise.resolve(target.finish()),
+    handoff: () => writer.ready(),
+    abort: (reason: unknown) => writer.abort(reason),
+    close: () => Promise.resolve(),
+  } as unknown as ModifySpool;
+  return { sink, spool };
+}

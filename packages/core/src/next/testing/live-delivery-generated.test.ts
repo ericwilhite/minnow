@@ -18,6 +18,7 @@ import { ProtocolClient, type ClientLiveOptions } from "../owner/client.js";
 import { liveResultBytes } from "../owner/live-bytes.js";
 import { LiveStore } from "../owner/live-store.js";
 import { decodeResult } from "../owner/result.js";
+import { NO_KEYS } from "./live-runtime.test-support.js";
 import {
   SUMMARY,
   encodeRows,
@@ -175,9 +176,10 @@ for (const seed of seedsFor("next-live-delivery", [0x1de101, 0x1de102]))
             const copies = before.map((row) => structuredClone({ ...row }));
             await client.options?.onResult(input as never, version, 1, {
               reset,
-              keysThrough: 0,
               rekeys: [],
+              keysThrough: 0,
               size,
+              ...NO_KEYS,
             });
             const now = store.getSnapshot();
             if (now.status === "error") throw now.error;

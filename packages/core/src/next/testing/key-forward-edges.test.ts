@@ -165,3 +165,109 @@ it("a reference to a row that is not here is brought up to date when it is writt
       [1, 9, 5],
     ]);
 });
+
+it("says that a refused key is an old one, and not that a row has it", async () => {
+  await run(...moved);
+  const old =
+    'Duplicate key in unique index "p_pkey" on table "p": a row had this key until its key changed, and it still stands for that row (keyForwardRetentionMs)';
+  for (const write of [
+    () => db.execute("INSERT INTO p VALUES (1, 5)"),
+    () => db.insert("p", [{ id: 1, n: 5 }]),
+    () => db.execute("UPDATE p SET id = 1 WHERE id = 9"),
+    () => db.update("p", { keys: [9], changes: { id: [1] } }),
+  ])
+    await expect(write()).rejects.toMatchObject({
+      name: "UniqueViolationError",
+      sqlState: "23505",
+      constraintName: "p_pkey",
+      message: old,
+    });
+  await expect(db.execute("INSERT INTO p VALUES (9, 5)")).rejects.toMatchObject({
+    message: 'Duplicate key in unique index "p_pkey" on table "p"',
+  });
+});
+
+it.each(["(1, 1, NULL)", "(1, 1, 7)"])(
+  "a child %s whose parent's key contains a reference",
+  async (row) => {
+    await run(
+      "CREATE TABLE r (t INT PRIMARY KEY)",
+      "CREATE TABLE s (t INT REFERENCES r (t), m INT, PRIMARY KEY (t, m))",
+      `CREATE TABLE v (id INT PRIMARY KEY, t INT, m INT,
+       FOREIGN KEY (t, m) REFERENCES s (t, m), FOREIGN KEY (t) REFERENCES r (t))`,
+      "INSERT INTO r VALUES (1)",
+      "INSERT INTO s VALUES (1, 7)",
+      "UPDATE r SET t = 9",
+      `INSERT INTO v VALUES ${row}`,
+    );
+    // With a NULL it names no row of s: the reference to r alone leads to the current key.
+    expect(await rows("SELECT id, t, m FROM v")).toEqual([[1, 9, row.includes("NULL") ? null : 7]]);
+  },
+);
+
+/** One statement of a table changes a key, and its trigger writes the old one. */
+it.each(RUNNERS)(
+  "a trigger body may name the key that its statement retires (%o)",
+  async ({ batches, hooks }) => {
+    triggerBatchTuning.enabled = batches;
+    rowHooksTuning.enabled = hooks;
+    await run(
+      "CREATE TABLE p (id INT PRIMARY KEY, n INT)",
+      "CREATE TABLE was (id INT PRIMARY KEY, pid INT REFERENCES p (id), at INT)",
+      "INSERT INTO p VALUES (1, 0), (2, 0)",
+      "INSERT INTO was VALUES (100, 2, 0)",
+      `CREATE TRIGGER t AFTER UPDATE ON p FOR EACH ROW BEGIN
+       INSERT INTO was VALUES (NEW.id, OLD.id, OLD.id);
+       UPDATE was SET pid = OLD.id WHERE id = 100;
+     END`,
+      "UPDATE p SET id = id + 10",
+      "UPDATE p SET id = id + 10 WHERE id = 11",
+    );
+    expect(await rows("SELECT id, pid, at FROM was ORDER BY id")).toEqual([
+      [11, 21, 1],
+      [12, 12, 2],
+      [21, 21, 11],
+      [100, 21, 0],
+    ]);
+  },
+);
+
+/** The keys lie apart from every stored one, so no index is asked for them. */
+it("batches of thousands of rows treat old keys as single rows do", async () => {
+  await db.close();
+  const backend = new MemoryBackend();
+  db = await MinnowDatabase.open({ backend });
+  const keys = Array.from({ length: 5_000 }, (_, k) => k - 5_000);
+  const fresh = [3, 5, 8];
+  const under = (ids: readonly number[], n: number) => ids.map((id) => ({ id, n }));
+  await run(
+    "CREATE TABLE p (id INT PRIMARY KEY, n INT)",
+    `CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id),
+       twice INT GENERATED ALWAYS AS (pid * 2) STORED)`,
+  );
+  await db.insert("p", under(keys, 0));
+  await run("UPDATE p SET id = 100000 - id", "DELETE FROM p WHERE id > 102500");
+  await db.compact();
+  await db.close();
+  db = await MinnowDatabase.open({ backend });
+
+  await db.insert(
+    "c",
+    keys.filter((key) => key >= -2_500).map((key) => ({ id: -key, pid: key })),
+  );
+  expect(await rows("SELECT COUNT(*) FROM c WHERE pid = 100000 + id AND twice = 2 * pid")).toEqual([
+    [2_500],
+  ]);
+
+  await expect(db.insert("p", under(keys, 1))).rejects.toMatchObject({ sqlState: "23505" });
+  const skipped = await db.insert("p", under([...keys, ...fresh], 2), { ignoreConflicts: true });
+  expect(skipped.affectedRows).toBe(fresh.length);
+  expect(await rows("SELECT id FROM p WHERE n = 2 ORDER BY id")).toEqual(fresh.map((id) => [id]));
+
+  // The rows that are gone come back under their current keys.
+  await db.upsert("p", under(keys, 3));
+  expect(await rows("SELECT COUNT(*), MIN(id), MAX(id) FROM p WHERE n = 3")).toEqual([
+    [5_000, 100_001, 105_000],
+  ]);
+  expect(await rows("SELECT COUNT(*) FROM p")).toEqual([[5_003]]);
+});

@@ -212,8 +212,18 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - Optional features are named capabilities (`PROTOCOL_CAPABILITIES`). The `welcome` carries the
  *   intersection of the owner's and the client's lists; a side uses a capability only when it is
  *   in that intersection.
- * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
- *   superseded and reloads.
+ * - The newest build runs the database, also when the ranges overlap: a client with a higher
+ *   `engine` than its owner's asks it to step aside (election.ts `SkewSignal`). The owner then
+ *   names the `Successor` in `refused` and `stepDown`, and starts nothing new: it answers each
+ *   request it does not start with `held`. Each client decides for itself whether it can follow.
+ * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
+ *   reason means "connect again".
+ * - Tabs that share no protocol version still have to hand the database over. What they use for
+ *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, `bye`, the messages and
+ *   names in election.ts, how each lock is asked for, the `minnow:*` messages between a page and
+ *   its worker (host.ts), and the reload note (superseded-page.ts). `frozen-wire.test-support.ts`
+ *   lists each field as 1.0.0 sends it; `owner-frozen-wire.test.ts` and
+ *   `owner-frozen-broker.test.ts` hold this build to it.
  *
  * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
@@ -367,6 +377,33 @@ export interface Hello {
   readonly maxProtocol?: number;
   /** The optional features this client supports (`PROTOCOL_CAPABILITIES`); absent means none. */
   readonly capabilities?: readonly string[];
+  /** The client's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
+  /** The app's own version, and the oldest one it still works beside; absent means 0. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /**
+   * This client does not know that it could run the database, so the owner must not make way for
+   * its `minAppVersion`: while the owner's page or a connected tab is too old for it, the owner
+   * refuses this `hello` with `olderTabs`. Absent means false: the owner makes way.
+   */
+  readonly waits?: boolean;
+}
+
+/** The newer build an owner makes way for or, where that is the app's, that a client is too old for. */
+export interface Successor {
+  /** The newest and the oldest protocol it speaks. */
+  readonly protocol: number;
+  readonly minProtocol: number;
+  /** Its `ENGINE_VERSION`. */
+  readonly engine: number;
+  /** The oldest version of the app that may still use the database; absent means any. */
+  readonly minAppVersion?: number;
+  /**
+   * The client that asked. It holds its liveness lock (election.ts `clientLockName`) until it has
+   * an owner again: the others leave the election to it for no longer than that.
+   */
+  readonly clientId?: string;
 }
 
 export interface RequestHeader {
@@ -708,6 +745,8 @@ export interface Welcome {
   /** The negotiated capabilities: those both sides listed, in the owner's order. */
   readonly capabilities?: readonly string[];
   readonly build: string;
+  /** The owner's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
   /** Random per owner worker; changes on every election. */
   readonly ownerId: string;
   /** The storage fence epoch this owner holds. */
@@ -728,17 +767,26 @@ export interface Refused {
    * - `version`: the client's and the owner's protocol ranges are disjoint; `ownerProtocol` (the
    *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
-   * - `superseded`: a newer build owns (or is taking) the database; this client must reload.
+   * - `superseded`: the owner makes way for `successor`. A client that shares a protocol with it
+   *   connects again; one that does not is refused by the next owner, and must reload then.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
+   * - `olderTabs`: only for a `hello` that `waits`.
    */
   readonly reason:
-    "version" | "steppingDown" | "superseded" | "staleGeneration" | "databaseReplaced";
+    | "version"
+    | "steppingDown"
+    | "superseded"
+    | "staleGeneration"
+    | "databaseReplaced"
+    | "olderTabs";
   /** The newest version the owner speaks. */
   readonly ownerProtocol: number;
   /** The oldest version the owner speaks; absent means `ownerProtocol`. */
   readonly ownerMinProtocol?: number;
   readonly ownerBuild: string;
+  /** With `superseded`. */
+  readonly successor?: Successor;
 }
 
 /** Output column metadata, sent once per statement (or omitted, see `knownColumnsVersion`). */
@@ -776,7 +824,6 @@ export interface StatementSummary {
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;
-  /** The session's transaction state after the request, like PostgreSQL's ReadyForQuery. */
   /**
    * The session's transaction state after the request, like PostgreSQL's ReadyForQuery: `failed`
    * after an error inside it (25P02 until it ends), `timedOut` after the idle timeout.
@@ -885,8 +932,9 @@ export interface Live {
    */
   readonly keysThrough?: number;
   /**
-   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys changed
-   * since the last acknowledged result, so that a keyed diff can name a `rekey`.
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys
+   * that rows got since the last acknowledged result, so that a keyed diff can name a `rekey`. A
+   * merge is not in it: no row got a key.
    */
   readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */
@@ -955,15 +1003,30 @@ export interface SessionAborted {
 export interface StepDown {
   readonly t: "stepDown";
   readonly reason: "freeze" | "pagehide" | "hidden" | "superseded" | "closing" | "lockLost";
+  /**
+   * The highest request `seq` the owner read on this connection. One first sent on it after that
+   * never arrived. Absent means unknown.
+   */
+  readonly through?: number;
+  /** With `superseded`, as in `Refused`. */
+  readonly successor?: Successor;
+}
+
+/**
+ * The owner makes way for a newer build and did not start this request: nothing of it took effect
+ * on this connection. It gets no other answer here; the client sends it to the next owner.
+ */
+export interface Held {
+  readonly t: "held";
+  readonly seq: number;
 }
 
 /**
  * A coordination diagnostic with this context and SessionLostError(effect unknown) means lease
- * release did not settle. Clients fail pending calls before reconnecting and suggest a reload.
+ * release did not settle. Clients fail pending calls before reconnecting.
  * This uses the existing diagnostic wire shape; it is not a successful commit acknowledgement.
  */
-export const LEASE_RELEASE_FAILURE_CONTEXT =
-  "lease.release: outcome unknown; reload this page before continuing";
+export const LEASE_RELEASE_FAILURE_CONTEXT = "lease.release: outcome unknown";
 
 /** The context of the diagnostic an owner sends its clients while storage is full. */
 export const STORAGE_FULL_CONTEXT =
@@ -1001,6 +1064,7 @@ export type OwnerMessage =
   | Alive
   | SessionAborted
   | StepDown
+  | Held
   | Diagnostic
   | DatabaseReplaced
   | { readonly t: "connectionReset" };

@@ -396,7 +396,7 @@ it("names both foreign keys, the column and what to do", async () => {
   const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
   for (const text of tenant([BY_T, BY_A])) await db.execute(inMinnow(text));
   await expect(db.execute(SWAP)).rejects.toThrow(
-    'The executor does not support a statement that gives a row of table "t" the key of another one while foreign keys "f0" and "f1" both write column "t" of table "c": change the rows one at a time',
+    'The executor does not support a statement that gives a row of table "t" the key of another one while foreign keys "f0" and "f1" both write column "t" of table "c": give the rows keys that no row had before',
   );
   await db.close();
 });

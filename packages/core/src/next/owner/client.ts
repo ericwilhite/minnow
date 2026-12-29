@@ -1,8 +1,9 @@
 import { ownedSignal, ownedOrNone } from "../signals.js";
 import { defaultMemoryLimitBytes } from "./memory-limit.js";
 import type { KeyChangeRun } from "../access/key-changes.js";
+import { KEY_CHANGES_LABEL, KeyHistory, ToldKeys } from "./key-history.js";
+import { LiveAccount } from "./live-account.js";
 import { LIVE_REFUSAL_GRACE_MS, LIVE_REFUSAL_RETRY_MS } from "../live/constants.js";
-import { MemoryAdmissionError } from "../memory-values.js";
 import {
   SnapshotClient,
   type SnapshotExportOptions,
@@ -62,6 +63,7 @@ import {
  */
 import { SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { Fifo } from "../fifo.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { StoreQuotaError, quotaRefusal } from "../storage-errors.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8 } from "../vector/varlen.js";
@@ -102,6 +104,7 @@ import {
   type Request,
   type StatementSummary,
   type StepDown,
+  type Successor,
   type TransactionState,
   type Welcome,
   type WireColumnMeta,
@@ -113,31 +116,11 @@ import {
   isResendable,
   type StatementKind,
 } from "./sequence.js";
-import { recyclingFrame } from "./recycling-frame.js";
-import { postOwnedMessage, type ProtocolPort } from "./local-port.js";
+import { ENGINE_VERSION } from "./engine-version.js";
+import { leave, postOwnedMessage, type ProtocolPort } from "./local-port.js";
 
 /** Maximum SQL text length eligible for the client's idle session-0 column-metadata cache. */
 const MAX_CACHED_TEXT_SQL_LENGTH = 4096;
-
-/** Dedicated views remain valid until release(), including across cancellation/reconnect.
- * release() is idempotent and detaches the frame's typed views permanently. Dictionaries have
- * independent compact storage, shared by this stream's handles, and are not relinquished here.
- */
-export interface ExportFrame {
-  readonly payload: FramePayload;
-  readonly dictionaries: StreamDictionaries;
-  release(): void;
-}
-
-export interface ExportStream {
-  readonly seq: number;
-  readonly columns: Promise<readonly WireColumnMeta[]>;
-  readonly frames: AsyncIterableIterator<ExportFrame>;
-  readonly done: Promise<StatementSummary>;
-  /** Stop iteration normally; only frames not yet handed to the consumer are relinquished. */
-  close(): void;
-  cancel(): void;
-}
 
 export interface ClientResult {
   readonly columns: readonly WireColumnMeta[];
@@ -167,6 +150,11 @@ export interface ProtocolClientOptions {
   /** The optional features this client offers (default `PROTOCOL_CAPABILITIES`). */
   readonly capabilities?: readonly string[];
   readonly build?: string;
+  /** This client's build (default `ENGINE_VERSION`; other values are for skew tests). */
+  readonly engine?: number;
+  /** See `ClientConnectionOptions`. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
   readonly livenessLock?: string;
   readonly now?: () => number;
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
@@ -244,12 +232,18 @@ export interface LiveDeliveryInfo {
  * to preserve the last accepted watermark. Downstream listener errors must be isolated separately.
  * Generation changes cancel old deliveries without replaying SQL.
  */
+/** What a subscriber gets with a live result. */
+export interface ClientLiveDelivery extends LiveDeliveryInfo {
+  /** The key changes since the last result that called `install`. Hold them to keep them. */
+  readonly keys: ToldKeys;
+  install(): void;
+}
 export interface ClientLiveOptions {
   onResult(
     result: ClientResult,
     version: number,
     generation: number,
-    delivery: LiveDeliveryInfo,
+    delivery: ClientLiveDelivery,
   ): void | Promise<void>;
   onError(error: Error): void | Promise<void>;
   onLoading?(): void;
@@ -277,9 +271,12 @@ type QueuedLiveDelivery =
     };
 
 interface ClientLiveState {
-  readonly sql: string;
+  /** Null for the stream of key changes. */
+  readonly sql: string | null;
   params: readonly WireValue[];
   readonly options: ClientLiveOptions;
+  /** The last key change that its installed results show; null before the first of them. */
+  keysThrough: number | null;
   delivering: boolean;
   pendingRestart: boolean;
   initialErrorHandled: boolean;
@@ -404,10 +401,6 @@ class CursorQueue {
     });
     this.columns.catch(() => undefined);
   }
-}
-
-class ExportQueue extends CursorQueue {
-  readonly handles = new WeakMap<FramePayload, ExportFrame>();
 }
 
 export interface PreparedInfo {
@@ -551,9 +544,17 @@ interface WindowWaiter {
 /** In issue order. A waiter leaves it once it is about to be sent, or never will be. */
 type WaiterQueue = Set<WindowWaiter>;
 
+/** Taken as this module loads: fake timers installed later (`vi.useFakeTimers()`) do not hold it. */
+const timeout = setTimeout;
+/** Lets the page's other work run first: a message, a timer, its reload. */
+export const nextTask = (): Promise<void> => new Promise((resolve) => timeout(resolve, 0));
+/** Refusals that last, one after the other, before the page's other work gets its turn. */
+const REFUSALS_PER_TASK = 100;
 export class ProtocolClient {
   readonly clientId: string;
   readonly #build: string;
+  /** Lasting refusals in this task (`#refusesTooOften`). */
+  #refusals = 0;
   /**
    * The liveness lock this client holds and announces in `hello` (election.ts `clientLockName`).
    * The connector sets it before connecting; it must name the lock actually held, or the owner
@@ -564,6 +565,18 @@ export class ProtocolClient {
   readonly #errors: ErrorRegistry;
   /** The newest protocol this client speaks (its hello's `protocol` and `maxProtocol`). */
   readonly protocol: number;
+  /** This client's build (its hello's `engine`). */
+  readonly engine: number;
+  /** The app's version, and the oldest one it works beside (its hello's; 0 if not given). */
+  readonly appVersion: number;
+  readonly minAppVersion: number;
+  /**
+   * This page's own owner did not start, or is of an older build: it asks no owner of an older
+   * build to step aside for it.
+   */
+  asksNobody = false;
+  /** `Hello.waits`: until its worker file has loaded, no older tab leaves for this client. */
+  waits = true;
   /** The oldest protocol this client speaks (its hello's `minProtocol`). */
   readonly minProtocol: number;
   /** The optional features this client offers in its hello. */
@@ -613,7 +626,11 @@ export class ProtocolClient {
   #releasedAdministration = 0;
   readonly #priorityWaiters: WaiterQueue = new Set();
   readonly #normalWaiters: WaiterQueue = new Set();
+  /** The stream of key changes is the first of them, while there is one. */
   readonly #live = new Set<ClientLiveState>();
+  #keyStream: ClientLiveState | null = null;
+  /** For `onKeyChanges` and live results. */
+  readonly keyHistory: KeyHistory;
   readonly #liveBySeq = new Map<number, ClientLiveState>();
   /** Live results of a turn whose last one is still to come (`Live.more`). */
   #liveTurn: Live[] = [];
@@ -635,8 +652,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
-  /** Full storage, when that is why (the owner could not start): what requests then fail with. */
-  #storageFull: StoreQuotaError | null = null;
+  /** The true cause, where requests fail with it: full storage, or older tabs (`Hello.waits`). */
+  #refusal: StoreQuotaError | SupersededError | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
@@ -682,12 +699,22 @@ export class ProtocolClient {
   #databaseId: bigint | null = null;
   #replaced: DatabaseReplacedError | null = null;
   #superseded: SupersededError | null = null;
+  /** Live queries of a superseded client that were not told yet (`endLives`). */
+  readonly #supersededLives: ClientLiveState[] = [];
+  /** The page is to reload: until it has, live queries wait instead of failing. */
+  #keepsLives = false;
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
   /** Acquires the liveness lock and announces `liveness { held: true }` before posting pins. */
   ensureLiveness: (() => Promise<boolean>) | null = null;
   onStepDown: ((reason: StepDown["reason"]) => void) | null = null;
+  /** Whether to leave an owner that would welcome this client, before anything is sent to it. */
+  declines: ((welcome: Welcome) => boolean) | null = null;
+  /** The newer build the last owner made way for, or null. */
+  successor: Successor | null = null;
+  /** The last owner's build (`Welcome.engine`), 0 before the first welcome. */
+  ownerEngine = 0;
   /** Optional handler for `connectionReset` (e.g. local in-page owner reattach). */
   onConnectionReset: (() => void) | null = null;
   /** Stops reconnecting: replacement requires a fresh client, never transparent replay. */
@@ -699,8 +726,36 @@ export class ProtocolClient {
 
   constructor(options: ProtocolClientOptions = {}) {
     this.liveMemoryBytes = options.liveMemoryBytes ?? defaultMemoryLimitBytes();
+    this.keyHistory = new KeyHistory({
+      account: LiveAccount.of(this),
+      liveMemoryBytes: this.liveMemoryBytes,
+      open: () => {
+        this.#openKeyStream();
+      },
+      close: () => {
+        this.#closeKeyStream();
+      },
+      connected: () => this.connected,
+      lives: () =>
+        [...this.#live].flatMap(({ sql, keysThrough }) => (sql === null ? [] : (keysThrough ?? 0))),
+      lower: (ordinal) => {
+        for (const live of this.#live)
+          if (live.keysThrough !== null) live.keysThrough = Math.min(live.keysThrough, ordinal);
+      },
+    });
     this.clientId = options.clientId ?? randomClientId();
     this.#build = options.build ?? "test";
+    this.engine = options.engine ?? ENGINE_VERSION;
+    const { appVersion = 0, minAppVersion = 0 } = options;
+    if (
+      !Number.isSafeInteger(appVersion) ||
+      !Number.isSafeInteger(minAppVersion) ||
+      minAppVersion < 0 ||
+      minAppVersion > appVersion
+    )
+      throw new RangeError("appVersion must be a whole number of at least minAppVersion");
+    this.appVersion = appVersion;
+    this.minAppVersion = minAppVersion;
     this.livenessLock = options.livenessLock ?? `client:${this.clientId}`;
     this.#now = options.now ?? Date.now;
     this.protocol = options.protocol ?? PROTOCOL_VERSION;
@@ -735,7 +790,7 @@ export class ProtocolClient {
     return this.#preparedKinds.size;
   }
   get liveCount(): number {
-    return this.#live.size;
+    return this.#live.size - (this.#keyStream === null ? 0 : 1);
   }
 
   /** Whether the owner holds pins for this client: an open transaction or an open cursor. */
@@ -973,7 +1028,7 @@ export class ProtocolClient {
   giveUp(detail: string, cause: Error = new OwnerUnreachableError(detail)): void {
     if (this.#closed || this.#superseded !== null) return;
     this.#unreachable = detail;
-    this.#storageFull = quotaRefusal(cause);
+    this.#refusal = cause instanceof SupersededError ? cause : quotaRefusal(cause);
     const awaitingRead = new Set(
       [...this.#live].filter((live) => live.waiter !== null || this.#pending.has(live.seq)),
     );
@@ -998,21 +1053,7 @@ export class ProtocolClient {
             new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
           );
           if (pending.cursor !== null) {
-            if (pending.cursor instanceof ExportQueue) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(
-                pending.cursor,
-                pending.seq,
-                window,
-                pending.sentOn === this.#generation,
-              );
-              pending.cursor.rejectColumns(error);
-            } else {
-              this.#releaseFrames(pending, pending.cursor.frames.takeAll());
-            }
+            this.#releaseFrames(pending, pending.cursor.frames.takeAll());
             pending.cursor.error = error;
             pending.cursor.wake?.();
           }
@@ -1022,13 +1063,13 @@ export class ProtocolClient {
       } else
         this.#fail(
           pending,
-          effect === "none" && this.#storageFull !== null
+          effect === "none" && this.#refusal !== null
             ? this.#unreachableError(detail)
             : new OwnerUnreachableError(detail, {
                 sequence: pending.seq,
                 effect,
                 read: pending.sent && changesNothing(pending),
-                ...(this.#storageFull === null ? {} : { cause: this.#storageFull }),
+                ...(this.#refusal === null ? {} : { cause: this.#refusal }),
               }),
         );
     }
@@ -1044,9 +1085,9 @@ export class ProtocolClient {
 
   /** What a request without effect fails with once the client gave up: its true cause. */
   #unreachableError(detail: string): Error {
-    return this.#storageFull === null
-      ? new OwnerUnreachableError(detail, { effect: "none" })
-      : new StoreQuotaError(this.#storageFull.message);
+    const refusal = this.#refusal;
+    if (refusal === null) return new OwnerUnreachableError(detail, { effect: "none" });
+    return refusal instanceof StoreQuotaError ? new StoreQuotaError(refusal.message) : refusal;
   }
 
   /**
@@ -1071,13 +1112,14 @@ export class ProtocolClient {
   }
 
   /**
-   * Marks this client permanently superseded by a newer owner protocol: fails pending
+   * Marks this client permanently superseded by a newer build: fails pending
    * non-mutations and live subscriptions with `SupersededError`, preserves unknown-outcome
-   * classification for already-sent writes/transactions, and refuses all future calls.
+   * classification for already-sent writes/transactions, and refuses all future calls. With
+   * `keepLives` live queries keep their last result until `endLives`: the page is to reload.
    */
-  markSuperseded(ownerProtocol: number): SupersededError {
+  markSuperseded(cause: SupersededError, keepLives = false): SupersededError {
     if (this.#superseded !== null) return this.#superseded;
-    const error = formatted(new SupersededError(ownerProtocol));
+    const error = formatted(cause);
     this.#superseded = error;
     this.#liveBySeq.clear();
     for (const live of [...this.#live]) {
@@ -1086,8 +1128,11 @@ export class ProtocolClient {
       live.pendingRestart = false;
       live.queued = null;
       live.params = EMPTY_LIVE_PARAMS;
-      this.#liveError(live, error);
+      this.#supersededLives.push(live);
     }
+    this.#keyStream = null;
+    this.#keepsLives = keepLives;
+    if (!keepLives) this.endLives();
     this.#welcome?.reject(error);
     this.#welcome = null;
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
@@ -1118,13 +1163,19 @@ export class ProtocolClient {
     return error;
   }
 
+  /** Ends the live queries of a superseded client with its error (`markSuperseded`). */
+  endLives(): void {
+    this.#keepsLives = false;
+    for (const live of this.#supersededLives.splice(0)) this.#liveError(live, this.#superseded);
+  }
+
   #open(port: ProtocolPort, signal?: AbortSignal): Promise<Welcome> {
     if (this.#replaced !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#replaced);
     }
     if (this.#superseded !== null) {
-      port.close();
+      leave(port);
       return Promise.reject(this.#superseded);
     }
     // Releases name the old connection's streams, which ended with it.
@@ -1150,7 +1201,7 @@ export class ProtocolClient {
       // Refuse before registering a listener on the signal, which would keep a closed client
       // reachable.
       this.#port = null;
-      port.close();
+      leave(port);
       const refused = new OwnerUnreachableError("the owner did not answer the handshake");
       // Formatted now: V8 keeps an unformatted stack's receivers, this client among them, for as
       // long as the caller keeps the error.
@@ -1162,7 +1213,7 @@ export class ProtocolClient {
         if (this.#port !== port || this.#welcome === null) return;
         this.#welcome = null;
         this.#port = null;
-        port.close();
+        leave(port);
         reject(formatted(new OwnerUnreachableError("the owner did not answer the handshake")));
       };
       ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
@@ -1186,6 +1237,10 @@ export class ProtocolClient {
         maxProtocol: this.protocol,
         capabilities: this.capabilities,
         build: this.#build,
+        engine: this.engine,
+        appVersion: this.appVersion,
+        minAppVersion: this.minAppVersion,
+        waits: this.waits,
         clientId: this.clientId,
         livenessLock: this.livenessLock,
         previousOwnerId: this.#ownerId,
@@ -1205,6 +1260,8 @@ export class ProtocolClient {
     }
     this.#live.clear();
     this.#liveBySeq.clear();
+    this.#keyStream = null;
+    this.keyHistory.close(formatted(new ClientClosedError()));
     // Pending releases and their timer go: `bye` makes the owner release every frame anyway.
     this.#takeReleases();
     this.#port?.postMessage({ t: "bye" });
@@ -1242,29 +1299,14 @@ export class ProtocolClient {
     params: readonly WireValue[],
     options: ClientLiveOptions,
   ): ClientLiveHandle {
-    if (this.#closed) throw new ClientClosedError();
-    if (this.#replaced !== null) throw this.#replaced;
-    if (this.#superseded !== null) throw this.#superseded;
-    const state: ClientLiveState = {
-      sql,
-      params: structuredClone(params),
-      options,
-      delivering: false,
-      pendingRestart: false,
-      initialErrorHandled: false,
-      queued: null,
-      seq: -1,
-      waiter: null,
-      restarting: false,
-      refusedSince: null,
-      refusalReported: false,
-      generation: this.#generation,
-      token: 0,
-      closed: false,
-    };
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
-    if (this.#closed) throw new ClientClosedError();
-    this.#live.add(state);
+    // An ended client says so in the query's snapshot: this may run inside a render.
+    if (this.#closed && !this.#ended) throw new ClientClosedError();
+    const state = this.#liveState(sql, structuredClone(params), options);
+    if (this.#closed && !this.#ended) throw new ClientClosedError();
+    if (!this.#ended) {
+      if (this.#keyStream === null) this.#openKeyStream();
+      this.#live.add(state);
+    }
     this.#startLive(state);
     this.onActivity?.();
     return {
@@ -1280,10 +1322,66 @@ export class ProtocolClient {
           this.#retireLive(state);
           state.params = EMPTY_LIVE_PARAMS;
           this.#live.delete(state);
+          this.keyHistory.settle();
           this.onActivity?.();
         }
       },
     };
+  }
+  #liveState(
+    sql: string | null,
+    params: readonly WireValue[],
+    options: ClientLiveOptions,
+  ): ClientLiveState {
+    return {
+      sql,
+      params,
+      options,
+      keysThrough: null,
+      delivering: false,
+      pendingRestart: false,
+      initialErrorHandled: false,
+      queued: null,
+      seq: -1,
+      waiter: null,
+      restarting: false,
+      refusedSince: null,
+      refusalReported: false,
+      generation: this.#generation,
+      token: 0,
+      closed: false,
+    };
+  }
+  /** Superseded, or its database was replaced (which also closes it). */
+  get #ended(): boolean {
+    return this.#superseded !== null || this.#replaced !== null;
+  }
+  /** Opens the stream of key changes, or lets it start anew. An ended client tells its listeners. */
+  #openKeyStream(): void {
+    if (this.#closed && !this.#ended) return;
+    if (this.#keyStream !== null) this.#retireLive(this.#keyStream);
+    else {
+      this.#keyStream = this.#liveState(null, EMPTY_LIVE_PARAMS, {
+        onResult: () => undefined,
+        onError: (error) => {
+          this.keyHistory.failed(error, this.#ended);
+        },
+      });
+      const lives = [...this.#live];
+      this.#live.clear();
+      for (const live of [this.#keyStream, ...lives]) this.#live.add(live);
+      this.onActivity?.();
+    }
+    this.#startLive(this.#keyStream, true);
+  }
+  #closeKeyStream(): void {
+    const stream = this.#keyStream;
+    if (stream === null) return;
+    this.#keyStream = null;
+    this.#live.delete(stream);
+    stream.closed = true;
+    this.#retireLive(stream);
+    this.onActivity?.();
   }
   #retireLive(state: ClientLiveState): void {
     state.token++;
@@ -1304,14 +1402,6 @@ export class ProtocolClient {
    * `again`: the owner had no memory for it a moment ago, which its subscriber need not know.
    */
   #startLive(state: ClientLiveState, restarting = false, again = false): void {
-    if (this.#replaced !== null) {
-      this.#liveError(state, this.#replaced);
-      return;
-    }
-    if (this.#superseded !== null) {
-      this.#liveError(state, this.#superseded);
-      return;
-    }
     const token = ++state.token;
     const generation = this.#generation;
     state.initialErrorHandled = false;
@@ -1323,11 +1413,25 @@ export class ProtocolClient {
       /* Consumer isolation. */
     }
     // Loading may close, refresh or reconnect synchronously. Only its current job registers.
-    if (state.closed || this.#closed || state.token !== token || generation !== this.#generation)
+    if (state.closed || state.token !== token || generation !== this.#generation) return;
+    if (this.#replaced !== null) {
+      this.#liveError(state, this.#replaced);
       return;
-    const request = this.#request({ t: "subscribe", text: state.sql, params: state.params }, null, {
-      live: state,
-    });
+    }
+    if (this.#superseded !== null) {
+      this.#supersededLives.push(state);
+      if (!this.#keepsLives) this.endLives();
+      return;
+    }
+    if (this.#closed) return;
+    const after = state.sql === null ? this.keyHistory.opens(generation) : undefined;
+    const request = this.#request(
+      state.sql === null
+        ? { t: "keyChangesOpen", ...(after === undefined ? {} : { after }) }
+        : { t: "subscribe", text: state.sql, params: state.params },
+      null,
+      { live: state },
+    );
     void request.promise.then(
       () => {
         state.refusedSince = null;
@@ -1336,7 +1440,8 @@ export class ProtocolClient {
       (error: unknown) => {
         if (state.closed || this.#closed || state.token !== token || state.initialErrorHandled)
           return;
-        if (error instanceof MemoryAdmissionError && !error.overCap)
+        // The stream of key changes asks again by itself (`KeyHistory.failed`).
+        if (state.sql !== null && error instanceof MemoryAdmissionError && !error.overCap)
           this.#liveRefused(state, error);
         else this.#liveError(state, error);
       },
@@ -1385,6 +1490,18 @@ export class ProtocolClient {
   ): void {
     this.#queueLive(state, { kind: "result", result, version, delivery, token: state.token });
   }
+  /** The key changes that `job` shows and the last installed result did not. */
+  #keysOf(
+    state: ClientLiveState,
+    { delivery, token }: Extract<QueuedLiveDelivery, { kind: "result" }>,
+  ): ToldKeys | Promise<ToldKeys> {
+    if (state.keysThrough === null) return ToldKeys.none;
+    return this.keyHistory.between(
+      state.keysThrough,
+      delivery.keysThrough,
+      () => !state.closed && state.token === token,
+    );
+  }
   #queueLive(state: ClientLiveState, job: QueuedLiveDelivery): void {
     if (state.closed || job.token !== state.token) return;
     if (state.delivering) {
@@ -1398,7 +1515,25 @@ export class ProtocolClient {
       .then(() => {
         if (state.closed || job.token !== state.token) return;
         if (job.kind === "error") return state.options.onError(job.error);
-        return state.options.onResult(job.result, job.version, generation, job.delivery);
+        const { result, version, delivery, token } = job;
+        const deliver = async (keys: ToldKeys): Promise<void> => {
+          if (state.closed || token !== state.token) return;
+          keys.hold();
+          try {
+            await state.options.onResult(result, version, generation, {
+              ...delivery,
+              keys,
+              install: () => {
+                if (token === state.token) state.keysThrough = delivery.keysThrough;
+              },
+            });
+          } finally {
+            keys.release();
+          }
+        };
+        // Without a wait where the changes are here: results of one commit show in one turn.
+        const keys = this.#keysOf(state, job);
+        return keys instanceof ToldKeys ? deliver(keys) : keys.then(deliver);
       })
       .then(
         () => {
@@ -1406,8 +1541,11 @@ export class ProtocolClient {
         },
         (error: unknown) => {
           // A failed error listener is isolated; it must not recursively enqueue another error.
-          if (job.kind === "result" && !state.closed && state.token === job.token)
-            this.#liveError(state, error);
+          if (job.kind !== "result" || state.closed || state.token !== job.token) return;
+          // Never sent again: this error tells that they are missing.
+          if (error instanceof MemoryAdmissionError && error.label === KEY_CHANGES_LABEL)
+            state.keysThrough = job.delivery.keysThrough;
+          this.#liveError(state, error);
         },
       )
       .finally(() => {
@@ -1883,123 +2021,6 @@ export class ProtocolClient {
     if (signal.aborted) abort();
   }
 
-  /** Explicit columnar streaming export. Credits return on handout, buffers only on release. */
-  exportStream(
-    sql: string,
-    params: readonly WireValue[] = [],
-    options: { readonly windowBytes?: number; readonly session?: number } = {},
-  ): ExportStream {
-    const queue = new ExportQueue();
-    const window = options.windowBytes ?? DEFAULT_RESULT_WINDOW_BYTES;
-    const { seq, promise } = this.#request(
-      {
-        t: "statement",
-        session: options.session ?? 0,
-        text: sql,
-        prepared: null,
-        knownColumnsVersion: -1,
-        params,
-        result: { windowBytes: window, frameRows: null, wantRows: true, recycle: true },
-      },
-      queue,
-    );
-    const done = promise.then((result) => result.summary);
-    done.catch(() => undefined);
-    const stop = (cancel: boolean) => {
-      queue.stopped = true;
-      this.#discardExport(queue, seq, window);
-      if (cancel) queue.error = new CancelledError();
-      const pending = this.#pending.get(seq);
-      if (pending !== undefined && !pending.sent) {
-        this.#fail(pending, new CancelledError());
-        return;
-      }
-      this.cancel(seq, !cancel);
-      queue.wake?.();
-    };
-    let pulling = false;
-    const frames: AsyncIterableIterator<ExportFrame> = {
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-      next: async (): Promise<IteratorResult<ExportFrame>> => {
-        if (pulling) throw new TypeError("Only one export next() may be pending");
-        pulling = true;
-        try {
-          for (;;) {
-            const frame = queue.frames.take();
-            if (frame !== undefined) {
-              const handle = queue.handles.get(frame);
-              if (!handle) throw new Error("Missing export frame handle");
-              queue.handles.delete(frame);
-              this.#queueRelease(seq, frame.sequence, payloadBytes(frame), window);
-              return { value: handle, done: false };
-            }
-            if (queue.error !== null)
-              throw queue.error instanceof SessionLostError && this.#replaced !== null
-                ? this.#replaced
-                : queue.error;
-            if (queue.stopped || queue.done !== null) return { value: undefined, done: true };
-            await new Promise<void>((resolve) => {
-              queue.wake = resolve;
-            });
-          }
-        } finally {
-          pulling = false;
-        }
-      },
-      return: () => {
-        stop(false);
-        return Promise.resolve({ value: undefined, done: true });
-      },
-    };
-    return {
-      seq,
-      columns: queue.columns,
-      frames,
-      done,
-      close: () => stop(false),
-      cancel: () => stop(true),
-    };
-  }
-
-  #discardExport(queue: ExportQueue, seq: number, window: number, credit = true): void {
-    for (const frame of queue.frames.takeAll()) {
-      const bytes = payloadBytes(frame);
-      queue.handles.get(frame)?.release();
-      queue.handles.delete(frame);
-      if (credit) this.#queueRelease(seq, frame.sequence, bytes, window);
-    }
-  }
-
-  #exportFrame(
-    frame: FramePayload,
-    ids: readonly number[],
-    dictionaries: StreamDictionaries,
-  ): ExportFrame {
-    const port = this.#port,
-      generation = this.#generation;
-    const handle = recyclingFrame(frame, ids, (buffers, transfer) => {
-      // A capability belongs to the connection that issued it. Never route it through reconnect.
-      if (
-        !this.#closed &&
-        port !== null &&
-        this.#port === port &&
-        this.#generation === generation
-      ) {
-        try {
-          port.postMessage({ t: "returnBuffers", through: frame.sequence, buffers }, transfer);
-          return;
-        } catch {
-          /* A lost return is disposal, never a reason to wait or replay on another owner. */
-        }
-      }
-      const live = transfer.filter((buffer) => buffer.byteLength > 0);
-      if (live.length > 0) structuredClone(null, { transfer: live });
-    });
-    return { ...handle, dictionaries };
-  }
-
   /**
    * Declares the liveness lock held, or about to be released (protocol.ts `liveness`). Remembered:
    * a held lock is announced again on every new connection, before its resends.
@@ -2049,9 +2070,9 @@ export class ProtocolClient {
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#superseded !== null) return this.#refuse(this.#superseded, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
-    if (this.#storageFull !== null && this.onRequestWhileFull?.() === true) {
+    if (this.#refusal instanceof StoreQuotaError && this.onRequestWhileFull?.() === true) {
       this.#unreachable = null;
-      this.#storageFull = null;
+      this.#refusal = null;
     }
     if (this.#unreachable !== null) {
       // Gave up on reaching an owner: never sent, so nothing takes effect. Still activity: the
@@ -2474,6 +2495,24 @@ export class ProtocolClient {
       this.cancel(pending.seq);
   }
 
+  /**
+   * The owner did not start this request (`Held`), or never got it (`StepDown.through`). One first
+   * sent to it counts as never sent and goes to the next owner as new; an earlier owner may have run
+   * a resent one, which stays a resend.
+   */
+  #unsend(pending: Pending): void {
+    if (pending.sentOn !== this.#generation || pending.generation !== this.#generation) return;
+    pending.sent = false;
+    pending.sentOn = 0;
+    if (pending.cancelRequested || pending.signal?.aborted === true) {
+      this.cancel(pending.seq);
+    } else if (pending.bodyTransferred) {
+      // Its buffers went to that owner. It belongs to a transaction, which cannot go on without it.
+      if (pending.session !== null) this.#addCause(pending.session, pending.seq);
+      this.#fail(pending, new SessionLostError("transaction", pending.seq, "none"));
+    }
+  }
+
   // ---- releases ----
 
   /**
@@ -2755,21 +2794,35 @@ export class ProtocolClient {
   }
 
   /**
+   * Whether a refusal that lasts (superseded, no owner) must wait for the page's other work: an
+   * application that calls again at once, each time, must not keep the page from its reload or
+   * from the next owner. The first ones in a task do not wait, so a page on its way out still
+   * hears of its last call.
+   */
+  #refusesTooOften(error: Error): boolean {
+    if (!(error instanceof SupersededError || error instanceof OwnerUnreachableError)) return false;
+    if (this.#refusals++ === 0) void nextTask().then(() => (this.#refusals = 0));
+    return this.#refusals > REFUSALS_PER_TASK;
+  }
+
+  /**
    * A request refused before it was issued (closed, a lost session, a full window): its promise
    * rejects, and so does a cursor's queue, which its consumer waits on.
    */
   #refuse(error: Error, cursor: CursorQueue | null, reason: unknown = error): ProtocolTask {
     formatted(error);
-    if (cursor !== null) {
-      cursor.error = error;
-      cursor.rejectColumns(error);
-      cursor.wake?.();
-    }
-    // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+    const refuse = () => {
+      if (cursor !== null) {
+        cursor.error = error;
+        cursor.rejectColumns(error);
+        cursor.wake?.();
+      }
+      // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
+      throw reason;
+    };
     return {
       seq: -1,
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      promise: Promise.reject(reason),
+      promise: this.#refusesTooOften(error) ? nextTask().then(refuse) : new Promise(refuse),
       retired: Promise.resolve(),
       sent: () => false,
     };
@@ -2790,16 +2843,7 @@ export class ProtocolClient {
     this.#settle(pending.seq);
     if (pending.abandoned) return; // The caller's original unknown outcome stays terminal.
     if (pending.cursor !== null) {
-      if (pending.cursor instanceof ExportQueue) {
-        const window =
-          "result" in pending.body ? pending.body.result.windowBytes : DEFAULT_RESULT_WINDOW_BYTES;
-        this.#discardExport(
-          pending.cursor,
-          pending.seq,
-          window,
-          pending.sentOn === this.#generation,
-        );
-      } else if (pending.cancelRequested) {
+      if (pending.cancelRequested) {
         // The caller aborted this cursor via AbortSignal: release any buffered unread frames now
         // so they do not stay pinned on the owner if the caller never calls cursor.close().
         const last = pending.cursor.frames.takeAll().at(-1);
@@ -2839,6 +2883,7 @@ export class ProtocolClient {
       }
       this.#liveError(live, error);
     }
+    this.#keyStream = null;
     this.#welcome?.reject(error);
     this.#welcome = null;
     for (const pending of [...this.#pending.values()]) this.#fail(pending, error);
@@ -2936,6 +2981,13 @@ export class ProtocolClient {
           this.#markDatabaseReplaced();
           return;
         }
+        this.successor = null;
+        this.ownerEngine = message.engine ?? 0;
+        if (this.declines?.(message) === true) {
+          this.#port?.postMessage({ t: "bye" });
+          this.#refuseHandshake(new ConnectionRefusedError("steppingDown", negotiated));
+          return;
+        }
         this.#negotiatedProtocol = negotiated;
         // Only what this client offered: an owner naming anything else grants nothing more.
         this.#negotiatedCapabilities = Array.isArray(message.capabilities)
@@ -2978,12 +3030,28 @@ export class ProtocolClient {
           this.#markDatabaseReplaced();
           return;
         }
+        this.successor = message.successor ?? null;
         this.#refuseHandshake(new ConnectionRefusedError(message.reason, message.ownerProtocol));
         return;
       case "live":
         this.#liveTurn.push(message);
         if (message.more !== true) this.#endLiveTurn();
         return;
+      case "keyChangesOpened": {
+        const pending = this.#pending.get(message.seq);
+        const state = this.#liveBySeq.get(message.seq);
+        if (pending === undefined) return;
+        this.#settle(message.seq);
+        pending.resolve(makeResult([], [], emptySummary(), pending.dictionaries));
+        if (state?.generation === this.#generation) this.keyHistory.opened(message.through);
+        return;
+      }
+      case "keyChanges": {
+        if (this.#liveBySeq.get(message.seq)?.generation !== this.#generation) return;
+        this.keyHistory.part(message);
+        this.#port?.postMessage({ t: "liveAck", target: message.seq, version: message.through });
+        return;
+      }
       case "liveEnded": {
         const state = this.#liveBySeq.get(message.seq);
         if (state !== undefined && !state.closed) {
@@ -3020,40 +3088,14 @@ export class ProtocolClient {
         // session-0 cursor whose reply does not say it holds the session ran outside a
         // transaction; one issued before a reply that said the session was idle is outside one
         // too, whatever a late reply says (#heldBy).
-        if (
-          pending.cursor !== null &&
-          !(pending.cursor instanceof ExportQueue) &&
-          pending.session !== null
-        ) {
+        if (pending.cursor !== null && pending.session !== null) {
           if (message.holdsSession !== true) {
             if (pending.session === 0) this.#unhold(pending.cursor);
           } else if (pending.session !== 0 || pending.seq > this.#session0.idleThrough)
             this.#hold(pending.cursor, pending.session);
         }
         try {
-          if (pending.cursor instanceof ExportQueue) {
-            const queue = pending.cursor;
-            if (message.frames.length !== (message.bufferIds?.length ?? 0))
-              throw new RangeError("Missing export frame capabilities");
-            for (let i = 0; i < message.frames.length; i++) {
-              const frame = message.frames[i];
-              const ids = message.bufferIds?.[i];
-              if (frame === undefined || ids === undefined)
-                throw new RangeError("Missing export frame");
-              pending.dictionaries.apply(frame, true);
-              queue.handles.set(frame, this.#exportFrame(frame, ids, pending.dictionaries));
-              queue.frames.push(frame);
-            }
-            if (pending.columns !== null || message.t === "done")
-              queue.resolveColumns(pending.columns ?? []);
-            if (queue.stopped) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(queue, pending.seq, window);
-            }
-          } else for (const frame of message.frames) pending.dictionaries.apply(frame);
+          for (const frame of message.frames) pending.dictionaries.apply(frame);
         } catch (error) {
           // A frame out of order or a broken delta: fail this request, never the handler.
           this.cancel(message.seq);
@@ -3073,18 +3115,16 @@ export class ProtocolClient {
         }
         const last = message.frames.at(-1);
         if (pending.cursor !== null) {
-          if (!(pending.cursor instanceof ExportQueue)) {
-            if (!pending.cursor.stopped) {
-              for (const frame of message.frames) pending.cursor.frames.push(frame);
-            } else if (last !== undefined) {
-              // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
-              // never be read by the caller: release them immediately on the owner.
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#queueRelease(message.seq, last.sequence, window, window);
-            }
+          if (!pending.cursor.stopped) {
+            for (const frame of message.frames) pending.cursor.frames.push(frame);
+          } else if (last !== undefined) {
+            // Frames that arrived after a stopped cursor (e.g. abort followed by close) will
+            // never be read by the caller: release them immediately on the owner.
+            const window =
+              "result" in pending.body
+                ? pending.body.result.windowBytes
+                : DEFAULT_RESULT_WINDOW_BYTES;
+            this.#queueRelease(message.seq, last.sequence, window, window);
           }
           if (message.frames.length > 0) pending.handedOut = true;
           if (message.t === "rows") this.#releaseWatermark(pending);
@@ -3243,6 +3283,11 @@ export class ProtocolClient {
         );
         return;
       }
+      case "held": {
+        const pending = this.#pending.get(message.seq);
+        if (pending !== undefined) this.#unsend(pending);
+        return;
+      }
       case "sessionAborted":
         // The idle timeout rolled the transaction back: no cursor holds it any longer (#heldBy).
         this.#unholdSession(message.session);
@@ -3274,6 +3319,10 @@ export class ProtocolClient {
         return;
       }
       case "stepDown": {
+        this.successor = message.successor ?? null;
+        if (typeof message.through === "number")
+          for (const pending of [...this.#pending.values()])
+            if (pending.seq > message.through) this.#unsend(pending);
         // An owner stepping down before it read our hello (its quiesce ended the connection
         // ungreeted) answers nothing else: the handshake is refused as its hello would be.
         this.#refuseHandshake(
@@ -3282,6 +3331,9 @@ export class ProtocolClient {
             this.protocol,
           ),
         );
+        // The connection ends here: what is asked from now on waits for the next one.
+        this.#port?.close();
+        this.#port = null;
         this.onStepDown?.(message.reason);
         return;
       }

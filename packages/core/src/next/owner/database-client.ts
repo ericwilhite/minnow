@@ -364,10 +364,6 @@ function resolvedKeys(keys: readonly KeyInput[], { columns, parts }: ResolvedKey
   return current;
 }
 
-/** A public method whose body is still to come. */
-const notImplemented = (method: string, ...args: readonly unknown[]): Promise<never> =>
-  Promise.reject(new Error(`${method} is not implemented yet (${String(args.length)} arguments)`));
-
 /** A signal that ends with the caller's or by `close()`, when the client closes. */
 function closableLink(signal: AbortSignal | undefined) {
   const closing = ownedController();
@@ -844,11 +840,19 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
   async catalog(options: CallOptions = {}): Promise<SchemaCatalog> {
     return this.#admin({ op: "catalog" }, options.signal);
   }
-  onKeyChanges(
+  async onKeyChanges(
     listener: (changes: readonly KeyChange[]) => void,
-    options?: KeyChangeOptions,
+    options: KeyChangeOptions = {},
   ): Promise<() => Promise<void>> {
-    return notImplemented("onKeyChanges", listener, options);
+    this.check();
+    const { onError, signal } = options;
+    if (typeof listener !== "function") throw new TypeError("onKeyChanges needs a listener");
+    signal?.throwIfAborted();
+    const { keyHistory } = this.shared.protocol;
+    const stop = await this.track(keyHistory.listen(listener, onError, signal));
+    return async () => {
+      stop();
+    };
   }
   /** Detached caller-owned metadata, against the default SQL session's catalog. */
   async describeCatalog(options: CallOptions = {}): Promise<CatalogDescription> {
@@ -1012,7 +1016,7 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
     // Queued startup calls have never reached an owner; draining them needs no connection.
     if (!this.shared.protocol.connected) this.shared.protocol.close();
     this.#lifecycle.closing?.();
-    return (this.#close = (async () => {
+    const close = (async () => {
       try {
         await Promise.allSettled(
           [...this.#liveStores].flatMap((ref) => {
@@ -1061,6 +1065,12 @@ export class MinnowDatabaseClient extends ClientSql implements MinnowClient {
         this.shared.protocol.close();
         await this.#lifecycle.close?.();
       }
-    })());
+    })();
+    this.#close = close;
+    close.catch(() => {
+      // The callers so far were told what may be lost. The client is closed all the same.
+      this.#close = Promise.resolve();
+    });
+    return close;
   }
 }

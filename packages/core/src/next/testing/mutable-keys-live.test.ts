@@ -6,15 +6,19 @@
  * Each rekey is told once and in order, with the results that follow it, and to `onKeyChanges`
  * in every tab before those results, also when no query reads the table and when the owner changed
  * between the commit and the notice. A keyed result reports a rekeyed row as one change, unless it
- * showed the new key before, and its changes applied in order give the new rows. New rows bring all
- * rekeys since the last ones, however many, and also when they come as a reset. With
- * forwarding turned off the changes still apply in order, and nothing tells of a rekey.
+ * showed the new key before, and its changes applied in order give the new rows. A row that took the
+ * key of a deleted one goes on as that one, since an old key names the row that has its current key
+ * now. A swap is not told, so of rows that swap keys and also get new ones each goes on as the row
+ * that has the told key, as when these changes come one by one. New rows bring all rekeys since the last ones,
+ * however many, and also when they come as a reset. With forwarding turned off the changes still
+ * apply in order, and nothing tells of a rekey.
  *
  * The histories and the model are those of mutable-keys-generated.test.ts. Limits: a query is read
  * after each commit, so results that cover several commits come only from transactions and from
  * tabs that were cut off. What the passing of time alone changes reaches a result with the next
  * change of its tables, and is compared then. Of a chain (1 to 2, 2 to 3) either answer passes for
- * the row that gives up key 2, as the result still shows that key.
+ * the row that gives up key 2, as the result still shows that key. With forwarding turned off no told
+ * change shows which rows swapped, so there a row may go on as another one that is still shown.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, MUTABLE_KEYS_LIVE_REACH } from "../../testing/reach.js";
@@ -121,19 +125,44 @@ class Watched {
     expect(byNumber(held.values())).toEqual(byNumber(next));
     // A row keeps its number under every key, unless an upsert replaced it: then it has a new one.
     const numbers = new Set(rows.map(({ n }) => n));
+    const told = (key: unknown): unknown =>
+      keyChanges.reduce((at, one) => (one.table === table && one.from === at ? one.to : at), key);
+    if (this.forwarding) {
+      // Of the keys that lead to one new key, exactly one goes on under it.
+      const heirs = new Map<unknown, unknown[]>();
+      for (const from of before.keys())
+        if (told(from) !== from) heirs.set(told(from), [...(heirs.get(told(from)) ?? []), from]);
+      for (const [from, row] of renamed)
+        expect(heirs.get(row[key]), `${label} moves ${show(from)}`).toContain(from);
+      for (const [to, froms] of heirs)
+        if (!before.has(to) && next.some((row) => row[key] === to))
+          expect(froms.filter((from) => renamed.has(from)).length, `${label}: to ${show(to)}`).toBe(
+            1,
+          );
+    }
+    /** Rows that go on as another one. */
+    const took = new Set<number>();
     for (const [from, row] of renamed) {
-      const { n } = sure(before.get(from));
-      expect(row.n === n || !numbers.has(row.n), `${label} mixes up two rows`).toBe(true);
+      if (row.n === sure(before.get(from)).n || !numbers.has(row.n)) continue;
+      took.add(row.n);
+      if (this.forwarding) this.reached("a row that goes on as another one");
+      else {
+        const own = rows.find((one) => one.n === row.n)?.[key];
+        const swapped = renamed.has(own) || next.some((one) => one[key] === own);
+        expect(swapped, `${label} mixes up two rows`).toBe(true);
+      }
     }
     const shown = new Set(next.map((row) => row[key]));
     for (const [from, { n }] of before) {
       const to = next.find((row) => row.n === n)?.[key];
-      if (to !== undefined && !shown.has(from) && !before.has(to)) {
+      if (to !== undefined && !shown.has(from) && !before.has(to) && !took.has(n)) {
         expect(renamed.get(from)?.n, `${label} leaves out ${show(from)}`).toBe(n);
         this.reached("a keyed row under a new key");
       }
-      if (keyChanges.some((one) => one.table === table && one.from === from && before.has(one.to)))
-        this.reached("a row merged into another of the result");
+      const merged = keyChanges.find((one) => one.table === table && one.from === from);
+      if (merged === undefined || !before.has(merged.to)) continue;
+      this.reached("a row merged into another of the result");
+      if (renamed.has(merged.to)) this.reached("a row merged into one that then got another key");
     }
   }
   async close(): Promise<void> {
@@ -212,6 +241,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
         const expected = new Expected(world, model);
         const history = new History(world, model, draw);
         history.wide = 0.25;
+        history.chained = 0.5;
         // One listener in each tab. Live queries of the second table come from the second tab.
         const heard: KeyChange[][] = [[], []];
         const errors: unknown[] = [];
@@ -331,6 +361,7 @@ for (const seed of seedsFor("next-mutable-keys-live", [0x4c01, 0x4c02, 0x4c03]))
                   await settled(errors, () => {
                     expect(one.rows, `${one.name} at first`).toEqual(fresh);
                   });
+                  one.checked = show(one.rows);
                 }
               begun = true;
               turns = new Set();
@@ -406,13 +437,29 @@ describe.each([
   ["forwarding", 10 * DAY],
 ] as const)("the changes of a keyed result can be applied in order, with %s", (_, retention) => {
   it.each([
-    ["a rekey", "CASE id WHEN 1 THEN 9 ELSE id END", [9, 2, 3]],
-    ["a chain", "CASE id WHEN 1 THEN 2 WHEN 2 THEN 9 ELSE id END", [2, 9, 3]],
-    ["a swap", "CASE id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE id END", [2, 1, 3]],
-    ["a cycle", "CASE id WHEN 1 THEN 2 WHEN 2 THEN 3 ELSE 1 END", [2, 3, 1]],
-    ["a shift up", "id + 1", [2, 3, 4]],
-    ["a shift down", "id - 1", [0, 1, 2]],
-  ] as const)("%s", async (_name, next, ids) => {
+    ["a rekey", ["CASE id WHEN 1 THEN 9 ELSE id END"], [9, 2, 3], [[1, 9]]],
+    ["a chain", ["CASE id WHEN 1 THEN 2 WHEN 2 THEN 9 ELSE id END"], [2, 9, 3], []],
+    ["a swap", ["CASE id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE id END"], [2, 1, 3], []],
+    ["a cycle", ["CASE id WHEN 1 THEN 2 WHEN 2 THEN 3 ELSE 1 END"], [2, 3, 1], []],
+    ["a shift up", ["id + 1"], [2, 3, 4], []],
+    ["a shift down", ["id - 1"], [0, 1, 2], []],
+    [
+      "a swap and then a rekey",
+      ["CASE id WHEN 1 THEN 2 WHEN 2 THEN 1 ELSE id END", "CASE id WHEN 1 THEN 9 ELSE id END"],
+      [2, 9, 3],
+      [[1, 9]],
+    ],
+    [
+      "a rekey and then a cycle",
+      ["id + 10", "CASE id WHEN 11 THEN 12 WHEN 12 THEN 13 ELSE 11 END"],
+      [12, 13, 11],
+      [
+        [1, 11],
+        [2, 12],
+        [3, 13],
+      ],
+    ],
+  ] as const)("%s", async (_name, steps, ids, rekeys) => {
     const world = await World.open([], { retention });
     const errors: unknown[] = [];
     let watched: Watched | null = null;
@@ -436,11 +483,16 @@ describe.each([
       await settled(errors, () => {
         expect(one.updates).toBe(1);
       });
-      await db.execute(`UPDATE t SET id = ${next}`);
+      await db.transaction(async (tx) => {
+        for (const next of steps) await tx.execute(`UPDATE t SET id = ${next}`);
+      });
       await settled(errors, () => {
         expect(one.updates).toBe(2);
       });
       expect([...one.rows].sort((a, b) => a.n - b.n).map(({ id }) => id)).toEqual(ids);
+      const now = one.store.getSnapshot();
+      const changed = now.status === "ready" ? (now.changes ?? []) : [];
+      expect(changed.flatMap((c) => (c.type === "rekey" ? [[c.from, c.key]] : []))).toEqual(rekeys);
     } finally {
       await watched?.close();
       await world.close();

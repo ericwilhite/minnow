@@ -191,13 +191,19 @@ A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPD
 - a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
 - the paths start from different columns of the changed table, or their shared columns are only a part of its key. One example is an `UPDATE` that moves several projects to another tenant when one table references both the tasks and the members of a project. A key column counts as changed when `SET` names it, also when its value stays the same, so leave out key columns you do not change.
 
-Change the rows one at a time instead. To swap two IDs, use a third one that is free:
+A `NOT ENFORCED` foreign key counts as one that follows, whatever its `ON UPDATE` says.
+
+Change the rows one at a time instead, and give each row a key that no row had before:
 
 ```sql
 UPDATE tenants SET id = 3 WHERE id = 1;
-UPDATE tenants SET id = 1 WHERE id = 2;
-UPDATE tenants SET id = 2 WHERE id = 3;
+UPDATE tenants SET id = 4 WHERE id = 2;
 ```
+
+`1` and `2` are now [old keys](/docs/sql/changing-keys#what-the-old-key-does): they still find their rows, and no
+row can take them (`23505`). They are free again [after 10 days](/docs/sql/changing-keys#how-long-old-keys-work).
+So two rows cannot swap their keys in such a schema, unless you turn old keys off with
+`keyForwardRetentionMs: 0`. Then swap them in three steps, through a third key that is free.
 
 This check follows foreign keys only, not what a trigger writes. Suppose a child column references two tables, and a trigger on the first one changes the key in the second one too. Then do not let one row take the key of another in the same `UPDATE`: a child row could end with the wrong key, without an error. Change the rows one at a time.
 

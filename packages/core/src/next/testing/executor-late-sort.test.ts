@@ -3,11 +3,12 @@ import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { createReach } from "../../testing/reach.js";
+import { createReach, LATE_SORT_KEY_TYPES_REACH } from "../../testing/reach.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
+import { BATCH_ROWS } from "../vector/vector.js";
 
 const fields = [
   "id",
@@ -256,4 +257,203 @@ it.each(seedsFor("next-executor-late-sort", [0xd101, 0xd102]))(
     }
   },
   120000,
+);
+
+const keyKindDefs = [
+  { kind: "text", col: "k_text" },
+  { kind: "decimal", col: "k_dec" },
+  { kind: "uuid", col: "k_uuid" },
+  { kind: "date", col: "k_date" },
+  { kind: "bool", col: "k_bool" },
+  { kind: "timestamp", col: "k_ts" },
+  { kind: "interval", col: "k_iv" },
+  { kind: "enum", col: "k_enum" },
+] as const;
+
+it.each(seedsFor("next-executor-late-sort-keys", [0xd111, 0xd112]))(
+  "covers late Top-N key types and parameterized LIMIT with PGlite parity (seed %i)",
+  async (seed) => {
+    const core = await new StorageCore(128).open();
+    const pg = new PGlite();
+    const reach = createReach("late-sort-key-types", LATE_SORT_KEY_TYPES_REACH);
+    await pg.waitReady;
+    try {
+      const enumDdl = "CREATE TYPE ls_status AS ENUM ('alpha', 'beta', 'gamma', 'delta')";
+      await core.execute(enumDdl);
+      await pg.exec(enumDdl);
+      const extras = Array.from({ length: 12 }, (_, i) =>
+        i % 2 === 0 ? `p${String(i)} TEXT` : `p${String(i)} INT`,
+      );
+      const ddl = `CREATE TABLE lk (
+        id INT PRIMARY KEY,
+        k_text TEXT,
+        k_dec NUMERIC(12, 4),
+        k_uuid UUID,
+        k_date DATE,
+        k_bool BOOLEAN,
+        k_ts TIMESTAMPTZ,
+        k_iv INTERVAL,
+        k_enum ls_status,
+        ${extras.join(", ")}
+      )`;
+      await core.execute(ddl);
+      await pg.exec(ddl);
+
+      const statuses = ["alpha", "beta", "gamma", "delta"] as const;
+      const baseMs = Date.UTC(2024, 0, 1);
+      const tuples: string[] = [];
+      for (let r = 0; r < 180; r++) {
+        const kText = r % 9 === 0 ? "NULL" : `'t_${String((r * 23) % 41).padStart(2, "0")}'`;
+        const kDec =
+          r % 11 === 0
+            ? "NULL"
+            : `${String(((r * 37) % 400) - 200)}.${String((r * 19) % 10000).padStart(4, "0")}`;
+        const hex = ((r * 2654435761) >>> 0).toString(16).padStart(8, "0");
+        const kUuid =
+          r % 13 === 0 ? "NULL" : `'${hex}-0000-4000-8000-${String(r).padStart(12, "0")}'::uuid`;
+        const kDate =
+          r % 10 === 0
+            ? "NULL"
+            : `'2024-${String(((r * 7) % 12) + 1).padStart(2, "0")}-${String(((r * 11) % 28) + 1).padStart(2, "0")}'::date`;
+        const kBool = r % 12 === 0 ? "NULL" : r % 2 === 0 ? "TRUE" : "FALSE";
+        const kTs =
+          r % 8 === 0
+            ? "NULL"
+            : `'${new Date(baseMs + ((r * 7919) % 50_000) * 1000).toISOString()}'::timestamptz`;
+        const kIv =
+          r % 14 === 0
+            ? "NULL"
+            : `'${String((r * 5) % 10)} days ${String((r * 7) % 24)} hours'::interval`;
+        const status = statuses[r % statuses.length] ?? "alpha";
+        const kEnum = r % 7 === 0 ? "NULL" : `'${status}'::ls_status`;
+        const extraVals = extras.map((_, i) =>
+          (r + i) % 5 === 0
+            ? "NULL"
+            : i % 2 === 0
+              ? `'v${String(i)}_${String(r)}'`
+              : String(r * 10 + i),
+        );
+        tuples.push(
+          `(${[String(r), kText, kDec, kUuid, kDate, kBool, kTs, kIv, kEnum, ...extraVals].join(", ")})`,
+        );
+      }
+      const ins1 = `INSERT INTO lk VALUES ${tuples.slice(0, 120).join(", ")}`;
+      const ins2 = `INSERT INTO lk VALUES ${tuples.slice(120).join(", ")}`;
+      await core.execute(ins1);
+      await pg.exec(ins1);
+      await core.harness.path.recycleLog();
+      await core.harness.path.quiesce();
+      await core.execute(ins2);
+      await pg.exec(ins2);
+
+      const norm = (row: Record<string, unknown>) =>
+        Object.fromEntries(
+          Object.entries(row).map(([k, v]) => [
+            k,
+            v instanceof Date
+              ? k === "k_date"
+                ? v.toISOString().slice(0, 10)
+                : v.toISOString()
+              : v instanceof Uint8Array
+                ? Buffer.from(v).toString("hex")
+                : v === null || v === undefined
+                  ? null
+                  : typeof v === "object"
+                    ? JSON.stringify(v)
+                    : typeof v === "string"
+                      ? v.replace(/(\.\d{3})000Z$/, "$1Z")
+                      : typeof v === "number" || typeof v === "boolean" || typeof v === "bigint"
+                        ? String(v)
+                        : JSON.stringify(v),
+          ]),
+        );
+
+      type LimitMode = "literal" | "param-late" | "param-zero" | "param-null" | "param-over";
+      const modes: readonly LimitMode[] = [
+        "literal",
+        "param-late",
+        "param-zero",
+        "param-null",
+        "param-over",
+      ];
+      const examples: Array<[number, LimitMode, number, number, boolean, boolean]> = [
+        [0, "param-late", 12, 0, true, false],
+        [1, "param-late", 15, 3, false, true],
+        [2, "literal", 10, 0, true, true],
+        [3, "param-zero", 0, 0, false, false],
+        [4, "param-null", 8, 2, true, false],
+        [5, "param-over", 8, 0, false, true],
+        [6, "param-late", 14, 4, true, false],
+        [7, "literal", 9, 1, false, true],
+      ];
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 0, max: keyKindDefs.length - 1 }),
+          fc.constantFrom(...modes),
+          fc.integer({ min: 1, max: 32 }),
+          fc.integer({ min: 0, max: 12 }),
+          fc.boolean(),
+          fc.boolean(),
+          async (keyIndex, mode, limit, offset, descending, nullsFirst) => {
+            reach.beginHistory();
+            const def = keyKindDefs[keyIndex];
+            if (!def) throw new Error("key kind");
+            const dir = descending ? "DESC" : "ASC";
+            const nulls = nullsFirst ? "FIRST" : "LAST";
+            const limitClause =
+              mode === "literal"
+                ? `LIMIT ${String(limit)} OFFSET ${String(offset)}`
+                : offset > 0
+                  ? "LIMIT $1 OFFSET $2"
+                  : "LIMIT $1";
+            const sql = `SELECT * FROM lk ORDER BY ${def.col} ${dir} NULLS ${nulls}, id ASC ${limitClause}`;
+            const paramLimit =
+              mode === "param-zero"
+                ? 0
+                : mode === "param-null"
+                  ? null
+                  : mode === "param-over"
+                    ? BATCH_ROWS + 5
+                    : limit;
+            const args: Array<number | null> =
+              mode === "literal" ? [] : offset > 0 ? [paramLimit, offset] : [paramLimit];
+
+            const expected = (await pg.query<Record<string, unknown>>(sql, args)).rows;
+            const result = await core.execute(sql, args);
+            if (!("batches" in result)) throw new Error("expected SELECT rows");
+            expect(oracleRows(result).map(norm), `${sql} args=${JSON.stringify(args)}`).toEqual(
+              expected.map(norm),
+            );
+            const profile = core.lastProfile;
+            if (!profile) throw new Error("missing query profile");
+            if (mode === "literal" || mode === "param-late") {
+              expect(profile.pipelines, `${sql} args=${JSON.stringify(args)}`).toBe(
+                expected.length > 0 ? 2 : 1,
+              );
+              reach.reach(mode === "literal" ? "literal-late" : "param-late");
+            } else if (mode === "param-zero") {
+              expect(profile.operators.filter((op) => op.op === "sort")).toHaveLength(0);
+              reach.reach("param-zero");
+            } else {
+              // LIMIT NULL and LIMIT > BATCH_ROWS fall back cleanly to the ordinary sort pipeline.
+              expect(profile.pipelines, `${sql} args=${JSON.stringify(args)}`).toBe(1);
+              reach.reach(mode === "param-null" ? "param-null" : "param-over-batch");
+            }
+            reach.reach(def.kind);
+            reach.reach(descending ? "descending" : "ascending");
+            reach.reach(nullsFirst ? "nulls-first" : "nulls-last");
+            if (offset > 0) reach.reach("offset");
+            expect(core.spill.bytesInUse).toBe(0);
+          },
+        ),
+        { seed, numRuns: 24, examples },
+      );
+      reach.assertReached();
+    } finally {
+      await core.close();
+      await pg.close();
+    }
+  },
+  120_000,
 );

@@ -69,10 +69,12 @@ export function readRows(
 }
 
 /**
- * `readRows` of the columns in `read` only (null: all): every other one is its missing value, a
- * constant, so none of its pages is read (a DELETE needs its rows' index keys and nothing else).
+ * `readRows` of the columns in `read` only (null: all). By default every other column is its
+ * missing value (a constant); when `omitUnread` is true, unread slots are `undefined` instead so
+ * no caller can mistake an unread column for a real value, and every wanted column is a
+ * `FlatVector`.
  */
-export function readRowColumns(
+export function readRowColumns<OmitUnread extends boolean = false>(
   table: TableSnapshotImpl,
   rowIds: readonly number[],
   read: ReadonlySet<number> | null,
@@ -80,7 +82,8 @@ export function readRowColumns(
   shareDirectories = true,
   known?: KnownReadBytes,
   checkKnown?: () => void,
-): MaybePromise<Vector[]> {
+  omitUnread?: OmitUnread,
+): MaybePromise<OmitUnread extends true ? Array<FlatVector | undefined> : Vector[]> {
   // Charge the read's workspace and assembled output vectors to `budget` before allocation so
   // `readRows` can never allocate large uncharged output arenas past the governor cap. The
   // temporary output charge is released on return once all columns have fit simultaneously.
@@ -97,7 +100,8 @@ export function readRowColumns(
     false,
     known,
     checkKnown,
-  );
+    omitUnread === true,
+  ) as MaybePromise<OmitUnread extends true ? Array<FlatVector | undefined> : Vector[]>;
 }
 
 /**
@@ -241,7 +245,9 @@ export function readIndexedRows(
   // assembled chunk, which stays charged to `budget` until the caller frees `charged`.
   const charges = { gathered: 0, assembled: 0 };
   const done = (vectors: Vector[]) => ({ vectors, charged: charges.assembled });
-  const got = readColumns(table, rowIds, budget, false, read, charges, true);
+  const got = readColumns(table, rowIds, budget, false, read, charges, true) as MaybePromise<
+    Vector[]
+  >;
   return got instanceof Promise ? got.then(done) : done(got);
 }
 
@@ -311,7 +317,8 @@ function readColumns(
   retainAssembled = false,
   known?: KnownReadBytes,
   checkKnown?: () => void,
-): MaybePromise<Vector[]> {
+  omitUnread = false,
+): MaybePromise<Array<Vector | undefined>> {
   if (rowIds.length > MEMORY_CHUNK_ROWS) throw new RangeError("readRows reads one chunk of rows");
   const columns = table.columns;
   const wanted = (columnId: number) => read === null || read.has(columnId);
@@ -522,7 +529,7 @@ function readColumns(
       registerDurable(run, segment.root(budget));
     }
 
-    const finalize = (vectors: Vector[]): Vector[] => {
+    const finalize = (vectors: Array<Vector | undefined>): Array<Vector | undefined> => {
       if (charges !== null && charges.gathered > 0) {
         budget.free(charges.gathered);
         charges.gathered = 0;
@@ -585,7 +592,7 @@ function readColumns(
 
     // Synchronous fast path when every requested row lives in an unpublished memtable.
     if (durableJobs.length === 0) {
-      let result: Vector[];
+      let result: Array<Vector | undefined>;
       try {
         checkKnown?.();
         // Pre-compute exact varlen sizes across ALL wanted varlen columns and charge their total
@@ -620,10 +627,14 @@ function readColumns(
         )
           throw new ReadDeniedError(shortfall(totalVarlenCharge));
 
-        const vectors: Vector[] = [];
+        const vectors: Array<Vector | undefined> = [];
         for (let c = 0; c < columns.length; c++) {
           const column = need(columns[c]);
           if (!wanted(column.id)) {
+            if (omitUnread) {
+              vectors.push(undefined);
+              continue;
+            }
             if (assembledCharge !== undefined && !assembledCharge.allocate(OBJECT_OVERHEAD_BYTES))
               throw new ReadDeniedError(shortfall(OBJECT_OVERHEAD_BYTES));
             vectors.push(missingVector(column, rowIds.length));
@@ -672,7 +683,7 @@ function readColumns(
     // Pass 2: assemble column by column, charging exact output FlatVector sizes BEFORE allocating
     // and streaming durable out-of-line large values one part (<= 1 MiB) at a time directly into
     // the final FlatVector.
-    const runDurable = async (): Promise<Vector[]> => {
+    const runDurable = async (): Promise<Array<Vector | undefined>> => {
       // 1a. Settle all pending GroupRoot reads before opening directories.
       const pendingRoots: Array<Promise<void>> = [];
       for (const job of durableJobs) {
@@ -823,10 +834,14 @@ function readColumns(
         );
 
       // 2b. Column-by-column single-copy assembly (all varlen outputs already charged above).
-      const vectors: Vector[] = [];
+      const vectors: Array<Vector | undefined> = [];
       for (let c = 0; c < columns.length; c++) {
         const column = need(columns[c]);
         if (!wanted(column.id)) {
+          if (omitUnread) {
+            vectors.push(undefined);
+            continue;
+          }
           if (assembledCharge !== undefined && !assembledCharge.allocate(OBJECT_OVERHEAD_BYTES))
             throw new ReadDeniedError(shortfall(OBJECT_OVERHEAD_BYTES));
           vectors.push(missingVector(column, rowIds.length));

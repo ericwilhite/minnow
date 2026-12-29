@@ -43,8 +43,8 @@ import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
 import { prepareLiveError } from "./errors.js";
-import { KeyStream, type KeyStreamPeer } from "./key-stream.js";
 import { KeptFrames } from "./join-frames.js";
+import { KeyStream, type KeyStreamPeer } from "./key-stream.js";
 import { LIVE_FRAME_BYTES, ResultSize, valueBytes } from "./result-size.js";
 import { tightFrame } from "./tight-frame.js";
 import { LiveFingerprinter, sameFingerprint, type LiveFingerprint } from "./fingerprint.js";
@@ -107,6 +107,9 @@ interface Peer {
   /** While it does not answer: when the next result is due that finds out whether it does. */
   quietUntil: number | null;
 }
+
+/** A connection's key stream: its record, and the views it reads. */
+const KEY_STREAM_BYTES = 4096;
 
 /**
  * One subscription. The fields the totals sum are accessors: each assignment moves the totals by
@@ -207,6 +210,15 @@ class Entry {
   get pinned(): number {
     return this.metadata + this.#dependencyBytes + this.#failureBytes + this.#gateBytes;
   }
+  /** What there is beside its result even when nothing else is open, as is its connection's stream. */
+  get own(): number {
+    return (
+      this.metadata +
+      this.#dependencyBytes +
+      this.#gateBytes +
+      (this.keys() === null ? 0 : KEY_STREAM_BYTES)
+    );
+  }
   /** Runs `apply` with this entry's share of the totals taken out and put back after. */
   #moving(apply: () => void): void {
     if (!this.#attached) {
@@ -306,8 +318,6 @@ class Entry {
   }
 }
 const EMPTY_CAPTURE: readonly never[] = Object.freeze([]);
-/** A connection's key stream: its record, and the views it reads. */
-const KEY_STREAM_BYTES = 4096;
 /** The runtime's own base charge, held from construction until close. */
 const LIVE_RUNTIME_BASE_BYTES = 512 + LIVE_ERROR_SCRATCH_BYTES + LIVE_ERROR_ROOM_BYTES;
 /** Queries that run at once, while memory allows. */
@@ -769,7 +779,9 @@ export class LiveRuntime {
   }
   /** What other open live queries and cursors keep for as long as they are open. */
   #keptBeside(entry: Entry): number {
-    return this.#totals.pinned - entry.pinned + (this.governor.callerHeldBytes ?? 0);
+    return (
+      this.#totals.pinned - entry.own - entry.failureBytes + (this.governor.callerHeldBytes ?? 0)
+    );
   }
   /** The error of a result of `bytes` when its plan leaves it `room` of the whole memory. */
   #neverFits(entry: Entry, bytes: number, room: number): MemoryAdmissionError {
@@ -1243,8 +1255,8 @@ export class LiveRuntime {
       !entry.closed &&
       !entry.running &&
       !entry.finished &&
-      entry.keys()?.waits !== true &&
-      !entry.resting
+      !entry.resting &&
+      entry.keys()?.waits !== true
     );
   }
   /** Starts what is out of date, in a later microtask or, for a burst of requests, a later task. */
@@ -1329,10 +1341,7 @@ export class LiveRuntime {
         // while its subscriber is told, like that of a query that was refused.
         entry.refusedSince ??= now;
         if (entry.told === null && !this.#unheard.has(entry))
-          this.#unheard.set(
-            entry,
-            this.#refusal("live query result", room, entry.metadata + entry.dependencyBytes),
-          );
+          this.#unheard.set(entry, this.#refusal("live query result", room, entry.own));
         continue;
       }
       const estimate = this.#estimate(entry, usable);
@@ -1749,7 +1758,7 @@ export class LiveRuntime {
   /** `bytes` more of the result in `place`: from the memory admitted for it, then from what is free. */
   #take(place: Place, bytes: number, label: string): void {
     const { entry, grant } = place;
-    const own = entry.metadata + entry.dependencyBytes + entry.gateBytes + place.bytes;
+    const own = entry.own + place.bytes;
     const share = Math.max(0, place.bytes + bytes - place.room);
     if (this.#used + share > this.#limit) throw this.#refusal(label, bytes, own);
     const admitted = grant === null ? 0 : Math.min(bytes, grant.held - grant.allocated);
@@ -1843,8 +1852,7 @@ export class LiveRuntime {
         place.alone &&
         (this.governor.otherWorkHeldBytes?.({ grants: [] }) ?? 0) <=
           (this.governor.pinnedCacheBytes ?? 0);
-    const own = () => entry.metadata + entry.dependencyBytes + entry.gateBytes;
-    const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - own();
+    const alone = () => this.#limit - LIVE_RUNTIME_BASE_BYTES - entry.own;
     const take = (more: number, label: string): void => {
       try {
         this.#take(place, more, label);
@@ -1982,7 +1990,7 @@ export class LiveRuntime {
         // Its plan left it too little room, and leaves it more now that the size is known.
         if (Math.min(bytes, this.#most()) > place.asked - JOINING_BYTES)
           entry.alone = Math.min(entry.alone, TRIES_ALONE - 2);
-        const refused = this.#refusal("live query result", bytes, own(), left, entry.over);
+        const refused = this.#refusal("live query result", bytes, entry.own, left, entry.over);
         const kept = bytes <= share && bytes - memory <= this.#keptBeside(entry);
         if ((cut || kept) && !refused.overCap) throw this.#neverFits(entry, bytes, memory);
         throw (refusal = refused);
@@ -2057,7 +2065,7 @@ export class LiveRuntime {
         if (this.#cache.charge(more, true)) this.#used += more;
         else {
           learn();
-          throw (refusal = this.#refusal("live query result", more, own() + place.room));
+          throw (refusal = this.#refusal("live query result", more, entry.own + place.room));
         }
         this.#copyBytes = copied;
       }

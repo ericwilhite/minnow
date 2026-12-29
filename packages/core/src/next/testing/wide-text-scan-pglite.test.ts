@@ -170,7 +170,7 @@ describe("scans of wide text under a small memory cap", () => {
           ? ""
           : h.of(["", " ORDER BY b, id", ` ORDER BY id LIMIT ${String(1 + h.pick(300))}`]);
         const sql = `SELECT ${projected} FROM t WHERE ${predicate}${tail}`;
-        const mebibytes = h.of([8, 12, 16, 24, 32, 48]);
+        const mebibytes = h.of([6, 8, 12, 16, 24, 32]);
         const wanted = await expected(sql);
         for (const ends of [false, true]) {
           h.core.endsByItself = ends;

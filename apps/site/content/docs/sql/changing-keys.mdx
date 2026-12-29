@@ -51,7 +51,9 @@ await db.update("orders", {
 });
 ```
 
-All the changes are made together, so rows may also swap keys.
+All the changes are made together, so rows may also swap keys. Only where a new key reaches one column
+of a child table through two foreign keys, no row can take the key of another (`0A000`): see
+[when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
 
 ## References move with the row
 
@@ -95,6 +97,8 @@ the row again with the key `900001`, `-1` finds it.
 `ON CONFLICT` follows an old key only when the primary key is its conflict target. With another
 unique column as the target, as in `ON CONFLICT (order_number)`, and no conflict on that column, the
 old key is refused like in a plain `INSERT`.
+
+The message of that `23505` says that the key is an old one, as no row has it.
 
 ### Where Minnow looks for old keys
 
@@ -171,6 +175,11 @@ await stop();
 - It starts with the changes made after the `await`. It does not tell about earlier ones.
 - It keeps working when another tab takes over the database, and then tells what happened in between.
 - A key that is still in use is not told. For a swap you hear nothing.
+- A merge is told like any other change: from the temporary key to the key it was merged into.
+- A tab that has no contact for longer than old keys are kept does not hear of the changes whose old
+  keys have expired.
+- With [relaxed durability](/docs/engine/transactions#durability--idle-timeout), if a crash loses the
+  newest commits, a tab may not hear of key changes that other tabs make before it connects again.
 
 ### Live queries
 
@@ -182,6 +191,10 @@ a form to follow:
   next one lists them. `onKeyChanges` tells you about them at once.
 - With the `key` and `table` options, a row whose key changed is one change of the type `"rekey"` in
   `changes`, not a delete and an insert. So a list can keep the row's component and its selection.
+  When two rows of the result are merged, the temporary one is deleted and the other one stays.
+  Rows that swap keys are updates: each key then has the values of the other row. If one of these keys
+  also changes before the next result, `previous` and `row` of a `"rekey"` can be two different rows. The
+  rows of the result are always right.
 
 ```ts
 const orders = db.liveQuery("SELECT order_id, status FROM orders", [], {
@@ -216,7 +229,7 @@ old key of `900001`. The row `900001` keeps its values.
 `MinnowDatabase.open()` and of the owner worker, beside `memoryLimitBytes`; use the same value in all
 tabs. An old key keeps the time it got when it was stored, also if you change the option later.
 
-After that time, the old key finds nothing and a new row may use it. Later changes of keys remove a few
+After that time, the old key finds nothing, and a new row or a row that changes its key may use it. Later changes of keys remove a few
 expired ones each, and `db.compact()` removes the rest. They are removed in the order they were stored:
 if you made the time shorter, expired ones can stay until the older ones have expired too.
 
@@ -229,6 +242,8 @@ changes a key stores nothing extra.
 With `keyForwardRetentionMs: 0`, Minnow remembers no old keys and follows none, as PostgreSQL. A key
 that a row left is free for another row. References still move as described above, and `mergeKey` still
 works, but it cannot be repeated: the second call fails with `MissingKeyError`.
+`onKeyChanges` then tells nothing and `keyChanges` is empty. A live query with `key` and `table` still
+reports a row with a new key as one `"rekey"` change.
 
 ## Choose temporary keys
 

@@ -314,7 +314,7 @@ describe("1.0 classifyError()", () => {
       connectionUsable: false,
       sqlState: null,
     });
-    expect(classifyError(new SupersededError(13))).toEqual({
+    expect(classifyError(new SupersededError("protocol"))).toEqual({
       kind: "superseded",
       retryable: false,
       mayHavePublished: false,

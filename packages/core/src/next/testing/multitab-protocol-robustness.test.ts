@@ -478,7 +478,7 @@ describe("multi-tab protocol robustness", () => {
         (error: unknown) => error,
       );
       await Promise.resolve();
-      raw.markSuperseded(PROTOCOL_VERSION + 1);
+      raw.markSuperseded(new SupersededError("protocol"));
       const err = await writeErr;
       expect(err).toBeInstanceOf(OutcomeUnknownError);
       expect(classifyError(err).mayHavePublished).toBe(true);

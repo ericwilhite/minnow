@@ -11,8 +11,14 @@ export interface LockManagerLike {
    * Resolves when `name` is held. With `steal`, takes it from the current holder, whose `lost`
    * signal aborts (the platform's AbortError on its request). `signal` cancels a wait.
    */
-  request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock>;
+  request(
+    name: string,
+    options: { steal?: boolean; signal?: AbortSignal; ifAvailable?: boolean },
+  ): Promise<HeldLock>;
 }
+
+/** `ifAvailable`: another context has the lock. */
+export class LockTakenError extends Error {}
 
 export interface HeldLock {
   /** Aborted when another context steals the lock. */
@@ -26,6 +32,7 @@ export interface WebLockManager {
   request(
     name: string,
     options: {
+      readonly mode?: "exclusive" | "shared";
       readonly steal?: boolean;
       readonly signal?: AbortSignal;
       readonly ifAvailable?: boolean;
@@ -34,7 +41,11 @@ export interface WebLockManager {
   ): Promise<unknown>;
   /** The origin's locks; `clientId` names the holding context (owner registration, broker). */
   query?(): Promise<{
-    readonly held?: ReadonlyArray<{ readonly name?: string; readonly clientId?: string }>;
+    readonly held?: ReadonlyArray<{
+      readonly name?: string;
+      readonly clientId?: string;
+      readonly mode?: string;
+    }>;
   }>;
 }
 
@@ -57,7 +68,7 @@ export function webLocks(locks: WebLockManager): LockManagerLike {
               name === undefined ? [] : [name],
             ) ?? [],
         }),
-    request(name, { steal, signal }) {
+    request(name, { steal, signal, ifAvailable }) {
       return new Promise<HeldLock>((resolve, reject) => {
         // Handed to the lock's holder: a plain controller followed by the engine through its owned
         // signal.
@@ -70,8 +81,18 @@ export function webLocks(locks: WebLockManager): LockManagerLike {
         locks
           .request(
             name,
-            steal === true ? { steal } : signal === undefined ? {} : { signal },
-            () => {
+            steal === true
+              ? { steal }
+              : ifAvailable === true
+                ? { ifAvailable }
+                : signal === undefined
+                  ? {}
+                  : { signal },
+            (lock) => {
+              if (lock === null) {
+                reject(new LockTakenError(`${name} is taken`));
+                return;
+              }
               granted = true;
               resolve({ lost: lost.signal, release });
               return held;

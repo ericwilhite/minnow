@@ -568,10 +568,10 @@ export interface CaptureSpec {
   readonly watchedColumnIds: readonly number[];
   /** Catalog column definitions in table-column order. */
   readonly tableColumns: ReadonlyArray<{ readonly id: number; readonly type: PhysicalType }>;
-  /** Full-table-order old vectors (null on INSERT). */
-  readonly old: readonly Vector[] | null;
-  /** Full-table-order new vectors (null on DELETE). */
-  readonly next: readonly Vector[] | null;
+  /** Full-table-order old vectors (null on INSERT; sparse entries may be undefined if unread). */
+  readonly old: ReadonlyArray<Vector | undefined> | null;
+  /** Full-table-order new vectors (null on DELETE; sparse entries may be undefined if unread). */
+  readonly next: ReadonlyArray<Vector | undefined> | null;
   readonly rows: Uint16Array | null;
   readonly from: number;
   readonly count: number;

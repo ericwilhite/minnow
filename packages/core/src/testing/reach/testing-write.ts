@@ -914,6 +914,18 @@ export const UPSERT_TOGETHER_REACH = [
   "computed together, rows in flushed groups",
   "computed together, rows in memory",
   "computed together, rows in both",
+  "computed together, generated column",
+  "generated text input",
+  "generated numeric input",
+  "generated jsonb input",
+  "generated column indexed",
+  "generated column unique",
+  "generated column CHECK",
+  "generated column in ON CONFLICT WHERE",
+  "generated column RETURNING",
+  "generated column partly conflicting",
+  "generated column triggers",
+  "generated column batched UPDATE triggers",
   "cut into halves",
   "two rows that fail in different ways",
   "ends with 21000",
@@ -2534,4 +2546,29 @@ export const INTEGRITY_BESIDE_DDL_REACH = [
   "DROP TABLE during the check",
   "with the indexes",
   "without the indexes",
+] as const;
+
+/** Direct batch `db.upsert` past `MODIFY_ROWS` (256) compared with PGlite (`direct-batch-insert.test.ts`). */
+export const DIRECT_BATCH_UPSERT_WIDE_REACH = [
+  "all-conflict past 256",
+  "mixed insert-at-0 update-past-256",
+  "conflictWhere filtered past 256",
+  "generated column updated past 256",
+  "duplicate past 256 raises 21000",
+] as const;
+
+/** Random write batches up to 3,000 rows with conflicts past place 255 against PGlite (`large-batch-writes-pglite.test.ts`). */
+export const LARGE_BATCH_WRITES_REACH = [
+  "conflict past place 255",
+  "more than 256 conflicts in one batch",
+  "conflictWhere past place 255",
+  "RETURNING on batch past 256",
+  "rules or generated column past 256",
+  "FTS past 256",
+  "trigger past 256",
+  "foreign key past 256",
+  "omitted defaults past 256",
+  "secondary arbiter ON CONFLICT past 256",
+  "db.update() past 256",
+  "rolled back transaction",
 ] as const;

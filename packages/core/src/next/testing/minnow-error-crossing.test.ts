@@ -148,6 +148,7 @@ const CASES: readonly Case[] = [
 const INTERNAL_ONLY_MINNOW_ERRORS = new Set([
   "AmbiguousResultColumnError", // Client-side only (Result.rows / Result.column); never crosses wire.
   "UnsafeIntegerError", // Raised where a Result is decoded, in the page.
+  "LegacyDatabaseInUseError", // Raised by deleteLegacyDatabase, which no owner runs.
   "CachedBytesWrittenError",
   "CatalogChangeError",
   "ExtentSinkError",

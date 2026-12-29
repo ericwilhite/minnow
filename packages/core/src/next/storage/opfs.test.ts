@@ -213,7 +213,7 @@ function fakeNavigatorLocks(): WebLockManager {
         const run = () => {
           const holder = { reject };
           holders.set(name, holder);
-          void Promise.resolve(callback(null)).then((value) => {
+          void Promise.resolve(callback({ name, mode: "exclusive" })).then((value) => {
             if (holders.get(name) !== holder) return;
             holders.set(name, null);
             queues.get(name)?.shift()?.();

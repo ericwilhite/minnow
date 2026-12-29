@@ -20,7 +20,7 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
           fc.boolean(),
           async (n, kind, published) => {
             reach.beginHistory();
-            const core = await new StorageCore(published ? 1 : undefined).open();
+            const core = await new StorageCore(published ? 2 : undefined).open();
             try {
               const all = async (sql: string) => {
                 await core.execute(sql);
@@ -30,8 +30,10 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
               await all(
                 "CREATE TABLE async_ups(id INTEGER PRIMARY KEY,note TEXT UNIQUE,v INTEGER)",
               );
+              // Bracket test keys with sentinels so every arbiter's range overlaps the stored
+              // layer and exercises asynchronous `resolveRange` lookups (including fresh misses).
               await all(
-                `INSERT INTO async_ups VALUES ${Array.from({ length: n }, (_, k) => `(${String(k + 1)},'n${String(k + 1)}',0)`).join(",")}`,
+                `INSERT INTO async_ups VALUES (0,'a0',0),(1000,'z9',0),${Array.from({ length: n }, (_, k) => `(${String(k + 1)},'n${String(k + 1)}',0)`).join(",")}`,
               );
               if (published) {
                 await core.harness.path.recycleLog();
@@ -43,20 +45,18 @@ for (const seed of seedsFor("next-upsert-async-resolution", [0xb5d1]))
               const sql = `INSERT INTO async_ups VALUES ${Array.from({ length: n }, (_, k) => `(${String(byPrimary ? k + 1 : n + k + 1)},'${fresh ? "fresh" : "n"}${String(k + 1)}',${String(k + 10)})`).join(",")} ON CONFLICT ${targetless ? "" : byPrimary ? "(id)" : "(note)"} ${targetless ? "DO NOTHING" : "DO UPDATE SET v=EXCLUDED.v"} RETURNING id,v`;
               const expected = (await pg.query(sql)).rows;
               // eslint-disable-next-line @typescript-eslint/unbound-method -- Supplied receiver via call below.
-              const original = ViewIndex.prototype.resolve;
+              const original = ViewIndex.prototype.resolveRange;
               let calls = 0;
               const maximum = n * (targetless ? 2 : 1);
-              const spy = vi.spyOn(ViewIndex.prototype, "resolve").mockImplementation(function (
-                this: ViewIndex,
-                key,
-                out,
-              ) {
-                expect(
-                  ++calls,
-                  "a completed arbiter read must not be issued again",
-                ).toBeLessThanOrEqual(maximum);
-                return Promise.resolve(original.call(this, key, out));
-              });
+              const spy = vi
+                .spyOn(ViewIndex.prototype, "resolveRange")
+                .mockImplementation(function (this: ViewIndex, bytes, start, end, out) {
+                  expect(
+                    ++calls,
+                    "a completed arbiter read must not be issued again",
+                  ).toBeLessThanOrEqual(maximum);
+                  return Promise.resolve(original.call(this, bytes, start, end, out));
+                });
               try {
                 const result = await core.execute(sql);
                 if (!("returning" in result)) throw new Error("returning");

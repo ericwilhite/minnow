@@ -2568,4 +2568,5 @@ export const WRITE_KEY_MOVES_STATES = [
   "reopen",
   "export and import",
   "changes lost",
+  "changes after lost ones",
 ] as const;
