@@ -22,11 +22,19 @@ See [Installation](/docs/installation#standard-browser-setup-recommended) for th
 
 A tab that stops without such an event, for example while an `alert()` or a print dialog is open, does not hold up the other tabs. If it runs the database, its worker goes on. Not in Safari: there an open dialog or a long task of the page stops the worker too, and the other tabs wait until it is over. If the tab that runs the database closes meanwhile, another tab takes over, and the stopped tab connects to it when it goes on. A tab that stops at the moment it takes over itself, or while its worker file loads, delays the others by 5 to 10 seconds. A page that comes back from the back/forward cache connects again before its next query.
 
-If the browser ends the worker, the next one starts at once. If it ends the worker before that has run any code, this looks like a slow network: the tab starts another one after 15 seconds.
+If the browser ends the worker, the next one starts at once. If it ends the worker before that has run any code, this looks like a slow network: the tab starts another one after about 20 seconds.
 
 ### Slow networks
 
-A tab cannot see how far the download of its worker file is. If the worker has not run after 15 seconds, the tab starts another one, which gets 30 seconds, then one with 60 and one with 120. So a file that takes less than two minutes to download loads in the end. Until then `db.status` is `"connecting"`, or `"reconnecting"` if the tab was connected before, and calls wait, also those of other tabs. After the last try, about 4 minutes in all, calls fail with `OwnerUnreachableError`. A later call tries again.
+A tab waits for a worker file as long as it sees data arrive. Until it has loaded, `db.status` is `"connecting"`, or `"reconnecting"` if the tab was connected before, and calls wait. Calls in other tabs wait for the same worker, for up to about 4 minutes; a later call tries again.
+
+A worker tells its tab nothing about its download. So if it has not run after 15 seconds, the tab requests the same file too, only to see whether data still arrives:
+
+- **Data arrives:** the tab waits. If the file is complete and the worker still does not run a few seconds later, the tab starts another one.
+- **No data for 15 seconds**, or none at all in the first 2 minutes: the tab starts another worker.
+- **The tab may not request the file**, for example because `connect-src` of your Content Security Policy forbids it: the tab starts another worker, which gets 30 seconds, then one with 60 and one with 120. So a file that needs more than two minutes does not load. After the last try, about 4 minutes in all, calls fail with `OwnerUnreachableError`. In a tab that waited for another tab's worker and then tries its own, that can take up to about 6 minutes. A later call tries again.
+
+Serve the worker file so that the browser may cache it. Then Chromium takes both requests from one download. Without that, and in Safari, the second request downloads the file a second time until the worker runs. Also allow the file in `connect-src`: in Safari, only this request frees a download that hangs. Firefox can hold the second request back until the first download is almost complete. So there, a file that may not be cached and needs much longer than 2 minutes can be started again.
 
 ## Connection status & app upgrades
 
@@ -99,7 +107,7 @@ await db.migrate(appSchema);
 ```
 
 - **Older tabs leave first.** When a tab connects, every open tab below its `minAppVersion` ends its running work. Only then is the new tab ready and can run `migrate()`. From then on the older tabs are `"superseded"`, so by default they reload.
-- **They leave only for a tab that can run the database.** If the new tab's worker file does not load, nothing changes for the older tabs. If the file loads but the worker then does not start, an older tab takes the database back by itself, and its calls go on. This also holds when a new Minnow version shares no wire protocol version with the older tabs. The new tab is not ready beside them: its calls fail with `SupersededError`, `reason` `"workerUnavailable"`, and the `cause` says why. It tries its worker file again by itself after 5 seconds, then ever less often, up to once a minute. It works once that file loads, or once the older tabs are closed or reloaded. If older tabs left for it once and its worker then said that it cannot start, it does not ask them again: it waits until they are closed or reloaded.
+- **They leave only for a tab that can run the database.** If the new tab's worker file does not load, nothing changes for the older tabs. If the file loads but the worker then does not start, an older tab takes the database back by itself, and its calls go on. This also holds when a new Minnow version shares no wire protocol version with the older tabs. The new tab is not ready beside them: its calls fail with `SupersededError`, `reason` `"workerUnavailable"`, and the `cause` says why. It tries its worker file again by itself after 5 seconds, then ever less often, up to once a minute. It works once that file loads, or once the older tabs are closed or reloaded. If older tabs left for it and its worker then said that it cannot start, it asks them again, up to three times in all. After that it waits until they are closed or reloaded. If the error cannot pass (a newer stored format, 0.x data, or corruption), it asks them only once.
 - **Older tabs that come later are refused** for as long as a tab with that `minAppVersion` is open.
 - **A client without `appVersion` counts as 0.** Pass it on every connection, also in workers. The first deploy that sets `minAppVersion` ends the tabs of all builds from before you used it.
 - **Never use a lower number.** To undo a deploy, ship the old code with a higher `appVersion`.

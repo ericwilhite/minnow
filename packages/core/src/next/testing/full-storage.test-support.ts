@@ -7,7 +7,7 @@ import { sleep } from "../async.test-support.js";
 import { Broker } from "../owner/broker.js";
 import { connectClient, type ClientConnectionOptions } from "../owner/client-connect.js";
 import type { ProtocolClientOptions } from "../owner/client.js";
-import { workerOwner, type StartOwner } from "../owner/connector.js";
+import { workerOwner, type OwnerHandle, type StartOwner } from "../owner/connector.js";
 import type { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import type { OwnerHost } from "../owner/host.js";
@@ -67,8 +67,10 @@ export interface Tab {
   unloaded: boolean;
   /** How long the browser loads the worker file of this tab's next starts. */
   loadMs: number;
-  /** The worker of this tab runs from now on, and says that it cannot start. */
-  fails: boolean;
+  /** What this tab learns when it fetches that file itself. */
+  file: OwnerHandle["file"];
+  /** Why the worker of this tab, which runs, says from now on that it cannot start. */
+  fails: Error | null;
 }
 
 export class FullStorageWorld {
@@ -143,7 +145,8 @@ export class FullStorageWorld {
       kill: () => undefined,
       unloaded: false,
       loadMs: 0,
-      fails: false,
+      file: undefined,
+      fails: null,
     };
     const { pagePort, ...connection } = options;
     const openBroker = () => {
@@ -185,7 +188,8 @@ export class FullStorageWorld {
     return (init) => {
       tab.starts++;
       // Tests relay lifecycle events to `Tab.hosts` themselves.
-      return { ...start(init), lifecycle: () => undefined };
+      const { file } = tab;
+      return { ...start(init), lifecycle: () => undefined, ...(file && { file }) };
     };
   }
 
@@ -203,20 +207,33 @@ export class FullStorageWorld {
     const life = new AbortController();
     const loaded = tab.loadMs === 0 ? null : sleep(tab.loadMs);
     // In the order they were posted, as in a browser, also when several wait for the file.
-    const later = (deliver: () => void) => {
+    const later = (deliver: () => void, wanted: () => boolean) => {
       const post = () =>
         setTimeout(() => {
-          if (!life.signal.aborted) deliver();
+          if (wanted()) deliver();
         }, 0);
       if (loaded === null) post();
       else void loaded.then(post);
     };
+    let left = false;
+    const end = () => {
+      if (life.signal.aborted) return;
+      life.abort();
+      void host.then((owner) => owner.stop("closing", false)).catch(() => undefined);
+    };
     const scope: OwnerWorkerScope = {
       onmessage: null,
-      postMessage: (status) => later(() => worker.onmessage?.({ data: status })),
+      // What it said before it ended arrives, unless the page itself ended it.
+      postMessage: (status) => {
+        if (!life.signal.aborted)
+          later(
+            () => worker.onmessage?.({ data: status }),
+            () => !left,
+          );
+      },
     };
     const backend = () => {
-      if (tab.fails) throw new Error("This worker cannot start");
+      if (tab.fails !== null) throw tab.fails;
       return this.backend(locks, life.signal);
     };
     const host = installOwnerWorker(scope, backend, this.#settings, { locks: context }).ready;
@@ -227,14 +244,18 @@ export class FullStorageWorld {
     const worker = {
       onmessage: null as ((event: { readonly data: unknown }) => void) | null,
       onerror: null,
-      postMessage: (message: unknown) => later(() => scope.onmessage?.({ data: message })),
+      postMessage: (message: unknown) => {
+        later(
+          () => scope.onmessage?.({ data: message }),
+          () => !life.signal.aborted,
+        );
+      },
       terminate: () => {
-        if (life.signal.aborted) return;
-        life.abort();
-        void host.then((owner) => owner.stop("closing", false)).catch(() => undefined);
+        left = true;
+        end();
       },
     };
-    tab.kill = worker.terminate;
+    tab.kill = end;
     return worker as unknown as Worker;
   }
 

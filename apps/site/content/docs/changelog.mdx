@@ -409,8 +409,8 @@ written by 0.x or a beta are refused and left unchanged.
   your own that older tabs cannot work with, such as a renamed column. An older tab leaves only
   for a tab whose worker file loads, and takes the database back if that worker does not start. A tab
   whose worker file a deploy removed from the server lets another tab run the database, or reloads:
-  `SupersededError` then has the `reason` `"workerUnavailable"`. A worker file that takes up to two
-  minutes to download loads in the end. See
+  `SupersededError` then has the `reason` `"workerUnavailable"`. A worker file
+  that downloads slowly is waited for as long as data arrives. See
   [Different builds](/docs/engine/workers#different-builds) and
   [Slow networks](/docs/engine/workers#slow-networks).
 - **Trees and graphs with `WITH RECURSIVE` (`@minnowdb/core`).** The recursive part can join the rows of
