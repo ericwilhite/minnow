@@ -282,7 +282,7 @@ for (const [name, { sql, patches }] of Object.entries(SHAPES))
       for (const statement of [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
         "CREATE TABLE p (id INTEGER PRIMARY KEY, s TEXT)",
-        "INSERT INTO p SELECT i, i || repeat(' a long text', 340) FROM generate_series(0, 3) i",
+        "INSERT INTO p SELECT i, i || repeat(' a long text', 85) FROM generate_series(0, 3) i",
         "INSERT INTO t SELECT i, i FROM generate_series(1, 300) i",
       ])
         await owner.client.query(statement);
