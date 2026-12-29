@@ -6257,6 +6257,8 @@ export const PLAN_GROWTH_REACH = [
   "equal keys leave out an error",
   "a range leaves out an error",
   "21000 in the SELECT list",
+  "21000 in an arm of a CASE",
+  "a CASE leaves out an error",
   "22012 in the SELECT list",
   "EXISTS of equal keys",
   "a count",

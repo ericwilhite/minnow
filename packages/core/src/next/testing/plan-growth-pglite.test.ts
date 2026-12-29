@@ -91,6 +91,8 @@ class Writer {
   singles = 0;
   /** The condition that leaves out the key 2, which `u` has twice, for a subquery in the SELECT list. */
   guard: { readonly sql: string; readonly state: Reached } | undefined;
+  /** The arm of a CASE around such a subquery. */
+  arm: string | undefined;
   #name = 0;
   /** Names of the CTEs so far, and how often each is read. */
   readonly #uses = new Map<string, number>();
@@ -182,7 +184,12 @@ class Writer {
         `sum(${divided}) ${rows}`,
       ][of.shape];
       if (value !== undefined) this.reached.add("a division in the SELECT list");
-      return `SELECT ${first}.id, ${last}.n, (SELECT ${value ?? `${y}.n ${rows}`}) AS k ${rest}`;
+      const subquery = `(SELECT ${value ?? `${y}.n ${rows}`})`;
+      // The row 3 of `t` has the key 2.
+      const kept = { 4: `${first}.id > 1`, 5: `${first}.id <> 3` }[of.shape];
+      this.arm = kept === undefined ? undefined : `WHEN ${kept} `;
+      const item = kept === undefined ? subquery : `CASE WHEN ${kept} THEN ${subquery} END`;
+      return `SELECT ${first}.id, ${last}.n, ${item} AS k ${rest}`;
     }
     switch (of.shape) {
       case 0:
@@ -306,7 +313,13 @@ it.each(seedsFor("next-plan-growth", [0x9a01, 0x9a02]))(
           reach.reach(
             expected.state === "21000" ? "21000 in the SELECT list" : "22012 in the SELECT list",
           );
-        const { guard } = writer;
+        const { guard, arm } = writer;
+        if (arm !== undefined) {
+          if (failure && writer.singles === 0) reach.reach("21000 in an arm of a CASE");
+          const always = await outcome(() => rowsOf(sql.replace(arm, "WHEN TRUE ")));
+          if ("rows" in expected && "state" in always && always.state === "21000")
+            reach.reach("a CASE leaves out an error");
+        }
         if (guard !== undefined && "rows" in expected) {
           const unguarded = await outcome(() => rowsOf(sql.replace(guard.sql, "TRUE")));
           if ("state" in unguarded && ERRORS.has(unguarded.state)) reach.reach(guard.state);
