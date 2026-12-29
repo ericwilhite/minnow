@@ -709,7 +709,8 @@ class ComposedEngine implements CatalogOwnerEngine {
       render: ftsValue,
     });
     this.#options = { ...options, executor: options.executor ?? createExecutor() };
-    this.#now = options.now ?? Date.now;
+    // Read at each call: a test may put another clock in place once the database is open.
+    this.#now = options.now ?? (() => Date.now());
     this.#statistics = options.statistics ?? {
       table: (tableId) => this.#options.writePath.statistics(tableId),
     };

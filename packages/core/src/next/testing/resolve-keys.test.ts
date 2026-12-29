@@ -166,3 +166,22 @@ it("ends where keys that changed hands lead back to a key", async () => {
     [1, 3],
   ]);
 });
+
+it("forgets a key by the clock of the page, also one that a test puts in place later", async () => {
+  await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  await db.execute("INSERT INTO t VALUES (-1), (-2)");
+  await db.execute("UPDATE t SET id = 1 WHERE id = -1");
+  const day = 24 * 60 * 60 * 1000,
+    start = Date.now();
+  vi.useFakeTimers({ toFake: ["Date"], now: start + 9 * day });
+  try {
+    expect(await db.resolveKey("t", -1)).toBe(1);
+    await db.execute("UPDATE t SET id = 2 WHERE id = -2");
+    vi.setSystemTime(start + 11 * day);
+    expect(await db.resolveKeys("t", [-1, -2])).toEqual([-1, 2]);
+    expect((await db.query("SELECT id FROM t WHERE id = -1")).rowCount).toBe(0);
+    expect((await db.query("SELECT id FROM t WHERE id = -2")).rowCount).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

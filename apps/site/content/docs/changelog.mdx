@@ -126,6 +126,8 @@ written by 0.x or a beta are refused and left unchanged.
   | `requestTimeoutMs`                                                 | `{ signal: AbortSignal.timeout(ms) }` on the call                              |
   | `bufferPoolBytes`, `executionMemoryBudgetBytes`                    | one [`memoryLimitBytes`](/docs/engine/memory) for the whole database           |
 
+- **`keyChanges` is always there.** Every `"ready"` live snapshot has it, empty when no key changed:
+  test `keyChanges.length > 0`, not `keyChanges`.
 - **Removed without a replacement.** You do not need these any more, so delete the calls and options.
   - Maintenance runs by itself: `compactTable()`, `collectGarbage()`, their steps and jobs,
     `cleanupQuerySpill()`, `buildFtsIndex()`, `autoCompact`, `autoCollect`, `compaction`. `db.compact()`
