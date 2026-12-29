@@ -7391,6 +7391,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (!hasFallback && !expansionTightens(runtime)) return null;
       if (least() <= runtime.servableBytes()) return null;
       const smaller = options.spooled?.() ?? other;
+      // There is no other plan after all: with nothing to tighten, this one would run itself again.
+      if (smaller === null && !expansionTightens(runtime)) return null;
       if (smaller === null) tightenExpansion(runtime);
       return smaller ?? genericProgram;
     };
