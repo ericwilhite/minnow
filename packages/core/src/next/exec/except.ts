@@ -19,7 +19,7 @@ import { int64At } from "../vector/int64.js";
 import { ColumnStore } from "./column-store.js";
 import { ExecutionError, UnsupportedPlanError, noRoom } from "./errors.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
-import { ExceptTape } from "./except-tape.js";
+import { ExceptTape, TAPE_FIXED_BYTES } from "./except-tape.js";
 import { KeyLayout, KeyScratch, KeyWork, equalJob, extractKeysJob } from "./join-keys.js";
 import { isValidSlot, slotOf, validAt } from "./kernels/vectors.js";
 import {
@@ -222,7 +222,8 @@ export class ExceptOperator {
         if (property === "free")
           return (bytes: number) => {
             this.#ioBytes -= bytes;
-            target.free(bytes);
+            // To the room that `#headroom` counts on, not to the grant: rows would keep it.
+            target.free(bytes, true);
           };
         const value: unknown = Reflect.get(target, property, target);
         return typeof value === "function"
@@ -831,6 +832,7 @@ export class ExceptOperator {
   }
   async #flush(level: number): Promise<void> {
     if (this.#table.size === 0) return;
+    if (this.#children === null) await this.#io.need(PARTITIONS * TAPE_FIXED_BYTES);
     const children = (this.#children ??= this.#newChildren());
     for (const entry of this.#entries()) {
       await this.#pace();

@@ -690,7 +690,8 @@ class Shared {
   readonly charge: Charge;
   readonly pool: Pool;
   #files: SpillFiles | null = null;
-  #pages: PageWriter | null = null;
+  /** Held from the start: a join that runs short of memory writes pages with it. */
+  readonly pages: PageWriter;
   #io: SpillIo | null = null;
   readonly scratch: KeyScratch;
   readonly #scratchBuf = new ArrayBuffer(
@@ -885,6 +886,7 @@ class Shared {
       varlenBytes: this.buffers.outputVarlen,
     };
     this.pool = new Pool(this.charge, poolSize);
+    this.pages = new PageWriter(this.pool, 16 * 1024);
     this.scratch = new KeyScratch(this.layout, BATCH_ROWS, this.charge, this.pool);
     if (spec.kind === "mark")
       for (let i = this.correlated; i < this.layout.types.length; i++) {
@@ -1030,10 +1032,6 @@ class Shared {
     return this.#files !== null;
   }
 
-  get pages(): PageWriter {
-    return (this.#pages ??= new PageWriter(this.pool, 16 * 1024));
-  }
-
   get io(): SpillIo {
     if (this.#io === null) {
       const io = new SpillIo(
@@ -1096,10 +1094,6 @@ class Shared {
 
   closeBuildPart(): void {
     this.#buildPart?.close();
-  }
-
-  closePages(): void {
-    this.#pages?.close();
   }
 
   closeFiles(): Promise<void> {
@@ -12049,7 +12043,7 @@ export class HashJoin {
         c?.build.encoded?.close();
         c?.build.encodedParts?.close();
       }
-      shared.closePages();
+      shared.pages.close();
       shared.pool.close();
     } finally {
       shared.profile.peakHeldBytes = shared.charge.peak;
