@@ -650,8 +650,8 @@ export function chooseExpansion(
   plan: PhysicalPlan,
   sites: readonly Site[],
   direct: Program,
-  spooled: Program | null,
-  mixed: { readonly sites: readonly Site[]; readonly program: Program } | null = null,
+  spooled: (() => Program | null) | null,
+  mixed: { readonly sites: readonly Site[]; readonly program: () => Program | null } | null = null,
 ): Program {
   const joined = hasJoin(plan.root);
   const mainCache = new WeakMap<SizingSpace, CachedExpansion[]>();
@@ -763,17 +763,21 @@ export function chooseExpansion(
       direct,
       spooled === null
         ? null
-        : () =>
-            mixed === null
-              ? spooled(runtime, sink)
+        : () => {
+            const fallback = spooled();
+            if (fallback === null) return attempt(runtime, sink, sites, direct, null, mainCache);
+            const mixedProgram = mixed?.program() ?? null;
+            return mixed === null || mixedProgram === null
+              ? fallback(runtime, sink)
               : attempt(
                   runtime,
                   sink,
                   mixed.sites,
-                  mixed.program,
-                  () => spooled(runtime, sink),
+                  mixedProgram,
+                  () => fallback(runtime, sink),
                   mixedCache,
-                ),
+                );
+          },
       mainCache,
     );
   // Admission is atomic for every compiled plan (`FtsPlan.wrap`).

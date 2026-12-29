@@ -1,6 +1,7 @@
 /** Numeric/text sort words, prefix extraction, and single gather of each payload column. */
 import { layoutOf, type PhysicalType } from "../types.js";
 import { allocateData, dataBytes, type FlatVector, type VectorData } from "../vector/vector.js";
+import { SHORT_COPY_BYTES } from "../vector/varlen.js";
 import { ColumnStore, TIER_INT64, wordsOf } from "./column-store.js";
 import { compareRanges, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import type { SortDictionary } from "./sort-dictionary.js";
@@ -312,7 +313,7 @@ export function gatherColumn(
           end = input.offsets[slot + 1] ?? 0,
           srcBytes = input.bytes,
           len = end - start;
-        if (len <= 64) {
+        if (len <= SHORT_COPY_BYTES) {
           for (let b = start; b < end; b++) outBytes[at++] = srcBytes[b] ?? 0;
         } else {
           outBytes.set(srcBytes.subarray(start, end), at);

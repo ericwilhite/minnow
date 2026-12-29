@@ -41,6 +41,7 @@ import type { Grant } from "../memory/governor.js";
 import { MemoryAdmissionError, bigintBytes, stringBytes } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType, type StatValue } from "../types.js";
+import { SHORT_COPY_BYTES } from "../vector/varlen.js";
 import {
   BATCH_ROWS,
   BATCH_TARGET_BYTES,
@@ -336,7 +337,11 @@ export class ByteSet {
     }
     if (!this.charge.allocate(3 * 8 + 16)) return -1;
     this.charged += 3 * 8 + 16;
-    this.#arena.set(bytes.subarray(start, end), this.#used);
+    if (length <= SHORT_COPY_BYTES) {
+      const dst = this.#arena;
+      const base = this.#used;
+      for (let b = 0; b < length; b++) dst[base + b] = bytes[start + b] ?? 0;
+    } else this.#arena.set(bytes.subarray(start, end), this.#used);
     const id = this.size;
     this.starts.push(this.#used);
     this.ends.push(this.#used + length);
