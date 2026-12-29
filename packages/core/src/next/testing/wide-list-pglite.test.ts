@@ -1,7 +1,8 @@
 /**
  * Wide sorted list parity against PostgreSQL (PGlite): deferred direct-wide JSON projections
- * above Sort, wide >16-column columnar sorts (varying-scale decimal across safe/int64/int128
- * tiers, uuid, wide int64 interval, and TIER_WIDE fallback), exact microsecond timestamps,
+ * above Sort, columnar sorts and those too wide for one (varying-scale decimal across
+ * safe/int64/int128 tiers, uuid, wide int64 interval, and TIER_WIDE fallback), exact microsecond
+ * timestamps,
  * CASE varlen NULL preservation, exact result frame packing under tight caps, cursors, and
  * live updates across `recent`, `stored`, and `mixed` table states.
  *
@@ -651,19 +652,13 @@ for (const seed of seedsFor("next-wide-list-pglite", [0x5a71, 0x5a72, 0x5a73])) 
       expect((await db.query(stableSql)).rows().length).toBeGreaterThan(0);
       reach.reach("stable JSON expression stays below sort");
 
-      // 5. TIER_WIDE (>38-digit decimal) fallback on wide >16-column sort.
+      // 5. TIER_WIDE (>38-digit decimal): a columnar sort, 16 columns at most, that cannot hold it.
       const wideTierWideSql = `
         SELECT
           entry.id, entry.at, entry.weight, entry.wide_dec,
           (entry.wide_dec * entry.wide_dec) AS wide_prod,
-          entry.tag_uuid, entry.note_json,
-          entry.worker, entry.day, entry.cancelled,
-          entry.extra1, entry.extra2, entry.extra3, entry.extra4,
-          entry.extra5, entry.extra6, entry.extra7, entry.extra8,
-          ${obj("d1")} AS d1_json, ${maybe("d2")}
+          entry.worker, entry.day, entry.cancelled
         FROM entry
-        INNER JOIN d1 ON d1.id = entry.d1
-        LEFT JOIN d2 ON d2.id = entry.d2
         ORDER BY entry.at DESC NULLS LAST, entry.id ASC
       `;
       const tierWideActual = await runParity(wideTierWideSql, "wide TIER_WIDE fallback");
