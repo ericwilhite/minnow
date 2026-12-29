@@ -3519,6 +3519,17 @@ export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "joined",
 ] as const;
 
+/** next/testing/shared-scalar-pressure.test.ts: one subquery used twice, with no memory free. */
+export const SHARED_SCALAR_PRESSURE_REACH = [
+  "an integer",
+  "a count",
+  "a decimal",
+  "a short text",
+  "a wide text",
+  "stored rows",
+  "rows in memory",
+] as const;
+
 /** next/testing/cap-walk.test.ts: one query at every memory cap, a MiB at a time. */
 export const CAP_WALK_REACH = [
   "all rows",
@@ -3568,6 +3579,8 @@ export const COMPACT_JOIN_REACH = [
   "a partition split again",
   "spilled in a query that ends by itself",
   "spilled in a cursor",
+  "stored rows",
+  "rows in memory",
 ] as const;
 
 /** next/testing/operator-minimum-pglite.test.ts: each operator with no more than its minimum. */

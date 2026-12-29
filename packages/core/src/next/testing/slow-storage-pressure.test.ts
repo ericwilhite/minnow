@@ -7,6 +7,8 @@
  * on. So each statement below finishes, with the rows a table without any pressure would give.
  * Refused with 53200 after 0.3 s while a flush published its root over 0.6 s.
  */
+// eslint-disable-next-line no-restricted-imports -- how busy the test's own thread is.
+import { performance as nodePerformance } from "node:perf_hooks";
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, SLOW_STORAGE_REACH } from "../../testing/reach.js";
 import { MinnowDatabaseClient as DatabaseClient } from "../owner/database-client.js";
@@ -23,8 +25,12 @@ vi.setConfig({ testTimeout: 120_000 });
 
 const reach = createReach("slow storage pressure", SLOW_STORAGE_REACH);
 const MIB = 1024 * 1024;
+const eventLoopUtilization = nodePerformance.eventLoopUtilization.bind(nodePerformance);
 /** One slow operation: longer than the watch takes to refuse a wait nothing can end. */
 const SLOW_MS = 2 * (QUIET_TICKS + 1) * QUIET_TICK_MS;
+/** It goes on while the statement computes, so that on a slow machine it is still there when the
+ * statement needs memory; but no longer than this. */
+const SLOWEST_MS = 12 * SLOW_MS;
 const STEP = 4_000;
 const ROWS = 4 * STEP;
 
@@ -121,6 +127,11 @@ it.each(CASES)(
     reach.beginHistory();
     for (const { name, sql, rows, after } of STATEMENTS) {
       const slow = { left: 0, running: 0 };
+      // Ticks in a row a request waited in, while the slow operation ran and no memory moved.
+      let still = 0,
+        stamp = -1;
+      const waiting = () =>
+        Object.values(harness.governor.queueLengths).some((length) => length > 0);
       const harness = new Harness("strict", "memory", 4_096);
       Object.defineProperty(harness, "backend", {
         value: gatedBackend(
@@ -136,7 +147,16 @@ it.each(CASES)(
             if (slow.left <= 0) return;
             slow.left--;
             slow.running++;
-            await new Promise((resolve) => setTimeout(resolve, SLOW_MS));
+            const from = performance.now();
+            for (;;) {
+              const before = eventLoopUtilization();
+              await new Promise((resolve) => setTimeout(resolve, QUIET_TICK_MS));
+              const computes =
+                eventLoopUtilization(eventLoopUtilization(), before).utilization > 0.5;
+              const waits = waiting() && still < QUIET_TICKS;
+              const lasted = performance.now() - from;
+              if (lasted >= (computes || waits ? SLOWEST_MS : SLOW_MS)) break;
+            }
             slow.running--;
           },
         ),
@@ -146,12 +166,8 @@ it.each(CASES)(
         core: new StorageCore(undefined, undefined, harness),
       });
       const { governor } = owner.core.harness;
-      // Ticks in a row a request waited in, while the slow operation ran and no memory moved.
-      let still = 0,
-        stamp = -1;
       const watch = setInterval(() => {
-        const waits = Object.values(governor.queueLengths).some((length) => length > 0);
-        still = waits && slow.running > 0 && stamp === governor.progressStamp ? still + 1 : 0;
+        still = waiting() && slow.running > 0 && stamp === governor.progressStamp ? still + 1 : 0;
         stamp = governor.progressStamp;
         if (still >= QUIET_TICKS) reach.reach(`waited out a slow ${operation}`);
       }, QUIET_TICK_MS);

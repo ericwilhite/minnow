@@ -1,7 +1,7 @@
 /**
  * One query on one table at every memory cap from 12 to 64 MiB, a MiB at a time, and at the default
  * caps: each operator, for a statement that ends by itself and for a cursor, over rows of one to
- * four values of 270 KB to 1.4 MB.
+ * four values of 270 KB to 2.2 MB.
  *
  * Law (next/memory/README.md, "The minimum of a plan"): a statement that is alone in the database
  * and runs at one cap runs at every larger one. Below that it is refused because its minimum is
@@ -17,6 +17,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { ColumnTarget } from "../exec/column-target.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
+import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
@@ -41,7 +42,9 @@ const WIDTHS: ReadonlyArray<readonly [columns: number, least: number]> = [
   [1, 270_000],
   [1, 530_000],
   [1, 900_000],
+  [1, 1_300_000],
   [2, 530_000],
+  [2, 1_700_000],
   [4, 300_000],
   [4, 530_000],
 ];
@@ -116,9 +119,12 @@ it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
               await core.execute(
                 `INSERT INTO t SELECT g, (g * 7) % 17, g % 5, ${values.join(", ")} FROM generate_series(${String(from)}, ${String(Math.min(rows, from + each - 1))}) s(g)`,
               );
-              if (after !== null && Math.ceil((rows + 1 - from) / each) - 1 === after)
+              if (after !== null && Math.ceil((rows + 1 - from) / each) - 1 === after) {
+                await core.harness.path.recycleLog();
                 await core.harness.path.quiesce();
+              }
             }
+            const kinds = segmentKinds(core, "t");
             for (const [name, sql] of queries)
               for (const ends of [true, false]) {
                 core.endsByItself = ends;
@@ -154,11 +160,11 @@ it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
                 if (wider) reach.reach("a row alone, in new buffers");
                 if (columns > 1) reach.reach("several wide values in a row");
                 reach.reach(
-                  after === null
+                  !kinds.has("group")
                     ? "rows in memory only"
-                    : after === 0
-                      ? "stored rows only"
-                      : "stored rows, then rows in memory",
+                    : kinds.has("memory")
+                      ? "stored rows, then rows in memory"
+                      : "stored rows only",
                 );
               }
           } finally {
@@ -168,9 +174,22 @@ it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
       ),
       {
         seed,
-        numRuns: 7,
+        numRuns: 10,
         endOnFailure: true,
         examples: [
+          [
+            {
+              // A window writes a wide row while the sort under it holds the step that made it.
+              rows: 4,
+              each: 3,
+              wide: [2, 1_700_000],
+              span: 200_000,
+              alike: false,
+              narrower: 5,
+              after: 0,
+              queries: [QUERIES[9]],
+            },
+          ],
           [
             {
               // A row read alone where the buffers of the batch before it take its room.
@@ -195,6 +214,32 @@ it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
               narrower: 1,
               after: 0,
               queries: [QUERIES[5]],
+            },
+          ],
+          [
+            {
+              // The first cap with room for the usual result, but not for one upper(w) beside it.
+              rows: 5,
+              each: 2,
+              wide: [2, 1_700_000],
+              span: 500_000,
+              alike: true,
+              narrower: 1,
+              after: 0,
+              queries: [QUERIES[3]],
+            },
+          ],
+          [
+            {
+              // Recent rows that take the room of an upper(w) when they are kept.
+              rows: 5,
+              each: 5,
+              wide: [1, 530_000],
+              span: 200_000,
+              alike: false,
+              narrower: 5,
+              after: null,
+              queries: [QUERIES[3]],
             },
           ],
         ],

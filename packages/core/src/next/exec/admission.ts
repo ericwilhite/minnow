@@ -40,7 +40,8 @@ export class ReservedGrant implements Grant {
   #closing = false;
   #closeHolds = 0;
   #closeRequested = false;
-  #loan: Loan | null = null;
+  /** Bytes of the loans that are out, and the part of them that the progress lane backs. */
+  #loaned = 0;
   #loanExtra = 0;
   #extraAllowedBytes = 0;
   #reclaim: ((bytes: number) => unknown) | null = null;
@@ -84,7 +85,7 @@ export class ReservedGrant implements Grant {
       bytes > this.#used ||
       this.extra.allocated !== 0 ||
       (this.progress?.budget.allocated ?? 0) !== 0 ||
-      this.#loan !== null
+      this.#loaned !== 0
     )
       return false;
     if (!take(this.fixed, bytes)) return false;
@@ -109,22 +110,21 @@ export class ReservedGrant implements Grant {
     return this.#used + this.extra.allocated + (this.progress?.budget.allocated ?? 0);
   }
   get loaned(): number {
-    return this.extra.loaned + (this.#loan?.bytes ?? 0);
+    return this.extra.loaned + this.#loaned;
   }
   get lendable(): number | undefined {
     return this.progress === null
       ? this.extra.lendable
-      : this.progress.capacity + Math.max(0, this.#credit - this.#used);
+      : this.progress.available + Math.max(0, this.#credit - this.#used);
   }
   allocate(bytes: number): boolean {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("nonnegative byte count required");
     if (this.#closed || this.#closing) return false;
     const base = Math.min(bytes, this.#credit - this.#used);
-    const loan = Math.min(
-      bytes - base,
-      this.#loan === null ? 0 : this.#loanExtra - (this.progress?.budget.allocated ?? 0),
-    );
+    // A step may also have taken lane bytes without a loan (`StepCharge`).
+    const lane = Math.max(0, this.#loanExtra - (this.progress?.budget.allocated ?? 0));
+    const loan = Math.min(bytes - base, lane);
     const overflow = bytes - base - loan;
     if (
       overflow > 0 &&
@@ -257,21 +257,21 @@ export class ReservedGrant implements Grant {
           signal?.throwIfAborted();
           throw new GrantClosedError(this.label);
         }
-        // A local loan can be backed entirely by unused fixed credit. It still owns
-        // the one-loan slot and must be visible to callers' repay guards.
-        const tracked: Loan = {
+        // A local loan can be backed entirely by unused fixed credit. It must still be visible to
+        // callers' repay guards.
+        this.#loanExtra += additional;
+        this.#loaned += bytes;
+        let repaid = false;
+        return {
           bytes,
           repay: () => {
             loan.repay();
-            if (this.#loan === tracked) {
-              this.#loan = null;
-              this.#loanExtra = 0;
-            }
+            if (repaid || this.#closed) return;
+            repaid = true;
+            this.#loanExtra -= additional;
+            this.#loaned -= bytes;
           },
         };
-        this.#loanExtra = additional;
-        this.#loan = tracked;
-        return tracked;
       });
     }
     return this.extra.borrow(bytes, signal);
@@ -345,7 +345,7 @@ export class ReservedGrant implements Grant {
     this.#closed = true;
     this.#reclaim = null;
     this.progress?.close();
-    this.#loan = null;
+    this.#loaned = 0;
     this.#loanExtra = 0;
     if (this.leased) {
       if (this.extra.allocated > 0) this.extra.free(this.extra.allocated);

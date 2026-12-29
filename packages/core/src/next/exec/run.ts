@@ -634,6 +634,7 @@ export class QueryRuntime {
     return this.#allocateResult(bytes);
   }
   #atomicResult: DeferredGrant | null = null;
+  #leastResult = 0;
   #window = 0;
   #readBytes = 0;
   #progressBytes = 0;
@@ -1043,8 +1044,10 @@ export class QueryRuntime {
     return roots;
   }
 
-  atomicResult(grant: DeferredGrant, window: number): void {
+  /** `least`: the room for rows that a plan with no operator of its own reserves too. */
+  atomicResult(grant: DeferredGrant, window: number, least = 0): void {
     this.#atomicResult = grant;
+    this.#leastResult = least;
     this.#window = Math.min(window, RESULT_FRAME_TARGET_BYTES);
   }
   get needsAtomicResult(): boolean {
@@ -1797,7 +1800,7 @@ export class QueryRuntime {
         );
       }
       if (turns !== null && byNode !== null) operators = turns.peak(byNode);
-      let result = 0;
+      let result = this.#leastResult;
       if (this.plan.root.op === "modify" && this.spoolsModifyInput()) {
         // The spooled row's step sits beside the window, not inside it: count both lanes as the
         // reservation admits them.
@@ -2001,7 +2004,7 @@ export class QueryRuntime {
     const { window, progress: resultProgress } =
       atomic && (entries.length > 0 || this.plan.root.op === "modify")
         ? this.#resultLanes(effectiveLogical, effectiveLargest, effectiveSlotBytes ?? [])
-        : { window: 0, progress: 0 };
+        : { window: this.#leastResult, progress: 0 };
     const prefix = `query#${String(this.request.queryId)}`;
     const parts: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [];
     const add = (label: string, minimumBytes: number, spillable = false) => {
@@ -4079,6 +4082,11 @@ export interface InnerRows {
   readonly sink: ProgramSink;
   /** The grant of the plan's own result buffers, which goes with the rows. */
   readonly result: () => DeferredGrant;
+  /**
+   * What its first row takes of that grant at least. The plan reserves it, so that a plan with no
+   * operator waits for memory before it runs, rather than ask for some once its row is there.
+   */
+  readonly least?: number;
   /** That grant and any other that keeps rows: every wait of the plan names them. */
   readonly grants: () => readonly Grant[];
   /** Whether a row came. After that the plan is never run again for want of memory. */
@@ -4153,7 +4161,7 @@ export async function runInnerPlan(
       const result = rows.result();
       runtime.inheritInitPlans(parent, referencedSlots);
       runtime.runsWithin(parent, () => rows.grants());
-      runtime.atomicResult(result, 0);
+      runtime.atomicResult(result, 0, rows.least);
       runtime.resultGrant(result);
       runtime.resultAllocator(deferredResultAllocator(result, parent.signal));
       // What the statement answers or commits waits for the numbers this plan took.
@@ -4400,6 +4408,9 @@ export async function admitInner(
   return grant;
 }
 
+/** What a captured scalar takes at least: any value of fixed width. */
+const SCALAR_BYTES = 512;
+
 /**
  * Evaluates one uncorrelated initPlan scalar subquery before the outer operator starts,
  * enforcing PostgreSQL cardinality (0 rows -> NULL, 1 row -> value, >= 2 rows -> 21000)
@@ -4418,7 +4429,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
     bytes: number;
     pool: Pool | null;
     store: ColumnStore | null;
-  } = { count: 0, bytes: 512, pool: null, store: null };
+  } = { count: 0, bytes: SCALAR_BYTES, pool: null, store: null };
   let pending: Promise<void> = Promise.resolve();
   const closeCaptured = () => {
     capture.store?.close();
@@ -4453,7 +4464,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
             chunkRows: 1,
             targetBytes: 65536,
           }));
-          const need = Math.max(512, store.appendNeed([view], 0) + 128);
+          const need = Math.max(SCALAR_BYTES, store.appendNeed([view], 0) + 128);
           capture.bytes = need;
           await ensurePoolRoom(pool, deferred, need, parent.signal);
           if (store.append([view], null, 0, 1) !== 1)
@@ -4486,6 +4497,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
     await runInnerPlan(parent, inner, label, {
       sink,
       result: () => deferred,
+      least: SCALAR_BYTES,
       grants: () => [deferred],
       started: () => capture.count > 0,
       settled: () => pending,
@@ -4495,7 +4507,7 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
       },
       open() {
         capture.count = 0;
-        capture.bytes = 512;
+        capture.bytes = SCALAR_BYTES;
         pending = Promise.resolve();
         deferred = new DeferredGrant(`${label}/result`);
       },
@@ -4506,10 +4518,10 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
       deferred.close();
       const nullGrant = await admitInner(parent, slot, {
         label: `${label}/scalar`,
-        minimumBytes: 512,
+        minimumBytes: SCALAR_BYTES,
         spillable: false,
       });
-      if (!nullGrant.allocate(512)) {
+      if (!nullGrant.allocate(SCALAR_BYTES)) {
         nullGrant.close();
         throw new ExecutionError(
           "initPlan scalar value exceeded admitted memory",
@@ -4517,16 +4529,21 @@ export async function runInitPlan(parent: QueryRuntime, inner: InnerPlan): Promi
           "53200",
         );
       }
-      parent.setInitPlanValue(slot, { vector: nullParameter(type), bytes: 512 }, nullGrant, () => {
-        nullGrant.free(512);
-      });
+      parent.setInitPlanValue(
+        slot,
+        { vector: nullParameter(type), bytes: SCALAR_BYTES },
+        nullGrant,
+        () => {
+          nullGrant.free(SCALAR_BYTES);
+        },
+      );
       return;
     }
 
     const store = capture.store;
     const vec = store?.vectors()[0];
     if (!store || !vec) throw new TypeError("Missing captured initPlan scalar value");
-    const exactNeed = Math.max(512, capture.bytes);
+    const exactNeed = Math.max(SCALAR_BYTES, capture.bytes);
     // Try transferring the single scalar row onto a tight exact-sized grant so the
     // sub-plan's result progress lane is freed immediately. Under a very tight cap where
     // two copies cannot coexist, retain the already-admitted deferred grant shrunk to exact use.

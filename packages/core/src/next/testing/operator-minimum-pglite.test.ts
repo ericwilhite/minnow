@@ -21,6 +21,7 @@ import { QueryRuntime } from "../exec/run.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
+import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
@@ -309,12 +310,16 @@ it.each(
             await core.execute(sql);
             await pg.exec(sql);
           }
-          if (stored) await core.harness.path.quiesce();
+          if (stored) {
+            await core.harness.path.recycleLog();
+            await core.harness.path.quiesce();
+          }
           if (deleted > 0) {
             const sql = `DELETE FROM t WHERE id%10<${String(deleted)}`;
             await core.execute(sql);
             await pg.exec(sql);
           }
+          const kinds = segmentKinds(core, "t");
           for (const [{ shape, sql: inner }, around] of statements) {
             reach.beginHistory();
             const sql = AROUND[around](inner);
@@ -357,7 +362,7 @@ it.each(
               if (least) reach.reach("the least cap");
               if (refused > 0 || shape === "filtered scan") reach.reach(shape);
               if (held) reach.reach("a hash aggregate that cannot hand over");
-              if (stored && deleted > 0 && rows < BATCH_ROWS)
+              if (kinds.has("deleted") && rows < BATCH_ROWS)
                 reach.reach("a small stored table with deleted rows");
             }
           }
