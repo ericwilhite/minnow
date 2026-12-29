@@ -930,13 +930,21 @@ class IdbSession implements StoreSession {
     if (this.#failure !== null) throw this.#failure;
   }
 
+  /**
+   * Commits what is queued, unless a running transaction's end or `close` will. After a failed
+   * batch this stores nothing: `#commit` then records the ranges as lost and returns the memory.
+   */
+  #drain(): void {
+    if (this.#queue.length > 0 && this.#inFlight === 0 && !this.#closed)
+      this.#commit().catch(() => undefined);
+  }
+
   #drainPending(): void {
-    if (this.#drainQueued || this.#inFlight > 0 || this.#closed || this.#failure !== null) return;
+    if (this.#drainQueued || this.#inFlight > 0 || this.#closed) return;
     this.#drainQueued = true;
     queueMicrotask(() => {
       this.#drainQueued = false;
-      if (this.#queue.length > 0 && this.#inFlight === 0 && !this.#closed && this.#failure === null)
-        this.#commit().catch(() => undefined);
+      this.#drain();
     });
   }
 
@@ -974,13 +982,7 @@ class IdbSession implements StoreSession {
       this.#scheduled = true;
       setTimeout(() => {
         this.#scheduled = false;
-        if (
-          this.#queue.length > 0 &&
-          this.#inFlight === 0 &&
-          !this.#closed &&
-          this.#failure === null
-        )
-          this.#commit().catch(() => undefined);
+        this.#drain();
       }, 0);
     }
   }

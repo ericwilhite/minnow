@@ -2097,7 +2097,7 @@ export class GroupWriter {
     const pending: Array<{ index: number; ref: PendingBlob }> = [];
     const seal = async (): Promise<void> => {
       if (builder === null) return;
-      // Let go of first, as in `#finishStreamed`: the `catch` below seals what is still open.
+      // Let go of first, as in `finish`: the `catch` below seals what is still open.
       const target = builder;
       builder = null;
       const written = await target.seal();

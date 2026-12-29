@@ -5,6 +5,8 @@
  * testing/storage-space.test.ts.
  */
 import { describe, expect, it, vi } from "vitest";
+import { createReach, FAILED_SEAL_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { storeConformanceCases } from "./conformance.js";
 import { DATA_ALIGN, StoreCorruptionError, type StoreSession } from "./contract.js";
 import {
@@ -823,12 +825,15 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
   });
 
   it("3: a relocation that fails leaves its ranges to the writer's abort", async () => {
+    // The builder's last sector is written first; the write after a read is the relocation's.
     let failWrites = false;
+    let copying = false;
     const { space } = await openOver(new MemoryBackend(), {
       wrap: (session) =>
         new Proxy(session, {
           get(target, key, receiver) {
-            if (key === "writeData" && failWrites)
+            if (key === "readDataInto") copying = true;
+            if (key === "writeData" && failWrites && copying)
               return () => Promise.reject(new Error("device gone"));
             const value: unknown = Reflect.get(target, key, receiver);
             return typeof value === "function" ? (value as () => unknown).bind(target) : value;
@@ -842,6 +847,7 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     expect(builder.extend(DATA_ALIGN)).toBe(false);
     await builder.append([bytesOf(500, 3)]);
     failWrites = true;
+    copying = false;
     await expect(builder.seal()).rejects.toThrow("device gone");
     failWrites = false;
     await writer.abort();
@@ -1068,5 +1074,112 @@ describe("extent space: conflicting roots, blob identity, and edge cases", () =>
     expect(allExtents).toHaveLength(384);
     await space.publish(rootOf([], allExtents), { writers: [writer], retired: [] });
     await space.audit();
+  });
+});
+
+/**
+ * One writer, its builders filled in turns, then sealed together with the `failAt`th write of the
+ * seal failing (0: none). Checks what must hold after either outcome; returns the seal's writes.
+ */
+async function sealWithFault(
+  seed: number,
+  failAt: number,
+  reached: (state: (typeof FAILED_SEAL_REACH)[number]) => void,
+): Promise<number> {
+  const random = mulberry32(seed);
+  const label = `seed ${String(seed)}, write ${String(failAt)}`;
+  const reason = new Error("device gone");
+  let sealing = false;
+  let writes = 0;
+  let copying = false;
+  let emptyFirst = false;
+  const { space, budget: reader } = await openOver(new MemoryBackend(), {
+    wrap: (session) =>
+      new Proxy(session, {
+        get(target, key) {
+          if (key === "readDataInto") copying = true;
+          if (key === "writeData" && sealing)
+            return (...call: Parameters<StoreSession["writeData"]>) => {
+              if (++writes !== failAt) {
+                copying = false;
+                return target.writeData(...call);
+              }
+              if (copying) reached("a relocation");
+              else if (call[1].length < DATA_ALIGN) reached("the last partial sector");
+              else reached("whole sectors");
+              if (emptyFirst) reached("after an empty builder");
+              return Promise.reject(reason);
+            };
+          const value: unknown = Reflect.get(target, key);
+          return typeof value === "function" ? (value as () => unknown).bind(target) : value;
+        },
+      }),
+  });
+  const writer = space.beginWrite("t", random() < 0.3 ? { budget: countingBudget(Infinity) } : {});
+  if (writer.sealMany === undefined) throw new Error("missing sealMany");
+  const builders = Array.from({ length: 3 + Math.floor(random() * 6) }, () => ({
+    builder: writer.open(1 + Math.floor(random() * 20_000)),
+    parts: [] as Uint8Array[],
+    empty: random() < 0.4,
+  }));
+  for (let step = builders.length * 3; step > 0; step--) {
+    const item = at(builders, Math.floor(random() * builders.length));
+    if (item.empty) continue;
+    const part = bytesOf(1 + Math.floor(random() * 9000), step);
+    const room = item.builder.capacity - item.builder.length;
+    if (part.length > room) item.builder.extend(part.length - room);
+    await item.builder.append([part]);
+    item.parts.push(part);
+  }
+  emptyFirst = at(builders, 0).parts.length === 0;
+  sealing = true;
+  copying = false;
+  const sealed = await writer
+    .sealMany(builders.map(({ builder }) => builder))
+    .catch((error: unknown) => error);
+  sealing = false;
+  if (failAt > 0) {
+    expect(sealed, `${label}: the seal reports the storage's error`).toBe(reason);
+    await writer.abort();
+    await (space as unknown as { settled(): Promise<void> }).settled();
+    expect(space.stats.dataBytes, `${label}: every range came back`).toBe(0);
+    await space.audit();
+    return writes;
+  }
+  if (!Array.isArray(sealed)) throw sealed;
+  const written = sealed as Awaited<ReturnType<NonNullable<typeof writer.sealMany>>>;
+  const blobs = written.flatMap((item) => item?.blobs ?? []);
+  await space.publish(rootOf(blobs), { writers: [writer], retired: [] });
+  const lease = await space.read(blobs, { budget: reader });
+  const parts = builders.flatMap((item) => item.parts);
+  expect(lease.bytes).toHaveLength(parts.length);
+  for (const [k, part] of parts.entries())
+    expectBytes(lease.bytes[k], part, `${label}: ${String(k)}`);
+  lease.release();
+  await space.audit();
+  return writes;
+}
+
+/**
+ * Law (`ExtentWriter` in extents.ts, `Builder.seal` in space.ts): a seal whose bytes did not all
+ * reach storage rejects with the storage's error, and every range its builders held stays the
+ * writer's until its abort frees it. Every write of each generated seal fails once.
+ */
+describe("extent space: a write that fails during a seal", () => {
+  const reach = createReach("failed seals", FAILED_SEAL_REACH);
+  it.each(seedsFor("next-failed-seal", [0x5ea1, 0x5ea2, 0x5ea3, 0x5ea4, 0x5ea5, 0x5ea6]))(
+    "rejects, and the abort returns every range, whichever write fails (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const reached = (state: (typeof FAILED_SEAL_REACH)[number]) => {
+        reach.reach(state);
+      };
+      const writes = await sealWithFault(seed, 0, reached);
+      for (let k = 1; k <= writes; k++)
+        expect(await sealWithFault(seed, k, reached)).toBeGreaterThanOrEqual(k);
+    },
+  );
+  it("the generated seals reached every kind of write", () => {
+    reach.assertReached();
   });
 });
