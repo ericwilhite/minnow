@@ -7497,13 +7497,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (
           // A retained chunk's read is sized below the envelope that made it over the cap: keep
           // the cheaper emitted-row sizing it took then.
-          (overCap || rowRetained) &&
+          (overCap || tightHeadroom || rowRetained) &&
           knownResult &&
           !resultSizing &&
           (resultSources.size > 0 || !aggregateResult)
         ) {
           // Ordinary source-result copies keep the already proven read envelope.
-          // Only an over-cap minimum needs these additional per-emitted-column facts.
+          // Only a minimum with too little beside it needs these additional per-emitted-column facts.
           // Plain delivery takes the emitted-row recipe here even when its columns are all
           // fixed-width (no source column to measure): its result holds those columns, not
           // four copies of the widest value the source reads.
