@@ -37,7 +37,12 @@ import {
 } from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { drive, type Operator, type PushResult } from "../pipeline.js";
-import { chargeFixedPass, HybridAggregateOperator } from "./hybrid.js";
+import {
+  chargeFixedPass,
+  HYBRID_IO_BYTES,
+  HybridAggregateOperator,
+  LEAST_HYBRID_IO_BYTES,
+} from "./hybrid.js";
 
 // Nobody else gives memory back here: a wait for it is a failure.
 Governor.stallAfterMs = 2_000;
@@ -60,7 +65,6 @@ const KEYS: ReadonlyArray<readonly [PhysicalType, (typeof HYBRID_FIXED_MINIMUM_R
   [TS, "a timestamp key"],
   [UUID, "a uuid key"],
 ];
-const IO = 2 << 20;
 
 type Aggregate = Extract<Rel, { op: "aggregate" }>["aggregates"][number];
 const CALLS = ["count_star", "count", "sum", "avg"] as const;
@@ -205,7 +209,8 @@ for (const seed of seedsFor("hybrid-fixed-minimum", [0xf1ed, 0xf1ee]))
         fc.constantFrom(1, 3, 64, 400),
         /** The part of the first row's need that is missing. */
         fc.constantFrom(0, 0, 0, 0.5, 1),
-        async (keys, calls, rows, batchRows, short) => {
+        fc.constantFrom(HYBRID_IO_BYTES, LEAST_HYBRID_IO_BYTES),
+        async (keys, calls, rows, batchRows, short, ioMinimum) => {
           reach.beginHistory();
           const input = [...keys.map(({ type }) => type), F64],
             value = keys.length;
@@ -291,7 +296,7 @@ for (const seed of seedsFor("hybrid-fixed-minimum", [0xf1ed, 0xf1ee]))
           const governor = new Governor(32 << 20);
           const grant = await governor.admit({
             label: "hybrid",
-            minimumBytes: hashMinimum + IO,
+            minimumBytes: hashMinimum + ioMinimum,
             spillable: true,
           });
           const parts = await governor.admitGroup({
@@ -327,7 +332,7 @@ for (const seed of seedsFor("hybrid-fixed-minimum", [0xf1ed, 0xf1ee]))
                 grant,
                 extras,
                 hashMinimum,
-                ioMinimum: IO,
+                ioMinimum,
                 spill,
                 queryId: 100,
                 fixed: true,
@@ -335,7 +340,12 @@ for (const seed of seedsFor("hybrid-fixed-minimum", [0xf1ed, 0xf1ee]))
               sink,
             );
             await drive(new ArraySource(batches), operator);
-            if (operator.profile.spilledRows > 0) reach.reach("groups set aside");
+            if (operator.profile.spilledRows > 0)
+              reach.reach(
+                ioMinimum === HYBRID_IO_BYTES
+                  ? "groups set aside"
+                  : "groups set aside through the least buffers",
+              );
           } catch (error) {
             refused = error;
           } finally {

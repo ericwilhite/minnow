@@ -118,18 +118,57 @@ describe("ReadAhead", () => {
     await ahead.read(() => refs);
     expect(some.state.asked).toEqual([1024 * KIB, 512 * KIB, 256 * KIB]);
     expect(reads).toEqual([4]);
-    // The next read starts from what was granted, not from a whole slab again.
+    // The next read tries twice what was granted, not a whole slab again.
     await ahead.read(() => refs.slice(8));
-    expect(some.state.asked.slice(3)).toEqual([256 * KIB]);
+    expect(some.state.asked.slice(3)).toEqual([512 * KIB, 256 * KIB]);
     ahead.drop();
 
     const none = memory(0);
     const refused = new ReadAhead(space, { signal, admit: none.admit });
     await refused.read(() => refs);
-    await refused.read(() => refs);
     expect(none.state.asked).toEqual([1024 * KIB, 512 * KIB, 256 * KIB, 128 * KIB]);
+    await refused.read(() => refs);
+    expect(none.state.asked.slice(4), "a little again").toEqual([128 * KIB]);
     expect(refused.held).toBe(false);
     expect(reads).toHaveLength(2);
+  });
+
+  it("reads whole slabs again once memory is free again", async () => {
+    const { space, reads } = store();
+    const refs = blobs(16, 64 * KIB);
+    const few = memory(150 * KIB),
+      all = memory(Infinity);
+    let now = few;
+    const ahead = new ReadAhead(space, { signal, admit: (bytes) => now.admit(bytes) });
+    await ahead.read(() => refs);
+    now = all;
+    for (let k = 0; k < 4; k++) await ahead.read(() => refs);
+    expect(reads).toEqual([2, 4, 8, 16, 16]);
+    ahead.drop();
+    expect(few.state.used + all.state.used).toBe(0);
+  });
+
+  it("gives its memory back when asked, or once the read into it settles", async () => {
+    const { space, hold, live } = store();
+    const { state, admit } = memory(Infinity);
+    const ahead = new ReadAhead(space, { signal, admit });
+    const refs = blobs(4, 64 * KIB);
+    await ahead.read(() => refs);
+    ahead.giveBack();
+    expect(state.used).toBe(0);
+    const open = hold();
+    const reading = ahead.read(() => refs);
+    ahead.giveBack();
+    expect(state.used).toBe(256 * KIB);
+    open();
+    await reading;
+    expect(ahead.held).toBe(false);
+    expect(live()).toBe(0);
+    expect(state.used).toBe(0);
+    // Only that read was asked for.
+    await ahead.read(() => refs);
+    expect(ahead.held).toBe(true);
+    ahead.drop();
   });
 
   it("leaves a single missing blob to its caller", async () => {

@@ -216,17 +216,20 @@ async function compareRound(
           const batchRows = 1 + Math.floor(random() * 9);
           const blockEvery = random() < 0.5 ? 2 : 0;
           const dictionary = random() < 0.5;
-          const ours = await runJoin(spec, build, probe, {
-            batchRows,
-            blockEvery,
-            dictionary,
-            ...(squeeze ? { cap: "tight" as const, slack: 0 } : {}),
-          });
           const sql = sqlFor(c);
-          expect(canonical(ours.rows), sql).toEqual(canonical(await postgres(sql)));
-          expect(ours.governor.usedBytes).toBe(0);
-          if (tight) expect(ours.join.profile.spilledBytes, sql).toBeGreaterThan(0);
-          observed?.(c, ours, dictionary);
+          const expected = canonical(await postgres(sql));
+          for (const compact of [false, true]) {
+            const ours = await runJoin({ ...spec, compact }, build, probe, {
+              batchRows,
+              blockEvery,
+              dictionary,
+              ...(squeeze ? { cap: "tight" as const, slack: 0 } : {}),
+            });
+            expect(canonical(ours.rows), sql).toEqual(expected);
+            expect(ours.governor.usedBytes).toBe(0);
+            if (tight) expect(ours.join.profile.spilledBytes, sql).toBeGreaterThan(0);
+            observed?.(c, ours, dictionary);
+          }
         }
     }
 }
@@ -685,7 +688,8 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
       spillReach.beginHistory();
       const rnd = mulberry32(seed);
       const types = [INT, TEXT];
-      const makeSpec = (kind: HashJoinKind): HashJoinSpec => ({
+      const makeSpec = (kind: HashJoinKind, compact: boolean): HashJoinSpec => ({
+        compact,
         kind,
         probeTypes: types,
         buildTypes: types,
@@ -717,18 +721,20 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
       await loadPair(multiBuild, multiProbe);
       for (const kind of ["inner", "left", "right", "full", "semi", "anti"] as const) {
         const expected = await postgres(pairSql(kind));
-        const res = await runJoin(makeSpec(kind), multiBuild, multiProbe, {
-          cap: "tight",
-          slack: 0,
-          direct: false,
-        });
-        expect(canonical(res.rows), `multi-level ${kind}`).toEqual(canonical(expected));
-        expect(res.governor.usedBytes).toBe(0);
-        expect(res.spill.bytesInUse).toBe(0);
-        if ((res.join.profile.maxLevel ?? 0) >= 2) spillReach.reach("more than one spill level");
-        const { spilledBytes, peakHeldBytes } = res.join.profile;
-        if (spilledBytes > 0 && peakHeldBytes <= hashJoinMinimumBytes(makeSpec(kind)))
-          spillReach.reach("zero-growth spill");
+        for (const compact of [false, true]) {
+          const res = await runJoin(makeSpec(kind, compact), multiBuild, multiProbe, {
+            cap: "tight",
+            slack: 0,
+            direct: false,
+          });
+          expect(canonical(res.rows), `multi-level ${kind}`).toEqual(canonical(expected));
+          expect(res.governor.usedBytes).toBe(0);
+          expect(res.spill.bytesInUse).toBe(0);
+          if ((res.join.profile.maxLevel ?? 0) >= 2) spillReach.reach("more than one spill level");
+          const { spilledBytes, peakHeldBytes } = res.join.profile;
+          if (spilledBytes > 0 && peakHeldBytes <= hashJoinMinimumBytes(makeSpec(kind, compact)))
+            spillReach.reach("zero-growth spill");
+        }
       }
 
       // 2. Swapped build side: large build partition paired with much smaller probe partition.
@@ -739,15 +745,17 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
       await loadPair(multiBuild, smallProbe);
       for (const kind of ["inner", "left", "right", "full"] as const) {
         const expected = await postgres(pairSql(kind));
-        const res = await runJoin(makeSpec(kind), multiBuild, smallProbe, {
-          cap: "tight",
-          slack: 64 * 1024,
-          direct: false,
-        });
-        expect(canonical(res.rows), `swapped ${kind}`).toEqual(canonical(expected));
-        expect(res.governor.usedBytes).toBe(0);
-        expect(res.spill.bytesInUse).toBe(0);
-        if ((res.join.profile.swappedPartitions ?? 0) > 0) spillReach.reach("build side swapped");
+        for (const compact of [false, true]) {
+          const res = await runJoin(makeSpec(kind, compact), multiBuild, smallProbe, {
+            cap: "tight",
+            slack: 64 * 1024,
+            direct: false,
+          });
+          expect(canonical(res.rows), `swapped ${kind}`).toEqual(canonical(expected));
+          expect(res.governor.usedBytes).toBe(0);
+          expect(res.spill.bytesInUse).toBe(0);
+          if ((res.join.profile.swappedPartitions ?? 0) > 0) spillReach.reach("build side swapped");
+        }
       }
 
       // 3. Single-key skewed partition (sameHash === 1) + spilled NULL keys (nullBuild):
@@ -772,25 +780,27 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
       await loadPair(skewBuild, skewProbe);
       for (const kind of ["inner", "left", "right", "full", "semi", "anti"] as const) {
         const expected = await postgres(pairSql(kind));
-        const res = await runJoin(makeSpec(kind), skewBuild, skewProbe, {
-          cap: "tight",
-          slack: 0,
-          direct: false,
-        });
-        expect(canonical(res.rows), `skew+null ${kind}`).toEqual(canonical(expected));
-        expect(res.governor.usedBytes).toBe(0);
-        expect(res.spill.bytesInUse).toBe(0);
-        if (res.join.profile.chunkPasses > 0 && (res.join.profile.maxLevel ?? 0) <= 1) {
-          spillReach.reach("chunked single-key partitions");
-        }
-        if ((kind === "right" || kind === "full") && res.join.profile.spilledBytes > 0) {
-          spillReach.reach("NULL keys spilled");
+        for (const compact of [false, true]) {
+          const res = await runJoin(makeSpec(kind, compact), skewBuild, skewProbe, {
+            cap: "tight",
+            slack: 0,
+            direct: false,
+          });
+          expect(canonical(res.rows), `skew+null ${kind}`).toEqual(canonical(expected));
+          expect(res.governor.usedBytes).toBe(0);
+          expect(res.spill.bytesInUse).toBe(0);
+          if (res.join.profile.chunkPasses > 0 && (res.join.profile.maxLevel ?? 0) <= 1) {
+            spillReach.reach("chunked single-key partitions");
+          }
+          if ((kind === "right" || kind === "full") && res.join.profile.spilledBytes > 0) {
+            spillReach.reach("NULL keys spilled");
+          }
         }
       }
 
       // 4. Cancelled spill releases every memory and spill byte cleanly.
-      {
-        const cancelSpec = makeSpec("full");
+      for (const compact of [false, true]) {
+        const cancelSpec = makeSpec("full", compact);
         const min = hashJoinMinimumBytes(cancelSpec);
         const cap = Math.max(min + (1 << 20), Math.ceil((min * 8) / 7) + 1);
         const governor = new Governor(cap);
@@ -872,55 +882,60 @@ describe("spilled hash join pressure paths vs PostgreSQL", () => {
                 ? "SELECT wp.id, wb.id, length(wp.v), length(wb.v) FROM wp FULL JOIN wb ON wp.k = wb.k"
                 : "SELECT wp.id, wb.id, length(wp.v), length(wb.v) FROM wp LEFT JOIN wb ON wp.k = wb.k";
           const expected = await postgres(pgSql);
-          const min = hashJoinMinimumBytes(wideSpec);
-          const cap = Math.max(min + (1 << 20), Math.ceil((min * 8) / 7) + 1);
-          const governor = new Governor(cap);
-          const spill = new MemorySpillService();
-          const grant = await governor.admit({
-            label: `wide-${kind}`,
-            minimumBytes: min,
-            spillable: true,
-          });
-          let poolUsedBeforeClose = -1;
-          Pool.prototype.close = function (this: Pool) {
-            poolUsedBeforeClose = this.used;
-            return origPoolClose.call(this);
-          };
-          (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () =>
-            false;
-          const sink = new CollectSink();
-          const join = new HashJoin(wideSpec, { grant, spill, queryId: 100, direct: false });
-          try {
-            await drive(
-              new ArraySource(batchesOf(wideTypes, wideBuild, { batchRows: 16 })),
-              join.build,
+          for (const compact of [false, true]) {
+            const min = hashJoinMinimumBytes({ ...wideSpec, compact });
+            const cap = Math.max(min + (1 << 20), Math.ceil((min * 8) / 7) + 1);
+            const governor = new Governor(cap);
+            const spill = new MemorySpillService();
+            const grant = await governor.admit({
+              label: `wide-${kind}`,
+              minimumBytes: min,
+              spillable: true,
+            });
+            let poolUsedBeforeClose = -1;
+            Pool.prototype.close = function (this: Pool) {
+              poolUsedBeforeClose = this.used;
+              return origPoolClose.call(this);
+            };
+            (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow = () =>
+              false;
+            const sink = new CollectSink();
+            const join = new HashJoin(
+              { ...wideSpec, compact },
+              { grant, spill, queryId: 100, direct: false },
             );
-            await drive(
-              new ArraySource(batchesOf(wideTypes, wideProbe, { batchRows: 16 })),
-              join.probe(sink),
-            );
-            const got = sink.rows.map((r) => [
-              r[1] ?? null,
-              r[4] ?? null,
-              typeof r[2] === "string" ? r[2].length : null,
-              typeof r[5] === "string" ? r[5].length : null,
-            ]);
-            expect(canonical(got), `wide blocked-growth ${kind}`).toEqual(canonical(expected));
-            expect(join.profile.spilledBytes).toBeGreaterThan(0);
-          } finally {
-            (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow =
-              origGrow;
-            await join.closed;
-            Pool.prototype.close = origPoolClose;
-            grant.close();
+            try {
+              await drive(
+                new ArraySource(batchesOf(wideTypes, wideBuild, { batchRows: 16 })),
+                join.build,
+              );
+              await drive(
+                new ArraySource(batchesOf(wideTypes, wideProbe, { batchRows: 16 })),
+                join.probe(sink),
+              );
+              const got = sink.rows.map((r) => [
+                r[1] ?? null,
+                r[4] ?? null,
+                typeof r[2] === "string" ? r[2].length : null,
+                typeof r[5] === "string" ? r[5].length : null,
+              ]);
+              expect(canonical(got), `wide blocked-growth ${kind}`).toEqual(canonical(expected));
+              expect(join.profile.spilledBytes).toBeGreaterThan(0);
+            } finally {
+              (Governor.prototype as unknown as { grow: (...a: unknown[]) => boolean }).grow =
+                origGrow;
+              await join.closed;
+              Pool.prototype.close = origPoolClose;
+              grant.close();
+            }
+            expect(poolUsedBeforeClose, `pool.used before close (${kind})`).toBe(0);
+            expect(governor.usedBytes).toBe(0);
+            expect(spill.bytesInUse).toBe(0);
+            spillReach.reach("pool empty before close");
+            if (kind === "right") spillReach.reach("wide right unmatched blocked growth");
+            if (kind === "full") spillReach.reach("wide full output blocked growth");
+            if (kind === "left") spillReach.reach("wide left output blocked growth");
           }
-          expect(poolUsedBeforeClose, `pool.used before close (${kind})`).toBe(0);
-          expect(governor.usedBytes).toBe(0);
-          expect(spill.bytesInUse).toBe(0);
-          spillReach.reach("pool empty before close");
-          if (kind === "right") spillReach.reach("wide right unmatched blocked growth");
-          if (kind === "full") spillReach.reach("wide full output blocked growth");
-          if (kind === "left") spillReach.reach("wide left output blocked growth");
         }
       }
     }, 180_000);

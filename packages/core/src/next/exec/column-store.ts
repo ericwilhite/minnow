@@ -1399,11 +1399,11 @@ export class ColumnStore {
 
   /**
    * Gives back every buffer, wider tiers included; the store then takes rows as a new one does,
-   * at most `chunkRows` (a power of two) per chunk.
+   * `chunkRows` (a power of two) per chunk.
    */
   release(chunkRows = this.chunkRows): void {
     this.truncate(0);
-    if (chunkRows < this.chunkRows) this.#setChunkRows(chunkRows);
+    if (chunkRows !== this.chunkRows) this.#setChunkRows(chunkRows);
     for (const column of this.#columns) {
       column.tier = TIER_SAFE;
       column.hasNulls = false;

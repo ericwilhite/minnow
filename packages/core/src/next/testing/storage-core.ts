@@ -58,6 +58,8 @@ export class StorageCore implements NextCore {
     this.executor = createExecutor(controls);
     this.harness = harness ?? new Harness("strict", "memory", memtableRows, undefined, tuning);
   }
+  /** Whether reads run to their end by themselves, as a database's do, or as a cursor's. */
+  endsByItself = false;
   async open(): Promise<this> {
     await this.harness.open();
     return this;
@@ -135,6 +137,7 @@ export class StorageCore implements NextCore {
         governor,
         spill: this.spill,
         queryId: ++this.#queryId,
+        endsByItself: this.endsByItself,
         reads: directChunkReads,
         sequences: null,
         sequenceSession: null,

@@ -2,7 +2,7 @@
  * One work table of a recursion: the rows of a level, first in first out, of any column types.
  *
  * ## Memory
- * Rows stay in a charged column store while they fit `limitBytes`, so a level that fits is never
+ * Rows stay in a charged column store while they fit their budget, so a level that fits is never
  * written. Past that (or when the grant refuses), the rest of the level goes to scratch pages in
  * append order (`RecursiveTape`). `append` and `each` return a value, not a Promise, while the
  * level is in memory: a chain of one-row levels runs without waiting.
@@ -79,13 +79,18 @@ export function workLayout(types: readonly PhysicalType[]): WorkLayout {
   return { rows, targetBytes, pool, memory, minimum: pool + memory };
 }
 
+/** The memory that kept rows may still take. */
+export interface RowsBudget {
+  bytes: number;
+}
+
 export interface WorkQueueContext {
   readonly grant: Grant;
   readonly spill: SpillService;
   readonly queryId: number;
   readonly signal?: AbortSignal;
-  /** Memory the rows of one level may take before the rest goes to scratch pages. */
-  readonly limitBytes: number;
+  /** Rows past this budget go to scratch pages, but for the first chunk. Several queues may share it. */
+  readonly budget: RowsBudget;
   readonly check: () => void;
   readonly pace: () => Promise<void> | null;
 }
@@ -116,14 +121,19 @@ export class WorkQueue {
     readonly context: WorkQueueContext,
   ) {
     const layout = (this.#layout = workLayout(types));
-    const { grant } = context;
+    const { grant, budget } = context;
     const charge = new Charge(grant);
     this.#pool = new Pool(charge, layout.pool);
     const held: ByteCharge = {
-      allocate: (bytes) =>
-        this.#memory.retainedBytes + bytes <= Math.max(context.limitBytes, layout.memory) &&
-        grant.allocate(bytes),
+      allocate: (bytes) => {
+        const fits =
+          (bytes <= budget.bytes || this.#memory.retainedBytes + bytes <= layout.memory) &&
+          grant.allocate(bytes);
+        if (fits) budget.bytes -= bytes;
+        return fits;
+      },
       free: (bytes) => {
+        budget.bytes += bytes;
         grant.free(bytes);
       },
     };

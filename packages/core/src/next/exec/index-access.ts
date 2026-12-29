@@ -1432,6 +1432,7 @@ class IndexFetch implements Operator {
         ...(directories === undefined ? {} : { directories }),
         reads: this.runtime.request.reads,
         budget,
+        admitAhead: this.runtime.admitAhead,
         context: this.context,
         targetBytes: this.#selectionTarget(),
         boundedMemory: true,
@@ -1717,6 +1718,7 @@ export async function runIndexAccess(
           ? {}
           : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
         budget: scanBudget,
+        admitAhead: runtime.admitAhead,
         columns: [...rel.columns, ...scanOnly.map(({ id }) => id)],
         filter: fallbackFilter,
         emitLocator: rel.emitLocator === true,
