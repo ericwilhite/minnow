@@ -105,8 +105,11 @@ FOR EACH ROW BEGIN
 END;
 ```
 
-When one row takes the key of another, Minnow runs the triggers of the row that leaves the key first.
-PostgreSQL refuses the statement (`23505`) if it meets the rows in another order.
+When one row takes the key of another, the row that leaves the key has its turn first. PostgreSQL
+refuses the statement (`23505`) if it meets the rows in another order. Where the triggers and the
+statement share no table or sequence, as listed below, Minnow can run the `AFTER` triggers of the
+changed table in the order in which it finds the rows. You can see that order only in a log that
+numbers its rows.
 
 Rows that swap their keys have no such order. A swap works only when the order of the triggers cannot
 show. So it fails with SQLSTATE `0A000`, and changes nothing, when a trigger does one of these:
@@ -114,7 +117,8 @@ show. So it fails with SQLSTATE `0A000`, and changes nothing, when a trigger doe
 - It reads or writes a table that the statement or another of its triggers also writes. The statement
   writes the table it names and the child tables whose references move or are cleared. Adding a row
   with a foreign key reads the table it references.
-- It takes a value from a sequence or an identity column that another of its triggers also uses.
+- It takes a value from a sequence or an identity column that another of its triggers also uses, or
+  that is the default of a foreign key with `ON UPDATE SET DEFAULT`.
 
 This counts all triggers that the statement fires, also those of the child tables. A trigger of a child
 table counts twice if two foreign keys move its rows. Triggers that only add rows with values from

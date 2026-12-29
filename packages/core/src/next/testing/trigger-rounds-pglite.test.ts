@@ -348,6 +348,48 @@ describe.each(seedsFor("next-trigger-rounds", [0x7f01, 0x7f02, 0x7f03]))("seed %
   });
 });
 
+/** The numbers show whether the foreign-key action or the trigger had its turn first. */
+describe.each(["BEFORE", "AFTER"] as const)("%s UPDATE, beside SET DEFAULT", (timing) => {
+  it.each([
+    ["p", ""],
+    ["p", " ON UPDATE CASCADE"],
+    ["l", ""],
+    ["l", " ON UPDATE CASCADE"],
+  ] as const)("a trigger on %s, and a key%s", async (table, clause) => {
+    const setup: Text[] = [
+      "CREATE SEQUENCE sq START 500",
+      "CREATE TABLE p (id INT PRIMARY KEY, k INT UNIQUE)",
+      withoutClause(
+        (follows) =>
+          `CREATE TABLE l (id INT PRIMARY KEY, x INT REFERENCES p (k)${clause || follows})`,
+      ),
+      "CREATE TABLE m (id INT PRIMARY KEY, x INT DEFAULT nextval('sq') REFERENCES p (k) ON UPDATE SET DEFAULT)",
+      "CREATE TABLE taken (id INT PRIMARY KEY, o INT)",
+      "INSERT INTO p VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO p SELECT i, i FROM generate_series(500, 520) s(i)",
+      "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30)",
+      "INSERT INTO m VALUES (1, 10), (2, 20), (3, 30)",
+      trigger(
+        "takes",
+        `${timing} UPDATE ON ${table}`,
+        "INSERT INTO taken VALUES (nextval('sq'), OLD.id)",
+      ),
+    ];
+    const tables = ["p", "l", "m", "taken"];
+    const sql = "UPDATE p SET k = k + 1000 WHERE id < 4";
+    const expected = await postgresRuns(pg, setup, sql, tables);
+    expect(expected.state).toBe("ok");
+    // A BEFORE trigger of the rows themselves has its turns ahead of all actions.
+    const isEarly = timing === "BEFORE" && table === "p";
+    for (const way of WAYS) {
+      expect(await minnowRuns(way, setup, sql, tables), way).toMatchObject(expected);
+      const swap = await minnowRuns(way, setup, "UPDATE p SET k = 30 - k WHERE id < 3", tables);
+      expect(swap.state, way).toBe(isEarly ? "ok" : "0A000");
+      if (!isEarly) expect(swap.rows, way).toEqual(swap.before);
+    }
+  });
+});
+
 /** Triggers that touch the children, the parent and a third table; those of the child fire for both. */
 const SIDES = {
   "no trigger": [],

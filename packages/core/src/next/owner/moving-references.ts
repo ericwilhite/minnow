@@ -15,7 +15,7 @@
 import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { TriggerBody, TriggerDef, TriggerEvent } from "../access/trigger-def.js";
 import type { PhysicalPlan } from "../ir/ir.js";
-import { sequencesMeet, sequenceUse } from "./sequence-order.js";
+import { defaultSequences, sequencesMeet, sequenceUse } from "./sequence-order.js";
 
 export interface Write {
   readonly tableId: number;
@@ -183,6 +183,9 @@ function touch(catalog: CatalogView, part: Part, write: Write) {
       const action = event === "delete" ? fk.onDelete : updateAction(fk);
       part.reads.add(child.id);
       if (action === "restrict" || action === "noAction") return [];
+      if (action === "setDefault")
+        for (const id of defaultSequences(catalog, child, fk.columnIds))
+          part.sequences.advanced.add(id);
       const next: Write =
         event === "delete" && action === "cascade"
           ? { tableId: child.id, event, assigned: null }

@@ -103,6 +103,26 @@ function defaultUsesSequence(table: TableDef, columnIds: readonly number[]): boo
 }
 
 /**
+ * The sequences that DEFAULT of these columns may use: each one whose name stands in the stored text,
+ * and all of them if none does.
+ */
+export function defaultSequences(
+  { sequences }: CatalogView,
+  table: TableDef,
+  columnIds: readonly number[],
+): number[] {
+  return table.columns
+    .filter(({ id }) => columnIds.includes(id) && defaultUsesSequence(table, [id]))
+    .flatMap(({ identitySequence, defaultSql }) => {
+      if (identitySequence !== null) return [identitySequence];
+      const named = sequences.filter(({ name }) =>
+        defaultSql?.includes(name.replaceAll("'", "''")),
+      );
+      return (named.length > 0 ? named : sequences).map(({ id }) => id);
+    });
+}
+
+/**
  * Whether the BEFORE triggers of `plan`'s rows, with everything their bodies fire in turn, use a
  * sequence that the statement's input uses too (what it computes for a row later, such as the
  * assignments of ON CONFLICT, is in turn anyway). `lowered` answers null for a body that cannot
