@@ -97,6 +97,28 @@ for (const [store, seconds] of [
       });
     });
 
+// Just less than the 15 s of the first try, so the second tab waits for as long as a tab can.
+for (const store of ["opfs", "indexeddb"] as const)
+  test(`${store}: a tab waits without an error for another one whose worker file needs 14.5 s`, async ({
+    context,
+  }) => {
+    test.setTimeout(60_000);
+    await withApp(context, store, current, async (app) => {
+      app.site.slow.set(current.worker, 14_500);
+      const opened = Date.now();
+      for (const tab of ["a", "b"]) await app.open(tab, { work: "write" });
+      for (const tab of ["a", "b"]) await app.answers(tab, current, 40_000);
+      note(
+        "first answers, ms",
+        ["a", "b"].map((tab) => firstAnswer(app, tab, opened)),
+      );
+      note("starts of the worker", startsOf(app, current));
+      for (const tab of ["a", "b"])
+        expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
+      await app.audit("a", [current]);
+    });
+  });
+
 for (const store of ["opfs", "indexeddb"] as const) {
   for (const [what, builds] of [
     ["speaks another protocol", () => [current, otherProtocol]],
@@ -273,6 +295,7 @@ for (const store of ["opfs", "indexeddb"] as const) {
         );
         for (const tab of tabs) note(`told to ${tab}`, told(app, tab, opened));
         expect(answered(), "both tabs work in the end").toBe(true);
+        for (const tab of tabs) expect.soft(told(app, tab, opened), `told to ${tab}`).toEqual([]);
         expect(startsOf(app, current), "starts of the worker").toBeLessThanOrEqual(4);
         await app.audit("seen", [current]);
       });
