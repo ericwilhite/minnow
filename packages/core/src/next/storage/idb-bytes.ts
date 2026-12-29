@@ -609,7 +609,7 @@ export class ByteStore {
   }
 
   /**
-   * Removes several sorted, pairwise-disjoint non-empty ranges in one transaction. In lazy mode,
+   * Removes several pairwise-disjoint ranges, in any order, in one transaction. In lazy mode,
    * probes all ranges starting before `this.end` concurrently in one round-trip, skips empty
    * ranges with zero deletes, and clears only non-empty ranges serially via `inOrder`.
    */

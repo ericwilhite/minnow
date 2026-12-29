@@ -148,16 +148,16 @@
  * The fixed startup minimum must fit the cap. Writers stage nothing else: `append`
  * copies parts into the write slab, which one builder holds at a time, so a builder's consecutive
  * appends become writes of up to 1 MiB (a chunk of 32 pages costs one or two platform writes, not
- * 32). When another builder appends, the slab is written out and the partial last sector
- * (< 4 KiB, since the store writes at `DATA_ALIGN` offsets) is kept with its builder; so
- * builders that alternate page by page cost one platform write per page, plus at most one
- * rewritten sector per switch. That costs 2–9× a commit's flush time for a 200-column group on
- * Chromium and Firefox (measured on OPFS), so a writer that interleaves builders passes a
- * `budget` to `beginWrite`: each builder then stages up to 256 KiB of its own (charged to the
- * budget until its seal or abort) and writes its aligned prefix as that fills. Measured on OPFS
- * (200 columns × 8 pages of 32 KiB): own buffers bring Chromium and WebKit to parity with
- * sequential writes; Firefox stays ~18% over sequential (its per-call cost). Larger per-column
- * batching would break the page writer's ≤ 16 MiB working-set target for 200 columns.
+ * 32). When another builder appends, the slab's whole sectors are written out and the partial last
+ * one (< 4 KiB, since the store writes at `DATA_ALIGN` offsets) stays in memory with its builder,
+ * until that builder's next append or its seal; so builders that alternate page by page cost one
+ * platform write per page and write no sector twice. That costs 2–9× a commit's flush time for a
+ * 200-column group on Chromium and Firefox (measured on OPFS), so a writer that interleaves
+ * builders passes a `budget` to `beginWrite`: each builder then stages up to 256 KiB of its own
+ * (charged to the budget until its seal or abort) and writes its aligned prefix as that fills.
+ * Measured on OPFS (200 columns × 8 pages of 32 KiB): own buffers bring Chromium and WebKit to
+ * parity with sequential writes; Firefox stays ~18% over sequential (its per-call cost). Larger
+ * per-column batching would break the page writer's ≤ 16 MiB working-set target for 200 columns.
  *
  * ## Async, cancellation, errors
  * - Methods that touch storage are async; everything else (`beginWrite`, `open`, `pin`, `peek`,
