@@ -43,6 +43,8 @@ export class ReservedGrant implements Grant {
   /** Bytes of the loans that are out, and the part of them that the progress lane backs. */
   #loaned = 0;
   #loanExtra = 0;
+  /** The fixed credit that the loans count on: `#unpromised` leaves it to them. */
+  #promised = 0;
   #extraAllowedBytes = 0;
   #reclaim: ((bytes: number) => unknown) | null = null;
   constructor(
@@ -115,7 +117,10 @@ export class ReservedGrant implements Grant {
   get lendable(): number | undefined {
     return this.progress === null
       ? this.extra.lendable
-      : this.progress.available + Math.max(0, this.#credit - this.#used);
+      : this.progress.available + this.#unpromised();
+  }
+  #unpromised(): number {
+    return Math.max(0, this.#credit - this.#used - this.#promised);
   }
   allocate(bytes: number): boolean {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
@@ -250,29 +255,42 @@ export class ReservedGrant implements Grant {
       if (this.#closed) return Promise.reject(new GrantClosedError(this.label));
       // The existing unused minimum already covers part of this bounded step. Only its
       // shortfall needs the separately admitted progress lane.
-      const additional = Math.max(0, bytes - (this.#credit - this.#used));
-      return this.progress.borrow(additional, signal).then((loan) => {
-        if (this.#closed || signal?.aborted) {
-          loan.repay();
-          signal?.throwIfAborted();
-          throw new GrantClosedError(this.label);
-        }
-        // A local loan can be backed entirely by unused fixed credit. It must still be visible to
-        // callers' repay guards.
-        this.#loanExtra += additional;
-        this.#loaned += bytes;
-        let repaid = false;
-        return {
-          bytes,
-          repay: () => {
+      const promised = Math.min(bytes, this.#unpromised()),
+        additional = bytes - promised;
+      this.#promised += promised;
+      const broken = (): void => {
+        if (!this.#closed) this.#promised -= promised;
+      };
+      return this.progress.borrow(additional, signal).then(
+        (loan) => {
+          if (this.#closed || signal?.aborted) {
             loan.repay();
-            if (repaid || this.#closed) return;
-            repaid = true;
-            this.#loanExtra -= additional;
-            this.#loaned -= bytes;
-          },
-        };
-      });
+            broken();
+            signal?.throwIfAborted();
+            throw new GrantClosedError(this.label);
+          }
+          // A local loan can be backed entirely by unused fixed credit. It must still be visible to
+          // callers' repay guards.
+          this.#loanExtra += additional;
+          this.#loaned += bytes;
+          let repaid = false;
+          return {
+            bytes,
+            repay: () => {
+              loan.repay();
+              if (repaid || this.#closed) return;
+              repaid = true;
+              this.#loanExtra -= additional;
+              this.#loaned -= bytes;
+              this.#promised -= promised;
+            },
+          };
+        },
+        (error: unknown) => {
+          broken();
+          throw error;
+        },
+      );
     }
     return this.extra.borrow(bytes, signal);
   }
@@ -347,6 +365,7 @@ export class ReservedGrant implements Grant {
     this.progress?.close();
     this.#loaned = 0;
     this.#loanExtra = 0;
+    this.#promised = 0;
     if (this.leased) {
       if (this.extra.allocated > 0) this.extra.free(this.extra.allocated);
       const idle = this.extra.held - this.extra.loaned;
