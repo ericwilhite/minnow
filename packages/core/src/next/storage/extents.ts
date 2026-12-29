@@ -392,6 +392,11 @@ export interface ReadOptions {
    * coalescing uses the store's already charged fixed scratch, with no gap/rounding debt.
    * Default true preserves ordinary cache admission. Overrides once/reuseBuffers geometry. */
   readonly retain?: boolean;
+  /**
+   * Nothing needs these blobs yet, and `budget` is memory the caller can do without. A reader that
+   * admits required reads from credit of its own (exec/read-step.ts) leaves that credit alone.
+   */
+  readonly ahead?: boolean;
 
   /** Charged for every byte the lease holds, cached or not, until `release`. */
   readonly budget: ByteBudget;

@@ -6,7 +6,7 @@
  *    self-healing (missing entries, orphan entries, catalog-invalid secondary indexes, reopen
  *    durability, atomicity/rollback, and governor memory return).
  * 3. Shared leaf error module (`storage-errors.ts`) single class identity & wire round-trip.
- * 4. Public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openOwner` and
+ * 4. Public `DEFAULT_MEMORY_LIMIT_BYTES` (512 MiB) in `openOwner` and
  *    `startNativeOwnerHost`.
  */
 import { describe, expect, it, vi } from "vitest";
@@ -783,8 +783,8 @@ describe("shared storage-errors.ts leaf module single class identity", () => {
 });
 
 describe("B4b DEFAULT_MEMORY_LIMIT_BYTES in native-boot", () => {
-  it("defaults openOwner memoryLimitBytes to DEFAULT_MEMORY_LIMIT_BYTES (256 MiB) when omitted", async () => {
-    expect(DEFAULT_MEMORY_LIMIT_BYTES).toBe(256 * 1024 * 1024);
+  it("defaults openOwner memoryLimitBytes to DEFAULT_MEMORY_LIMIT_BYTES (512 MiB) when omitted", async () => {
+    expect(DEFAULT_MEMORY_LIMIT_BYTES).toBe(512 * 1024 * 1024);
     const backend = new MemoryBackend();
     const owner = await openOwner({ backend });
     const channel = new MessageChannel();

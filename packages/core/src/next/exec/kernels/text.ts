@@ -249,7 +249,7 @@ export class VarlenTextOut {
       this.#bytes = EMPTY;
       this.#data.bytes = EMPTY;
       this.#values.fill(null);
-      if (size > 0) arena.give(size);
+      if (size > 0) arena.giveVarlen(size);
     });
   }
 
@@ -258,14 +258,14 @@ export class VarlenTextOut {
     if (size > MAX_TEXT_OUTPUT_BYTES) return false;
     if (!this.#arena.exactVarlenGrowth) size = Math.max(size, 2 * this.#bytes.length);
     try {
-      this.#arena.take(size);
+      this.#arena.takeVarlen(size);
     } catch (error) {
       if (error instanceof ExpressionMemoryError) return false;
       throw error;
     }
     const grown = new Uint8Array(size);
     if (kept > 0) grown.set(this.#bytes.subarray(0, kept));
-    if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+    if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
     this.#bytes = grown;
     this.#data.bytes = grown;
     return true;
@@ -354,8 +354,8 @@ export class VarlenTextOut {
         const size = this.#arena.exactVarlenGrowth
           ? total
           : Math.max(total, 2 * this.#bytes.length);
-        this.#arena.take(size);
-        if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+        this.#arena.takeVarlen(size);
+        if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
         this.#bytes = new Uint8Array(size);
         this.#data.bytes = this.#bytes;
       }
@@ -1134,7 +1134,7 @@ class ExtremumNode implements Compiled {
       arena.onVarlenRetire(() => {
         const size = this.#bytes.length;
         this.#bytes = EMPTY;
-        if (size > 0) arena.give(size);
+        if (size > 0) arena.giveVarlen(size);
       });
       arena.take(4 * (capacity + 1));
       this.#offsets = new Int32Array(capacity + 1);
@@ -1211,8 +1211,8 @@ class ExtremumNode implements Compiled {
         const size = this.#arena.exactVarlenGrowth
           ? total
           : Math.max(total, 2 * this.#bytes.length);
-        this.#arena.take(size);
-        if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+        this.#arena.takeVarlen(size);
+        if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
         this.#bytes = new Uint8Array(size);
       }
       let at = 0;

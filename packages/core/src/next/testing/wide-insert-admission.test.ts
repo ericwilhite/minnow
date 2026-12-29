@@ -151,7 +151,7 @@ async function run(inserts: readonly Insert[]): Promise<Outcome[]> {
 }
 
 it("refuses a statement whose fixed buffers could never fit beside its writer, without waiting", async () => {
-  const [outcome] = await run([{ form: "select", width: 2 * MiB, copies: 3 }]);
+  const [outcome] = await run([{ form: "select", width: 2 * MiB, copies: 4 }]);
   expect(outcome?.refused?.label).toMatch(/\/fixed-buffers$/);
 }, 60_000);
 

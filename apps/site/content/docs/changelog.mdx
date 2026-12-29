@@ -291,9 +291,10 @@ written by 0.x or a beta are refused and left unchanged.
   `MinnowDatabaseClient` method, and `catalog()` returns the typed `SchemaCatalog`. New exported types:
   `SnapshotExportProgress`, `SnapshotImportProgress`, and `ConnectionRefusedReason` (the type of
   `ConnectionRefusedError.reason`). The published type declarations compile with `skipLibCheck: false`.
-- **Smaller default memory cap on phones (`@minnowdb/core`).** The default `memoryLimitBytes` is
-  64 MiB on devices that report 2 GB of memory or less, 128 MiB at 4 GB or less, and 256 MiB
-  otherwise. A value you pass always wins.
+- **Larger default memory cap (`@minnowdb/core`).** The default `memoryLimitBytes` is
+  128 MiB on devices that report 2 GB of memory or less, 256 MiB at 4 GB or less, and 512 MiB
+  otherwise (it was 256 MiB in the betas). Live queries keep their rows on the page under a second
+  limit of the same size. A value you pass always wins. See [memory](/docs/engine/memory).
 - **No renders for results that did not change (`@minnowdb/core`).** A commit to a column your live query
   does not select, or a `store.refresh()` with the same result, keeps the snapshot and calls no
   subscriber. A live query that is `ready` stays `ready` while `refresh()` runs it again. See
@@ -468,6 +469,10 @@ written by 0.x or a beta are refused and left unchanged.
   `UNION`, `INTERSECT`, or `EXCEPT` over `BIGINT` or time values did not fit in memory, one group could
   come back as several, each with a part of its rows.
 - **Wrong rows without an error (`@minnowdb/core`).** Each of these now returns PostgreSQL's rows:
+  - `ROLLUP`, `CUBE`, and `GROUPING SETS` with a subquery in `WHERE` or `ON`, such as
+    `WHERE (SELECT COUNT(*) FROM ...) > 1`, or over an inner join with more than one condition, such as
+    `ON u.id = t.id AND u.k = t.k` or `USING (id, k)`. Only the first set of groups left out the rows
+    that the condition leaves out, so the totals counted too many rows.
   - `SELECT DISTINCT` of an `EXISTS (SELECT * ...)` with more `EXISTS` inside it.
   - Names that differ only in case, and an alias that is used again inside a subquery or a join.
   - Conditions with a subquery on renamed columns, or on a column with a dot in its name.
@@ -610,6 +615,31 @@ written by 0.x or a beta are refused and left unchanged.
   makes sure that what it found is on disk.
 - **Repeated sequence values (`@minnowdb/core`).** After a storage error at one exact moment, `nextval()`
   and generated keys could give out the same values again. They no longer do.
+- **Joins with a text condition under memory pressure (`@minnowdb/core`).** A join condition that builds
+  text, such as `a.s = 'x' || b.n::text`, could fail with `53200` for a few bytes while other queries
+  held the memory. So could `round()` and `trunc()` of numbers past 15 digits in such a condition. They
+  now use the room the join has reserved.
+- **Recursive `UNION` too large for the memory cap (`@minnowdb/core`).** The `MemoryAdmissionError` could
+  have `overCap: false`, which says that a later try can succeed. It is now `true` when no other work
+  holds the memory.
+- **Queries with many joins were refused for memory (`@minnowdb/core`).** One wide table, or one JSON
+  object built from a joined row, made every operator of the query reserve room for its widest row.
+  Some queries with 15 or more joins then failed with `53200` over small and even empty tables. Each
+  operator now reserves room for the rows it reads, and a scan of a small table no longer reserves a
+  whole batch.
+- **Smaller buffers when a query needs many (`@minnowdb/core`).** The inputs that a join or a `UNION`
+  reads one after the other now use the same memory. A query with many joins starts them with small
+  buffers, which grow with the rows, and its scans read smaller batches before the query is refused. A
+  subquery that finds no memory because its own query holds it no longer fails: the query starts again
+  and computes the subquery first.
+- **Wide rows under small memory caps (`@minnowdb/core`).** A query over rows of hundreds of kilobytes
+  could run at one memory cap and fail with `53200` at some larger caps below 64 MiB. A query that runs
+  alone at one cap now runs at every larger one.
+- **Queries that repeat a subquery (`@minnowdb/core`).** A filter with many conditions that contain the
+  same `EXISTS` or `IN` subquery made the query reserve memory for each copy, and failed with `53200`
+  even over empty tables. The groups, distinct rows, and windows that a query repeats are now one part
+  of its plan, with one reservation, and run once. Rows that do not fit a sixteenth of the memory cap go
+  to temporary storage; before, each place that used them computed them again.
 - **Waits without end under a small memory cap (`@minnowdb/core`).** Large `UPDATE`s, `DELETE`s, and
   upserts, and `COMMIT`, `nextval()`, `CREATE TABLE ... AS`, and `TRUNCATE` beside other statements, could
   wait for memory that would never be freed. They now finish, or fail with `MemoryAdmissionError`

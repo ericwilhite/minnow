@@ -224,6 +224,8 @@ export interface TableSnapshot {
   readonly columns: readonly ColumnDef[];
   /** Rows visible and not deleted in this view, exactly. */
   readonly liveRowCount: number;
+  /** Rows its segments hold in this view, deleted ones included. */
+  readonly storedRowCount?: number;
   /** In row-id order; `segments[i].index === i` is the locator segment. */
   readonly segments: readonly Segment[];
   /** Export-only traversal: at most one temporary segment/root alive, released on advance/close.

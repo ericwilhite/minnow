@@ -286,6 +286,8 @@ export interface LateFetchContext {
   readonly onPipeline: () => void;
   readonly readTable?: () => TableSnapshot | Promise<TableSnapshot>;
   readonly boundedMemory?: boolean;
+  /** Free memory for pages read ahead (`TableScanOptions.admitAhead`). */
+  readonly admitAhead?: TableScanOptions["admitAhead"];
 }
 
 export class LateFetchOperator implements Operator {
@@ -571,6 +573,7 @@ export class LateFetchOperator implements Operator {
         reads: context.reads === directChunkReads ? chunkReads : context.reads,
         ...(onePass ? { pageOnce: true } : {}),
         budget: context.grant,
+        ...(context.admitAhead === undefined ? {} : { admitAhead: context.admitAhead }),
         context: { ...context.compile, input: context.types },
         targetBytes: context.targetBytes,
         boundedMemory: context.boundedMemory === true,

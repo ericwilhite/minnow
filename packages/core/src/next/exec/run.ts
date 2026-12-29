@@ -29,7 +29,9 @@ import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
+  BehindOwnWorkError,
   BesideOthersError,
+  Governor,
   STORAGE_FULL_HOLDS,
   type CallerHoldings,
   type Grant,
@@ -39,7 +41,13 @@ import {
   type StatementHoldings,
 } from "../memory/governor.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
-import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
+import {
+  baseGovernor,
+  PreparationGovernor,
+  PreparationWouldWait,
+  preparationGovernor,
+} from "./preparation.js";
+import { TurnPool, type Turns } from "./turns.js";
 import {
   CardinalityError,
   ExecutionError,
@@ -60,6 +68,7 @@ import type {
 import {
   integerParameter,
   nullParameter,
+  parameterFootprint,
   prepareParameters,
   needsParameterSizing,
   PARAMETER_SIZING_BYTES,
@@ -76,12 +85,13 @@ import {
   returnIdleOnReclaim,
 } from "./admission.js";
 import type { CteRows } from "./cte-rows.js";
-import type { SharedRows } from "./shared-rows.js";
+import type { PageRows } from "./page-attempt.js";
 import { accountsOf, DeferredGrant, deferredResultAllocator } from "./deferred-grant.js";
 import { ReadStep } from "./read-step.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { DENY_ALL, MAX_BLOB_BYTES } from "../access/space.js";
 import { refusedReadBytes } from "../page/read-ahead.js";
+import { admitSpare } from "../page/columns-ahead.js";
 import { StepLoans } from "../memory/step-loans.js";
 import {
   aggregateLaneBytes,
@@ -102,6 +112,45 @@ function progressCopies(rel: OperatorIdentity): number {
 
 /** Operators that borrow the memory of one row that does not fit their buffers. */
 const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
+
+/** Bytes of values that an aggregate's input expressions make, beyond the sources' own. */
+export interface ExpressionEnvelope {
+  readonly bytes: number;
+  /** Copies of a repeated group key in one row: of a parameter's value, and of a source's. */
+  readonly multiplicity: number;
+  readonly sourceMultiplicity: number;
+}
+/** The rows that can reach one operator: those of the sources and aggregates under it. */
+export interface OperatorInputs {
+  /** The largest `ReadBound.progress` under it. */
+  readonly progress: number;
+  /** Null without an aggregate in or under it. */
+  readonly expressions: ExpressionEnvelope | null;
+  /** The step of a row that a projection under it widened (exec/expansion.ts), else 0. */
+  readonly expanded: number;
+  /** Every value in them is one a source stores, so `progress` bounds it. */
+  readonly stored: boolean;
+}
+
+/** The rows that the producer a phase restores hands to the operators over it. */
+export interface RestoredRows {
+  /** The producer and every operator over it. */
+  readonly over: ReadonlySet<number>;
+  /** The envelope (`ReadBound.progress`) of the widest row it measured; null when it can not tell. */
+  readonly progress: number | null;
+  /** The step of the widest row that an operator over it saved. */
+  readonly saved: number;
+  /** The step of the widest row that any projection of the plan makes. */
+  readonly expanded: number;
+}
+
+/** The least step of a join with compact buffers: a page it reads back and the pairs it makes. */
+const COMPACT_JOIN_STEP_BYTES = 256 * 1024;
+/**
+ * What such a join holds beside the copies of one wide row: the page the row is read from, and the
+ * row's table and pairs. The full buffers have the room for it.
+ */
+const COMPACT_JOIN_FIXED_BYTES = 128 * 1024;
 
 interface Reservation {
   readonly rel: OperatorIdentity;
@@ -146,8 +195,8 @@ export type Program = ((runtime: QueryRuntime, sink: ProgramSink) => MaybePromis
 export interface InitPlanSlot {
   readonly vector: FlatVector;
   readonly bytes: number;
-  /** The rows of a shared plan (exec/shared-rows.ts), when they are kept. */
-  readonly rows?: SharedRows;
+  /** The rows of an attempt at a page (exec/page-attempt.ts), when they are kept. */
+  readonly rows?: PageRows;
   /** The rows of a CTE computed once (exec/cte-rows.ts). */
   readonly cte?: CteRows;
 }
@@ -430,14 +479,14 @@ export class QueryRuntime {
     };
     return this.initPlanValue(slot) === undefined ? this.resolveInitPlan(slot).then(kept) : kept();
   }
-  /** A plan several operators share: `run` computes it, once one of them asks (`sharedRows`), or
-   * a CTE's (`cteRows`). */
-  registerSharedPlan(slot: number, run: () => Promise<void>): void {
+  /** An attempt at a page, or the plan of a CTE: `run` computes it once an operator asks for its
+   * rows (`pageRows`, `cteRows`). */
+  registerRowsPlan(slot: number, run: () => Promise<void>): void {
     (this.#pendingInitPlans ??= new Map()).set(slot, run);
   }
-  /** The rows of shared plan `slot`, computed on the first call; null when they are not kept. */
-  sharedRows(slot: number): MaybePromise<SharedRows | null> {
-    const kept = (): SharedRows | null => {
+  /** The rows of page attempt `slot`, computed on the first call; null when they are not kept. */
+  pageRows(slot: number): MaybePromise<PageRows | null> {
+    const kept = (): PageRows | null => {
       const rows = this.initPlanValue(slot)?.rows;
       return rows?.kept === true ? rows : null;
     };
@@ -483,7 +532,7 @@ export class QueryRuntime {
       }
       return Promise.reject(new RangeError(`InitPlan slot ${String(slot)} is not registered`));
     }
-    const work = runner().finally(() => {
+    const work = this.#beside(slot, runner()).finally(() => {
       this.#initPlanInFlight?.delete(slot);
       if (this.#initPlanSlots?.has(slot) === true) {
         this.#pendingInitPlans?.delete(slot);
@@ -492,6 +541,32 @@ export class QueryRuntime {
     });
     (this.#initPlanInFlight ??= new Map()).set(slot, work);
     return work;
+  }
+  /**
+   * Whether this plan can start over: an inner plan refused memory beside it then fails with
+   * `InnerPlanRefused`, and is computed before this plan takes memory of its own (`computeFirst`).
+   */
+  startsOver = false;
+  #beside(slot: number, work: Promise<void>): Promise<void> {
+    return work.catch((error: unknown) => {
+      if (!refusedMemory(error)) throw error;
+      // Another inner plan waits for this one: it gives its memory back and has it computed first.
+      if (this.hasActiveInitPlans()) throw new NestedInitPlanWouldWait(slot);
+      throw this.startsOver ? new InnerPlanRefused(this, slot, error) : error;
+    });
+  }
+  /** Done when the inner plans are known, before anything is sized or asked for (`computeFirst`). */
+  beforeSizing: (() => Promise<void>) | null = null;
+  /** Has the inner plans at `slots` computed while this plan holds nothing, then goes on with `next`. */
+  computeFirst(slots: Iterable<number>, next?: () => Promise<void>): void {
+    const first = [...slots];
+    if (first.length === 0) return;
+    this.beforeSizing = async () => {
+      this.startsOver = false;
+      for (const slot of first) await this.resolveInitPlan(slot);
+      this.startsOver = true;
+      await next?.();
+    };
   }
   setInitPlanValue(
     slot: number,
@@ -508,6 +583,10 @@ export class QueryRuntime {
       for (const account of accountsOf(grant)) this.#grants.push(account);
     }
     if (cleanup !== undefined) (this.#initPlanCleanups ??= []).push(cleanup);
+  }
+  /** The grants of the inner plans' values. */
+  get keptRows(): readonly Grant[] {
+    return this.#initPlanGrants?.flatMap(accountsOf) ?? [];
   }
   #getFtsSlotSet(): ReadonlySet<number> | null {
     if (this.#ftsSlotSet === undefined) {
@@ -548,7 +627,23 @@ export class QueryRuntime {
   #window = 0;
   #readBytes = 0;
   #progressBytes = 0;
+  /** The least row envelope of a statement whose parameters are parsed as JSON documents. */
+  #documentProgress = 0;
   #savedProgressBytes = 0;
+  #savedSteps: ReadonlyMap<number, number> | null = null;
+  #restored: RestoredRows | null = null;
+  #operatorInputs: ReadonlyMap<number, OperatorInputs> | null = null;
+  /**
+   * The joins this execution runs with compact buffers (`HashJoinSpec.compact`). One that reads
+   * stored values alone reserves the step that its widest row needs, instead of 1 MiB at least.
+   */
+  readonly compactJoins = new Set<number>();
+  /** The others do so too: else the plan is over what admission can ever grant. */
+  leastJoinSteps = false;
+  /** Whether every value that reaches operator `id` is one a source stores. */
+  readsStoredValues(id: number): boolean {
+    return this.#operatorInputs?.get(id)?.stored === true;
+  }
   #resultProgressOverride: number | null = null;
   #resultOwnedMinimum = false;
   #resultCopies = 1;
@@ -735,7 +830,16 @@ export class QueryRuntime {
     this.#nonRetainingReads = false;
     this.#readBytes = 0;
     this.#progressBytes = 0;
+    this.#documentProgress = 0;
     this.#savedProgressBytes = 0;
+    this.#savedSteps = null;
+    this.#restored = null;
+    this.#operatorInputs = null;
+    this.compactJoins.clear();
+    this.leastJoinSteps = false;
+    this.smallerBatches = 1;
+    this.#expressions = null;
+    this.#turns = null;
     this.#resultCopySourceProgress = null;
     this.#resultRowProgress = null;
     this.#resultProgressOverride = null;
@@ -880,13 +984,17 @@ export class QueryRuntime {
               ? this.#operatorLiteralBytes + 4096 + 256 * this.plan.columns.length
               : 0,
           ),
-          this.#resultCopies,
-          this.#resultCopySourceProgress ?? this.#progressBytes,
-          this.#resultCopies,
-          // Payload bounds exclude the binding-only UTF16 slice. Delivery must
-          // independently fund frame metadata, fixed arrays, arena overlap and
-          // promotions, including each field's minimum 64-byte arena.
-          resultRowOverheadBytes(this.plan.columns.length) + 64 * this.plan.columns.length,
+          {
+            read: this.#resultCopySourceProgress ?? this.#planRead(),
+            saved: this.#savedProgressBytes,
+            expressions: this.#expressions,
+            copies: this.#resultCopies,
+            // Payload bounds exclude the binding-only UTF16 slice. Delivery must
+            // independently fund frame metadata, fixed arrays, arena overlap and
+            // promotions, including each field's minimum 64-byte arena.
+            fixedBytes:
+              resultRowOverheadBytes(this.plan.columns.length) + 64 * this.plan.columns.length,
+          },
         )
       : // A JSON checkpoint bounds its complete serialized row, including repeated aliases.
         // Only an input/source envelope needs the separate logical copy multiplier.
@@ -956,16 +1064,50 @@ export class QueryRuntime {
   finishFastReservation(): void {
     if (this.governor instanceof PreparationGovernor) this.governor.finish();
   }
-  readMinimum(bytes: number, progress: number, savedProgress = 0): void {
+  /**
+   * The read step and the row envelope of the plan. `inputs` narrows the envelope of each operator
+   * it names to what reaches that operator; the others get the plan's.
+   */
+  readMinimum(
+    bytes: number,
+    progress: number,
+    savedProgress = 0,
+    inputs: ReadonlyMap<number, OperatorInputs> | null = null,
+  ): void {
     this.#readBytes = bytes;
     this.#progressBytes = progress;
     this.#savedProgressBytes = savedProgress;
+    this.#operatorInputs = inputs;
+    this.#knownWidths.clear();
+    this.#savedSteps = null;
+    this.#restored = null;
+  }
+  /**
+   * `readMinimum` for a phase, over the inputs the statement was sized with. Its operators read the
+   * rows they already had room for, so each keeps its step. Only those that `restored` reaches can
+   * need more: its widest row was an estimate then, and is measured now.
+   */
+  phaseMinimum(
+    bytes: number,
+    progress: number,
+    savedProgress: number,
+    restored: RestoredRows,
+  ): void {
+    this.#readBytes = bytes;
+    this.#progressBytes = progress;
+    this.#savedProgressBytes = savedProgress;
+    this.#knownWidths.clear();
+    this.#savedSteps = this.#operatorProgress;
+    this.#restored = restored;
   }
   readPages(pages: Snapshot["pages"]): Snapshot["pages"] {
     return this.#readBytes === 0
       ? pages
       : (this.#readStep?.reader(pages, this.#nonRetainingReads) ?? pages);
   }
+  /** Free memory for the pages this query's scans read ahead (`TableScanOptions.admitAhead`). */
+  readonly admitAhead = (bytes: number, giveBack: () => void): Grant | null =>
+    admitSpare(this.governor, `query#${String(this.request.queryId)}/read-ahead`, bytes, giveBack);
   readBoundary(): void {
     this.#readStep?.beforeDownstream();
   }
@@ -987,21 +1129,41 @@ export class QueryRuntime {
   }
   /** The retained sources read ordinary batches: they were kept before memory was short. */
   fullBatches = false;
+  /** Scans take batches this many times smaller than usual: the plan has no room for those. */
+  smallerBatches = 1;
+  /** What the parameters will take (`requiredBytes`). */
+  #inputs: Omit<ParameterBinding, "bind"> | null = null;
   /** Exact row count of an explicitly retained source, never a pruning certificate. */
   residentSourceRows(tableId: number): number | null {
     return this.#sourceRecipes?.get(tableId)?.table.liveRowCount ?? null;
   }
+  #storedRows: Map<number, number | null> | null = null;
+  /**
+   * The rows the table's segments hold, deleted ones included; null when it takes a read to know.
+   * As the first caller found it: the sizing and the read of a scan take the same target, whatever
+   * becomes cached between them.
+   */
+  storedRows(tableId: number): number | null {
+    const kept = this.#storedRows?.get(tableId);
+    if (kept !== undefined) return kept;
+    const rows = this.#knownRows(tableId, (table) => table.storedRowCount ?? null);
+    (this.#storedRows ??= new Map()).set(tableId, rows);
+    return rows;
+  }
   /** Exact live row count when available synchronously from a retained or cached table view. */
   knownSourceRows(tableId: number): number | null {
-    const retained = this.#sourceRecipes?.get(tableId)?.table.liveRowCount;
-    if (retained !== undefined) return retained;
+    return this.#knownRows(tableId, (table) => table.liveRowCount);
+  }
+  #knownRows(tableId: number, count: (table: TableSnapshot) => number | null): number | null {
+    const retained = this.#sourceRecipes?.get(tableId)?.table;
+    if (retained !== undefined) return count(retained);
     try {
       const table = this.view.table(tableId, { budget: DENY_ALL });
       if (table instanceof Promise) {
         void table.catch(() => undefined);
         return null;
       }
-      return table.liveRowCount;
+      return count(table);
     } catch {
       return null;
     }
@@ -1263,10 +1425,7 @@ export class QueryRuntime {
   sourceSafeFloatMask(id: number): number {
     return this.#readBounds?.get(id)?.safeFloatMask ?? 0;
   }
-  #expressionProgress = 0;
-  #expressionMultiplicity = 1;
-  #sourceMultiplicity = 1;
-  #parameterProgress = false;
+  #expressions: ExpressionEnvelope | null = null;
   #operatorLiteralBytes = 0;
   #operatorParameterColumns: Map<number, number> | null = null;
   #operatorCopies: Map<number, number> | null = null;
@@ -1286,12 +1445,9 @@ export class QueryRuntime {
   aggregateSharedStep(rel: OperatorIdentity): boolean {
     return this.#sharedAggregateSteps?.has(rel.id) === true;
   }
-  /** Complete variable-output envelope; ordinary project/filter leave it at zero. */
-  progressEnvelope(bytes: number, multiplicity = 1, sourceMultiplicity = multiplicity): void {
-    this.#expressionProgress = bytes;
-    this.#expressionMultiplicity = multiplicity;
-    this.#sourceMultiplicity = sourceMultiplicity;
-    this.#parameterProgress = true;
+  /** Complete variable-output envelope of the plan's aggregates; other plans have none. */
+  progressEnvelope(expressions: ExpressionEnvelope): void {
+    this.#expressions = expressions;
   }
   #helperOnlyProgress: Set<number> | null = null;
   /** This parent allocates fixed shares; all of its borrowers are explicit helpers. */
@@ -1324,25 +1480,34 @@ export class QueryRuntime {
   #stepBytes(
     inputs: number,
     largestInput: number,
-    copies = 1,
-    readProgress = this.#progressBytes,
-    savedCopies = copies,
-    fixedBytes = 0,
+    of: {
+      readonly read: number;
+      readonly saved: number;
+      readonly expressions: ExpressionEnvelope | null;
+      readonly copies?: number;
+      readonly savedCopies?: number;
+      readonly fixedBytes?: number;
+      readonly least?: number;
+    },
   ): number {
+    const { read, saved, expressions, copies = 1, savedCopies = copies, fixedBytes = 0 } = of;
+    const { least = MAX_BLOB_BYTES } = of;
     // ReadBound.progress already covers a complete source prefix, not one cell.
     // Add newly materialized inline/literal/owned-parameter columns; multiply only
     // for repeated group-key positions, never again for the number of source columns.
-    const current = this.#parameterProgress
-      ? readProgress * this.#sourceMultiplicity +
-        this.#expressionProgress +
-        4 * inputs * this.#expressionMultiplicity
-      : Math.max(readProgress, largestInput);
+    const current =
+      expressions === null
+        ? Math.max(read, largestInput)
+        : read * expressions.sourceMultiplicity +
+          expressions.bytes +
+          4 * inputs * expressions.multiplicity;
     // Fixed frame construction costs are funded once per step, whichever payload
     // envelope (a retired producer's saved step or the current one) dominates.
-    return Math.max(
-      MAX_BLOB_BYTES,
-      Math.max(savedCopies * this.#savedProgressBytes, copies * current) + fixedBytes,
-    );
+    return Math.max(least, Math.max(savedCopies * saved, copies * current) + fixedBytes);
+  }
+  /** The plan's whole read envelope: what an operator of unknown inputs, and the result, can get. */
+  #planRead(): number {
+    return Math.max(this.#progressBytes, this.#documentProgress);
   }
   #operatorStepBytes(
     rel: OperatorIdentity,
@@ -1350,17 +1515,77 @@ export class QueryRuntime {
     largestInput: number,
     slots: readonly number[] = [],
   ): number {
+    const own =
+      this.#operatorInputs?.get(rel.id) ?? this.#operatorInputs?.get(rel.profileAs?.id ?? -1);
+    // A step that an earlier phase had is whole: nothing is added to it.
+    const kept = this.#savedSteps?.get(rel.id) ?? 0,
+      expanded = kept > 0 ? 0 : (own?.expanded ?? this.#savedProgressBytes);
+    const restored = this.#restored?.over.has(rel.id) === true ? this.#restored : null;
+    const step = (read: number, expressions: ExpressionEnvelope | null, saved: number): number =>
+      this.#rowStepBytes(rel, inputs, largestInput, slots, {
+        read: Math.max(read, this.#documentProgress),
+        expressions,
+        saved,
+      });
+    if (own === undefined)
+      return Math.max(
+        kept,
+        step(this.#progressBytes, this.#expressions, Math.max(expanded, restored?.saved ?? 0)),
+      );
+    if (restored === null) return Math.max(kept, step(own.progress, own.expressions, expanded));
+    // The widest row of the whole plan is the most any operator is sized for.
+    const widest = step(
+      this.#progressBytes,
+      this.#expressions,
+      Math.max(restored.saved, restored.expanded),
+    );
+    return restored.progress === null
+      ? Math.max(kept, expanded, widest)
+      : Math.max(
+          kept,
+          expanded,
+          Math.min(
+            widest,
+            step(
+              Math.max(own.progress, restored.progress),
+              own.expressions,
+              Math.max(own.expanded, restored.saved),
+            ),
+          ),
+        );
+  }
+  /** The step of an operator over rows of `read`, or of `saved` where that is more. */
+  #rowStepBytes(
+    rel: OperatorIdentity,
+    inputs: number,
+    largestInput: number,
+    slots: readonly number[],
+    of: {
+      readonly read: number;
+      readonly expressions: ExpressionEnvelope | null;
+      readonly saved: number;
+    },
+  ): number {
+    const { read, expressions, saved } = of;
     const copies = this.#operatorCopies?.get(rel.id) ?? progressCopies(rel);
-    const columns = this.#columnProgress?.get(rel.id)?.(slots, largestInput);
-    if (columns !== undefined && columns !== null)
+    const columns = this.#columnWidths(rel.id, slots, largestInput);
+    const compact = this.compactJoins.has(rel.id);
+    const fixedBytes = compact ? COMPACT_JOIN_FIXED_BYTES : 0;
+    // The width of a value that the plan makes is not known: 1 MiB is room for most.
+    const least =
+      compact && (this.leastJoinSteps || this.readsStoredValues(rel.id))
+        ? COMPACT_JOIN_STEP_BYTES
+        : MAX_BLOB_BYTES;
+    if (columns !== null)
       return Math.ceil(
         Math.max(
-          MAX_BLOB_BYTES,
-          this.#savedProgressBytes,
-          copies * (this.#progressBytes / 4 + columns.row + columns.repeated),
+          least,
+          saved + fixedBytes,
+          copies * (read / 4 + columns.row + columns.repeated) + fixedBytes,
         ),
       );
-    if (copies === 1) return this.#stepBytes(inputs, largestInput);
+    if (copies === 1)
+      return this.#stepBytes(inputs, largestInput, { read, saved, expressions, least, fixedBytes });
     // ReadBound.progress and the aggregate expression/parameter envelope already
     // cover FOUR copies. A raw parameter largestSlot does not. Normalize those
     // units before applying this operator's compound bound, and never multiply
@@ -1370,11 +1595,17 @@ export class QueryRuntime {
       Math.max(
         copies * variableColumns * this.#operatorLiteralBytes,
         this.#stepBytes(
-          Math.max(inputs, (largestInput * variableColumns) / this.#expressionMultiplicity),
+          Math.max(inputs, (largestInput * variableColumns) / (expressions?.multiplicity ?? 1)),
           largestInput * variableColumns,
-          this.#parameterProgress ? copies / 4 : copies,
-          this.#parameterProgress ? this.#progressBytes : this.#progressBytes / 4,
-          1,
+          {
+            read: expressions === null ? read / 4 : read,
+            saved,
+            expressions,
+            copies: expressions === null ? copies : copies / 4,
+            savedCopies: 1,
+            least,
+            fixedBytes,
+          },
         ),
       ),
     );
@@ -1383,10 +1614,38 @@ export class QueryRuntime {
     number,
     (slots: readonly number[], largest: number) => { row: number; repeated: number } | null
   > | null = null;
+  /** The widths that each operator's columns were found to have since the last `readMinimum`. */
+  readonly #knownWidths = new Map<
+    number,
+    {
+      readonly slots: readonly number[];
+      readonly largest: number;
+      readonly widths: { row: number; repeated: number } | null;
+    }
+  >();
+  #columnWidths(
+    id: number,
+    slots: readonly number[],
+    largest: number,
+  ): { row: number; repeated: number } | null {
+    const measure = this.#columnProgress?.get(id);
+    if (measure === undefined) return null;
+    const known = this.#knownWidths.get(id);
+    if (
+      known?.largest === largest &&
+      known.slots.length === slots.length &&
+      known.slots.every((bytes, slot) => bytes === slots[slot])
+    )
+      return known.widths;
+    const widths = measure(slots, largest);
+    this.#knownWidths.set(id, { slots, largest, widths });
+    return widths;
+  }
   operatorColumnProgress(
     id: number,
     bound: (slots: readonly number[], largest: number) => { row: number; repeated: number } | null,
   ): void {
+    this.#knownWidths.delete(id);
     (this.#columnProgress ??= new Map()).set(id, bound);
   }
   aggregateProgress(id: number, kind: string, layout: AggregateProgressLayout): void {
@@ -1495,12 +1754,19 @@ export class QueryRuntime {
       return (
         inputs + entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0)
       );
-    const priorProgress = this.#progressBytes;
-    if (jsonParams.minProgress > this.#progressBytes) this.#progressBytes = jsonParams.minProgress;
+    const turns = this.#turns,
+      byNode = turns === null ? null : new Float64Array(turns.size);
+    let operators = 0;
+    const count = (rel: OperatorIdentity, bytes: number) => {
+      if (turns === null || byNode === null) operators += bytes;
+      else byNode[turns.nodeOf(rel.id)] = (byNode[turns.nodeOf(rel.id)] ?? 0) + bytes;
+    };
+    const priorDocuments = this.#documentProgress;
+    this.#documentProgress = Math.max(priorDocuments, jsonParams.minProgress);
     try {
-      let protectedBytes = 0;
       for (const entry of entries) {
         const minimum = entry.minimum + extraFor(entry.rel.id);
+        count(entry.rel, minimum);
         const canBorrow =
           (entry.loanSlots ?? 0) > 0 ||
           this.#stepOwners?.has(entry.rel.id) === true ||
@@ -1514,10 +1780,13 @@ export class QueryRuntime {
         const shared = recipe
           ? aggregateSharedBytes(recipe.layout, recipe.kind, slots, lanes)
           : null;
-        protectedBytes +=
+        count(
+          entry.rel,
           this.#laneBytes(entry.rel, undefined, progress, slots, largestInput, minimum) +
-          (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
+            (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0)),
+        );
       }
+      if (turns !== null && byNode !== null) operators = turns.peak(byNode);
       let result = 0;
       if (this.plan.root.op === "modify" && this.spoolsModifyInput()) {
         // The spooled row's step sits beside the window, not inside it: count both lanes as the
@@ -1530,15 +1799,9 @@ export class QueryRuntime {
           this.#resultStep(inputs, largestInput, slots) +
             (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
         );
-      return (
-        inputs +
-        entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0) +
-        protectedBytes +
-        this.#readBytes +
-        result
-      );
+      return inputs + operators + this.#readBytes + result;
     } finally {
-      this.#progressBytes = priorProgress;
+      this.#documentProgress = priorDocuments;
     }
   }
 
@@ -1682,6 +1945,15 @@ export class QueryRuntime {
     return this.minimumBytes(entries, widths.logical, widths.largest, widths.slotBytes);
   }
 
+  /** What a reservation of `entries` will ask for, with the statement's parameters. */
+  requiredBytes(entries: Parameters<QueryRuntime["minimumBytes"]>[0]): number {
+    const inputs = (this.#inputs ??=
+      this.nativeParameters ?? parameterFootprint(this.plan, this.request.parameters));
+    return (
+      this.boundMinimumBytes(entries, inputs) + inputs.bytes - (inputs.logicalBytes ?? inputs.bytes)
+    );
+  }
+
   #reserveBound(
     entries: readonly Reservation[],
     binding: ParameterBinding,
@@ -1696,8 +1968,7 @@ export class QueryRuntime {
     const jsonParams = this.#jsonParameterWidth(effectiveSlotBytes, effectiveLargest);
     if (jsonSizing !== null && jsonSizing.paramSlots.size > 0) {
       jsonSizing.onWidth(jsonParams.width);
-      if (jsonParams.minProgress > this.#progressBytes)
-        this.#progressBytes = jsonParams.minProgress;
+      this.#documentProgress = Math.max(this.#documentProgress, jsonParams.minProgress);
     }
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
@@ -1728,6 +1999,18 @@ export class QueryRuntime {
       parts.push({ label: `${prefix}/${label}`, minimumBytes, spillable });
       return index;
     };
+    // With turns, what an operator holds is taken of one grant for all of them when it opens.
+    const turns = atomic ? this.#turns : null,
+      byNode = turns === null ? null : new Float64Array(turns.size),
+      later: Array<{ label: string; minimumBytes: number; node: number }> = [];
+    const addShare = (rel: OperatorIdentity, label: string, minimumBytes: number) => {
+      if (turns === null || byNode === null) return add(label, minimumBytes);
+      const node = turns.nodeOf(rel.id);
+      byNode[node] = (byNode[node] ?? 0) + minimumBytes;
+      later.push({ label: `${prefix}/${label}`, minimumBytes, node });
+      return -later.length;
+    };
+    const part = (index: number) => (index < 0 ? later[-index - 1] : parts[index]);
     const parameterPart = add("parameters", binding.bytes);
     const ioPart = add("read-step", atomic ? this.#readBytes : 0);
     const resultParts = atomic
@@ -1764,7 +2047,8 @@ export class QueryRuntime {
           this.#parameterSlotBytes,
           lanes,
         );
-        if (peak !== null) sharedParts.set(entry.rel.id, add(`${key(entry)}/step-peak`, peak));
+        if (peak !== null)
+          sharedParts.set(entry.rel.id, addShare(entry.rel, `${key(entry)}/step-peak`, peak));
       }
     }
     this.#sharedAggregateSteps = sharedParts.size === 0 ? null : new Set(sharedParts.keys());
@@ -1795,11 +2079,17 @@ export class QueryRuntime {
       return {
         entry,
         capacity,
-        base: add(`${key(entry)}/minimum`, entryMinimum),
-        progress: add(`${key(entry)}/progress`, sharedParts.has(entry.rel.id) ? 0 : capacity),
+        base: addShare(entry.rel, `${key(entry)}/minimum`, entryMinimum),
+        progress: addShare(
+          entry.rel,
+          `${key(entry)}/progress`,
+          sharedParts.has(entry.rel.id) ? 0 : capacity,
+        ),
         extra: add(`${key(entry)}/growth`, 0, true),
       };
     });
+    const poolPart =
+      turns === null || byNode === null ? null : add("operators", turns.peak(byNode));
     const resultSaving =
       this.#resultProgressOverride === null
         ? Math.max(
@@ -1831,9 +2121,28 @@ export class QueryRuntime {
       this.dispose(() => {
         for (const grant of grants) if (!retained.has(grant)) grant.close();
       });
-      for (const grant of grants) this.#meter(grant);
+      for (const grant of grants) this.#meter(grant, undefined, true, grant === grants.at(-1));
+      const governor = baseGovernor(this.governor);
+      const pool =
+        turns === null ||
+        byNode === null ||
+        poolPart === null ||
+        grants[poolPart] === undefined ||
+        !(governor instanceof Governor)
+          ? null
+          : new TurnPool(governor, turns, grants[poolPart], byNode);
+      const taken = new Map<number, Grant>();
       const at = (index: number) => {
-        const grant = grants[index];
+        const own = index < 0 ? later[-index - 1] : undefined;
+        let grant = own === undefined ? grants[index] : taken.get(index);
+        if (own !== undefined && grant === undefined) {
+          grant = pool?.take(own.node, own.label, own.minimumBytes);
+          if (grant !== undefined) {
+            taken.set(index, grant);
+            // Its bytes were counted with the pool's.
+            this.#meter(grant, undefined, true, false);
+          }
+        }
         if (!grant) throw new TypeError("missing native minimum part");
         return grant;
       };
@@ -1848,15 +2157,15 @@ export class QueryRuntime {
         const fixed = at(base),
           growth = at(extra),
           lane = at(shared?.index ?? extraProgress);
-        const capacity = shared?.capacity ?? parts[extraProgress]?.minimumBytes ?? 0;
+        const capacity = shared?.capacity ?? part(extraProgress)?.minimumBytes ?? 0;
         // Installation is synchronous. Count constructed owners, so an interrupted
         // install cannot leave references for helpers that were never created.
         if (shared) sharedUses.set(shared.index, (sharedUses.get(shared.index) ?? 0) + 1);
         const share = new ReservedGrant(
           fixed,
           growth,
-          parts[base]?.minimumBytes ?? 0,
-          atomic ? new StepLoans(lane, capacity, parts[extraProgress]?.label ?? lane.label) : null,
+          part(base)?.minimumBytes ?? 0,
+          atomic ? new StepLoans(lane, capacity, part(extraProgress)?.label ?? lane.label) : null,
           bounded,
           () => {
             if (shared) {
@@ -1915,7 +2224,7 @@ export class QueryRuntime {
           }
         }
         this.params.slots = merged ?? slots.slots;
-        for (const { entry, base, progress: lane, extra, capacity } of operators) {
+        const open = ({ entry, base, progress: lane, extra, capacity }: (typeof operators)[0]) => {
           const sharedIndex = sharedParts.get(entry.rel.id);
           const share = phase(
             base,
@@ -1926,7 +2235,31 @@ export class QueryRuntime {
           );
           this.#meter(share, entry.rel, false);
           (this.#reserved ??= new Map()).set(key(entry), share);
-          this.dispose(() => share.close());
+          return share;
+        };
+        if (pool === null || turns === null) {
+          for (const operator of operators) {
+            const share = open(operator);
+            this.dispose(() => share.close());
+          }
+          return;
+        }
+        retained.add(pool.grant);
+        this.#pool = pool;
+        this.dispose(() => {
+          this.#pool = null;
+          pool.close();
+        });
+        const unopened = (this.#unopened = new Map<string, () => void>());
+        for (const { entry } of operators) {
+          // The operators that run are listed in the plan's order, not in that of their turns.
+          this.profile(entry.rel);
+          // An operator's loans may share a lane, so they open with it.
+          unopened.set(key(entry), () => {
+            for (const operator of operators)
+              if (operator.entry.rel.id === entry.rel.id && unopened.delete(key(operator.entry)))
+                pool.opened(turns.nodeOf(entry.rel.id), open(operator));
+          });
         }
       };
       // The reservation is installed: preparation ends, and its unused credit returns.
@@ -2282,17 +2615,42 @@ export class QueryRuntime {
     return profile;
   }
 
+  #turns: Turns | null = null;
+  /** The plan's operators that read their inputs in turn, before it reserves. */
+  readsInTurn(turns: Turns | null): void {
+    this.#turns = baseGovernor(this.governor) instanceof Governor ? turns : null;
+  }
+  #pool: TurnPool | null = null;
+  /** The operators' shares that `#pool` still has, by label. */
+  #unopened: Map<string, () => void> | null = null;
+  #share(label: string): ReservedGrant | undefined {
+    this.#unopened?.get(label)?.();
+    return this.#reserved?.get(label);
+  }
+  /**
+   * Runs `input`, one of the inputs that operator `rel` reads in turn: what is open under it when it
+   * ends closes there, and the next one can use its memory.
+   */
+  inTurn(rel: number, input: number, body: () => MaybePromise<void>): MaybePromise<void> {
+    const pool = this.#pool;
+    if (pool?.turns.has(rel) !== true) return body();
+    return this.resource(body, () => pool.end(pool.turns.nodeOf(input)), true);
+  }
+
   /**
    * Whether `admit(label)` now gives the plan's own share, which stays open when the phase or the
    * recursion level that takes it ends. Any other grant closes with it.
    */
   isLastingShare(label: string): boolean {
-    return !this.#repeating && this.#reserved?.has(label) === true;
+    return (
+      !this.#repeating &&
+      (this.#reserved?.has(label) === true || this.#unopened?.has(label) === true)
+    );
   }
 
   /** Independent loan owner installed by the atomic plan reservation. */
   loan(rel: OperatorIdentity, slot: number): Grant {
-    const grant = this.#reserved?.get(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
+    const grant = this.#share(`${rel.op}#${String(rel.id)}/loan/${String(slot)}`);
     if (grant === undefined) throw new TypeError("Missing reserved operator loan slot");
     return this.#repeating ? grant.lease() : grant;
   }
@@ -2312,7 +2670,7 @@ export class QueryRuntime {
     rel?: OperatorIdentity,
   ): MaybePromise<Grant> {
     this.signal.throwIfAborted();
-    const reserved = this.#reserved?.get(label);
+    const reserved = this.#share(label);
     if (reserved !== undefined) {
       if (!this.#repeating) this.#reserved?.delete(label);
       if (rel !== undefined) {
@@ -2509,8 +2867,10 @@ export class QueryRuntime {
       this.#readStep = null;
       this.#readBytes = 0;
       this.#progressBytes = 0;
+      this.#documentProgress = 0;
       this.#savedProgressBytes = 0;
       this.#reserved?.clear();
+      this.#unopened = null;
       this.#phaseParts?.clear();
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their
       // metering closures and per-phase arrays for every later restore admission.
@@ -2725,7 +3085,7 @@ export class QueryRuntime {
     this.#grants.push(grant);
   }
 
-  #meter(grant: Grant, rel?: OperatorIdentity, account = true): void {
+  #meter(grant: Grant, rel?: OperatorIdentity, account = true, counts = account): void {
     // A reserved share is already included in its fixed/extra real grants. Observe its
     // operator peak without double-counting the execution's holdings or loan wait time.
     if (account) this.#grants.push(grant);
@@ -2742,10 +3102,12 @@ export class QueryRuntime {
       operatorGrants.push(grant);
     }
     const grants = this.#grants;
-    const observe = () => {
-      let total = 0;
-      for (const g of grants) total += g.held;
-      if (total > this.#peak) this.#peak = total;
+    const observe = (counted = true) => {
+      if (counted) {
+        let total = 0;
+        for (const g of grants) total += g.held;
+        if (total > this.#peak) this.#peak = total;
+      }
       if (profile !== undefined && operatorGrants !== undefined) {
         let opTotal = 0;
         for (const g of operatorGrants) opTotal += g.held;
@@ -2808,7 +3170,7 @@ export class QueryRuntime {
         return loan;
       });
     };
-    observe();
+    observe(counts);
   }
 }
 
@@ -2871,7 +3233,9 @@ export class QueryExecution implements Execution {
   #result: Grant | null = null;
   #modifySpool: ModifySpool | null = null;
   /** Preparation admissions never wait while holding (exec/preparation.ts). */
-  readonly #preparation: PreparationGovernor | null;
+  #preparation: PreparationGovernor | null;
+  /** Inner plans that found no memory beside this one: computed before it (`InnerPlanRefused`). */
+  readonly #first = new Set<number>();
   /** Preparation restarts of this execution without a larger need (`#restart`, `checkRetries`). */
   #restarts = 0;
   #restartNeed = 0;
@@ -2914,8 +3278,7 @@ export class QueryExecution implements Execution {
     this.#resolve = resolve as (summary: ExecutionSummary) => void;
     this.#reject = reject as (reason: unknown) => void;
     this.executed.catch(() => undefined);
-    this.#preparation = preparationGovernor(request.governor, `query#${String(request.queryId)}`);
-    this.#preparation?.besides(() => this.#beside());
+    this.#preparation = this.#newPreparation();
     this.results = new ResultChannel(plan.columns, {
       windowBytes,
       onCancel: (reason) => this.cancel(reason),
@@ -3164,9 +3527,29 @@ export class QueryExecution implements Execution {
       this.#fail(this.#abortReason);
       return;
     }
-    this.#result = grant;
     const runtime = this.#runtime;
     if (runtime === null) throw new TypeError("execution runtime missing");
+    this.#open(runtime, grant);
+    try {
+      const work = this.#attempt(program);
+      if (work instanceof Promise) {
+        this.#async = true;
+        producers.set(this, work);
+        work
+          .then(
+            () => this.#finish(),
+            (error: unknown) => this.#sourceFailed(error),
+          )
+          .catch((error: unknown) => this.#fail(error));
+      } else this.#finish();
+    } catch (error) {
+      this.#sourceFailed(error);
+    }
+  }
+
+  /** The sink of `runtime`'s rows, over the grant that keeps them until they are read. */
+  #open(runtime: QueryRuntime, grant: Grant): void {
+    this.#result = grant;
     // An empty result window must not prevent admission of its producer. Allocated frame
     // bytes remain held until credit; unused holdings can be reclaimed at any time.
     returnIdleOnReclaim(grant);
@@ -3195,21 +3578,15 @@ export class QueryExecution implements Execution {
       },
     );
     this.#bind(runtime, grant);
-    try {
-      const work = this.#attempt(program);
-      if (work instanceof Promise) {
-        this.#async = true;
-        producers.set(this, work);
-        work
-          .then(
-            () => this.#finish(),
-            (error: unknown) => this.#sourceFailed(error),
-          )
-          .catch((error: unknown) => this.#fail(error));
-      } else this.#finish();
-    } catch (error) {
-      this.#sourceFailed(error);
-    }
+  }
+
+  #newPreparation(): PreparationGovernor | null {
+    const preparation = preparationGovernor(
+      this.request.governor,
+      `query#${String(this.request.queryId)}`,
+    );
+    preparation?.besides(() => this.#beside());
+    return preparation;
   }
 
   #newRuntime(): QueryRuntime {
@@ -3231,24 +3608,52 @@ export class QueryExecution implements Execution {
     const runtime = this.#runtime,
       sink = this.#sink;
     if (runtime === null || sink === null) throw new TypeError("execution runtime missing");
+    const again = (error: unknown): Promise<void> => {
+      if (error instanceof InnerPlanRefused) return this.#startOver(error, program);
+      if (this.#restartable(error)) return this.#restart(error, program);
+      const fallback = this.#fallbackable(error);
+      if (fallback !== null) return this.#fallbackTo(fallback);
+      throw error;
+    };
     let work: MaybePromise<void>;
     try {
       work = program(runtime, sink);
     } catch (error) {
       // Any other failure stays synchronous, exactly as without the facade.
-      if (this.#restartable(error)) return this.#restart(error, program);
-      const fallback = this.#fallbackable(error);
-      if (fallback !== null) return this.#fallbackTo(fallback);
-      throw error;
+      return again(error);
     }
-    return work instanceof Promise
-      ? work.catch((error: unknown) => {
-          if (this.#restartable(error)) return this.#restart(error, program);
-          const fallback = this.#fallbackable(error);
-          if (fallback !== null) return this.#fallbackTo(fallback);
-          throw error;
-        })
-      : work;
+    return work instanceof Promise ? work.catch(again) : work;
+  }
+
+  /** Begins again with the inner plan that found no memory beside this one computed first. */
+  async #startOver({ slot, refusal }: InnerPlanRefused, program: Program): Promise<void> {
+    const runtime = this.#runtime,
+      atomic = this.#atomic;
+    if (
+      runtime === null ||
+      atomic === null ||
+      this.#aborted ||
+      this.#sink?.rowCount !== 0 ||
+      runtime.modification !== null ||
+      this.#modifySpool !== null ||
+      runtime.sequenceLsn > 0
+    )
+      throw refusal;
+    this.#first.add(slot);
+    runtime.abort(RESTART);
+    await runtime.close();
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
+    this.#sink.abort(RESTART);
+    atomic.result.close();
+    this.#preparation?.close();
+    this.#preparation = this.#newPreparation();
+    const result = new DeferredGrant(`query#${String(this.request.queryId)}/result`);
+    this.#atomic = { ...atomic, result };
+    const fresh = (this.#runtime = this.#newRuntime());
+    fresh.atomicResult(result, atomic.window);
+    this.#open(fresh, result);
+    fresh.computeFirst(this.#first);
+    return this.#attempt(program);
   }
 
   /** An unreserved optional recipe refused on admission can run its smaller twin cleanly. */
@@ -3282,6 +3687,7 @@ export class QueryExecution implements Execution {
     this.#restarts = 0;
     this.#signal().throwIfAborted();
     const fresh = this.#newRuntime();
+    if (this.#first.size > 0) fresh.computeFirst(this.#first);
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;
@@ -3329,24 +3735,30 @@ export class QueryExecution implements Execution {
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
     let nextProgram = program;
-    try {
-      await preparation.regrow(error, this.#signal(), () => this.#beside(view));
-    } catch (regrowError) {
-      if (fallback !== null && regrowError instanceof MemoryAdmissionError && !this.#aborted) {
-        // An optional recipe (e.g. late-materialized wide Top-N) needed more memory than is
-        // available beside concurrent holders. Prepare again from scratch with its smaller
-        // ordinary fallback plan.
-        QueryRuntime.onReservationFallback?.("restart");
-        preparation.resetForFallback();
-        this.#restartNeed = 0;
-        this.#restarts = 0;
-        nextProgram = fallback;
-      } else {
-        throw regrowError;
+    const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
+    // The plans computed first need the room that the credit would hold.
+    if (this.#first.size === 0) {
+      try {
+        await regrow();
+      } catch (regrowError) {
+        if (fallback !== null && regrowError instanceof MemoryAdmissionError && !this.#aborted) {
+          // An optional recipe (e.g. late-materialized wide Top-N) needed more memory than is
+          // available beside concurrent holders. Prepare again from scratch with its smaller
+          // ordinary fallback plan.
+          QueryRuntime.onReservationFallback?.("restart");
+          preparation.resetForFallback();
+          this.#restartNeed = 0;
+          this.#restarts = 0;
+          nextProgram = fallback;
+        } else {
+          throw regrowError;
+        }
       }
     }
     this.#signal().throwIfAborted();
     const fresh = this.#newRuntime();
+    if (nextProgram === program) fresh.computeFirst(this.#first, regrow);
+    else if (this.#first.size > 0) fresh.computeFirst(this.#first);
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;
@@ -3362,7 +3774,10 @@ export class QueryExecution implements Execution {
    */
   #beside(view = this.#runtime?.view): StatementHoldings {
     const writer = writerOf(this.request);
-    const grants = this.#result === null ? [] : [this.#result];
+    const grants = [
+      ...(this.#result === null ? [] : [this.#result]),
+      ...(this.#runtime?.keptRows ?? []),
+    ];
     const pins = pinsOf(view);
     return withTriggers(
       this.request,
@@ -3372,6 +3787,7 @@ export class QueryExecution implements Execution {
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */
   #bind(runtime: QueryRuntime, grant: Grant): void {
+    runtime.startsOver = this.#atomic !== null;
     runtime.resultGrant(grant);
     runtime.onSequenceLsn((lsn) => this.#sink?.requireLsn(lsn));
     runtime.resultAllocator((bytes) => {
@@ -3577,6 +3993,29 @@ export class NestedInitPlanWouldWait extends Error {
   }
 }
 
+/**
+ * An inner plan was refused memory beside the plan that waits for its rows (`owner`), which itself
+ * holds what is missing. That plan gives its memory back and starts over, with the inner plan
+ * computed first, unless it has given a row or taken a number of a sequence: then the refusal
+ * stands.
+ */
+export class InnerPlanRefused extends Error {
+  constructor(
+    readonly owner: QueryRuntime,
+    readonly slot: number,
+    readonly refusal: unknown,
+  ) {
+    super(`The inner plan of slot ${String(slot)} found no memory beside the plan that reads it`);
+    this.name = "InnerPlanRefused";
+  }
+}
+
+/** A refusal that other work does not end by itself (owner/starting-over.ts waits for that). */
+const refusedMemory = (error: unknown): boolean =>
+  error instanceof MemoryAdmissionError
+    ? !(error instanceof BesideOthersError || error instanceof BehindOwnWorkError)
+    : error instanceof ExecutionError && error.sqlState === "53200";
+
 /** The request of a plan that runs inside `parent`'s execution, over the slots it reads. */
 export function initPlanRequest(
   parent: QueryRuntime,
@@ -3672,6 +4111,9 @@ export async function runInnerPlan(
   let restartEpoch = macrotaskEpoch();
   let restarts = 0;
   const resolvedNested = new Set<number>();
+  /** Plans inside this one that found no memory beside it (`InnerPlanRefused`). */
+  const first = new Set<number>();
+  let waited: PreparationWouldWait | null = null;
   // The plan's own signal, so that before it waits it settles its own reads only (`trackSizing`).
   // A read of the statement's may be what waits for this plan's value: the search for an ordered
   // page resolves the subqueries of its conditions, and both waited for good.
@@ -3708,6 +4150,18 @@ export async function runInnerPlan(
       runtime.onSequenceLsn((lsn) => {
         parent.recordSequenceLsn(lsn);
       });
+      runtime.startsOver = true;
+      runtime.computeFirst(first, async () => {
+        const wait = waited;
+        waited = null;
+        if (wait !== null) await preparation?.regrow(wait, parent.signal, holdings);
+      });
+      const again = async (error: unknown): Promise<void> => {
+        await stop(error);
+        preparation?.close();
+        await rows.discard();
+        await settled();
+      };
       try {
         parent.enterInitPlan();
         try {
@@ -3722,11 +4176,17 @@ export async function runInnerPlan(
           // The plan starts over. Numbers a sequence gave would then be taken twice.
           if (runtime.sequenceLsn > 0) throw memoryExceeded(`${label} could not run`);
           resolvedNested.add(error.slot);
-          await stop(error);
-          preparation?.close();
-          await rows.discard();
-          await settled();
+          await again(error);
           await parent.resolveInitPlan(error.slot);
+          preparation = makePreparation();
+          await rows.open();
+          continue;
+        }
+        if (error instanceof InnerPlanRefused && error.owner === runtime) {
+          if (runtime.sequenceLsn > 0) throw error.refusal;
+          first.add(error.slot);
+          waited = null;
+          await again(error);
           preparation = makePreparation();
           await rows.open();
           continue;
@@ -3739,6 +4199,7 @@ export async function runInnerPlan(
           !rows.started()
         ) {
           QueryRuntime.onReservationFallback?.("inner-reserve");
+          waited = null;
           await stop(error);
           await settled();
           preparation?.resetForFallback();
@@ -3766,22 +4227,25 @@ export async function runInnerPlan(
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
         await settled();
-        try {
-          await preparation.regrow(error, parent.signal, holdings);
-        } catch (regrowError) {
-          if (
-            fallback !== null &&
-            regrowError instanceof MemoryAdmissionError &&
-            !parent.signal.aborted
-          ) {
-            QueryRuntime.onReservationFallback?.("inner-restart");
-            preparation.resetForFallback();
-            restartNeed = 0;
-            restarts = 0;
-            activeProgram = fallback;
-            continue;
+        if (first.size > 0) waited = error;
+        else {
+          try {
+            await preparation.regrow(error, parent.signal, holdings);
+          } catch (regrowError) {
+            if (
+              fallback !== null &&
+              regrowError instanceof MemoryAdmissionError &&
+              !parent.signal.aborted
+            ) {
+              QueryRuntime.onReservationFallback?.("inner-restart");
+              preparation.resetForFallback();
+              restartNeed = 0;
+              restarts = 0;
+              activeProgram = fallback;
+              continue;
+            }
+            throw regrowError;
           }
-          throw regrowError;
         }
       }
     }

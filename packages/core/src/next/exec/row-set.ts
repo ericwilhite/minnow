@@ -11,7 +11,7 @@
  * grow, the query is refused with 53200.
  */
 import type { MaybePromise } from "../access/key-index.js";
-import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_ROWS, type Batch, type Selection } from "../vector/vector.js";
@@ -34,7 +34,8 @@ export class RowSet {
     types: readonly PhysicalType[],
     readonly grant: Grant,
     minimum: number,
-    readonly capBytes: number,
+    /** Refuses a table that needs `bytes`: more than the grant can get. */
+    readonly refuse: (bytes: number) => never,
     readonly signal?: AbortSignal,
   ) {
     this.#workspace = new HashWorkspace(grant, minimum);
@@ -91,7 +92,7 @@ export class RowSet {
     // Room for later batches first, so that small levels do not ask again each time.
     if (await workspace.prepare(2 * peak, this.signal)) return;
     if (await workspace.prepare(peak, this.signal)) return;
-    throw new MemoryAdmissionError("recursive UNION rows", peak, this.capBytes);
+    this.refuse(peak);
   }
 
   #insert(batch: Batch): Batch | null {

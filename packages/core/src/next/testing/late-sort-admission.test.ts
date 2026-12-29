@@ -151,7 +151,7 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
 
   it("falls back to the ordinary plan when late-sort admission is refused beside an open cursor", async () => {
     const reach = createReach("late-sort-cursor-fallback", [
-      "wide-18x300-cap34",
+      "wide-18x300-cap32",
       "wide-60x20-cap32",
       "fallback-pipeline-1",
     ]);
@@ -180,10 +180,10 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
       return { load };
     };
 
-    // 1. Real owner + open cursor: 18x300 @ 34 MiB (on the first query beside the cursor, late
-    //    admission is refused while the ordinary fallback plan fits cleanly across all 5 rounds).
+    // 1. Real owner + open cursor: 18x300 @ 32 MiB (beside the cursor, late admission falls back
+    //    to the ordinary plan cleanly across all 5 rounds).
     for (const { label, width, len, capMiB } of [
-      { label: "wide-18x300-cap34", width: 18, len: 300, capMiB: 34 },
+      { label: "wide-18x300-cap32", width: 18, len: 300, capMiB: 32 },
       { label: "wide-60x20-cap32", width: 60, len: 20, capMiB: 32 },
     ] as const) {
       reach.beginHistory();
@@ -255,13 +255,12 @@ describe("wide Top-N late-sort admission and cursor fallback", () => {
         } finally {
           QueryRuntime.onReservationFallback = null;
         }
-        // At 34 MiB (18x300), late-sort fallback matches ordinary sort (<= 1/5 first-query refusals,
-        // vs 4/5 without admission fallback) and directly triggers the reservation fallback hook;
-        // at 32 MiB (60x20), 0 refusals.
+        // At 32 MiB (18x300), late-sort fallback matches ordinary sort (<= 1/5 first-query refusals)
+        // and directly triggers the reservation fallback hook; at 32 MiB (60x20), 0 refusals.
         expect(firstRefusals, `${label} first-query refusals out of 5`).toBeLessThanOrEqual(
-          capMiB === 34 ? 1 : 0,
+          label === "wide-18x300-cap32" ? 1 : 0,
         );
-        if (capMiB === 34) {
+        if (label === "wide-18x300-cap32") {
           expect(fallbackEvents, `${label} must invoke reservation fallback`).toBeGreaterThan(0);
         }
         reach.reach(label);

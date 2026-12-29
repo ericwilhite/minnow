@@ -107,7 +107,7 @@ export class DecimalOutputBuffer {
   ) {
     const n = arena.capacity;
     // The wide array's references and small BigInts are fixed; larger coefficients charge
-    // their size before/at retention and remain charged until the next evaluation or close.
+    // their size before/at retention and remain charged until the next evaluation or retirement.
     arena.take(scratchBytes + n * (8 + 32 + 1 + 2 + 1));
     this.safe = new Float64Array(n);
     this.#wide = new Array<bigint>(n).fill(0n);
@@ -134,30 +134,33 @@ export class DecimalOutputBuffer {
       makeVector({ repr: "safe", values: this.safe }),
       makeVector({ repr: "wide", values: this.#wide }),
     ];
+    arena.onVarlenRetire(() => this.beginBatch());
   }
 
+  /** Drops the coefficients of the last evaluation, or of one that failed on its way. */
   beginBatch(): void {
     if (this.#wideDirty) {
       this.#wide.fill(0n);
       this.#wideSlots.fill(0);
       this.#wideDirty = false;
     }
-    if (this.#retained > 0) this.arena.give(this.#retained);
+    if (this.#retained > 0) this.arena.giveVarlen(this.#retained);
     this.#retained = 0;
   }
 
   writeCoefficient(row: number, coefficient: bigint, preBound = 0): boolean {
     if (coefficient >= -SAFE_BIG && coefficient <= SAFE_BIG) {
       this.safe[row] = Number(coefficient);
-      if (preBound > 0) this.arena.give(preBound);
+      if (preBound > 0) this.arena.giveVarlen(preBound);
       return false;
     }
     const bytes = bigintBytes(coefficient);
-    if (preBound > 0) this.arena.give(preBound - bytes);
-    else this.arena.take(bytes);
+    if (preBound > 0) this.arena.giveVarlen(preBound - bytes);
+    else this.arena.takeVarlen(bytes);
     this.#retained += bytes;
     this.#wide[row] = coefficient;
     this.#wideSlots[row] = 1;
+    this.#wideDirty = true;
     return true;
   }
 
@@ -170,7 +173,6 @@ export class DecimalOutputBuffer {
 
   finish(length: number, active: Uint16Array, count: number, anyWide: boolean): FlatVector {
     if (anyWide) {
-      this.#wideDirty = true;
       for (let k = 0; k < count; k++) {
         const row = active[k] ?? 0;
         if (

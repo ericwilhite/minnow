@@ -53,7 +53,8 @@ it.each(seedsFor("next-join-source-order", [0x0d1, 0x0d2, 0x0d3]))(
         fc.constantFrom<"build" | "probe">("build", "probe"),
         fc.constantFrom(0, 0, 3),
         fc.integer(),
-        async (buildRows, probeRows, repeats, wideSide, granted, history) => {
+        fc.boolean(),
+        async (buildRows, probeRows, repeats, wideSide, granted, history, compact) => {
           reach.beginHistory();
           const random = mulberry32(history);
           const under = (n: number) => Math.floor(random() * n);
@@ -101,11 +102,12 @@ it.each(seedsFor("next-join-source-order", [0x0d1, 0x0d2, 0x0d3]))(
               nullSafe: [false],
               residual: null,
               publishes: [],
+              compact,
             },
             build,
             probe,
           );
-          const name = `${String(buildRows)} build, ${String(probeRows)} probe rows, ${repeats}, ${String(wide)}-byte ${wideSide} rows every ${String(wideEvery)}, ${String(buildText)}-byte build rows`;
+          const name = `${String(buildRows)} build, ${String(probeRows)} probe rows, ${repeats}, ${String(wide)}-byte ${wideSide} rows every ${String(wideEvery)}, ${String(buildText)}-byte build rows${compact ? ", compact" : ""}`;
           const matches = new Map<unknown, number>();
           for (const [key] of build) matches.set(key, (matches.get(key) ?? 0) + 1);
           expect(got.length, name).toBe(
@@ -129,6 +131,7 @@ it.each(seedsFor("next-join-source-order", [0x0d1, 0x0d2, 0x0d3]))(
           }
           const { spilledBytes, maxLevel, forwardedPages, chunkPasses } = join.profile;
           if (spilledBytes === 0) return;
+          if (compact) reach.reach("compact buffers spilled");
           reach.reach(`wide rows of the ${wideSide} side spilled`);
           if ((maxLevel ?? 0) > 1) reach.reach("a partition split again");
           if (forwardedPages > 0)

@@ -40,7 +40,6 @@ it.each(seeds)(
             value,
             cancel,
             except,
-            blockerMode: "spillable",
             checkCapacity: (maxCapacity) => {
               expect(maxCapacity).toBeGreaterThan(4096);
             },

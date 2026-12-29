@@ -171,19 +171,24 @@ describe("scans of wide text under a small memory cap", () => {
           : h.of(["", " ORDER BY b, id", ` ORDER BY id LIMIT ${String(1 + h.pick(300))}`]);
         const sql = `SELECT ${projected} FROM t WHERE ${predicate}${tail}`;
         const mebibytes = h.of([6, 8, 12, 16, 24, 32]);
-        expectRows(
-          await h.run(sql, mebibytes),
-          await expected(sql),
-          `${sql} (${String(mebibytes)} MB)`,
-        );
-        if (refused === 0) continue;
-        reach.reach("a finished read refused");
-        reach.reach(settled ? "refused over settled rows" : "refused over segments as written");
-        if (deleted) reach.reach("refused beside deleted rows");
-        if (counts) reach.reach("refused under an aggregate");
-        if (projected === "id, b") reach.reach("refused with the text projected");
-        if (tail.includes("BY b")) reach.reach("refused under a sort");
-        if (tail.includes("LIMIT")) reach.reach("refused under a LIMIT");
+        const wanted = await expected(sql);
+        for (const ends of [false, true]) {
+          h.core.endsByItself = ends;
+          expectRows(
+            await h.run(sql, mebibytes),
+            wanted,
+            `${sql} (${String(mebibytes)} MB, ${ends ? "ends by itself" : "a cursor"})`,
+          );
+          if (refused === 0) continue;
+          reach.reach("a finished read refused");
+          reach.reach(ends ? "refused in a query that ends by itself" : "refused in a cursor");
+          reach.reach(settled ? "refused over settled rows" : "refused over segments as written");
+          if (deleted) reach.reach("refused beside deleted rows");
+          if (counts) reach.reach("refused under an aggregate");
+          if (projected === "id, b") reach.reach("refused with the text projected");
+          if (tail.includes("BY b")) reach.reach("refused under a sort");
+          if (tail.includes("LIMIT")) reach.reach("refused under a LIMIT");
+        }
       }
       await h.core.close();
     },

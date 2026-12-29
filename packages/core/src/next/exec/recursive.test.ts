@@ -122,7 +122,7 @@ it.each(seedsFor("next-recursive-lifecycle", [0xb672, 0xb673]))(
                 grant,
                 spill,
                 queryId: 1,
-                limitBytes: workLayout([INT]).memory,
+                budget: { bytes: workLayout([INT]).memory },
                 check: () => op?.check(),
                 pace: () => op?.pace() ?? null,
               }),

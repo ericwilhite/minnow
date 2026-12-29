@@ -145,7 +145,7 @@ class NumericRound implements Compiled {
       // Four bits per decimal digit bounds the result before allocation; refund the slack
       // after computing its actual BigInt size. The scratch reservation covers intermediates.
       const bound = 16 + 8 * Math.ceil(outDigits / 16);
-      this.arena.take(bound);
+      this.arena.takeVarlen(bound);
       let result = coefficient;
       if (to >= from) result *= 10n ** BigInt(to - from);
       else {
@@ -163,7 +163,7 @@ class NumericRound implements Compiled {
         if (to < 0 && result !== 0n) result *= 10n ** BigInt(-to);
       }
       if (digitsOf(result) - display > MAX_INTEGER_DIGITS) {
-        this.arena.give(bound);
+        this.arena.giveVarlen(bound);
         throw new NumericOutOfRangeError("value overflows numeric format");
       }
       if (out.writeCoefficient(row, result, bound)) anyWide = true;
