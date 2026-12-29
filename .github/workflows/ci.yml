@@ -706,8 +706,8 @@ jobs:
   # by its measured duration (scripts/test-shards.ts, weights in scripts/test-durations.json) so the
   # parts finish together; each part starts its longest files first. The modify-pressure workload
   # has a deadline, so vitest.config.ts runs it alone after the rest of whichever part holds it, as
-  # in a whole run. A part's wall time is bounded below by its longest file, about twelve minutes
-  # under coverage on a hosted runner (next/write/crash-sweep-native.test.ts).
+  # in a whole run. A part's wall time is bounded below by its longest file, about sixteen minutes
+  # under coverage on a hosted runner (next/testing/cursor-caller-wait-memory.test.ts).
   unit:
     name: Unit tests with coverage (${{ matrix.part }})
     needs: [affected-plan, build-shared]
@@ -717,7 +717,7 @@ jobs:
         (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -1184,8 +1184,8 @@ jobs:
     # The whole unit suite without coverage, balanced by measured file duration
     # (scripts/test-shards.ts). Hosted runners differ in speed, and a part's time follows its
     # machine's: the slowest tenth take about 20% longer than the median.
-    # Keep the engines-floor warning's 1260 s threshold and "30-minute" message in sync with this timeout.
-    timeout-minutes: 30
+    # Keep the engines-floor warning's 1890 s threshold and "45-minute" message in sync with this timeout.
+    timeout-minutes: 45
     # The first part runs the full `pnpm run build` on Node 22 (proving the build itself works on
     # Node 22); the rest reuse the verified `full-ci-build`. Every part gives the first one the
     # same head start in its assignment, so the reserve must be the same for all of them.
@@ -1268,8 +1268,8 @@ jobs:
               | group_by(.name)[] | max_by(.run_attempt)
               | select(.status == "completed" and .runner_id > 0 and .started_at != null and .completed_at != null)
               | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $seconds
-              | select($seconds > 1260)
-              | "::warning::\(.name) took \($seconds)s, over 70% (21:00) of its 30-minute timeout."
+              | select($seconds > 1890)
+              | "::warning::\(.name) took \($seconds)s, over 70% (31:30) of its 45-minute timeout."
             '
       - name: Require every shard
         env:
