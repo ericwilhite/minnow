@@ -39,6 +39,7 @@ import {
   isAggregateCall,
   isArrayAggregate,
   isAnonymousExpressionItem,
+  isCheckedWhole,
   clearCommaJoinBoundary,
   discardedExistsOf,
   isCommaJoinBoundary,
@@ -52,6 +53,7 @@ import {
   mutationBaseExcludedJoinCount,
   orderVisibleOriginalAlias,
   parseQuantified,
+  planningWorkStats,
   markCheckedWhole,
   recordDiscardedExists,
   recordedJoinScopesOf,
@@ -198,6 +200,7 @@ export function columnSpelling(block: CompiledQuery, reference: Expression): Spe
  * recursively and predicates containing subqueries stay self-contained when they move.
  */
 export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
+  planningWorkStats.optimizePlanCalls += 1;
   const optimized = options.owned === true ? plan : clonePlanRoot(plan);
   const aliases = new Set<string>();
   const invalidCast = collectPlanAliases(optimized, aliases);
@@ -1839,7 +1842,7 @@ function lateralNeedsProbes(
   cross: boolean,
   laterNullExtends = false,
 ): boolean {
-  if (!canExtractCorrelation(inner, available, "LATERAL", true)) return true;
+  if (!canExtractCorrelation(inner, available, true)) return true;
   const grouped = inner.groupBy.length > 0;
   const ranked = blockHasRowWindow(inner);
   const aggregate =
@@ -1861,7 +1864,8 @@ function lateralNeedsProbes(
   ) {
     return true;
   }
-  const keys = extractCorrelation(clonePlanTree(inner), available, "LATERAL", true);
+  const keys = peekCorrelation(inner, available, true);
+  if (keys === undefined) return true;
   return keys.some(
     (key) =>
       key.operator !== "=" ||
@@ -4191,7 +4195,7 @@ function separatedSubquery(
   // values instead, and so is any subquery with an outer join on the outer row.
   const beside = (rows: CompiledQuery): boolean =>
     use === "IN" || use === "ANY/ALL"
-      ? !canExtractCorrelation(rows, scope, use, true)
+      ? !canExtractCorrelation(rows, scope, true)
       : joined && joinsReadOutside(rows);
   const separate = ownSource || sourcesReadOutside(inner);
   if (!separate && !joined && !beside(inner)) return inner;
@@ -4329,6 +4333,49 @@ function checkRowWidth(subquery: CompiledQuery, width: number): void {
     );
 }
 
+function cloneBlockWithoutPredicates(block: CompiledQuery): CompiledQuery {
+  const saved = block.predicates;
+  block.predicates = [];
+  try {
+    return clonePlanTree(block);
+  } finally {
+    block.predicates = saved;
+  }
+}
+
+interface ExistenceRows {
+  readonly rows: CompiledQuery;
+  readonly raw: CompiledQuery;
+  readonly snapshot: CompiledQuery | undefined;
+  readonly samePredicates: boolean;
+}
+
+function recordFullDiscardedExists(block: CompiledQuery, existence: ExistenceRows): boolean {
+  if (isCheckedWhole(block)) return false;
+  const copy = existence.snapshot ?? clonePlanTree(existence.raw);
+  if (joinsReadHidden(copy)) return false;
+  recordDiscardedExists(block, copy);
+  return true;
+}
+
+function canStripDiscardedExists(
+  existence: ExistenceRows,
+  keys: readonly CorrelationKey[],
+): boolean {
+  return (
+    existence.samePredicates &&
+    existence.raw.base.union === undefined &&
+    existence.raw.base.windowed === undefined &&
+    existence.raw.base.recursive === undefined &&
+    keys.every((key) => key.inner.kind === "column" && key.outer.kind === "column")
+  );
+}
+
+function recordStrippedDiscardedExists(block: CompiledQuery, existence: ExistenceRows): void {
+  if (isCheckedWhole(block) || joinsReadHidden(existence.raw)) return;
+  recordDiscardedExists(block, cloneBlockWithoutPredicates(existence.raw));
+}
+
 /**
  * What an EXISTS over the correlated `raw` asks: whether `rows` returns a row, or a `condition`
  * where each member of a UNION answers for itself. Undefined: see `separatedSubquery`.
@@ -4339,15 +4386,13 @@ function existenceOf(
   nestedExpression: boolean,
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
-):
-  | { readonly rows: CompiledQuery; readonly checked: boolean }
-  | { readonly condition: Expression }
-  | undefined {
+): ExistenceRows | { readonly condition: Expression } | undefined {
   const defer = (): undefined => {
     nextAlias.deferred.add(raw);
     return undefined;
   };
-  let rows = unwrapExistsBlock(raw);
+  const unwrapped = unwrapExistsBlock(raw);
+  let rows = unwrapped;
   if (rows.base.union !== undefined && !nextAlias.resolvedNames) return defer();
   if (
     rows.limit !== undefined &&
@@ -4371,11 +4416,9 @@ function existenceOf(
     !rows.select.some(({ expression }) => hasAggregate(expression))
   )
     rows = { ...rows, groupBy: [], orderBy: [] };
-  // The rewrite can drop parts of the EXISTS, so lowering checks the names and types of the whole.
-  const discarded = clonePlanTree(raw);
   const members = existsInMembers(rows);
   if (members !== undefined) {
-    recordDiscardedExists(block, discarded);
+    if (!isCheckedWhole(block)) recordDiscardedExists(block, clonePlanTree(raw));
     return { condition: members };
   }
   const separate =
@@ -4386,6 +4429,11 @@ function existenceOf(
       rows.orderBy.length > 0 ||
       rows.select.length !== 1 ||
       rows.select.some(({ alias }) => isMinted(alias)));
+  // Only snapshot `raw` ahead of `separatedSubquery` when `separatedSubquery` can mutate `rows`.
+  const willSeparate =
+    separate || needsOwnSource(rows, "EXISTS") || joinsReadHidden(rows) || sourcesReadOutside(rows);
+  const mayMutate = nextAlias.resolvedNames && (willSeparate || joinsReadOutside(rows));
+  const snapshot = mayMutate && !isCheckedWhole(block) ? clonePlanTree(raw) : undefined;
   const separated = separatedSubquery(
     block,
     rows,
@@ -4395,11 +4443,12 @@ function existenceOf(
     separate || needsOwnSource(rows, "EXISTS"),
   );
   if (separated === undefined) return defer();
-  // Lowering would bind such a name to the source that hides the outer one. Here the whole EXISTS
-  // is a source of the rewritten query, which checks it.
-  const checked = !joinsReadHidden(discarded);
-  if (checked) recordDiscardedExists(block, discarded);
-  return { rows: separated, checked };
+  return {
+    rows: separated,
+    raw,
+    snapshot,
+    samePredicates: separated === rows && unwrapped === raw && !mayMutate,
+  };
 }
 
 function decorrelatePredicate(
@@ -4449,29 +4498,37 @@ function decorrelatePredicate(
     }
     const inner = existence.rows;
     active.add(inner);
+    let keys: CorrelationKey[] | undefined;
     try {
       // Only the select list read the outer row, and an EXISTS does not use it.
-      if (!blockReferencesOutside(inner))
+      if (!blockReferencesOutside(inner)) {
+        recordFullDiscardedExists(block, existence);
         return {
           left: { ...node, block: inner, negated },
           operator: "IS TRUE",
           right: { kind: "literal", value: true },
         };
+      }
       const answered = decorrelateAggregateExists(block, inner, negated, scope, nextAlias);
-      if (answered !== undefined)
+      if (answered !== undefined) {
+        recordFullDiscardedExists(block, existence);
         return {
           left: answered,
           operator: "IS TRUE",
           right: { kind: "literal", value: true },
         };
+      }
       rejectGroupedInner(inner, "EXISTS");
       rejectCorrelatedLimitOffset(inner, "EXISTS");
-      if (!canExtractCorrelation(inner, scope, "EXISTS", true)) {
+      keys = tryExtractCorrelation(inner, scope, true);
+      if (keys === undefined) {
+        const recorded = recordFullDiscardedExists(block, existence);
         const replacement = decorrelateExistsWithProbes(
           block,
           { ...node, block: inner, negated },
           scope,
           nextAlias,
+          recorded,
         );
         return {
           left: replacement,
@@ -4483,7 +4540,6 @@ function decorrelatePredicate(
       active.delete(rawInner);
       active.delete(inner);
     }
-    const keys = extractCorrelation(inner, scope, "EXISTS", true);
     const alias = nextAlias();
     const derived: CompiledQuery = {
       sql: "(correlated exists)",
@@ -4501,7 +4557,11 @@ function decorrelatePredicate(
       orderBy: [],
       ...(inner.limit === 0 ? { limit: 0 } : {}),
     };
-    if (existence.checked) markCheckedWhole(derived);
+    if (canStripDiscardedExists(existence, keys)) {
+      recordStrippedDiscardedExists(block, existence);
+    } else if (recordFullDiscardedExists(block, existence)) {
+      markCheckedWhole(derived);
+    }
     const general = keys.some((key) => key.operator !== "=");
     pushCorrelationJoin(
       block,
@@ -5260,11 +5320,14 @@ function decorrelateScalarSubquery(
     inner.base.derived !== undefined ||
     inner.joins.some((join) => join.derived !== undefined) ||
     (nextAlias.extraProbePredicates?.length ?? 0) > 0 ||
-    !canExtractCorrelation(inner, scope, "scalar", true)
+    !canExtractCorrelation(inner, scope, true)
   ) {
     return decorrelateGeneralScalar(block, inner, scope, nextAlias);
   }
-  const previewKeys = extractCorrelation(clonePlanTree(inner), scope, "scalar", true);
+  const previewKeys = peekCorrelation(inner, scope, true);
+  if (previewKeys === undefined) {
+    return decorrelateGeneralScalar(block, inner, scope, nextAlias);
+  }
   if (
     previewKeys.some((key) => key.operator !== "=") &&
     (item.expression.arguments.length !== 1 || item.expression.aggregateOrderBy !== undefined)
@@ -5897,9 +5960,7 @@ function decorrelateGeneralScalar(
     }
   }
   const probeLifted =
-    forceProbeLifted ||
-    expressionOutside.length > 0 ||
-    !canExtractCorrelation(rows, scope, "scalar", true);
+    forceProbeLifted || expressionOutside.length > 0 || !canExtractCorrelation(rows, scope, true);
   const references = probeLifted
     ? probeOuterReferencesStructured(rows, expressionOutsideRefs, scope, "scalar")
     : [];
@@ -7631,10 +7692,10 @@ function decorrelateExistsExpression(
   if (boundsAreParameters(rawInner) && existence.rows !== rawInner) {
     const { limitParameter, offsetParameter } = rawInner;
     const rows: Expression = { ...exists, block: existence.rows };
-    const found = existsAmongRows(block, rows, scope, nextAlias);
+    const found = existsAmongRows(block, rows, scope, nextAlias, existence);
     return guardParameterizedScalarBounds(found, limitParameter, offsetParameter);
   }
-  return existsAmongRows(block, { ...exists, block: existence.rows }, scope, nextAlias);
+  return existsAmongRows(block, { ...exists, block: existence.rows }, scope, nextAlias, existence);
 }
 
 function existsAmongRows(
@@ -7642,18 +7703,32 @@ function existsAmongRows(
   exists: Extract<Expression, { kind: "exists" }>,
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
+  existence: ExistenceRows,
 ): Expression {
   const inner = exists.block;
   // Only the select list read the outer row, and an EXISTS does not use it.
-  if (!blockReferencesOutside(inner)) return exists;
+  if (!blockReferencesOutside(inner)) {
+    recordFullDiscardedExists(block, existence);
+    return exists;
+  }
   const answered = decorrelateAggregateExists(block, inner, exists.negated, scope, nextAlias, true);
-  if (answered !== undefined) return answered;
+  if (answered !== undefined) {
+    recordFullDiscardedExists(block, existence);
+    return answered;
+  }
   rejectGroupedInner(inner, "EXISTS");
   rejectCorrelatedLimitOffset(inner, "EXISTS");
-  if (!canExtractCorrelation(inner, scope, "EXISTS", true)) {
-    return decorrelateExistsWithProbes(block, { ...exists, block: inner }, scope, nextAlias);
+  const keys = tryExtractCorrelation(inner, scope, true);
+  if (keys === undefined) {
+    const recorded = recordFullDiscardedExists(block, existence);
+    return decorrelateExistsWithProbes(
+      block,
+      { ...exists, block: inner },
+      scope,
+      nextAlias,
+      recorded,
+    );
   }
-  const keys = extractCorrelation(inner, scope, "EXISTS", true);
   if (keys.every(({ operator }) => operator === "=")) {
     const flagsAlias = nextAlias();
     const flags: CompiledQuery = {
@@ -7675,6 +7750,11 @@ function existsAmongRows(
       orderBy: [],
       ...(inner.limit === 0 ? { limit: 0 } : {}),
     };
+    if (canStripDiscardedExists(existence, keys)) {
+      recordStrippedDiscardedExists(block, existence);
+    } else if (recordFullDiscardedExists(block, existence)) {
+      markCheckedWhole(flags);
+    }
     pushCorrelationJoin(block, flagsAlias, flags, keys, "left");
     return {
       kind: "condition",
@@ -7699,6 +7779,11 @@ function existsAmongRows(
     having: [],
     orderBy: [],
   };
+  if (canStripDiscardedExists(existence, keys)) {
+    recordStrippedDiscardedExists(block, existence);
+  } else if (recordFullDiscardedExists(block, existence)) {
+    markCheckedWhole(innerRows);
+  }
   const probeReferences = correlationProbeColumns(probesAlias, keys);
   const flags: CompiledQuery = {
     sql: "(nested correlated exists flags)",
@@ -7746,6 +7831,7 @@ function decorrelateExistsWithProbes(
   exists: Extract<Expression, { kind: "exists" }>,
   scope: ReadonlySet<string>,
   nextAlias: NextAlias,
+  checkedWholeFlag = false,
 ): Expression {
   const inner = exists.block;
   const references = probeOuterReferencesStructured(inner, [], scope, "EXISTS");
@@ -7814,6 +7900,7 @@ function decorrelateExistsWithProbes(
     orderBy: [],
     ...(inner.limit === 0 ? { limit: 0 } : {}),
   };
+  if (checkedWholeFlag) markCheckedWhole(flags);
   const flagKeys = correlationKeyColumns(flagsAlias, outerExpressions);
   const probeConditions = outerExpressions.map<Expression>((outer, index) => ({
     kind: "condition",
@@ -10787,20 +10874,52 @@ function takeCorrelationPredicates(
   return keys;
 }
 
+/** Non-mutating correlation check: saves/restores `inner.predicates` instead of cloning the tree. */
+function peekCorrelation(
+  inner: CompiledQuery,
+  outerScope: ReadonlySet<string>,
+  comparisons: boolean,
+): CorrelationKey[] | undefined {
+  const saved = inner.predicates;
+  const keys = takeCorrelationPredicates(inner, outerScope, comparisons);
+  if (keys.length === 0) {
+    inner.predicates = saved;
+    return undefined;
+  }
+  const leftover: string[] = [];
+  collectOutsideReferences(inner, new Set(), leftover);
+  inner.predicates = saved;
+  return leftover.length === 0 ? keys : undefined;
+}
+
+/** Extracts correlation keys in place when every outside reference is consumed; leaves `inner` untouched otherwise. */
+function tryExtractCorrelation(
+  inner: CompiledQuery,
+  outerScope: ReadonlySet<string>,
+  comparisons: boolean,
+): CorrelationKey[] | undefined {
+  const saved = inner.predicates;
+  const keys = takeCorrelationPredicates(inner, outerScope, comparisons);
+  if (keys.length === 0) {
+    inner.predicates = saved;
+    return undefined;
+  }
+  const leftover: string[] = [];
+  collectOutsideReferences(inner, new Set(), leftover);
+  if (leftover.length > 0) {
+    inner.predicates = saved;
+    return undefined;
+  }
+  return keys;
+}
+
 /** Whether the fast correlation-key path can consume every outside reference in this block. */
 function canExtractCorrelation(
   inner: CompiledQuery,
   outerScope: ReadonlySet<string>,
-  label: string,
   comparisons: boolean,
 ): boolean {
-  try {
-    extractCorrelation(clonePlanTree(inner), outerScope, label, comparisons);
-    return true;
-  } catch (error) {
-    if (error instanceof TypeError) return false;
-    throw error;
-  }
+  return peekCorrelation(inner, outerScope, comparisons) !== undefined;
 }
 
 function correlationComparison(

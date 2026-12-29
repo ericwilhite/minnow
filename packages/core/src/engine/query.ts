@@ -356,6 +356,21 @@ function noFromSource(): TableSource {
   return { table: name, alias: name, noFrom: true };
 }
 
+/** Minimal `SELECT 1` shell used to run shape/case-folding passes on a single wrapped block or expression. */
+export function emptySelectShell(): CompiledQuery {
+  return {
+    sql: "SELECT 1",
+    base: noFromSource(),
+    joins: [],
+    select: [{ expression: { kind: "literal", value: 1 }, alias: "1" }],
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+    optimized: true,
+  };
+}
+
 /** Whether `source` is the one-row source of a block with no FROM. */
 export function isNoFromSource(source: TableSource): boolean {
   return source.noFrom === true;
@@ -1015,7 +1030,9 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
     }
     if (options.optimize === false && pending) plan.preserveUnoptimizedShape = true;
     compiled =
-      options.optimize === false || pending || parser.readsCteInside ? plan : optimizePlan(plan);
+      options.optimize === false || pending || parser.readsCteInside
+        ? plan
+        : optimizePlan(plan, { owned: true });
   } catch (error) {
     // Compile-time rewrites (for example decorrelation) reject unsupported shapes; those
     // errors locate on the statement like any other compile failure.
@@ -2205,7 +2222,7 @@ function bitCount(mask: number): number {
 
 const discardedExistsByBlock = new WeakMap<object, CompiledQuery[]>();
 /** Blocks made from an EXISTS subquery that is recorded whole (`markCheckedWhole`). */
-const checkedWhole = new WeakSet<CompiledQuery>();
+const checkedWhole = new WeakSet();
 
 /** Records an EXISTS subquery whose projection or body was rewritten/shortcut by decorrelation
  * so lowering still binds and typechecks it without executing it. */
@@ -2223,6 +2240,11 @@ export function recordDiscardedExists(owner: CompiledQuery, existsBlock: Compile
  */
 export function markCheckedWhole(block: CompiledQuery): void {
   checkedWhole.add(block);
+}
+
+/** Whether `block` is marked checked whole by an enclosing discarded EXISTS record. */
+export function isCheckedWhole(block: CompiledQuery): boolean {
+  return checkedWhole.has(block);
 }
 
 export function discardedExistsOf(owner: CompiledQuery): readonly CompiledQuery[] {
@@ -2623,6 +2645,16 @@ function copyLowered<T>(value: T): T {
 /** Test-only counts of whole-plan copies and cloned AST nodes. */
 export const planCloneStats = { clones: 0, nodes: 0 };
 
+/** Test-only counts of planning passes for deterministic work-count assertions. */
+export const planningWorkStats = {
+  optimizePlanCalls: 0,
+  prepareNestedBlockCalls: 0,
+  lowerBlockCalls: 0,
+  validateDiscardedExistsBlocks: 0,
+  resolveDecorrelatedCalls: 0,
+  compileRecipeCalls: 0,
+};
+
 function cloneTreeValue(
   value: unknown,
   memo = new Map<object, unknown>(),
@@ -2678,6 +2710,7 @@ function cloneTreeValue(
   if (isOfExists(value)) (copy as { [OF_EXISTS]?: true })[OF_EXISTS] = true;
   copyCatalogDeclarations(value, copy);
   copyDiscardedExists(value, copy, memo, budget);
+  if (checkedWhole.has(value)) checkedWhole.add(copy);
   copyDecorrelatedOrigin(value, copy, memo, budget);
   copyNamedPlaceholders(value, copy);
   if (deferredDistinctOrderErrors.has(value)) deferredDistinctOrderErrors.add(copy);
@@ -12682,6 +12715,7 @@ function unifyBlockGroupedReferences(
   columnsOf?: (tableName: string) => readonly string[] | undefined,
   columnTypeOf?: MergedJoinColumnTypeLookup,
 ): SelectBlockParts {
+  if (parts.groupBy.length === 0) return parts;
   const ownership = sourceColumnOwnership(parts.base, parts.joins, columnsOf, columnTypeOf);
   if (ownership === undefined) return parts;
   const sources = [parts.base, ...parts.joins];
@@ -13670,7 +13704,7 @@ export function bindNativePendingSelectShapes(
   return bindPendingSelectShapesInternal(
     plan,
     columnsOf,
-    (next) => optimizePlan(next, options),
+    (next) => optimizePlan(next, { ...options, owned: true }),
     columnTypeOf,
   );
 }

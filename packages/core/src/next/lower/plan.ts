@@ -54,7 +54,8 @@ export interface LoweredOrderSourceMeta {
 export type LoweredOrderMeta =
   | {
       readonly exprs: readonly ScalarExpr[];
-      readonly where: readonly ScalarExpr[];
+      readonly where:
+        readonly ScalarExpr[] | { readonly __decorrelatedThunk: () => readonly ScalarExpr[] };
       readonly having: readonly ScalarExpr[];
       readonly sources: readonly LoweredOrderSourceMeta[];
     }
@@ -415,6 +416,20 @@ function mapOriginObject(
     return changed ? out : (value as unknown[]);
   }
   const obj = value as Record<string, unknown>;
+  if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
+    const prev = obj.__decorrelatedThunk as () => unknown;
+    let cached: unknown;
+    let computed = false;
+    return {
+      __decorrelatedThunk: () => {
+        if (!computed) {
+          cached = mapOrderOrigin(prev(), f);
+          computed = true;
+        }
+        return cached;
+      },
+    };
+  }
   if ("__pendingOuter" in obj) {
     return { __boundOuter: mapColumns(obj.__pendingOuter as ScalarExpr, f) };
   }

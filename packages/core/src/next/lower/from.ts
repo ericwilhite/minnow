@@ -58,6 +58,7 @@ import { accessPath, selectivityOf } from "./access-path.js";
 import {
   baseType,
   canonicalizeRelForOrder,
+  lazyOrderOrigin,
   coerce,
   commonType,
   comparisonType,
@@ -801,12 +802,15 @@ export function lowerFrom(
       throw new PlanningError("subquery must return only one column", "42601");
     if (request.kind === "scalar" && bindings.length === 0) {
       const init = builder.initPlan(inner);
-      rememberOrderOrigin(init.expr, {
-        __subquery: request.kind,
-        rel: canonicalizeRelForOrder(inner.rel, new Map()),
-        orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
-        labels: inner.columns.map((c) => c.label ?? c.name),
-      });
+      rememberOrderOrigin(
+        init.expr,
+        lazyOrderOrigin(() => ({
+          __subquery: request.kind,
+          rel: canonicalizeRelForOrder(inner.rel, new Map()),
+          orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
+          labels: inner.columns.map((c) => c.label ?? c.name),
+        })),
+      );
       return init;
     }
     const id = builder.source();
@@ -1139,28 +1143,29 @@ export function lowerFrom(
       directIn && request.quantifier === "all"
         ? { op: "not", arg: colExpr, type: { kind: "bool" } }
         : colExpr;
-    const slotMap = new Map<number, ScalarExpr>([
-      ...bindings.map((b) => [b.slot, b.typed.expr] as const),
-      ...extraSlots,
-    ]);
+    // Seed `extraSlots` with `bindings` so the live map sees any negative slots added later
+    // by `outer.peek` when lazy decorrelated origins are forced during ORDER BY comparison.
+    for (const b of bindings) extraSlots.set(b.slot, b.typed.expr);
     rememberOrderOrigin(
       expr,
-      request.kind === "quantified"
-        ? {
-            __subquery: request.kind,
-            rel: canonicalizeRelForOrder(inner.rel, slotMap),
-            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
-            labels: inner.columns.map((c) => c.label ?? c.name),
-            test: { __pendingOuter: request.test.expr },
-            cmp: request.cmp,
-            quantifier: request.quantifier,
-          }
-        : {
-            __subquery: request.kind,
-            rel: canonicalizeRelForOrder(inner.rel, slotMap),
-            orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotMap),
-            labels: inner.columns.map((c) => c.label ?? c.name),
-          },
+      lazyOrderOrigin(() =>
+        request.kind === "quantified"
+          ? {
+              __subquery: request.kind,
+              rel: canonicalizeRelForOrder(inner.rel, extraSlots),
+              orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, extraSlots),
+              labels: inner.columns.map((c) => c.label ?? c.name),
+              test: { __pendingOuter: request.test.expr },
+              cmp: request.cmp,
+              quantifier: request.quantifier,
+            }
+          : {
+              __subquery: request.kind,
+              rel: canonicalizeRelForOrder(inner.rel, extraSlots),
+              orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, extraSlots),
+              labels: inner.columns.map((c) => c.label ?? c.name),
+            },
+      ),
     );
     return {
       expr,
@@ -1391,27 +1396,30 @@ export function lowerFrom(
       }
       return mapped;
     };
-    rememberOrderOrigin(expr, {
-      __markSubquery: request.kind,
-      rel: canonicalizeRelForOrder(build.rel, new Map()),
-      selected: markOrderExpr(tested.expr),
-      label: selected.alias,
-      where: where.map((w) => markOrderExpr(w.expr)),
-      sources: [block.base, ...block.joins].map((s, i) => ({
-        alias: isMinted(s.alias) ? NUL : s.alias,
-        ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
-        ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
-        ...(inner.sourceOrderMeta[i] === undefined ? {} : { inner: inner.sourceOrderMeta[i] }),
+    rememberOrderOrigin(
+      expr,
+      lazyOrderOrigin(() => ({
+        __markSubquery: request.kind,
+        rel: canonicalizeRelForOrder(build.rel, new Map()),
+        selected: markOrderExpr(tested.expr),
+        label: selected.alias,
+        where: where.map((w) => markOrderExpr(w.expr)),
+        sources: [block.base, ...block.joins].map((s, i) => ({
+          alias: isMinted(s.alias) ? NUL : s.alias,
+          ...(hasExplicitSourceAlias(s) ? { explicitAlias: true as const } : {}),
+          ...(s.columnAliases === undefined ? {} : { columnAliases: s.columnAliases }),
+          ...(inner.sourceOrderMeta[i] === undefined ? {} : { inner: inner.sourceOrderMeta[i] }),
+        })),
+        correlated: correlated.map((k) => ({
+          probe: { __pendingOuter: k.probe },
+          build: markOrderExpr(k.build),
+        })),
+        filter: filter.map(markOrderExpr),
+        test: { __pendingOuter: request.test.expr },
+        cmp: request.cmp,
+        quantifier: request.quantifier,
       })),
-      correlated: correlated.map((k) => ({
-        probe: { __pendingOuter: k.probe },
-        build: markOrderExpr(k.build),
-      })),
-      filter: filter.map(markOrderExpr),
-      test: { __pendingOuter: request.test.expr },
-      cmp: request.cmp,
-      quantifier: request.quantifier,
-    });
+    );
     return {
       expr,
       nullable: true,

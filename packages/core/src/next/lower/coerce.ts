@@ -97,6 +97,21 @@ export function orderCastTagOf(expr: ScalarExpr): OrderCastTag | undefined {
   return orderCastTagByExpr.get(expr);
 }
 
+/** Memoized lazy thunk for ORDER BY / GROUP BY equivalence metadata; never forced unless compared. */
+export function lazyOrderOrigin<T>(compute: () => T): { readonly __decorrelatedThunk: () => T } {
+  let cached: T | undefined;
+  let computed = false;
+  return {
+    __decorrelatedThunk: () => {
+      if (!computed) {
+        cached = compute();
+        computed = true;
+      }
+      return cached as T;
+    },
+  };
+}
+
 /** Records the underlying window/aggregate/pass-through origin of a synthetic column reference. */
 export function rememberOrderOrigin(expr: ScalarExpr, origin: unknown): void {
   orderOriginByExpr.set(expr, origin);
@@ -250,6 +265,22 @@ export function sameOrderExpression(
   b: unknown,
   resolveDecorrelated?: (expr: Expression) => unknown,
 ): boolean {
+  while (
+    a !== null &&
+    typeof a === "object" &&
+    "__decorrelatedThunk" in a &&
+    typeof (a as { readonly __decorrelatedThunk?: unknown }).__decorrelatedThunk === "function"
+  ) {
+    a = (a as { readonly __decorrelatedThunk: () => unknown }).__decorrelatedThunk();
+  }
+  while (
+    b !== null &&
+    typeof b === "object" &&
+    "__decorrelatedThunk" in b &&
+    typeof (b as { readonly __decorrelatedThunk?: unknown }).__decorrelatedThunk === "function"
+  ) {
+    b = (b as { readonly __decorrelatedThunk: () => unknown }).__decorrelatedThunk();
+  }
   if (a !== null && typeof a === "object" && b !== null && typeof b === "object") {
     const sa = a as ScalarExpr;
     const sb = b as ScalarExpr;
@@ -270,17 +301,27 @@ export function sameOrderExpression(
     const ub = unfoldedScalarExpr(sb);
     if (ua !== sa || ub !== sb) return sameOrderExpression(ua, ub, resolveDecorrelated);
     const unwrapOrigin = (raw: unknown): unknown => {
-      if (raw !== null && typeof raw === "object") {
-        if ("__decorrelatedThunk" in raw && typeof raw.__decorrelatedThunk === "function") {
-          return (raw.__decorrelatedThunk as () => unknown)();
+      let current = raw;
+      while (current !== null && typeof current === "object") {
+        if (
+          "__decorrelatedThunk" in current &&
+          typeof (current as { readonly __decorrelatedThunk?: unknown }).__decorrelatedThunk ===
+            "function"
+        ) {
+          current = (
+            current as { readonly __decorrelatedThunk: () => unknown }
+          ).__decorrelatedThunk();
+          continue;
         }
-        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in raw) {
-          return resolveDecorrelated(
-            (raw as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
+        if (resolveDecorrelated !== undefined && "__decorrelatedExpr" in current) {
+          current = resolveDecorrelated(
+            (current as { readonly __decorrelatedExpr: Expression }).__decorrelatedExpr,
           );
+          continue;
         }
+        break;
       }
-      return raw;
+      return current;
     };
     const oa = unwrapOrigin(orderOriginOf(sa));
     const ob = unwrapOrigin(orderOriginOf(sb));

@@ -39,6 +39,7 @@ import {
   markAnonymousExpressionItem,
   orderVisibleOriginalAlias,
   parseQuantified,
+  planningWorkStats,
   renamedOrderTargetsOf,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
@@ -48,6 +49,7 @@ import {
   canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  lazyOrderOrigin,
   noSuchCall,
   orderCastTagOf,
   orderOriginOf,
@@ -89,7 +91,7 @@ import {
 } from "./variance.js";
 import { aggregateOrder, inputSort, sameExpression, type InputOrder } from "./aggregate-order.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
-import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
+import { isPreparedQuery, prepareDecorrelatedOrigin, prepareNestedQuery } from "./frontend.js";
 import { ownSpellings } from "./key-spelling.js";
 import { arrayTest, rowsForExists } from "./quantified.js";
 import {
@@ -1066,12 +1068,15 @@ export function installSubqueries(builder: PlanBuilder): void {
       request.kind === "scalar"
         ? builder.initPlan(inner)
         : builder.existsInitPlan(rowsForExists(inner.rel, block, builder));
-    rememberOrderOrigin(init.expr, {
-      __subquery: request.kind,
-      rel: canonicalizeRelForOrder(inner.rel, new Map()),
-      orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
-      labels: inner.columns.map((c) => c.label ?? c.name),
-    });
+    rememberOrderOrigin(
+      init.expr,
+      lazyOrderOrigin(() => ({
+        __subquery: request.kind,
+        rel: canonicalizeRelForOrder(inner.rel, new Map()),
+        orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, new Map()),
+        labels: inner.columns.map((c) => c.label ?? c.name),
+      })),
+    );
     return init;
   };
 }
@@ -1161,6 +1166,7 @@ export function validateDiscardedExists(
   parentOuter?: OuterResolver,
 ): void {
   if (blocks.length === 0) return;
+  planningWorkStats.validateDiscardedExistsBlocks += blocks.length;
   for (const existsBlock of blocks) {
     const childState = {
       ...builder.state,
@@ -1232,6 +1238,7 @@ export function lowerBlock(
   outer?: OuterResolver,
   options?: { readonly setOperand?: boolean },
 ): LoweredRel & { readonly pointRead?: boolean } {
+  planningWorkStats.lowerBlockCalls += 1;
   builder.catalogDeclarations?.(block, outer);
   builder.rowLocking = strongestRowLock([builder.rowLocking, block.rowLocking]);
   const diagnostic = needsTypeAnalysis(block);
@@ -1346,7 +1353,14 @@ function lowerBlockBody(
     ...(outer === undefined ? {} : { outer }),
     lowerBlock,
   });
-  validateDiscardedExists(discardedExistsOf(block), from.scope, builder, outer);
+  const deferDiscardedAfterWhere = block.sql === "(correlated exists)";
+  let validatedDiscarded = false;
+  const runDiscardedValidation = (): void => {
+    if (validatedDiscarded) return;
+    validatedDiscarded = true;
+    validateDiscardedExists(discardedExistsOf(block), from.scope, builder, outer);
+  };
+  if (!deferDiscardedAfterWhere) runDiscardedValidation();
   const source = from.scope;
   const select = expandWildcards(block.select, from, block);
   const baseAlias = (item: (typeof select)[number]): string => {
@@ -1360,6 +1374,7 @@ function lowerBlockBody(
   const lowerHaving = (scope: Scope) =>
     block.having.map((predicate) => asBool(lowerPredicate(predicate, scope, state), state));
   let where = diagnostic ? null : lowerWhere();
+  if (!diagnostic) runDiscardedValidation();
   const grouped =
     block.groupBy.length > 0 ||
     select.some((item) => hasAggregateCall(item.expression)) ||
@@ -1370,6 +1385,7 @@ function lowerBlockBody(
     const scope = new Grouping({ groupBy: [], select: [] }, source, builder).scope(true);
     for (const item of select) lowerJsonValue(item.expression, scope, state);
     where = lowerWhere();
+    runDiscardedValidation();
     lowerHaving(scope);
     for (const { expression } of block.orderBy) {
       const isOutputTarget =
@@ -1385,6 +1401,7 @@ function lowerBlockBody(
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
+  runDiscardedValidation();
   const compareOrderExprList = (
     exprs: ReadonlyArray<ScalarExpr | undefined>,
     resolver?: (expr: Expression) => unknown,
@@ -1508,8 +1525,11 @@ function lowerBlockBody(
   };
   const names = select.map((item) => item.alias);
   const decorrelatedCache = new Map<Expression, unknown>();
-  const resolveDecorrelated = (origExpr: Expression): unknown => {
-    if (decorrelatedCache.has(origExpr)) return decorrelatedCache.get(origExpr);
+  const savedWorkTables = builder.workTables.size === 0 ? null : [...builder.workTables];
+  const resolveDecorrelated = (rawOrigExpr: Expression): unknown => {
+    if (decorrelatedCache.has(rawOrigExpr)) return decorrelatedCache.get(rawOrigExpr);
+    planningWorkStats.resolveDecorrelatedCalls += 1;
+    const origExpr = prepareDecorrelatedOrigin(rawOrigExpr);
     const paramSnapshot = builder.parameters.snapshot();
     const childState = {
       ...builder.state,
@@ -1520,7 +1540,9 @@ function lowerBlockBody(
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
     child.ctes = builder.ctes;
-    for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
+    if (savedWorkTables !== null) {
+      for (const [name, wt] of savedWorkTables) child.workTables.set(name, wt);
+    }
     const boundOuter = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const slotToOuter = new Map<number, ScalarExpr>();
     const resolveOuterRef = (reference: string): Typed | undefined => {
@@ -1629,7 +1651,7 @@ function lowerBlockBody(
     } finally {
       builder.parameters.restore(paramSnapshot);
     }
-    decorrelatedCache.set(origExpr, canonical);
+    decorrelatedCache.set(rawOrigExpr, canonical);
     return canonical;
   };
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
@@ -1859,8 +1881,10 @@ function lowerBlockBody(
     };
     walk(root);
   };
+  const lazyResolveDecorrelated = (origExpr: Expression): unknown =>
+    lazyOrderOrigin(() => resolveDecorrelated(origExpr));
   if (blockSawDecorrelated && outer !== undefined) {
-    materializeDecorrelated(conjuncts, resolveDecorrelated);
+    materializeDecorrelated(conjuncts, lazyResolveDecorrelated);
   }
   const base = from.build(conjuncts);
   const positions = new Map(base.layout.map((index, position) => [index, position]));
@@ -1872,11 +1896,7 @@ function lowerBlockBody(
   };
   const remapOrderIndex = (index: number): number => positions.get(index) ?? index;
   const bindDecorrelatedOrigin = (origExpr: Expression): unknown =>
-    outer !== undefined
-      ? mapOrderOrigin(resolveDecorrelated(origExpr), remapOrderIndex)
-      : {
-          __decorrelatedThunk: () => mapOrderOrigin(resolveDecorrelated(origExpr), remapOrderIndex),
-        };
+    lazyOrderOrigin(() => mapOrderOrigin(resolveDecorrelated(origExpr), remapOrderIndex));
   if (blockSawDecorrelated) {
     materializeDecorrelated(base.rel, bindDecorrelatedOrigin);
   }
@@ -1884,7 +1904,7 @@ function lowerBlockBody(
     if (blockSawDecorrelated) {
       materializeDecorrelated(
         expr,
-        outer !== undefined ? resolveDecorrelated : bindDecorrelatedOrigin,
+        outer !== undefined ? lazyResolveDecorrelated : bindDecorrelatedOrigin,
       );
     }
     return mapColumns(expr, remapIndex);
@@ -2003,7 +2023,7 @@ function lowerBlockBody(
   const orderExprs = exprs.slice(0, finalItems.length);
   const orderMeta = {
     exprs: orderExprs,
-    where: conjuncts.map((c) => remap(c.expr)),
+    where: lazyOrderOrigin(() => conjuncts.map((c) => remap(c.expr))),
     having: boundHaving.map((c) => c.expr),
     sources: [block.base, ...block.joins].map((s, i) => ({
       alias: isMinted(s.alias) ? NUL : s.alias,
