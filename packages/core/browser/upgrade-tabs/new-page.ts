@@ -56,6 +56,7 @@ runTab({
       await pause();
       await tx.execute("INSERT INTO log (id) VALUES ($1)", [second]);
     }),
+  ready: () => client().query("SELECT 1 AS one"),
   ids: async () => (await client().query("SELECT id FROM log")).rows().map((row) => String(row.id)),
   replace: async (reopen) => {
     const before = client();
