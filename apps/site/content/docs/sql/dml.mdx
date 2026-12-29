@@ -197,7 +197,7 @@ A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPD
 
 - one row takes the key that another changed row had, as when two tenants swap their IDs;
 - a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
-- the paths start from different columns of the changed table, or their shared columns are only a part of its key.
+- the paths start from different columns of the changed table, or their shared columns are only a part of its key. One example is an `UPDATE` that moves several projects to another tenant when one table references both the tasks and the members of a project. A key column counts as changed when `SET` names it, also when its value stays the same, so leave out key columns you do not change.
 
 Change the rows one at a time instead. To swap two IDs, use a third one that is free:
 
