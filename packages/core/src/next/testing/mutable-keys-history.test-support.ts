@@ -588,6 +588,7 @@ export class History {
                 ),
               ),
             (row) => ({ ...row, ...set }),
+            Object.keys(set),
           ),
         engine: (on) =>
           on.update(
@@ -608,7 +609,8 @@ export class History {
     const where = this.#where(table, draw.chance(0.7));
     return {
       reaches: [...written, ...(where.old ? ["update by a retired key"] : [])],
-      model: (m) => m.update(table.name, where.rows(m), (row) => ({ ...row, ...set })),
+      model: (m) =>
+        m.update(table.name, where.rows(m), (row) => ({ ...row, ...set }), Object.keys(set)),
       ...this.#sql(
         way,
         (values) =>
