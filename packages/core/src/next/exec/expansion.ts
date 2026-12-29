@@ -31,6 +31,14 @@ import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { boundSource, readValue } from "../page/read-bounds.js";
 import { utf8Length } from "../utf8.js";
 import {
+  captureTableStamps,
+  isPlanSizingCacheEnabled,
+  matchTableStamps,
+  putBoundedSizingEntry,
+  type SizingSpace,
+  type TableStamp,
+} from "./plan-sizing-cache.js";
+import {
   columnInputBytes,
   expressionInputBytes,
   FIXED_TEXT_BYTES,
@@ -317,6 +325,18 @@ interface RowBounds {
   readonly outputs: ReadonlyMap<number, number>;
 }
 
+interface ExpansionDeps {
+  readonly paramSlots: Set<number>;
+  readonly tableIds: Set<number>;
+}
+
+function paramSlotWidth(runtime: QueryRuntime, slot: number): number {
+  const native = runtime.nativeParameters;
+  return native !== null
+    ? (native.slotBytes[slot] ?? native.largestSlot)
+    : parameterBytes(runtime.request.parameters[slot] ?? null);
+}
+
 /**
  * The bytes of the widest row each site's expressions can produce, or null when an expanding
  * expression has no bound or one above this execution's limit.
@@ -327,9 +347,9 @@ function* rowBounds(
   sites: readonly Site[],
   /** The plan is direct whatever its values are: assume a recursion's are short. */
   only: boolean,
+  deps?: ExpansionDeps,
 ): SlicedJob<RowBounds | null> {
   const limit = runtime.sizingBytes / DIRECT_SHARE;
-  const native = runtime.nativeParameters;
   const wanted = new Map<TableRel, Set<number>>();
   const widths = new Map<TableRel, Map<number, number>>();
   const tables = new Map<number, TableRel>();
@@ -351,10 +371,10 @@ function* rowBounds(
   const batch = new Map<number, number>();
   const sizesIn = (slots: ReadonlySet<number>, cteSlots: ReadonlySet<number>): InputSizes => ({
     parameter: (slot) => {
-      if (slot < plan.placeholderCount)
-        return native !== null
-          ? (native.slotBytes[slot] ?? native.largestSlot)
-          : parameterBytes(runtime.request.parameters[slot] ?? null);
+      if (slot < plan.placeholderCount) {
+        deps?.paramSlots.add(slot);
+        return paramSlotWidth(runtime, slot);
+      }
       // A scalar subquery's value is as wide as the column it returns.
       const init = plan.initPlans.find((entry) => entry.slot === slot);
       if (init === undefined || slots.has(slot)) return Infinity;
@@ -381,6 +401,7 @@ function* rowBounds(
       const columns = wanted.get(rel) ?? new Set<number>();
       columns.add(column);
       wanted.set(rel, columns);
+      deps?.tableIds.add(rel.tableId);
       return 0;
     },
     input: (column) => {
@@ -519,7 +540,7 @@ function deliveredBytes(
 }
 
 /** What a direct plan sets aside for one row of its projections and filters. */
-interface Reserve {
+export interface ExpansionReserve {
   /** Each site's step, by relation id. */
   readonly rows: ReadonlyMap<number, number>;
   /** Expanded bytes in the widest delivered row. */
@@ -529,7 +550,15 @@ interface Reserve {
   /** The step of an operator that only reads an expanded value. */
   readonly computes: number;
 }
-const chosen = new WeakMap<QueryRuntime, { readonly reserve: Reserve; readonly least: Reserve }>();
+const chosen = new WeakMap<
+  QueryRuntime,
+  { readonly reserve: ExpansionReserve; readonly least: ExpansionReserve }
+>();
+
+/** Active expansion reserve for `runtime`, or null when the plan is not direct-expanded. */
+export function expansionReserve(runtime: QueryRuntime): ExpansionReserve | null {
+  return chosen.get(runtime)?.reserve ?? null;
+}
 
 /**
  * Bytes a direct projection or filter admits (0 in any other plan): its widest row, and room
@@ -600,6 +629,16 @@ export function expansionMinimumBytes(
   });
 }
 
+interface CachedExpansion {
+  readonly sizingBytes: number;
+  readonly capBytes: number;
+  readonly reserveBytes: number;
+  readonly paramSlots: readonly number[];
+  readonly paramWidths: readonly number[];
+  readonly stamps: readonly TableStamp[];
+  readonly bounds: RowBounds | null;
+}
+
 /**
  * The program of a plan with expanding expressions: `direct` when this execution's values are
  * known to be small, else `spooled`. `mixed` is for an execution whose only values without a
@@ -615,12 +654,16 @@ export function chooseExpansion(
   mixed: { readonly sites: readonly Site[]; readonly program: Program } | null = null,
 ): Program {
   const joined = hasJoin(plan.root);
+  const mainCache = new WeakMap<SizingSpace, CachedExpansion[]>();
+  const mixedCache = new WeakMap<SizingSpace, CachedExpansion[]>();
+  const cacheablePlan = plan.initPlans.length === 0 && (plan.ctePlans?.length ?? 0) === 0;
   const attempt = (
     runtime: QueryRuntime,
     sink: Parameters<Program>[1],
     candidates: readonly Site[],
     batched: Program,
     otherwise: (() => MaybePromise<void>) | null,
+    cache: WeakMap<SizingSpace, CachedExpansion[]>,
   ): MaybePromise<void> => {
     const run = (bounds: RowBounds | null): MaybePromise<void> => {
       if (bounds === null && otherwise !== null) return otherwise();
@@ -646,12 +689,70 @@ export function chooseExpansion(
       });
       return batched(runtime, sink);
     };
+    const canCache =
+      cacheablePlan &&
+      isPlanSizingCacheEnabled() &&
+      runtime.request.input === undefined &&
+      runtime.request.governor.capBytes -
+        runtime.request.governor.reserveBytes -
+        runtime.request.governor.usedBytes >=
+        65536;
+    if (canCache) {
+      const entries = cache.get(runtime.view.pages);
+      if (entries !== undefined) {
+        const { capBytes, reserveBytes } = runtime.request.governor;
+        const view = runtime.sourceView();
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const entry = entries[i];
+          if (entry === undefined) continue;
+          if (
+            entry.sizingBytes !== runtime.sizingBytes ||
+            entry.capBytes !== capBytes ||
+            entry.reserveBytes !== reserveBytes
+          )
+            continue;
+          let paramsMatch = true;
+          for (let p = 0; p < entry.paramSlots.length; p++) {
+            const slot = entry.paramSlots[p];
+            if (slot === undefined || paramSlotWidth(runtime, slot) !== entry.paramWidths[p]) {
+              paramsMatch = false;
+              break;
+            }
+          }
+          if (!paramsMatch) continue;
+          if (matchTableStamps(view, runtime.view.catalog, entry.stamps)) return run(entry.bounds);
+        }
+      }
+    }
+    const deps: ExpansionDeps | undefined = canCache
+      ? { paramSlots: new Set(), tableIds: new Set() }
+      : undefined;
+    const finish = (bounds: RowBounds | null): MaybePromise<void> => {
+      if (deps !== undefined && isPlanSizingCacheEnabled()) {
+        const tableIds = [...deps.tableIds];
+        const stamps = captureTableStamps(runtime.sourceView(), runtime.view.catalog, tableIds);
+        if (stamps !== null) {
+          const paramSlots = [...deps.paramSlots];
+          const paramWidths = paramSlots.map((slot) => paramSlotWidth(runtime, slot));
+          putBoundedSizingEntry(cache, runtime.view.pages, {
+            sizingBytes: runtime.sizingBytes,
+            capBytes: runtime.request.governor.capBytes,
+            reserveBytes: runtime.request.governor.reserveBytes,
+            paramSlots,
+            paramWidths,
+            stamps,
+            bounds,
+          });
+        }
+      }
+      return run(bounds);
+    };
     const rows = runSliced(
-      rowBounds(runtime, plan, candidates, otherwise === null),
+      rowBounds(runtime, plan, candidates, otherwise === null, deps),
       new Slice(Infinity),
       () => undefined,
     );
-    return rows instanceof Promise ? rows.then(run) : run(rows);
+    return rows instanceof Promise ? rows.then(finish) : finish(rows);
   };
   const program: Program = (runtime, sink) =>
     attempt(
@@ -664,7 +765,15 @@ export function chooseExpansion(
         : () =>
             mixed === null
               ? spooled(runtime, sink)
-              : attempt(runtime, sink, mixed.sites, mixed.program, () => spooled(runtime, sink)),
+              : attempt(
+                  runtime,
+                  sink,
+                  mixed.sites,
+                  mixed.program,
+                  () => spooled(runtime, sink),
+                  mixedCache,
+                ),
+      mainCache,
     );
   // Admission is atomic for every compiled plan (`FtsPlan.wrap`).
   return Object.assign(program, { atomic: direct.atomic === true });

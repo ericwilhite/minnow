@@ -56,6 +56,7 @@ import {
   expansionMinimumBytes,
   expansionProgressBytes,
   expansionQuickBytes,
+  expansionReserve,
   expansionStepBytes,
   expansionTightens,
   tightenExpansion,
@@ -63,7 +64,18 @@ import {
   widensValues,
   expansionSites,
   sitesUnderAggregates,
+  type ExpansionReserve,
 } from "./expansion.js";
+import {
+  captureTableStamps,
+  hasPlanSizingObserver,
+  isPlanSizingCacheEnabled,
+  matchTableStamps,
+  notifyPlanSizingObserver,
+  putBoundedSizingEntry,
+  type SizingSpace,
+  type TableStamp,
+} from "./plan-sizing-cache.js";
 import { KeyLayout } from "./join-keys.js";
 import { byteArrayGroupKey } from "./agg/json-array-key.js";
 import {
@@ -286,12 +298,13 @@ import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
 import {
+  QueryRuntime,
   runInitPlan,
   throwExpressionAdmissionError,
-  type QueryRuntime,
   type Program,
   type ExpressionEnvelope,
   type OperatorIdentity,
+  type OperatorInputs,
 } from "./run.js";
 import { operatorInputs, operatorsOver } from "./operator-inputs.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
@@ -1510,6 +1523,92 @@ function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boole
     }) &&
     pageSource(rel.input, ftsEnabled)
   );
+}
+
+interface CachedPlanSizing<TChoice> {
+  readonly sizingBytes: number;
+  readonly capBytes: number;
+  readonly reserveBytes: number;
+  readonly outputBuffers: boolean;
+  readonly retainUpFront: boolean;
+  readonly expansion: ExpansionReserve | null;
+  readonly expansionTightens: boolean;
+  readonly activeIds: readonly number[];
+  readonly fixedAdmissions: ReadonlyArray<{
+    readonly relId: number;
+    readonly minimum: number;
+    readonly loanSlots: number;
+  }>;
+  readonly demandEntries: ReadonlyArray<readonly [number, number]>;
+  readonly preRetainStamps: readonly TableStamp[];
+  readonly retainedTableIds: readonly number[];
+  readonly postRetainStamps: readonly TableStamp[];
+  readonly useProbeFirst: boolean;
+  readonly coarseValues: boolean;
+  readonly bounds: ReadonlyMap<number, ReadBound>;
+  readonly joinKeyColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly jsonGroupColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly resultColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly boundedSourceRows: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly resultCopyProgress: number | null;
+  readonly io: number;
+  readonly progress: number;
+  readonly documentsProgress: number;
+  readonly expansionProgress: number;
+  readonly operatorInputs: ReadonlyMap<number, OperatorInputs>;
+  readonly jsonWidth: number;
+  readonly preChoiceEntryMinimums: readonly number[];
+  readonly preChoiceEntryLoanSlots: readonly number[];
+  readonly aggregateChoices: ReadonlyMap<number, TChoice> | null;
+  readonly postChoiceEntryMinimums: readonly number[] | null;
+  readonly postChoiceEntryLoanSlots: readonly number[] | null;
+  readonly restored: number;
+  readonly hasMemorySegmentScan: boolean;
+}
+
+function sameExpansionReserve(a: ExpansionReserve | null, b: ExpansionReserve | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (
+    a.delivered !== b.delivered ||
+    a.besideSource !== b.besideSource ||
+    a.computes !== b.computes ||
+    a.rows.size !== b.rows.size
+  )
+    return false;
+  for (const [id, bytes] of a.rows) if (b.rows.get(id) !== bytes) return false;
+  return true;
+}
+
+function sameActiveIds(cached: readonly number[], active: ReadonlySet<number>): boolean {
+  if (cached.length !== active.size) return false;
+  for (const id of cached) if (!active.has(id)) return false;
+  return true;
+}
+
+function sameDemand(
+  cached: ReadonlyArray<readonly [number, number]>,
+  demand: ReadonlyMap<number, number>,
+): boolean {
+  if (cached.length !== demand.size) return false;
+  for (const [id, rows] of cached) if (demand.get(id) !== rows) return false;
+  return true;
+}
+
+function cloneNestedMap(
+  source: ReadonlyMap<number, ReadonlyMap<number, number>>,
+): Map<number, Map<number, number>> {
+  const copy = new Map<number, Map<number, number>>();
+  for (const [k, inner] of source) copy.set(k, new Map(inner));
+  return copy;
+}
+
+function restoreNestedMap(
+  target: Map<number, Map<number, number>>,
+  source: ReadonlyMap<number, ReadonlyMap<number, number>>,
+): void {
+  target.clear();
+  for (const [k, inner] of source) target.set(k, new Map(inner));
 }
 
 export function compilePlan(plan: PhysicalPlan, options: CompileOptions = {}): Program {
@@ -5600,6 +5699,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
   }
   let turns: Turns | null | undefined;
   let probeTurns: Turns | null | undefined;
+  const planSizingCache = new WeakMap<SizingSpace, Array<CachedPlanSizing<AggregateStrategy>>>();
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
@@ -6482,6 +6582,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap()) leastJoinSteps();
     };
     /** Gives the aggregates that may spill the least buffers to do it with. */
+    let spillReduced = false;
+    const wasSpillReduced = (): boolean => spillReduced;
     const leastSpillBuffers = (): void => {
       const choices = aggregateChoices.get(runtime);
       for (const entry of entries) {
@@ -6493,6 +6595,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (saved <= 0) continue;
         entry.minimum -= saved;
         choices?.set(id, { ...choice, minimum: choice.minimum - saved });
+        spillReduced = true;
       }
     };
     let choicesReady = false;
@@ -7063,7 +7166,282 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       return execute();
     }
     const sizeSources = function* (): SlicedJob<void> {
-      const fixedAdmissions = entries.map(({ minimum, loanSlots }) => ({ minimum, loanSlots }));
+      const fixedAdmissions = entries.map(({ rel, minimum, loanSlots }) => ({
+        relId: rel.id,
+        minimum,
+        loanSlots,
+      }));
+      const sourceTableIds: number[] = [];
+      const seenTables = new Set<number>();
+      for (const source of sources) {
+        if (!seenTables.has(source.tableId)) {
+          seenTables.add(source.tableId);
+          sourceTableIds.push(source.tableId);
+        }
+      }
+      const canUsePlanSizingCache =
+        isPlanSizingCacheEnabled() &&
+        runtime.request.endsByItself === true &&
+        !fts.enabled &&
+        !(cteTableSources.size > 0 && jsonGroupSources.size > 0) &&
+        !sources.some((s) => lookupSizing.has(s.id)) &&
+        !entries.some((e) => percentilePlanners.has(e.rel.id)) &&
+        ![...starPlanners.values()].some((p) => active.has(p.shape.aggregate.id));
+      const emitSizingEvent = (
+        hit: boolean,
+        ioVal: number,
+        progressVal: number,
+        docsProgressVal: number,
+        expProgressVal: number,
+        jsonWidthVal: number,
+        hasMemScan: boolean,
+      ): void => {
+        if (!hasPlanSizingObserver()) return;
+        notifyPlanSizingObserver({
+          hit,
+          cacheEntries: planSizingCache.get(runtime.view.pages)?.length ?? 0,
+          io: ioVal,
+          progress: progressVal,
+          documentsProgress: docsProgressVal,
+          expansionProgress: expProgressVal,
+          jsonWidth: jsonWidthVal,
+          requiredBytes: runtime.requiredBytes(entries),
+          hasMemorySegmentScan: hasMemScan,
+          useProbeFirst,
+          compactJoinIds: [...runtime.compactJoins].sort((a, b) => a - b),
+          entryMinimums: entries.map((e) => e.minimum),
+          entryLoanSlots: entries.map((e) => e.loanSlots),
+          boundBytes: sources.map((s) => [s.id, bounds.get(s.id)?.bytes ?? 0] as const),
+        });
+      };
+      const currentExpansion = expansionReserve(runtime);
+      const currentExpansionTightens = expansionTightens(runtime);
+      const finishSized = (): SlicedJob<void> =>
+        (function* () {
+          // The optional recipe must fit what admission can ever grant this statement
+          // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
+          // it would be refused where the ordinary recipe is served.
+          const smaller = smallerProgram(
+            () =>
+              options.spooled === undefined
+                ? runtime.requiredBytes(entries)
+                : expansionMinimumBytes(runtime, entries),
+            aggregatePlanners.size === 0 ? fallback : null,
+          );
+          if (smaller !== null) {
+            runtime.sourceBounds(new Map());
+            runtime.readMinimum(0, 0);
+            return yield* readValue(smaller(runtime, sink));
+          }
+          return yield* readValue(execute());
+        })();
+      if (canUsePlanSizingCache && runtime.sourceView() === runtime.view) {
+        const cachedList = planSizingCache.get(runtime.view.pages);
+        if (cachedList !== undefined) {
+          const { capBytes, reserveBytes } = runtime.request.governor;
+          const outputBuffers = runtime.request.outputBuffers !== undefined;
+          const retainUpFront = QueryRuntime.retainUpFront;
+          let matched: CachedPlanSizing<AggregateStrategy> | null = null;
+          for (let i = cachedList.length - 1; i >= 0; i--) {
+            const candidate = cachedList[i];
+            if (candidate === undefined) continue;
+            if (
+              candidate.sizingBytes !== runtime.sizingBytes ||
+              candidate.capBytes !== capBytes ||
+              candidate.reserveBytes !== reserveBytes ||
+              candidate.outputBuffers !== outputBuffers ||
+              candidate.retainUpFront !== retainUpFront ||
+              candidate.expansionTightens !== currentExpansionTightens ||
+              !sameExpansionReserve(candidate.expansion, currentExpansion) ||
+              !sameActiveIds(candidate.activeIds, active) ||
+              candidate.fixedAdmissions.length !== fixedAdmissions.length ||
+              !sameDemand(candidate.demandEntries, demand)
+            )
+              continue;
+            let sameFixed = true;
+            for (let j = 0; j < fixedAdmissions.length; j++) {
+              const a = candidate.fixedAdmissions[j];
+              const b = fixedAdmissions[j];
+              if (a === undefined || b === undefined) {
+                sameFixed = false;
+                break;
+              }
+              if (a.relId !== b.relId || a.minimum !== b.minimum || a.loanSlots !== b.loanSlots) {
+                sameFixed = false;
+                break;
+              }
+            }
+            if (!sameFixed) continue;
+            if (matchTableStamps(runtime.view, runtime.view.catalog, candidate.preRetainStamps)) {
+              matched = candidate;
+              break;
+            }
+          }
+          if (matched !== null) {
+            const resetForFresh = (): void => {
+              bounds.clear();
+              joinKeyColumnBytes.clear();
+              jsonGroupColumnBytes.clear();
+              resultColumnBytes.clear();
+              boundedSourceRows.clear();
+              plainSized.on = false;
+              runtime.compactJoins.clear();
+              runtime.sourceBounds(new Map());
+              runtime.readMinimum(0, 0);
+              aggregateChoices.delete(runtime);
+              choicesReady = false;
+              for (let j = 0; j < entries.length; j++) {
+                const entry = entries[j];
+                const fixed = fixedAdmissions[j];
+                if (entry !== undefined && fixed !== undefined) {
+                  entry.minimum = fixed.minimum;
+                  entry.loanSlots = fixed.loanSlots;
+                }
+              }
+              useProbeFirst = probeFirstCandidates.size > 0;
+              runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : (turns ?? null));
+              probeFirstActive.set(runtime, useProbeFirst);
+            };
+            const applyAndCheckHeadroom = (): boolean => {
+              useProbeFirst = matched.useProbeFirst;
+              runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : (turns ?? null));
+              probeFirstActive.set(runtime, useProbeFirst);
+              bounds.clear();
+              for (const [k, v] of matched.bounds) bounds.set(k, v);
+              restoreNestedMap(joinKeyColumnBytes, matched.joinKeyColumnBytes);
+              restoreNestedMap(jsonGroupColumnBytes, matched.jsonGroupColumnBytes);
+              restoreNestedMap(resultColumnBytes, matched.resultColumnBytes);
+              restoreNestedMap(boundedSourceRows, matched.boundedSourceRows);
+              plainSized.on = false;
+              if (matched.resultCopyProgress !== null)
+                runtime.resultCopySourceProgress(matched.resultCopyProgress);
+              if (hasJson) jsonWidths.set(runtime, matched.jsonWidth);
+              if (hasInputSizedJson && activeJsonParamSlots.size > 0)
+                runtime.jsonDocumentSizing(
+                  jsonWorkspaces,
+                  activeJsonParamSlots,
+                  jsonConstants,
+                  matched.jsonWidth,
+                  jsonProgressColumns,
+                  (boundWidth) => jsonWidths.set(runtime, boundWidth),
+                );
+              runtime.compactJoins.clear();
+              for (let j = 0; j < entries.length; j++) {
+                const entry = entries[j];
+                if (entry !== undefined) {
+                  entry.minimum = matched.preChoiceEntryMinimums[j] ?? 0;
+                  entry.loanSlots = matched.preChoiceEntryLoanSlots[j] ?? 0;
+                }
+              }
+              runtime.sourceBounds(bounds);
+              runtime.readMinimum(
+                matched.io,
+                matched.documentsProgress,
+                matched.expansionProgress,
+                matched.operatorInputs,
+              );
+              if (useProbeFirst) {
+                const probeMin = runtime.requiredBytes(entries);
+                const servableNow =
+                  runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
+                  Infinity;
+                const availRoom = Math.min(unusedRoom(), servableNow);
+                if (2 * (probeMin + matched.progress) > availRoom) return false;
+              }
+              if (needsChoices) {
+                if (
+                  matched.aggregateChoices === null ||
+                  matched.postChoiceEntryMinimums === null ||
+                  matched.postChoiceEntryLoanSlots === null
+                )
+                  return false;
+                const choices = new Map(matched.aggregateChoices);
+                aggregateChoices.set(runtime, choices);
+                for (const [id, strategy] of choices) configureChoice(id, strategy);
+                for (let j = 0; j < entries.length; j++) {
+                  const entry = entries[j];
+                  if (entry !== undefined) {
+                    entry.minimum = matched.postChoiceEntryMinimums[j] ?? 0;
+                    entry.loanSlots = matched.postChoiceEntryLoanSlots[j] ?? 0;
+                  }
+                }
+                choicesReady = true;
+                const aggMin = runtime.requiredBytes(entries);
+                if (aggMin > runtime.sizingBytes) return false;
+                if (compactSavings.size > 0 && aggMin * FULL_JOIN_SHARE > unusedRoom())
+                  return false;
+                if (aggMin + matched.restored > Math.min(unusedRoom(), servableCap())) return false;
+              } else {
+                fitJoins();
+              }
+              const minimum = runtime.requiredBytes(entries);
+              const servable =
+                runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+              const room = Math.min(unusedRoom(), servable);
+              const overCap = minimum > room;
+              const tightHeadroom =
+                !overCap &&
+                matched.progress > 0 &&
+                minimum + matched.progress > room - runtime.request.governor.reserveBytes;
+              if (overCap || tightHeadroom) return false;
+              if (matched.coarseValues && 2 * (minimum + matched.progress) > room) return false;
+              return true;
+            };
+            let hitOk = applyAndCheckHeadroom();
+            if (hitOk && matched.retainedTableIds.length > 0) {
+              yield* readValue(
+                runtime.retryResidentSources(
+                  matched.retainedTableIds.map((tableId) => ({ tableId })),
+                  false,
+                ),
+              );
+              if (
+                !matchTableStamps(
+                  runtime.sourceView(),
+                  runtime.view.catalog,
+                  matched.postRetainStamps,
+                ) ||
+                !applyAndCheckHeadroom()
+              ) {
+                hitOk = false;
+              }
+            }
+            if (hitOk) {
+              runtime.setHasMemorySegmentScan(matched.hasMemorySegmentScan);
+              emitSizingEvent(
+                true,
+                matched.io,
+                matched.progress,
+                matched.documentsProgress,
+                matched.expansionProgress,
+                matched.jsonWidth,
+                matched.hasMemorySegmentScan,
+              );
+              return yield* finishSized();
+            }
+            resetForFresh();
+          }
+        }
+      }
+      const preRetainStamps =
+        canUsePlanSizingCache && runtime.sourceView() === runtime.view
+          ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)
+          : null;
+      const retainedTables = new Set<number>();
+      let pressuredRetry = false;
+      let lastSized: {
+        io: number;
+        progress: number;
+        documentsProgress: number;
+        expansionProgress: number;
+        jsonWidth: number;
+        operatorInputs: ReadonlyMap<number, OperatorInputs>;
+        resultCopyProgress: number | null;
+        preChoiceMinimums: number[];
+        preChoiceLoanSlots: number[];
+        overCap: boolean;
+        tightHeadroom: boolean;
+      };
       /** The batches that the fixed minimum of each table scan has room for. */
       const usual = new Map(
         sources.flatMap((source) =>
@@ -7191,6 +7569,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       for (;;) {
         let io = 0,
           progress = 0;
+        let passResultCopyProgress: number | null;
         let ftsSourceBytes = fts.declared;
         bounds.clear();
         arrayLookupOverflows.delete(runtime);
@@ -7563,6 +7942,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               resultProgress = Math.max(resultProgress, row.progress);
             }
             runtime.resultCopySourceProgress(resultProgress);
+            passResultCopyProgress = resultProgress;
+          } else {
+            passResultCopyProgress = null;
           }
         } finally {
           for (const list of held) list.release();
@@ -7593,30 +7975,30 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
         }
+        const preChoiceMinimums = entries.map((e) => e.minimum);
+        const preChoiceLoanSlots = entries.map((e) => e.loanSlots);
         runtime.sourceBounds(bounds);
         const documents = (bytes: number): number =>
           hasInputSizedJson ? Math.max(bytes, 4 * jsonConstants) * jsonProgressColumns : bytes;
-        runtime.readMinimum(
-          io,
-          documents(progress),
-          expansionProgressBytes(runtime, progress),
-          operatorInputs(plan.root, {
-            lookup: (rel) => recursiveLookups.get(rel.id),
-            progress: (rel) => {
-              const own = bounds.get(rel.id),
-                late = bounds.get(sourceOf(rel.id));
-              return own === undefined && late === undefined
-                ? null
-                : Math.max(own?.progress ?? 0, late?.progress ?? 0);
-            },
-            buildsJson: (rel) => (jsonWorkspaces.get(rel.id) ?? 0) > 0,
-            documents,
-            widens: (rel) => expansionStepBytes(runtime, rel.id) > 0,
-            widened: (bytes) => expansionProgressBytes(runtime, bytes),
-            expressions: (rel) => expressions.get(rel.id) ?? null,
-            makes: widensValues,
-          }),
-        );
+        const documentsProgress = documents(progress);
+        const expansionProgress = expansionProgressBytes(runtime, progress);
+        const opInputs = operatorInputs(plan.root, {
+          lookup: (rel) => recursiveLookups.get(rel.id),
+          progress: (rel) => {
+            const own = bounds.get(rel.id),
+              late = bounds.get(sourceOf(rel.id));
+            return own === undefined && late === undefined
+              ? null
+              : Math.max(own?.progress ?? 0, late?.progress ?? 0);
+          },
+          buildsJson: (rel) => (jsonWorkspaces.get(rel.id) ?? 0) > 0,
+          documents,
+          widens: (rel) => expansionStepBytes(runtime, rel.id) > 0,
+          widened: (bytes) => expansionProgressBytes(runtime, bytes),
+          expressions: (rel) => expressions.get(rel.id) ?? null,
+          makes: widensValues,
+        });
+        runtime.readMinimum(io, documentsProgress, expansionProgress, opInputs);
         if (useProbeFirst) {
           const probeMin = runtime.requiredBytes(entries);
           const servableNow =
@@ -7626,11 +8008,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             useProbeFirst = false;
             runtime.readsInTurn(turns ?? null);
             probeFirstActive.set(runtime, false);
+            pressuredRetry = true;
             continue;
           }
         }
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.
+        spillReduced = false;
         if (needsChoices) yield* readValue(chooseAggregates());
         else fitJoins();
         const minimum = runtime.requiredBytes(entries);
@@ -7645,10 +8029,24 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           !overCap &&
           progress > 0 &&
           minimum + progress > room - runtime.request.governor.reserveBytes;
+        lastSized = {
+          io,
+          progress,
+          documentsProgress,
+          expansionProgress,
+          jsonWidth,
+          operatorInputs: opInputs,
+          resultCopyProgress: passResultCopyProgress,
+          preChoiceMinimums,
+          preChoiceLoanSlots,
+          overCap,
+          tightHeadroom,
+        };
         // Beyond half of what is servable now, the looser value bounds could choose a tighter
         // recipe or wait for memory the statement does not need: measure the values first.
         if (coarseValues && !exactValues && 2 * (minimum + progress) > room) {
           exactValues = true;
+          pressuredRetry = true;
           continue;
         }
         if (
@@ -7660,10 +8058,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           })
         ) {
           probePagedLookups = true;
+          pressuredRetry = true;
           continue;
         }
         if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {
           scanLookups = false;
+          pressuredRetry = true;
           continue;
         }
         if (runtime.fullBatches && 4 * minimum > room) {
@@ -7671,6 +8071,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // plenty: the statement may have more plans to run beside this one, or the caller more
           // cursors to open, and each needs what this one leaves.
           runtime.fullBatches = false;
+          pressuredRetry = true;
           continue;
         }
         if (
@@ -7681,9 +8082,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // Coalesced export windows are optional. All sizing holds have ended: retry the
           // ordinary bounded batch before treating the execution minimum as over-cap.
           windows = false;
+          pressuredRetry = true;
           continue;
         }
-        if ((overCap || tightHeadroom) && smallerBatches(minimum + progress - room)) continue;
+        if ((overCap || tightHeadroom) && smallerBatches(minimum + progress - room)) {
+          pressuredRetry = true;
+          continue;
+        }
         if (
           // A retained chunk's read is sized below the envelope that made it over the cap: keep
           // the cheaper emitted-row sizing it took then.
@@ -7699,6 +8104,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // four copies of the widest value the source reads.
           resultSizing = true;
           plainSized.on = true;
+          pressuredRetry = true;
           continue;
         }
         if (
@@ -7711,6 +8117,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // Enforce the same bound in TableScan, not just in the sizing arithmetic.
           singleRows = true;
           windows = false;
+          pressuredRetry = true;
           continue;
         }
         // Preserve an existing cheaper strategy before changing source retention.
@@ -7720,6 +8127,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           (yield* readValue(runtime.retryResidentSources(sources, overCap)))
         ) {
           usualSizes();
+          pressuredRetry = true;
           continue;
         }
         if (
@@ -7732,9 +8140,13 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           // envelope (e.g. a 64 MiB value at 256 MiB, or 4 x 5 MiB SELECT upper(body) at 64 MiB).
           compactValues = true;
           windows = false;
+          pressuredRetry = true;
           continue;
         }
-        if (minimum > Math.min(runtime.sizingBytes, servable) && leastJoinSteps()) continue;
+        if (minimum > Math.min(runtime.sizingBytes, servable) && leastJoinSteps()) {
+          pressuredRetry = true;
+          continue;
+        }
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
@@ -7763,31 +8175,95 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unretained.length > 0 &&
             (yield* readValue(runtime.retryResidentSources(unretained, false)))
           ) {
+            for (const source of unretained) retainedTables.add(source.tableId);
             usualSizes();
             continue;
           }
         }
         break;
       }
-      runtime.setHasMemorySegmentScan(
-        sources.some((source) => bounds.get(source.id)?.hasMemorySegment === true),
+      const hasMemorySegmentScan = sources.some(
+        (source) => bounds.get(source.id)?.hasMemorySegment === true,
       );
-      // The optional recipe must fit what admission can ever grant this statement
-      // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
-      // it would be refused where the ordinary recipe is served.
-      const smaller = smallerProgram(
-        () =>
-          options.spooled === undefined
-            ? runtime.requiredBytes(entries)
-            : expansionMinimumBytes(runtime, entries),
-        aggregatePlanners.size === 0 ? fallback : null,
-      );
-      if (smaller !== null) {
-        runtime.sourceBounds(new Map());
-        runtime.readMinimum(0, 0);
-        return yield* readValue(smaller(runtime, sink));
+      runtime.setHasMemorySegmentScan(hasMemorySegmentScan);
+      if (
+        preRetainStamps !== null &&
+        !pressuredRetry &&
+        !lastSized.overCap &&
+        !lastSized.tightHeadroom &&
+        !runtime.fullBatches &&
+        !rowRetained &&
+        !resultSizing &&
+        !singleRows &&
+        !compactValues &&
+        windows &&
+        runtime.smallerBatches === 1 &&
+        !runtime.leastJoinSteps &&
+        (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
+      ) {
+        const postRetainStamps =
+          retainedTables.size === 0
+            ? preRetainStamps
+            : captureTableStamps(runtime.sourceView(), runtime.view.catalog, sourceTableIds);
+        if (postRetainStamps !== null) {
+          const currentChoices = needsChoices ? (aggregateChoices.get(runtime) ?? null) : null;
+          let restored = 0;
+          if (currentChoices !== null) {
+            for (const [id, choice] of currentChoices)
+              if (choice.kind === "hybrid")
+                restored = Math.max(
+                  restored,
+                  (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
+                );
+          }
+          putBoundedSizingEntry(planSizingCache, runtime.view.pages, {
+            sizingBytes: runtime.sizingBytes,
+            capBytes: runtime.request.governor.capBytes,
+            reserveBytes: runtime.request.governor.reserveBytes,
+            outputBuffers: runtime.request.outputBuffers !== undefined,
+            retainUpFront: QueryRuntime.retainUpFront,
+            expansion: currentExpansion,
+            expansionTightens: currentExpansionTightens,
+            activeIds: [...active],
+            fixedAdmissions,
+            demandEntries: [...demand.entries()],
+            preRetainStamps,
+            retainedTableIds: [...retainedTables],
+            postRetainStamps,
+            useProbeFirst,
+            coarseValues,
+            bounds: new Map(bounds),
+            joinKeyColumnBytes: cloneNestedMap(joinKeyColumnBytes),
+            jsonGroupColumnBytes: cloneNestedMap(jsonGroupColumnBytes),
+            resultColumnBytes: cloneNestedMap(resultColumnBytes),
+            boundedSourceRows: cloneNestedMap(boundedSourceRows),
+            resultCopyProgress: lastSized.resultCopyProgress,
+            io: lastSized.io,
+            progress: lastSized.progress,
+            documentsProgress: lastSized.documentsProgress,
+            expansionProgress: lastSized.expansionProgress,
+            operatorInputs: lastSized.operatorInputs,
+            jsonWidth: lastSized.jsonWidth,
+            preChoiceEntryMinimums: lastSized.preChoiceMinimums,
+            preChoiceEntryLoanSlots: lastSized.preChoiceLoanSlots,
+            aggregateChoices: currentChoices === null ? null : new Map(currentChoices),
+            postChoiceEntryMinimums: needsChoices ? entries.map((e) => e.minimum) : null,
+            postChoiceEntryLoanSlots: needsChoices ? entries.map((e) => e.loanSlots) : null,
+            restored,
+            hasMemorySegmentScan,
+          });
+        }
       }
-      return yield* readValue(execute());
+      emitSizingEvent(
+        false,
+        lastSized.io,
+        lastSized.progress,
+        lastSized.documentsProgress,
+        lastSized.expansionProgress,
+        lastSized.jsonWidth,
+        hasMemorySegmentScan,
+      );
+      return yield* finishSized();
     };
     return runSliced(sizeSources(), new Slice(Infinity), () => undefined);
   };
