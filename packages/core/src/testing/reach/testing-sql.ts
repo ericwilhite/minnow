@@ -3780,7 +3780,6 @@ export const FILTERED_SCAN_MEMORY_REACH = [
   "smaller batches",
   "a long result under a small cap",
 ] as const;
-
 /** next/testing/wide-rows-small-table-pglite.test.ts: tables of tens of rows with wide values. */
 export const WIDE_ROWS_SMALL_TABLE_REACH = [
   "stored rows, then rows in memory",
@@ -3835,6 +3834,29 @@ export const CAP_WALK_REACH = [
   "rows in memory only",
   "stored rows only",
   "stored rows, then rows in memory",
+] as const;
+
+/** Wide plans over few rows, each in a fresh database, at caps around what they reserve. */
+export const WIDE_PLAN_CAPS_REACH = [
+  "stored values alone",
+  "a condition over a made value",
+  "a made value in the rows",
+  "hundreds of operators",
+  "rows in memory",
+  "stored rows only",
+  "refused at the smaller caps",
+  "a cap above 512 MiB",
+  "more than its least with memory free",
+] as const;
+
+/** next/testing/wide-plan-caps.test.ts: joins above a late sort, in memory that is just too small. */
+export const LATE_LEAST_JOINS_REACH = [
+  "least form of the late plan",
+  "ordinary after a refusal",
+  "ordinary while sized",
+  "full form of the ordinary plan",
+  "least form of the ordinary plan",
+  "refused as the ordinary plan is",
 ] as const;
 
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
@@ -5708,6 +5730,12 @@ export const DROPPED_ROW_ERRORS_REACH = [
   "unread window functions",
   "select list of EXISTS",
   "select list of EXISTS with OFFSET",
+  "outer column of a subquery of one row",
+  "outer column of a count",
+  "outer column of EXISTS",
+  "outer column in the result of a subquery",
+  "outer column of a CTE",
+  "outer column of a join side",
   "join condition",
   "select list",
   "group key",
@@ -6004,6 +6032,21 @@ export const PAGE_JOINS_REACH = [
   "tried and kept",
   "tried and too few",
   "tried and every outer row read",
+] as const;
+
+/** A page whose rows several subqueries choose (next/testing/page-joins-pglite.test.ts). */
+export const PAGE_SUBQUERIES_REACH = [
+  "two that filter",
+  "three that filter",
+  "four that filter",
+  "five that filter",
+  "one in the SELECT list",
+  "two in the SELECT list",
+  "offset",
+  "fewer rows than the page",
+  "tried beside shared rows",
+  "tried and kept",
+  "tried and too few",
 ] as const;
 
 /** The first rows of each key, read from an index's ends (next/testing/key-ends-pglite.test.ts). */
@@ -6542,6 +6585,40 @@ export const REPEATED_NAMES_REACH = [
   "HAVING",
   "*",
   "t.*",
+] as const;
+
+/** next/testing/plan-growth-pglite.test.ts: what the statements are, and what their plans copied. */
+export const PLAN_GROWTH_REACH = [
+  "nothing copied",
+  "a part copied",
+  "ordinary",
+  "a CTE computed once for its size",
+  "the rows of a subquery computed once",
+  "a CTE read three times",
+  "a WITH in a subquery",
+  "a recursion",
+  "subqueries beside each other in a recursive step",
+  "a subquery in the SELECT list of a recursive step",
+  "groups",
+  "a set operation",
+  "a window",
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "a nested EXISTS",
+  "a scalar subquery",
+  "a scalar subquery of one row",
+  "a division in the SELECT list",
+  "equal keys leave out an error",
+  "a range leaves out an error",
+  "21000 in the SELECT list",
+  "21000 in an arm of a CASE",
+  "a CASE leaves out an error",
+  "22012 in the SELECT list",
+  "EXISTS of equal keys",
+  "a count",
+  "reads two outer entries",
+  "three subqueries beside each other",
 ] as const;
 
 /** next/testing/name-scopes-pglite.test.ts: live queries whose rows a write to a table changed. */
@@ -7234,6 +7311,140 @@ export const PLAN_MINIMUM_REACH = [
   "a cursor",
 ] as const;
 
+/** What grouping-set-rows-pglite.test.ts must reach: where the volatile call stands, and who reads. */
+export const GROUPING_SET_ROW_SOURCES = [
+  "a column of a derived table",
+  "WHERE",
+  "WHERE of a derived table",
+  "a view",
+  "a set operation",
+  "a derived table in a join",
+  "a derived table in a join that uses a column",
+  "WHERE over a join",
+  "a derived table beside a LATERAL subquery",
+  "a key",
+  "a subquery in WHERE",
+  "a CTE",
+] as const;
+
+export const GROUPING_SET_ROW_READERS = [
+  "a query",
+  "a derived table with a filter",
+  "a join with itself",
+  "an IN",
+  "INSERT",
+  "CREATE TABLE AS",
+  "a view of the groups",
+] as const;
+
+export const GROUPING_SET_ROW_REACH = [
+  ...GROUPING_SET_ROW_SOURCES,
+  ...GROUPING_SET_ROW_READERS,
+  "HAVING",
+  "ORDER BY and LIMIT",
+  "DISTINCT",
+  "a window",
+  "GROUPING",
+  "a subquery in an aggregate that reads the row",
+  "a subquery that reads a key",
+  "an aggregate with an ORDER BY",
+  "one repeated set",
+] as const;
+
+/**
+ * What grouping-set-rows-pglite.test.ts must reach with a primary key in every set, which
+ * determines the other columns of its table.
+ */
+export const GROUPING_SET_KEY_ROWS = [
+  "one table",
+  "an inner join",
+  "a join that uses a column",
+  "an outer join",
+] as const;
+
+export const GROUPING_SET_KEY_COLUMNS = [
+  "a column",
+  "a quoted name",
+  "a column beside a key that a set leaves out",
+  "a whole row",
+  "a column of the other table",
+] as const;
+
+export const GROUPING_SET_KEY_REACH = [
+  ...GROUPING_SET_KEY_ROWS,
+  ...GROUPING_SET_KEY_COLUMNS,
+  "a volatile condition",
+  "a stable condition",
+  "a view with a volatile function that is not read",
+  "a set that leaves out a selected key",
+] as const;
+
+/**
+ * What grouping-set-rows-pglite.test.ts must reach with a correlated subquery over a view that has
+ * a random column, which the subquery does not read.
+ */
+export const GROUPING_SET_VIEW_CONDITIONS = [
+  "EXISTS",
+  "NOT EXISTS",
+  "IN",
+  "NOT IN",
+  "ANY",
+  "a count",
+  "a maximum",
+  "EXISTS beside an OR",
+] as const;
+
+export const GROUPING_SET_VIEW_READERS = [
+  "plain rows",
+  "GROUP BY",
+  "one set",
+  "several sets",
+  "a CTE",
+] as const;
+
+export const GROUPING_SET_VIEW_REACH = [
+  ...GROUPING_SET_VIEW_CONDITIONS,
+  ...GROUPING_SET_VIEW_READERS,
+  "a view of the view",
+] as const;
+
+/** The forms of concurrent-reads-generated.test.ts that must return rows beside other statements. */
+export const CONCURRENT_READS_REACH = [
+  "one key",
+  "several keys",
+  "a range of keys",
+  "a second index",
+  "a scan",
+  "a join",
+  "an old key",
+  "an old key among others",
+  "beside another",
+] as const;
+
+/** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */
+export const FAST_POINT_SUBQUERY_REACH = [
+  "same-table subquery",
+  "other-table subquery",
+  "cold index",
+  "warm index",
+  "memory rows",
+  "stored rows",
+  "rolled-back DDL",
+  "inside transaction",
+  "IN",
+  "ANY",
+  "join",
+  "LATERAL",
+  "nested subquery",
+  "CTE",
+  "UNION",
+  "write",
+  "fast path rows",
+  "fast path count",
+  "fast path initPlan",
+  "cardinality 21000",
+] as const;
+
 /** What grouping-set-subqueries-pglite.test.ts must reach. Each condition leaves out some rows. */
 export const GROUPING_SET_SUBQUERY_CONDITIONS = [
   "a count",
@@ -7260,6 +7471,8 @@ export const GROUPING_SET_SUBQUERY_PLACES = [
   "in a view",
   "in a CTE",
   "in a LATERAL subquery",
+  "over an inner join with two conditions",
+  "over an inner join that uses two columns",
 ] as const;
 
 export const GROUPING_SET_SUBQUERY_READERS = [
@@ -7276,6 +7489,8 @@ export const GROUPING_SET_SUBQUERY_REACH = [
   ...GROUPING_SET_SUBQUERY_CONDITIONS,
   ...GROUPING_SET_SUBQUERY_PLACES,
   ...GROUPING_SET_SUBQUERY_READERS,
+  "one repeated output name",
+  "names of the functions",
   "two conditions",
   "HAVING",
   "HAVING with a subquery",

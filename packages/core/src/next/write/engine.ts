@@ -7833,12 +7833,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
       };
     };
     this.#changes?.prepare(tx, tx.undo);
-    if (hasFtsWrites(tx))
+    // Bypass `#commitFts` for repeated keyed writes only when no publication, recycle, pending FTS
+    // insert, relief, or restaging can intervene between `hasActive` and synchronous LSN commit.
+    const canBypassFts =
+      this.#ftsMutations !== null &&
+      this.#ftsPending === null &&
+      this.#metadataWriters === 0 &&
+      this.#recycling === null &&
+      !this.#commitExceedsOrdinary(tx) &&
+      !this.#txStaging.has(tx);
+    const ftsRoute = hasFtsWrites(tx, canBypassFts ? this.#ftsMutations : null);
+    if (ftsRoute === "fts")
       return this.#trackCommit(this.#commitFts(tx, request, commitHoldings), tx);
+    const bypassedFts = ftsRoute === "bypassed";
     const run = (): Promise<CommitReceipt> => {
       const staging = this.#txStaging.get(tx);
       if (staging === undefined)
-        return this.#commitNow(tx, request, () => null, false, commitHoldings);
+        return this.#commitNow(tx, request, () => null, false, commitHoldings, bypassedFts);
       // A large transaction: its staging is made exact first, then its frame names that root.
       return this.#restage(tx, staging, commitHoldings).then(
         (names) =>
@@ -7917,10 +7928,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         tx.ftsSeal = seal;
       }
       // Reference-free keyed effects require no manifest publication, even if a flush is
-      // currently publishing. Stream them without a transaction-sized descriptor array.
-      return await (keyed
-        ? this.#streamCommit(tx, request, (tableId) => names?.get(tableId) ?? null, holdings)
-        : this.#commitNow(tx, request, (tableId) => names?.get(tableId) ?? null, false, holdings));
+      // currently publishing. Small commits encode directly via #commitNow; large ones stream.
+      return await this.#commitNow(
+        tx,
+        request,
+        (tableId) => names?.get(tableId) ?? null,
+        false,
+        holdings,
+      );
     } finally {
       tx.ftsSeal = null;
       if (this.#ftsMutationCommit?.tx === tx) this.#ftsMutationCommit = null;
@@ -8105,24 +8120,39 @@ export class WritePathImpl implements WritePath, EngineHooks {
     staged: (tableId: number) => PublishedRows | null,
     preflighted: boolean,
     holdings: () => StatementHoldings,
+    bypassedFts = false,
   ): Promise<CommitReceipt> {
     try {
       this.#check();
       const minimum = this.#prepareMinimum(tx.catalog, undefined, false, holdings, true);
-      if (minimum instanceof Promise)
+      if (minimum instanceof Promise) {
+        if (bypassedFts) {
+          minimum.catch(() => undefined);
+          return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
+        }
         return this.#commitAfterMinimum(minimum, tx, request, staged, preflighted, holdings);
+      }
       const commit = this.#credits.prepareCommit(this.#commitAbort.signal, holdings);
-      if (commit instanceof Promise)
+      if (commit instanceof Promise) {
+        if (bypassedFts) {
+          commit.catch(() => undefined);
+          return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
+        }
         return this.#commitAfterMinimum(commit, tx, request, staged, preflighted, holdings);
+      }
       const workspace = tx.commitWorkspaceBytes();
-      if (workspace > SMALL_COMMIT_BYTES)
+      if (workspace > SMALL_COMMIT_BYTES) {
+        if (bypassedFts) return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
         return this.#trackCommit(this.#streamCommit(tx, request, staged, holdings), tx);
+      }
       if (
         !preflighted &&
         (tx.needsCommitPreflight() ||
           (request !== null && jsonBound(request.counts, SMALL_COMMIT_BYTES) > SMALL_COMMIT_BYTES))
-      )
+      ) {
+        if (bypassedFts) return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
         return this.#trackCommit(this.#preflightCommit(tx, request, staged, holdings), tx);
+      }
       let body: Uint8Array;
       if (!this.#commitBuffers.grant.allocate(workspace))
         throw new Error("Bounded commit workspace was exhausted");
@@ -8137,12 +8167,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
         body = encodeBody({ request, effects }, this.#body);
       } catch (error) {
         if (!(error instanceof StreamCommit)) throw error;
+        if (bypassedFts) return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
         return this.#trackCommit(this.#streamCommit(tx, request, staged, holdings), tx);
       } finally {
         for (const buffer of temporaries) this.#commitBuffers.release(buffer);
         temporaries.length = 0;
         this.#commitBuffers.grant.free(workspace);
       }
+      // Never allow an async append or recycle deferral after bypassing `#commitFts`: a checkpoint
+      // could advance coverage before `lsn` commits and drop the new interval's FTS journal entry.
+      if (bypassedFts && !this.#appender.canAppendSync(body.length))
+        return this.#trackCommit(this.#commitFts(tx, request, holdings), tx);
       const lsn = this.#appender.append(
         body,
         tx.ftsEffect === null ? undefined : (last) => this.#sealFtsClaim(tx, last),

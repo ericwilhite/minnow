@@ -258,6 +258,11 @@ export interface Published {
 }
 
 export class Memtable {
+  static #nextId = 1;
+  /** Immutable monotonic identity of this memtable instance (for bounded sizing caches). */
+  readonly id = Memtable.#nextId++;
+  /** Incremented on every mutation that can affect sizing bounds (append, truncate, release, measure). */
+  sizingEpoch = 0;
   readonly columns: readonly ColumnDef[];
   /** `chunks[c][k]`: column c, rows `k × MEMORY_CHUNK_ROWS …`. */
   chunks: ColumnChunk[][];
@@ -598,6 +603,7 @@ export class Memtable {
    * physical rows `from …`. The caller has checked capacity. Positions `rowCount …` are theirs.
    */
   append(columns: readonly Vector[], rows: Uint16Array | null, from: number, count: number): void {
+    this.sizingEpoch++;
     this.#dropMeasured();
     // Rows placed without `append` (recovery sets `rowCount`) have no summaries.
     if (this.#appendedRows !== this.rowCount) this.#summarized = false;
@@ -732,6 +738,7 @@ export class Memtable {
       this.#markRows.pop();
     }
     if (rowCount >= this.rowCount) return;
+    this.sizingEpoch++;
     this.#dropMeasured();
     const keepChunks = Math.ceil(rowCount / MEMORY_CHUNK_ROWS);
     // Whole chunks past the kept rows return their memory (borrowed ones once their borrow ends).

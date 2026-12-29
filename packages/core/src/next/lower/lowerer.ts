@@ -57,6 +57,8 @@ export interface LoweringContext {
   readonly catalog: CatalogView;
   readonly statistics: PlanningStatistics;
   readonly costs: ExecutorCosts;
+  /** The memory cap of the database: a plan with more operators needs more (lower/page-first.ts). */
+  readonly capBytes?: number;
   /**
    * Placeholder types fixed by the client (a typed prepare), `$1` first; a null or missing entry
    * is inferred from the placeholder's position, as PostgreSQL infers it. A placeholder whose
@@ -240,7 +242,7 @@ export interface Lowerer {
    * placeholder, and the cache key texts differing only in those values share; null when there
    * is nothing to lift. Pure text work, no parse: cheap enough to run on every execution.
    */
-  parameterize(text: string): ParameterizedText | null;
+  parameterize(text: string, dmlValues?: boolean): ParameterizedText | null;
   /**
    * The plan every text with `parameterized.key` shares, or a NotParameterizable marker for the
    * key. The plan cache rule:

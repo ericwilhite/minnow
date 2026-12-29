@@ -35,6 +35,7 @@ const LISTS = [
   "(x, x)",
   "(x, y, z, w, v, u, s)",
 ];
+const once = (body: string): string => `SELECT *, random() >= 0 AS r FROM (${body}) s`;
 const RECURSIVE = "SELECT * FROM t UNION ALL SELECT id + 10, a, b FROM r WHERE id < 10";
 /** Each source with a place for a list: what comes before the SELECT, and its FROM. */
 const SOURCES: Array<(list: string) => readonly [string, string]> = [
@@ -49,9 +50,20 @@ const SOURCES: Array<(list: string) => readonly [string, string]> = [
     (list: string) => [`WITH q${list} AS MATERIALIZED (${body}) `, "q"] as const,
     // The list of the CTE and one of the reference to it.
     (list: string) => [`WITH p${list} AS (${body}) `, "p q(m)"] as const,
+    // A volatile function: the CTE is computed once, and each reference reads its rows.
+    (list: string) => [`WITH q${list} AS (${once(body)}) `, "q"] as const,
+    (list: string) => [`WITH p AS (${once(body)}) `, `p q${list}`] as const,
   ]),
 ];
-const SELECTS = ["*", "x", "q.a", "b", "to_jsonb(q) AS j", "jsonb_agg(q) IS NULL AS n"];
+const SELECTS = [
+  "*",
+  "x",
+  "q.a",
+  "b",
+  "to_jsonb(q) AS j",
+  "row_to_json(q)::text AS j",
+  "jsonb_agg(q) IS NULL AS n",
+];
 
 let pg: PGlite, db: MinnowDatabase;
 beforeAll(async () => {

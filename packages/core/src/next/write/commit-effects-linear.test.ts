@@ -9,6 +9,8 @@ import { expect, it, vi } from "vitest";
 import { createReach, COMMIT_EFFECTS_LINEAR_REACH } from "../../testing/reach.js";
 import type { Undo } from "./transaction.js";
 import { MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
+import { decodeBody } from "./body.js";
+import { FtsMutations } from "./fts-mutations.js";
 import { probe } from "./crash-sweep.test-support.js";
 import { MarkTable } from "./mark-table.js";
 import {
@@ -22,6 +24,8 @@ import {
   rowsOf,
   rules,
   tableInput,
+  TEXT,
+  texts,
 } from "./test-support.js";
 
 /** Undo reads during one commit of about `entries` single-row writes over two tables. */
@@ -230,4 +234,273 @@ it("updates rows one at a time with undo reads linear in the rows, a change feed
   const large = await reads(2_000);
   expect(large, JSON.stringify({ small, large })).toBeLessThan(small * 1.25 + 1);
   expect(large).toBeLessThan(64);
+});
+
+/**
+ * Law: reference-free keyed invalidation is idempotent while pending (write/fts-mutations.ts), and
+ * small keyed commits fit in `#commitNow` instead of streaming. Repeated single-row deletes on the
+ * same table must skip `FtsMutations.prepare` while an uncovered entry is active, still emit the
+ * canonical `ftsMutation` WAL effect, and re-prepare once coverage advances.
+ */
+it("skips FtsMutations.prepare on repeated small keyed deletes while active", async () => {
+  const h = new Harness("strict", "memory");
+  const frames: Uint8Array[] = [];
+  const open = h.backend.open.bind(h.backend);
+  h.backend.open = async (lease) => {
+    const session = await open(lease);
+    const append = session.appendLog.bind(session);
+    session.appendLog = async (bytes) => {
+      const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+        16,
+        true,
+      );
+      frames.push(bytes.slice(28, 28 + length));
+      return append(bytes);
+    };
+    return session;
+  };
+  let path = await h.open();
+  const prepareSpy = vi.spyOn(FtsMutations.prototype, "prepare");
+  try {
+    let t = -1;
+    await autocommit(path, async (s) => {
+      const created = await s.changeCatalog({
+        kind: "createTable",
+        table: tableInput("t", [column("id", INT, false)]),
+      });
+      t = created.id ?? -1;
+    });
+    const ids = [1, 2, 3, 4, 5, 6, 7, 8];
+    await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
+    const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, ids);
+    const removeOne = (loc: number) =>
+      autocommit(path, (s) => s.table(t).delete(batch(locators([loc], t)), null));
+
+    frames.length = 0;
+    prepareSpy.mockClear();
+    await removeOne(at[0] ?? -1);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+    for (let i = 1; i <= 5; i++) await removeOne(at[i] ?? -1);
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(frames).toHaveLength(6);
+    for (const frame of frames) {
+      const body = decodeBody(frame);
+      expect(body.effects.filter((e) => e.kind === "ftsMutation")).toEqual([
+        { kind: "ftsMutation", tableId: t, schemaVersion: 1 },
+      ]);
+    }
+
+    await path.recycleLog();
+    await removeOne(at[6] ?? -1);
+    expect(prepareSpy).toHaveBeenCalledTimes(2);
+
+    // A keyed delete committed while a recycle checkpoint is in flight must not bypass
+    // `FtsMutations.prepare`, so the post-recycle interval retains its own journal entry.
+    const tx = await path.begin();
+    const stmt = tx.statement({ rules });
+    await stmt.table(t).delete(batch(locators([at[7] ?? -1], t)), null);
+    await stmt.end();
+    const recycle = path.recycleLog();
+    const receipt = await tx.commit(null);
+    await receipt.durable;
+    await recycle;
+    expect(prepareSpy).toHaveBeenCalledTimes(3);
+
+    path = await h.reopen();
+    const snap = path.pin();
+    try {
+      expect(await rowsOf(snap, t)).toEqual([]);
+    } finally {
+      snap.release();
+    }
+  } finally {
+    vi.restoreAllMocks();
+    await h.close();
+  }
+});
+
+it("falls back to FtsMutations.prepare when #metadataWriters > 0 or canAppendSync is false", async () => {
+  // 1) Active flush holding #metadataWriters > 0 before pending() runs must prevent FTS bypass.
+  {
+    const h = new Harness("strict", "sim", 16);
+    const path = await h.open();
+    const prepareSpy = vi.spyOn(FtsMutations.prototype, "prepare");
+    let wakeFlush!: () => void;
+    let releaseFlush!: () => void;
+    const flushEntered = new Promise<void>((resolve) => {
+      wakeFlush = resolve;
+    });
+    const flushGate = new Promise<void>((resolve) => {
+      releaseFlush = resolve;
+    });
+    const realBeginWrite = h.space.beginWrite.bind(h.space);
+    let gated = false;
+    const beginWriteSpy = vi.spyOn(h.space, "beginWrite").mockImplementation((label, options) => {
+      const writer = realBeginWrite(label, options);
+      if (!gated && label.startsWith("flush ")) {
+        gated = true;
+        const realWrite = writer.write.bind(writer);
+        writer.write = async (parts) => {
+          wakeFlush();
+          await flushGate;
+          return realWrite(parts);
+        };
+      }
+      return writer;
+    });
+    try {
+      let t = -1;
+      let u = -1;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false)]),
+            })
+          ).id ?? -1;
+        u =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("u", [column("id", INT, false), column("body", TEXT)]),
+            })
+          ).id ?? -1;
+      });
+      await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2, 3])), null));
+      const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, [1, 2, 3]);
+
+      prepareSpy.mockClear();
+      await autocommit(path, (s) => s.table(t).delete(batch(locators([at[0] ?? -1], t)), null));
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+      // Trigger a background flush of table u; it holds #metadataWriters > 0 before pending() runs.
+      for (let part = 0; part < 2; part++) {
+        await autocommit(path, (s) => {
+          const ids = Array.from({ length: 16 }, (_, i) => part * 16 + i + 1);
+          return s
+            .table(u)
+            .insert(batch(ints(ids), texts(ids.map((id) => `u-${String(id)}`))), null);
+        });
+      }
+      await flushEntered;
+
+      const txDel2 = await path.begin();
+      const delStmt = txDel2.statement({ rules });
+      await delStmt.table(t).delete(batch(locators([at[1] ?? -1], t)), null);
+      await delStmt.end();
+      const del2 = txDel2.commit(null);
+      for (let i = 0; i < 20 && prepareSpy.mock.calls.length < 2; i++)
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      expect(prepareSpy).toHaveBeenCalledTimes(2);
+      releaseFlush();
+      const del2Receipt = await del2;
+      await del2Receipt.durable;
+      await path.quiesce();
+    } finally {
+      releaseFlush();
+      beginWriteSpy.mockRestore();
+      prepareSpy.mockRestore();
+      await h.close();
+    }
+  }
+
+  // 2) Full log queue (`canAppendSync === false`) must route a bypassed keyed commit to `#commitFts`.
+  {
+    const h = new Harness("strict", "memory");
+    let holdLog = false;
+    let wakeLog!: () => void;
+    let releaseLog!: () => void;
+    const logHeld = new Promise<void>((resolve) => {
+      wakeLog = resolve;
+    });
+    const logGate = new Promise<void>((resolve) => {
+      releaseLog = resolve;
+    });
+    const open = h.backend.open.bind(h.backend);
+    h.backend.open = async (lease) => {
+      const session = await open(lease);
+      const append = session.appendLog.bind(session);
+      session.appendLog = async (bytes) => {
+        if (holdLog) {
+          holdLog = false;
+          wakeLog();
+          await logGate;
+        }
+        return append(bytes);
+      };
+      return session;
+    };
+    const path = await h.open();
+    const prepareSpy = vi.spyOn(FtsMutations.prototype, "prepare");
+    try {
+      let t = -1;
+      let u = -1;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false)]),
+            })
+          ).id ?? -1;
+        u =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("u", [column("id", INT, false), column("body", TEXT)]),
+            })
+          ).id ?? -1;
+      });
+      await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2, 3])), null));
+      const at = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, [1, 2, 3]);
+
+      prepareSpy.mockClear();
+      await autocommit(path, (s) => s.table(t).delete(batch(locators([at[0] ?? -1], t)), null));
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+      // Hold `appendLog` on the first commit to table u and queue 15 synchronous 64 KiB commits
+      // (~960 KiB in-flight + queued, below `LOG_QUEUE_BYTES` = 1 MiB). Then commit a keyed delete
+      // on table t with a 100 KiB row in u (`<= SMALL_COMMIT_BYTES`): `canBypassFts` is true, but
+      // `canAppendSync` returns false and must route the commit back through `#commitFts`.
+      const chunk = "x".repeat(16_000);
+      const receipts: Array<Promise<{ readonly durable: Promise<void> }>> = [];
+      holdLog = true;
+      for (let k = 0; k < 15; k++) {
+        const tx = await path.begin();
+        const stmt = tx.statement({ rules });
+        await stmt
+          .table(u)
+          .insert(
+            batch(
+              ints(Array.from({ length: 4 }, (_, i) => k * 10 + i + 1)),
+              texts(Array.from({ length: 4 }, () => chunk)),
+            ),
+            null,
+          );
+        await stmt.end();
+        const r = tx.commit(null);
+        receipts.push(r);
+        if (k === 0) await logHeld;
+        else await r;
+      }
+
+      const txDel2 = await path.begin();
+      const delStmt = txDel2.statement({ rules });
+      await delStmt.table(t).delete(batch(locators([at[1] ?? -1], t)), null);
+      await delStmt.table(u).insert(batch(ints([9999]), texts(["y".repeat(100_000)])), null);
+      await delStmt.end();
+      const rDel = txDel2.commit(null);
+      receipts.push(rDel);
+
+      releaseLog();
+      await Promise.all(receipts.map((r) => r.then((done) => done.durable)));
+      expect(prepareSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseLog();
+      prepareSpy.mockRestore();
+      await h.close();
+    }
+  }
 });

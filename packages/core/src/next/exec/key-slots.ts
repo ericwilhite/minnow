@@ -7,6 +7,7 @@ import { encodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
 import type { ScalarExpr } from "../ir/ir.js";
+import type { Grant } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
 import { vectorSlotToArrayElement } from "./kernels/array.js";
 import { nullParameter } from "./parameters.js";
@@ -27,6 +28,19 @@ const ARRAY_HEADER = 32;
 /** Accounted beside the encoded elements while they are collected: a Set entry and its value. */
 const ENTRY_BYTES = 96;
 
+/**
+ * The encoded lists that a statement holds without asking for memory. One reader of a slot holds
+ * at least this much that it does not use, whatever the number of keys: an index lookup its
+ * metadata (`indexMetadata`), for keys that it reads from the list, and a filter or a scan the
+ * lookup table of a slot of the largest size. The lookups of a statement share one such room, so
+ * its lists have it once, together.
+ */
+function freeBytes(capBytes: number): number {
+  return Math.min(32 * 1024, 4 * keySlotBytes(capBytes));
+}
+/** What the lists of an execution hold of `freeBytes`. */
+const freeHeld = new WeakMap<QueryRuntime, number>();
+
 /** One character per byte: an identity, never text. */
 const decoder = new TextDecoder("latin1", { ignoreBOM: true });
 
@@ -41,6 +55,10 @@ export class KeySet {
   /** Bytes to charge for collecting the keys and encoding them once. */
   get heldBytes(): number {
     return this.#keys === null ? 0 : 2 * this.#bytes + ENTRY_BYTES * this.#keys.size;
+  }
+  /** The size of the keys as an encoded array. */
+  get encodedBytes(): number {
+    return this.#keys === null ? 0 : this.#bytes;
   }
   add(value: ArrayElement): void {
     if (this.#keys === null) return;
@@ -57,6 +75,10 @@ export class KeySet {
   }
   get overflowed(): boolean {
     return this.#keys === null;
+  }
+  /** Lets go of the keys, whose slot is filled, and takes no more. */
+  release(): void {
+    this.#keys = null;
   }
   /** The keys as an encoded array, or null when they are too many. */
   encode(element: PhysicalType): Uint8Array | null {
@@ -146,7 +168,12 @@ function arrayVector(element: PhysicalType, bytes: Uint8Array): FlatVector {
   };
 }
 
-/** Fills the slots of a join whose build side is complete; a refused array leaves its slot NULL. */
+/**
+ * Fills the slots of a join whose build side is complete; a refused array leaves its slot NULL.
+ *
+ * Short lists ask for no memory (`freeBytes`): a statement that fills the cap is given none, and
+ * without the keys of a small page the probe side computes every row.
+ */
 export function fillKeySlots(
   runtime: QueryRuntime,
   sources: readonly KeySlotSource[],
@@ -155,15 +182,21 @@ export function fillKeySlots(
   for (const [index, { slot, type }] of sources.entries()) {
     if (runtime.initPlanValue(slot) !== undefined) continue;
     const set = sets[index];
-    const grant =
-      set === undefined || set.overflowed
-        ? null
-        : runtime.governor.tryAdmit({
-            label: `query#${String(runtime.request.queryId)}/key-slot#${String(slot)}`,
-            minimumBytes: set.heldBytes,
-            spillable: false,
-          });
-    const bytes = grant === null ? null : (set?.encode(type) ?? null);
+    let bytes: Uint8Array | null = null;
+    let grant: Grant | null = null;
+    if (set !== undefined && !set.overflowed) {
+      const held = (freeHeld.get(runtime) ?? 0) + set.encodedBytes;
+      const free = held <= freeBytes(runtime.governor.capBytes);
+      if (free) freeHeld.set(runtime, held);
+      else
+        grant = runtime.governor.tryAdmit({
+          label: `query#${String(runtime.request.queryId)}/key-slot#${String(slot)}`,
+          minimumBytes: set.heldBytes,
+          spillable: false,
+        });
+      if (free || grant !== null) bytes = set.encode(type);
+      set.release();
+    }
     // `bytes: 0`: the scans that read the slot reserved its lookup table already
     // (`keySlotBytes`); it is no input of the statement that would widen other operators.
     runtime.setInitPlanValue(

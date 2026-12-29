@@ -12,7 +12,7 @@ export function* ftsMutationScan(tx: TransactionImpl): Generator<FtsMutationEffe
   if (tables.length === 0 || undo.length === 0) return;
   const touched = new Set<number>();
   for (let i = 0; i < undo.length; i++) {
-    if ((i & 1023) === 0) yield null;
+    if (i > 0 && (i & 1023) === 0) yield null;
     const e = undo[i];
     if (e && isFtsKeyedUndo(e) && "tableId" in e) touched.add(e.tableId);
   }

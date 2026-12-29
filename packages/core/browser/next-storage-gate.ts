@@ -82,7 +82,12 @@ export class ChaosRequestGate {
     if (sequence !== 0 && !this.#active.has(sequence)) return;
     if (this.#active.size < Atomics.load(this.control, 3)) return;
     const kind = Atomics.load(this.control, 2);
-    if (kind !== 0 && REQUEST_KINDS[kind - 1] !== requestKind(target)) return;
+    if (kind !== 0) {
+      const wanted = REQUEST_KINDS[kind - 1];
+      // A batch can hold a selected data write beside a log write, in one transaction.
+      const shared = sequence !== 0 && wanted === "data" && target.includes("data");
+      if (!shared && wanted !== requestKind(target)) return;
+    }
     // No campaign post can be interrupted between its counter claim and its port post:
     // publishing PARKED is after both, and this worker executes no more JS until killed.
     this.#stop();

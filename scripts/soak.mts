@@ -61,6 +61,10 @@ const SUITES: Suite[] = [
   },
   { name: "next-plain-input", file: "packages/core/src/next/testing/plain-input.test.ts" },
   {
+    name: "next-fast-point-pglite",
+    file: "packages/core/src/next/testing/fast-point-pglite.test.ts",
+  },
+  {
     name: "next-quoted-names",
     file: "packages/core/src/next/testing/quoted-names-pglite.test.ts",
   },

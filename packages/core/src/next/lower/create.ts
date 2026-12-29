@@ -13,6 +13,8 @@ import {
   compileWithVolatileRelations,
   namedPlaceholders,
   parsedNamedPlaceholders,
+  type CteCopies,
+  withCteCopies,
   withPlanCloneBudget,
   withRewriteCloneBudget,
   type CompiledStatement,
@@ -29,6 +31,7 @@ import {
   type PhysicalType,
 } from "../types.js";
 import {
+  compileWithViews,
   isLateralRewriteModeForced,
   withConstEvaluator,
   withLateralRewriteContext,
@@ -60,7 +63,7 @@ import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
-import { parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
+import { frontEndCatalog, parseAny, parseQuery, parseStatement, prepareQuery } from "./frontend.js";
 import {
   captureCatalogDeclarations,
   catalogDeclarations,
@@ -181,7 +184,13 @@ function planning(
     volatile: false,
     sequences: false,
   };
-  builder = new PlanBuilder(context.catalog, state, context.statistics, context.costs);
+  builder = new PlanBuilder(
+    context.catalog,
+    state,
+    context.statistics,
+    context.costs,
+    context.capBytes,
+  );
   builder.ctes = new SharedCtes(builder, lowerBlock);
   installSubqueries(builder);
   return { builder, state, placeholders };
@@ -252,8 +261,17 @@ function physicalPlan(
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
   };
+  const cteQueries: ReadonlyMap<number, Rel> = new Map(
+    [...(ctes?.plans() ?? [])].map(([slot, rel]) => [slot, simplified(rel)]),
+  );
   const { root: pages, attempts } = paged
-    ? pageFirst(simplified(root), plan.builder, initSlots, lazySlots)
+    ? pageFirst(
+        simplified(root),
+        plan.builder,
+        initSlots,
+        lazySlots,
+        new Map([...cteQueries].filter(([slot]) => ctes?.joinSlots().includes(slot) === true)),
+      )
     : { root: simplified(root), attempts: [] };
   const optimizedRoot = placed(pages, true);
   const attempted = attempts.map((attempt) => ({ ...attempt, plan: placed(attempt.plan, true) }));
@@ -261,11 +279,10 @@ function physicalPlan(
     slot: entry.slot,
     plan: placed(simplified(entry.plan), false),
   }));
-  const loweredCtes: ReadonlyMap<number, Rel> = ctes?.plans() ?? new Map();
   const withCtes = placeCtes(
     optimizedRoot,
     optimizedInitPlans,
-    new Map([...loweredCtes].map(([slot, rel]) => [slot, placed(simplified(rel), false)])),
+    new Map([...cteQueries].map(([slot, query]) => [slot, placed(query, false)])),
     () => plan.builder.slot({ kind: "bool" }),
     attempted,
   );
@@ -293,7 +310,7 @@ function physicalPlan(
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,
   };
-  if (result.ctePlans !== undefined || loweredCtes.size > 0) assertPlacedSubplans(result);
+  if (result.ctePlans !== undefined || cteQueries.size > 0) assertPlacedSubplans(result);
   return result;
 }
 
@@ -493,8 +510,12 @@ function volatileViews(catalog: CatalogView): ReadonlySet<string> {
 
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
+  const { views } = frontEndCatalog(context.catalog);
   return compileWithVolatileRelations(volatileViews(context.catalog), () =>
-    withUndeterminedCollations(() => lowerStatementText(text, context)),
+    compileWithViews(
+      (name) => views.has(name) || views.has(name.toLowerCase()),
+      () => withUndeterminedCollations(() => lowerStatementText(text, context)),
+    ),
   );
 }
 
@@ -918,7 +939,18 @@ export function resetLateralRewriteFallbackCounts(): void {
   lateralRewriteFallbacks.equalityDecorrelation = 0;
 }
 
-const MAX_STATEMENT_CLONE_NODES = 300_000;
+/**
+ * AST nodes the rewrites of correlated subqueries may copy for one statement, before it is refused
+ * (54001): this many, or 16 for each character of a longer text. The copies take about 0.2 s then.
+ * Twenty subqueries that each read two of 100 joined tables copy 25,000.
+ */
+const MAX_STATEMENT_CLONE_NODES = 100_000;
+/**
+ * The same beside copies of CTEs, or 4 for each character, before the CTEs are computed once
+ * (`lowerWithinLimits`). Statements of 1,000 characters that copied 30,000 ran for 1 to 5 s over
+ * tables of 5 rows, for the thousands of operators alone, and for 0.1 s with the CTEs computed once.
+ */
+const MAX_CTE_REWRITE_NODES = 12_000;
 const MAX_FALLBACK_CLONE_NODES = 60_000;
 
 function mentionsRewriteArtifact(message: string): boolean {
@@ -947,13 +979,49 @@ function isRewriteFallbackError(error: unknown): boolean {
 }
 
 /**
+ * Lowers `text`. Each rewrite of a correlated subquery copies again what the CTEs around it hold.
+ * Where that is much, the CTEs are computed once instead: a tenth of the operators, or less, give
+ * the same rows. The copies stay where that is no plan, as for a CTE that reads an outer row.
+ */
+function lowerWithinLimits(text: string, context: LoweringContext): LoweredStatement {
+  const copies: CteCopies = { rewrites: Math.max(MAX_CTE_REWRITE_NODES, text.length * 4) };
+  try {
+    return withCteCopies(copies, () => lowerStatementWithFallback(text, context));
+  } catch (error) {
+    if (copies.made !== true || !isTooLarge(error, copies)) throw error;
+  }
+  try {
+    return withCteCopies({ none: true }, () => lowerStatementWithFallback(text, context));
+  } catch {
+    const whole: CteCopies = {};
+    try {
+      return withCteCopies(whole, () => lowerStatementWithFallback(text, context));
+    } catch (error) {
+      if (whole.large === undefined || !isTooLarge(error, whole)) throw error;
+      const name = `"${whole.large.replaceAll('"', '""')}"`;
+      throw new PlanningError(
+        `SQL plan exceeds maximum AST size: CTE ${name} is read too many times`,
+        "54001",
+      );
+    }
+  }
+}
+
+/** Where the columns of a large CTE are not clear, a rewrite that needs them is refused instead. */
+const isTooLarge = (error: unknown, copies: CteCopies): boolean => {
+  const refusal = frontEndError(error);
+  const state = refusal instanceof PlanningError ? refusal.sqlState : undefined;
+  return state === "54001" || (state === "0A000" && copies.unclear === true);
+};
+
+/**
  * Lowers `text` once with optional LATERAL prefix-sharing and equality-decorrelation rewrites
  * enabled. If a rewrite fired and raises a rewrite-attributable `0A000` or internal-alias error,
  * retries without that rewrite under a tight clone-node budget so an optimization never breaks a
  * valid query and never blocks on an exponential retry.
  */
 function lowerStatementWithFallback(text: string, context: LoweringContext): LoweredStatement {
-  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 4);
+  const rewriteBudget = Math.max(MAX_STATEMENT_CLONE_NODES, text.length * 16);
   const fallbackBudget = Math.max(MAX_FALLBACK_CLONE_NODES, text.length * 4);
   if (isLateralRewriteModeForced()) {
     return withRewriteCloneBudget(rewriteBudget, () => lowerStatement(text, context));
@@ -1013,7 +1081,7 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
         evalScalar === undefined ? undefined : createAstConstEvaluator(evalScalar, context.catalog);
       try {
         return withScalarConstEvaluator(evalScalar, () =>
-          withConstEvaluator(astEval, () => lowerStatementWithFallback(text, context)),
+          withConstEvaluator(astEval, () => lowerWithinLimits(text, context)),
         );
       } catch (error) {
         throw frontEndError(error);
@@ -1086,7 +1154,7 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
           ];
           let lowered: LoweredStatement;
           try {
-            lowered = lowerStatementWithFallback(parameterized.text, {
+            lowered = lowerWithinLimits(parameterized.text, {
               ...context,
               parameterTypes,
             });
@@ -1097,7 +1165,11 @@ export function createLowerer(options?: CreateLowererOptions): Lowerer {
           if (lowered.kind !== "query" && lowered.kind !== "modify") return refused;
           const first = parameterized.placeholders;
           const lifted = new Set(parameterized.types.map((_, index) => first + index));
-          if (!liftedSlotsAreEquivalent(lowered.plan, lifted)) return refused;
+          const dmlSlots =
+            parameterized.dmlSlots === undefined
+              ? undefined
+              : new Set(parameterized.dmlSlots.map((index) => first + index));
+          if (!liftedSlotsAreEquivalent(lowered.plan, lifted, dmlSlots)) return refused;
           // A lifted slot whose type lowering did not keep (a placeholder typed by its context).
           if (
             parameterized.types.some((type, index) => {

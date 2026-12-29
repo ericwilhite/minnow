@@ -29,7 +29,13 @@
  * key cannot reach the output. The filter moves below a grouping by the key, a window partitioned
  * by it, and through an inner join's equality to its other side. A LEFT JOIN met on the way has a
  * restricted outer side itself, and is turned around in the same way (`jsonArrayFrom` inside
- * `jsonArrayFrom`).
+ * `jsonArrayFrom`). So is an inner join whose other side has no key of the page.
+ *
+ * Where a statement has several subqueries that filter, the rows of each are computed once, whole,
+ * for all that read them (engine/optimizer.ts `shareRows`). A page needs few of them, so an inner
+ * side that reads such rows gets a copy of their query (`#withQueries`). What reads all rows still
+ * shares them. Where the copies would be too large for the memory cap (`fewCopies`), no side gets any:
+ * one that computes the rows whole is enough to make the others' copies more work.
  *
  * A right join emits in `R`'s order, so the page rows carry their position (`row_number`) and one
  * sort by it above the joins restores the order the statement had.
@@ -73,6 +79,7 @@ import { extractIndexConditions } from "./ordered-page.js";
 import type { Typed } from "./coerce.js";
 import { rowsOf, swapped } from "./nearest-rows.js";
 import { at, column, columnsIn, EQUALS, mapColumns, TableRead, type PlanBuilder } from "./plan.js";
+import { mapInputs } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type FilterRel = Extract<Rel, { op: "filter" }>;
@@ -91,6 +98,15 @@ const PAGE_MAX_ROWS = 4096;
 const ATTEMPT_ROWS = 5000;
 /** Rows that tie on a page's leading sort key above which a page is not cut by that key alone. */
 const MANY_TIES = 1024;
+
+/**
+ * The memory for each operator that copies of shared subqueries add to a plan. An operator has
+ * buffers of up to about this size, and copies must not take the memory that the plan runs in: two
+ * or three subqueries that filter a page add 30 to 50 operators, four add 100 to 140.
+ */
+const BYTES_PER_COPIED_OPERATOR = 1024 * 1024;
+/** The operators that copies may add under any cap: each takes time to plan and to start too. */
+const MAX_COPIED_OPERATORS = 256;
 
 /** Types the key slot can hold and `= ANY` compares exactly as the join's `=` does. */
 function slotKeyType(type: PhysicalType): boolean {
@@ -247,8 +263,19 @@ class PageFirst {
   readonly #keySlots: Set<number>;
   /** Pages that stay as they are. */
   readonly #settled = new WeakSet<Rel>();
+  /** Windows that number rows for their order alone: it stays when some of the rows are left out. */
+  readonly #positions = new WeakSet<Rel>();
+  /** The queries of the shared subqueries by slot; none if their copies would be large. */
+  readonly #queries: ReadonlyMap<number, Rel>;
   readonly attempts: Attempt[] = [];
-  constructor(builder: PlanBuilder, initSlots: ReadonlySet<number>, keySlots: Set<number>) {
+  constructor(
+    root: Rel,
+    builder: PlanBuilder,
+    initSlots: ReadonlySet<number>,
+    keySlots: Set<number>,
+    sharedQueries: ReadonlyMap<number, Rel>,
+  ) {
+    this.#queries = fewCopies(root, sharedQueries, builder.capBytes) ? sharedQueries : new Map();
     this.#builder = builder;
     this.#initSlots = initSlots;
     this.#keySlots = keySlots;
@@ -352,6 +379,23 @@ class PageFirst {
       output: page.output,
       attempt: slot,
     };
+  }
+
+  /** `rel` with a copy of each shared subquery where its rows are read. */
+  #withQueries(rel: Rel): Rel {
+    if (this.#queries.size === 0) return rel;
+    const queryOf = (node: Rel): Rel | undefined =>
+      node.op === "cteScan" ? this.#queries.get(node.slot) : undefined;
+    // Each copy has operators of its own.
+    const copy = (node: Rel): Rel => {
+      const query = queryOf(node);
+      return query === undefined
+        ? { ...mapInputs(node, copy), id: this.#builder.id() }
+        : copy(query);
+    };
+    const placed = (node: Rel): Rel =>
+      queryOf(node) === undefined ? mapInputs(node, placed) : copy(node);
+    return placed(rel);
   }
 
   /** `rel` with the side of each inner join on the left that `key`, or its outer side, comes from. */
@@ -684,7 +728,8 @@ class PageFirst {
   #turn(join: JoinRel, page: Pushed, ordered: boolean, orderedRight: boolean): Pushed | null {
     const { pairs, rest } = pairsOf(join);
     const left = (index: number): number => at(page.map, index);
-    let right = join.right;
+    if (pairs.length === 0) return null;
+    let right = this.#withQueries(join.right);
     const keySlots: Array<{ readonly slot: number; readonly key: number }> = [];
     for (const [index, pair] of pairs.entries()) {
       if (
@@ -786,8 +831,13 @@ class PageFirst {
       case "distinct":
         return { ...rel, input: this.#within(rel.input, filter, ordered) };
       case "window": {
-        if (![...reads].every((index) => rel.partitionBy.includes(index))) return null;
-        return { ...rel, input: this.#within(rel.input, filter, true) };
+        const positions =
+          this.#positions.has(rel) && [...reads].every((index) => index < rel.input.output.length);
+        if (!positions && ![...reads].every((index) => rel.partitionBy.includes(index)))
+          return null;
+        const window: Rel = { ...rel, input: this.#within(rel.input, filter, true) };
+        if (positions) this.#positions.add(window);
+        return window;
       }
       case "sort": {
         if (rel.limit !== null || rel.offset !== null) return null;
@@ -804,15 +854,12 @@ class PageFirst {
 
   /** `rel` restricted by `filter`, by a filter directly above it when it cannot go lower. */
   #within(rel: Rel, filter: KeyFilter, ordered: boolean): Rel {
-    return (
-      this.#restrict(rel, filter, ordered) ?? {
-        op: "filter",
-        id: this.#builder.id(),
-        input: rel,
-        predicate: predicateOf(filter),
-        output: rel.output,
-      }
-    );
+    return this.#restrict(rel, filter, ordered) ?? this.#filtered(rel, filter);
+  }
+
+  #filtered(input: Rel, filter: KeyFilter): Rel {
+    const { output } = input;
+    return { op: "filter", id: this.#builder.id(), input, predicate: predicateOf(filter), output };
   }
 
   #restrictScan(scan: Extract<Rel, { op: "scan" }>, filter: KeyFilter): Rel {
@@ -862,9 +909,12 @@ class PageFirst {
     rel: Extract<Rel, { op: "indexRange" | "keyLookup" }>,
     filter: KeyFilter,
   ): Rel | null {
-    if (rel.emitLocator === true || filter.keepNull) return null;
+    if (rel.emitLocator === true) return null;
+    // Another key of the page looks the rows up already: this one is tested on them, below any join.
+    if (rel.op === "keyLookup" && rel.nullArrayReadsAll === true)
+      return this.#filtered(rel, filter);
+    if (filter.keepNull) return null;
     if (rel.op === "keyLookup") {
-      if (rel.nullArrayReadsAll === true) return null;
       if (rel.keys.length === 0 && rel.arrayKeys === undefined) return null;
     }
     const table: TableDef | undefined = this.#builder.catalog.table(rel.tableId);
@@ -985,20 +1035,13 @@ class PageFirst {
       if (!onLeft) return null;
       const left = this.#restrict(join.left, filter, ordered);
       if (left === null) return null;
-      const outer: Pushed = {
-        rel: left,
-        map: left.output.map((_, index) => index),
-        carried: [],
-        ordinal: null,
-        outer: null,
-      };
-      const turned = this.#turn(join, outer, ordered, ordered);
-      if (turned === null) return { ...join, left };
-      return this.#take(
-        turned.ordinal === null ? turned.rel : this.#sortBy(turned.rel, turned.ordinal),
-        turned.map,
-        join.output,
-      );
+      return this.#turnRestricted(join, left, ordered) ?? { ...join, left };
+    }
+    if (join.kind === "right") {
+      if ([...columnsIn(filter.key)].some((index) => index < width)) return null;
+      const key = mapColumns(filter.key, (index) => index - width);
+      const right = this.#restrict(join.right, { ...filter, key }, ordered);
+      return right === null ? null : { ...join, right };
     }
     if (join.kind === "mark") {
       if (!onLeft) return null;
@@ -1037,14 +1080,36 @@ class PageFirst {
     const left = leftFilter === null ? null : this.#restrict(join.left, leftFilter, ordered);
     const right = rightFilter === null ? null : this.#restrict(join.right, rightFilter, ordered);
     if (left === null && right === null) return null;
+    if (left !== null && right === null && join.kind === "inner") {
+      const turned = this.#turnRestricted(join, left, ordered);
+      if (turned !== null) return turned;
+    }
     return { ...join, left: left ?? join.left, right: right ?? join.right };
+  }
+
+  /** `join` turned around over `left`, its restricted outer side, whose keys then restrict the other. */
+  #turnRestricted(join: JoinRel, left: Rel, ordered: boolean): Rel | null {
+    const outer: Pushed = {
+      rel: left,
+      map: left.output.map((_, index) => index),
+      carried: [],
+      ordinal: null,
+      outer: null,
+    };
+    const turned = this.#turn(join, outer, ordered, ordered);
+    if (turned === null) return null;
+    return this.#take(
+      turned.ordinal === null ? turned.rel : this.#sortBy(turned.rel, turned.ordinal),
+      turned.map,
+      join.output,
+    );
   }
 
   // ---- Shared pieces ----
 
   /** `input` with each row's position as a last column. */
   #numbered(input: Rel): Rel {
-    return {
+    const numbered: Rel = {
       op: "window",
       id: this.#builder.id(),
       input,
@@ -1053,6 +1118,8 @@ class PageFirst {
       functions: [{ fn: "row_number", args: [], frame: null, type: INT8 }],
       output: [...input.output, { name: mint("page position"), type: INT8, nullable: false }],
     };
+    this.#positions.add(numbered);
+    return numbered;
   }
 
   #substitute(expr: ScalarExpr, exprs: readonly ScalarExpr[]): ScalarExpr | null {
@@ -1093,6 +1160,27 @@ class PageFirst {
 }
 
 const NO_SLOTS: ReadonlySet<number> = new Set();
+
+/** Whether `capBytes` has room for a copy of each of `queries` where `root` reads it. */
+function fewCopies(root: Rel, queries: ReadonlyMap<number, Rel>, capBytes: number): boolean {
+  const known = new Map<number, number>();
+  /** The operators of the copies under `rel`; with its own, if it is in a copy itself. */
+  const copied = (rel: Rel, own: 0 | 1): number => {
+    const query = rel.op === "cteScan" ? queries.get(rel.slot) : undefined;
+    if (rel.op === "cteScan" && query !== undefined) {
+      const operators = known.get(rel.slot) ?? copied(query, 1);
+      known.set(rel.slot, operators);
+      return operators;
+    }
+    let operators: number = own;
+    mapInputs(rel, (input) => {
+      operators += copied(input, own);
+      return input;
+    });
+    return operators;
+  };
+  return copied(root, 0) <= Math.min(MAX_COPIED_OPERATORS, capBytes / BYTES_PER_COPIED_OPERATOR);
+}
 
 const ordinalKey = (ordinal: number): SortKey => ({
   expr: column(ordinal, INT8),
@@ -1241,14 +1329,16 @@ function indexConditionsFor(
 
 /**
  * Applies the module's rewrites to a query's root, and gives the plans to try first for some of its
- * pages. `keySlots` receives the slots its joins fill.
+ * pages. `keySlots` receives the slots its joins fill. `sharedQueries` are the subqueries whose rows
+ * the statement computes once, by slot.
  */
 export function pageFirst(
   root: Rel,
   builder: PlanBuilder,
   initSlots: ReadonlySet<number>,
   keySlots: Set<number>,
+  sharedQueries: ReadonlyMap<number, Rel>,
 ): { readonly root: Rel; readonly attempts: readonly Attempt[] } {
-  const pages = new PageFirst(builder, initSlots, keySlots);
+  const pages = new PageFirst(root, builder, initSlots, keySlots, sharedQueries);
   return { root: pages.rewrite(root), attempts: pages.attempts };
 }

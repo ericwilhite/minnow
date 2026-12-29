@@ -168,7 +168,8 @@ it("does not run a query with a volatile function a second time", async () => {
   const { governor, write, rows, close } = await open(
     `INSERT INTO last VALUES (NEW.id, ${wide("NEW.p")} || random()::text)`,
   );
-  const other = starve(governor, 100_000, 100);
+  // Held until the write ends: the refusal must not depend on how soon the body's query runs.
+  const other = starve(governor, 100_000, null);
   await expect(write()).rejects.toMatchObject({ sqlState: "53200" });
   expect(other.taken).toBe(true);
   undo();
