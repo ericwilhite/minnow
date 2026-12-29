@@ -2556,3 +2556,19 @@ export const DIRECT_BATCH_UPSERT_WIDE_REACH = [
   "generated column updated past 256",
   "duplicate past 256 raises 21000",
 ] as const;
+
+/** Random write batches up to 3,000 rows with conflicts past place 255 against PGlite (`large-batch-writes-pglite.test.ts`). */
+export const LARGE_BATCH_WRITES_REACH = [
+  "conflict past place 255",
+  "more than 256 conflicts in one batch",
+  "conflictWhere past place 255",
+  "RETURNING on batch past 256",
+  "rules or generated column past 256",
+  "FTS past 256",
+  "trigger past 256",
+  "foreign key past 256",
+  "omitted defaults past 256",
+  "secondary arbiter ON CONFLICT past 256",
+  "db.update() past 256",
+  "rolled back transaction",
+] as const;

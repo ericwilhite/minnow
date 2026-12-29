@@ -358,8 +358,17 @@ describe("pure batch insert & upsert ModifySpool bypass", () => {
   it("never overwrites row 0 on conflicts past index 255, handles 257-row updates and conflictWhere past 255, and fails loud on arena overflow", async () => {
     // Direct unit proof of the per-batch fail-loud guard.
     const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 256);
+    const { vector } = arena.flat({ kind: "int32", bits: 32 });
     expect(() => arena.assertBatch(256)).not.toThrow();
     expect(() => arena.assertBatch(257)).toThrow(RangeError);
+    expect(() => {
+      vector.length = 256;
+    }).not.toThrow();
+    expect(vector.length).toBe(256);
+    expect(() => {
+      vector.length = 257;
+    }).toThrow(RangeError);
+    expect(vector.length).toBe(256);
     arena.close();
 
     const db = await MinnowDatabase.open({
