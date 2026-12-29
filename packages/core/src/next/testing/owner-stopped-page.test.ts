@@ -658,7 +658,14 @@ const step = fc.oneof(
   { weight: 7, arbitrary: fc.record({ t: fc.constant("closeHost" as const) }) },
   { weight: 2, arbitrary: fc.record({ t: fc.constant("close" as const), page: fc.nat() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant("kill" as const), page: fc.nat() }) },
-  { weight: 6, arbitrary: fc.record({ t: fc.constant("killStart" as const), ms: fc.nat(8) }) },
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      t: fc.constant("killStart" as const),
+      // At once in half of them: on a slow machine the worker is ready before any timer fires.
+      ms: fc.oneof(fc.constant(0), fc.nat(8)),
+    }),
+  },
 );
 const history = fc.array(fc.tuple(step, fc.nat(60)), { minLength: 9, maxLength: 15 });
 /** Within this time a page that runs has its answer, whatever the others do. */
@@ -917,7 +924,7 @@ it.each(seedsFor("next-owner-stopped-pages", [0x570f, 0x5710]))(
               if (opened === undefined || !begun()) return;
               const { hosts } = opened.tab;
               const ready = hosts.length;
-              await sleep(next.ms);
+              if (next.ms > 0) await sleep(next.ms);
               if (hosts.length === ready) entered.add("a worker ends as it starts");
               opened.tab.kill();
               return;
