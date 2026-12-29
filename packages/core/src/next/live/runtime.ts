@@ -363,6 +363,9 @@ const JOINING_BYTES = 2 * LIVE_FRAME_BYTES;
 const LITTLE_BYTES = 512 * 1024;
 /** After this long a query that other work left no memory runs again, if any came back or not. */
 const REST_MS = 2_000;
+/** After such a try none of them tries for so many times what it took: a fifth of the time at most. */
+const REST_TRIES = 4;
+const REST_TRIES_MAX_MS = 30_000;
 /**
  * A query whose result can never fit rests so many times as long as its run took, within these
  * bounds: it takes a tenth of the time at most, however often its tables change. The rest ends
@@ -531,6 +534,8 @@ export class LiveRuntime {
   #sent = 0;
   /** When a run last made a frame, or a result or a run gave its room back. */
   #movedAt = 0;
+  /** Until then no query that rests tries whether the memory it lacks came back. */
+  #triesAt = 0;
   /** The errors of queries that did not run, because the results of others had the live share. */
   readonly #waitsInLine = new WeakSet<MemoryAdmissionError>();
   /** They run again after this long, or when an acknowledgement gives memory back. */
@@ -1198,7 +1203,7 @@ export class LiveRuntime {
         if (look) this.#endRest(entry, now);
         this.#enqueue(entry);
         continue;
-      } else if (now < short.again) continue;
+      } else if (now < Math.max(short.again, this.#triesAt)) continue;
       else if (due) due = false;
       else continue;
       this.#wake(entry);
@@ -1621,6 +1626,7 @@ export class LiveRuntime {
       least: now + REST_MS,
       rows: waits ? [] : (place?.rows ?? this.#rowsOf(entry)),
     });
+    if (waits) this.#triesAt = now + Math.min(REST_TRIES_MAX_MS, REST_TRIES * ran);
     this.#watchFreed();
     return false;
   }
