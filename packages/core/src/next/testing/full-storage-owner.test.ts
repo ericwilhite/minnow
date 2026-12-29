@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as schema from "../../engine/schema.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { WritePathFailedError } from "../access/write-path.js";
+import { ClientClosedError } from "../owner/errors.js";
 import { fullStorageTiming } from "../owner/full-storage-timing.js";
 import * as localChannel from "../owner/local-channel.js";
 import type { ServerPort } from "../owner/server.js";
@@ -449,8 +450,14 @@ it.each(["close", "freeze", "lost fence"] as const)(
   "says that acknowledged commits are lost when their owner must go: %s",
   async (how) => {
     const { a, b, host, told, acknowledged } = await unsavedCommits();
-    if (how === "close") expect(await refusal(a.db.close())).toBeInstanceOf(StoreQuotaError);
-    else if (how === "freeze") host.lifecycle("freeze", { mobile: true });
+    if (how === "close") {
+      const calls = [a.db.close(), a.db.close()].map(refusal);
+      for (const error of await Promise.all(calls)) expect(error).toBeInstanceOf(StoreQuotaError);
+      // Closed all the same.
+      expect(a.db.status).toBe("closed");
+      await a.db.close();
+      expect(await refusal(a.db.query("SELECT 1"))).toBeInstanceOf(ClientClosedError);
+    } else if (how === "freeze") host.lifecycle("freeze", { mobile: true });
     else await host.stop("lockLost", false);
     await expect.poll(() => count(b.db), { timeout: 5_000 }).toBeLessThan(acknowledged);
     expect(told.b).toContain(
@@ -571,3 +578,44 @@ it.each(["OPFS", "IndexedDB"] as const)(
     expect(await count(db)).toBe(rows);
   },
 );
+
+it("a live result names the keys that changed after the owner lost its commits, not the lost ones", async () => {
+  const world = new FullStorageWorld({ store: "OPFS", durability: "relaxed" });
+  const a = tab(world);
+  const b = tab(world);
+  await a.db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+  await a.db.execute("INSERT INTO t VALUES (1, 1), (2, 2)");
+  await b.db.onKeyChanges(() => undefined);
+  const live = b.db.liveQuery<{ id: number }>("SELECT id, n FROM t ORDER BY n", [], {
+    key: "id",
+    table: "t",
+  });
+  live.subscribe(() => undefined);
+  const shows = (ids: number[]) =>
+    expect
+      .poll(
+        () => {
+          const now = live.getSnapshot();
+          return now.status === "ready" ? now.rows.map(({ id }) => id) : now.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toEqual(ids);
+  await shows([1, 2]);
+  world.disk.fill();
+  await a.db.execute("UPDATE t SET id = 10 WHERE id = 1");
+  await shows([10, 2]);
+  a.kill();
+  await shows([1, 2]);
+  world.disk.free();
+  await vi.waitFor(() => b.db.execute("UPDATE t SET id = 20 WHERE id = 2"), {
+    timeout: 15_000,
+    interval: 200,
+  });
+  await shows([1, 20]);
+  const now = live.getSnapshot();
+  expect(now).toMatchObject({
+    keyChanges: [{ table: "t", from: 2, to: 20 }],
+    changes: [{ type: "rekey", from: 2, key: 20 }],
+  });
+});

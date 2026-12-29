@@ -4,9 +4,8 @@ import { createReach, LIVE_ERROR_REACH } from "../../testing/reach.js";
 import type { LiveHandle } from "../live/runtime.js";
 import type { composeEngine } from "../owner/compose.js";
 import type { ClientLiveHandle } from "../owner/client.js";
+import { changedKeys, setup, until, publicationTurn } from "./live-runtime.test-support.js";
 import { deterministicAdmissionError } from "../memory-values.js";
-import { decodeColumn } from "../write/columns.js";
-import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
 const errorReach = createReach("next-live-errors", LIVE_ERROR_REACH);
 afterAll(() => errorReach.assertReached());
@@ -51,11 +50,11 @@ describe("native live-query runtime and MessageChannel transport", () => {
           });
           const errors: Error[] = [];
           const values: unknown[][][] = [];
-          const notices: Array<{ reset: boolean; from: number[]; to: number[] }> = [];
+          const notices: Array<ReturnType<typeof changedKeys>> = [];
           let status = "loading";
           const sql = rekey
             ? "SELECT id, 10 / divisor AS n FROM live_errors ORDER BY id"
-            : "SELECT count(*) AS n FROM live_errors WHERE divisor > 0";
+            : "SELECT count(*) FILTER (WHERE divisor > 0) AS n FROM live_errors";
           const model = new Map<number, number>();
           const stats = () => {
             const runtime = active.engine.live;
@@ -65,12 +64,6 @@ describe("native live-query runtime and MessageChannel transport", () => {
           const idle = () => {
             const current = stats();
             return current.running === 0 && current.dirty === 0 && current.waiting === 0;
-          };
-          const decode = (bytes: Uint8Array | undefined) => {
-            if (bytes === undefined) throw new Error("Missing key image");
-            const column = decodeColumn(bytes, { kind: "int32", bits: 32 }).data;
-            if (column.layout !== "i32") throw new Error("Wrong key image");
-            return column.values[0] ?? 0;
           };
           async function oracle() {
             const divisors = [...model.values()];
@@ -103,13 +96,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
               onResult(result, _version, _generation, delivery) {
                 status = "ready";
                 values.push(result.rows());
-                notices.push({
-                  reset: delivery.reset,
-                  from: delivery.keyChanges
-                    .filter((e) => e.keyChanged)
-                    .map((e) => decode(e.from[0])),
-                  to: delivery.keyChanges.filter((e) => e.keyChanged).map((e) => decode(e.to[0])),
-                });
+                notices.push(changedKeys(delivery));
               },
               onError(error) {
                 status = "error";
@@ -240,7 +227,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
       let status = "loading";
       const values: unknown[][][] = [];
       const errors: Error[] = [];
-      const sql = "SELECT count(*) AS n FROM same_error WHERE divisor > 0";
+      const sql = "SELECT count(*) FILTER (WHERE divisor > 0) AS n FROM same_error";
       const idle = () => {
         const stats = active.engine.live?.stats;
         return stats?.running === 0 && stats.dirty === 0 && stats.waiting === 0;

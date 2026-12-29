@@ -92,6 +92,8 @@ await db.transaction(async (tx) => {
 
 - It stores the commits that are not stored yet, and waits as long as that takes on slow storage. It gives up only after about 30 seconds without a sign of life.
 - It rejects if some may be lost. The error says why: [full storage](/docs/storage#when-storage-is-full), [storage that stopped answering](/docs/engine/errors#storage-that-stops-answering), or a worker that stopped answering (`OutcomeUnknownError`). Open the database again and check your last writes.
+- The client is closed also when `close()` rejects. A later `close()` resolves, and every other call fails with `ClientClosedError`.
+- A write that had no answer yet when the client closed fails with `OutcomeUnknownError`: it may be stored or not.
 - If another tab runs the database, closing this one loses nothing. It does not wait, and that tab goes on storing.
 
 A page that the user closes or reloads cannot wait for `close()`. Minnow starts storing when the page is hidden, but the browser may stop it before it is done. Use strict durability for data you cannot lose: each commit is stored before it resolves.

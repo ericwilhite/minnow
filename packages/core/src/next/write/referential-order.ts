@@ -7,7 +7,7 @@
  * finds. Which of the two it is follows from the definitions alone, so it is asked once per catalog.
  */
 import {
-  followsOnly,
+  updateAction,
   type CatalogView,
   type ForeignKeyDef,
   type TableDef,
@@ -96,8 +96,8 @@ interface KeyOfParent {
 const parentKeys = new WeakMap<CatalogView, Map<number, readonly KeyOfParent[]>>();
 
 /**
- * The foreign keys that act when a key of `parentId` changes, in the order they were made: the
- * enforced ones, and those NOT ENFORCED that follow it (`followsOnly`).
+ * The foreign keys that act when a key of `parentId` changes, in the order they were made
+ * (`updateAction`).
  */
 export function followersOf(catalog: CatalogView, parentId: number): readonly KeyOfParent[] {
   let known = parentKeys.get(catalog);
@@ -107,7 +107,7 @@ export function followersOf(catalog: CatalogView, parentId: number): readonly Ke
   if (keys === undefined) {
     keys = catalog.tables
       .flatMap((child) => child.foreignKeys.map((fk) => ({ child, fk })))
-      .filter(({ fk }) => fk.parentTableId === parentId && (fk.enforced || followsOnly(fk)))
+      .filter(({ fk }) => fk.parentTableId === parentId)
       .sort((a, b) => a.fk.id - b.fk.id);
     known.set(parentId, keys);
   }
@@ -167,15 +167,12 @@ function planOf(
       ),
     );
   /** `filled`: the parent's columns that may have got anything but a NULL. */
-  const follows = ({ child, fk }: KeyOfParent, filled: boolean): Step =>
-    fk.onUpdate === "restrict" || fk.onUpdate === "noAction"
+  const follows = ({ child, fk }: KeyOfParent, filled: boolean): Step => {
+    const action = updateAction(fk);
+    return action === "restrict" || action === "noAction"
       ? reach(fk, child, "asks")
-      : reach(
-          fk,
-          child,
-          "assigns",
-          fk.onUpdate === "setNull" || (fk.onUpdate !== "setDefault" && !filled),
-        );
+      : reach(fk, child, "assigns", action === "setNull" || (action !== "setDefault" && !filled));
+  };
   const rekeyed = (
     parent: TableDef,
     assigned: ReadonlySet<number>,
@@ -298,7 +295,9 @@ function refusalsOf({ key, does, child, assigned, filled }: Step): number {
       (other) =>
         other.enforced &&
         writes(other) &&
-        (other.id !== key.id || key.onDelete === "setDefault" || key.onUpdate === "setDefault"),
+        (other.id !== key.id ||
+          key.onDelete === "setDefault" ||
+          updateAction(key) === "setDefault"),
     ).length
   );
 }
@@ -308,8 +307,9 @@ function refusalsOf({ key, does, child, assigned, filled }: Step): number {
  * others: they reach the children of different keys. RESTRICT does not see that a row which took the
  * key brought its children along, and a default may be a key that moves.
  */
-function staysApart({ onDelete, onUpdate }: ForeignKeyDef): boolean {
-  return onDelete !== "restrict" && onDelete !== "setDefault" && onUpdate !== "setDefault";
+function staysApart(key: ForeignKeyDef): boolean {
+  const { onDelete } = key;
+  return onDelete !== "restrict" && onDelete !== "setDefault" && updateAction(key) !== "setDefault";
 }
 
 /** Whether what `step` does to a row of its table depends on `other` having met that row first. */

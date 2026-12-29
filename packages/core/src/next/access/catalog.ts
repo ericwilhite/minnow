@@ -189,12 +189,10 @@ export interface ForeignKeyDef {
   readonly enforced: boolean;
 }
 
-/**
- * Whether the only thing `key` does is to follow a changed key of its parent: NOT ENFORCED, and no
- * action named ON UPDATE. (NOT ENFORCED with a named action does nothing, as in PostgreSQL.)
- */
-export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): boolean =>
-  !key.enforced && key.onUpdate === "follow";
+/** What `key` does when a key of its parent changes: one NOT ENFORCED follows, whatever it says. */
+export const updateAction = (
+  key: Pick<ForeignKeyDef, "enforced" | "onUpdate">,
+): ForeignKeyUpdateAction => (key.enforced ? key.onUpdate : "follow");
 
 /**
  * What an UPDATE of a parent key does to the children of `key`, a foreign key of `child`. PostgreSQL
@@ -206,16 +204,16 @@ export const followsOnly = (key: Pick<ForeignKeyDef, "enforced" | "onUpdate">): 
  * them.
  */
 export function updateActionOf(child: TableDef, key: ForeignKeyDef): ForeignKeyUpdateAction {
-  if (key.onUpdate !== "follow") return key.onUpdate;
+  if (updateAction(key) !== "follow") return key.onUpdate;
   const linked = new Set([key]);
   // (The walk meets what it adds.)
   for (const { columnIds } of linked)
     for (const other of child.foreignKeys) {
       if (linked.has(other) || !other.columnIds.some((id) => columnIds.includes(id))) continue;
-      if (other.onUpdate !== "follow" && !other.enforced) continue;
-      const asks = other.onUpdate === "restrict" || other.onUpdate === "noAction";
+      const action = updateAction(other),
+        asks = action === "restrict" || action === "noAction";
       if (asks && other.parentTableId !== key.parentTableId) continue;
-      if (other.onUpdate !== "follow" && other.onUpdate !== "cascade") return "cascade";
+      if (action !== "follow" && action !== "cascade") return "cascade";
       linked.add(other);
     }
   return "follow";

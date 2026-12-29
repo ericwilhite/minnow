@@ -138,6 +138,7 @@ export function isResendable(
     defaultSession.unresolvedControl === 0;
   switch (request.t) {
     case "subscribe":
+    case "keyChangesOpen":
       return true;
     case "admin":
       // Portable handles and a replacement finish belong to one connection generation.

@@ -541,6 +541,79 @@ export const MERGE_CHILDREN_REACH = [
   "MERGE, a trigger on rows that reference themselves",
 ] as const;
 
+/** next/testing/merge-rekey-generated.test.ts: primary keys that a MERGE changes and hands on. */
+export const MERGE_REKEY_REACH = [
+  "as it chooses",
+  "row by row",
+  "native commands",
+  "refused",
+  "refused with 23",
+  "CASCADE, left out",
+  "CASCADE, CASCADE",
+  "SET NULL, left out",
+  "SET NULL, CASCADE",
+  "SET DEFAULT, left out",
+  "SET DEFAULT, CASCADE",
+  "NOT ENFORCED",
+  "reference in the key, left out",
+  "reference in the key, CASCADE",
+  "reference in the key, NOT ENFORCED",
+  "a trigger on the children",
+  "a trigger, NOT ENFORCED with RESTRICT",
+  "retention 0",
+  "a deleted key goes to a changed row",
+  "a changed key goes to a changed row",
+  "a deleted key goes to a new row",
+  "a changed key goes to a new row",
+  "a later round",
+] as const;
+
+/** next/testing/upsert-unique-pglite.test.ts: unique values that an upsert hands from row to row. */
+export const UPSERT_UNIQUE_REACH = [
+  "PostgreSQL refuses it for the order of its rows",
+  "PostgreSQL accepts it in this order",
+  "two rows end on one value",
+  "from an updated row to an updated one",
+  "from an updated row to a new one",
+  "two rows swap",
+  "the primary key is the conflict target",
+  "a unique column is the conflict target",
+] as const;
+
+/** next/testing/merge-rekey-pglite.test.ts: the same rows as PostgreSQL, and old keys that lead on. */
+export const MERGE_REKEY_PGLITE_REACH = [
+  "as it chooses",
+  "row by row",
+  "native commands",
+  "both refuse",
+  "refused with 0A000",
+  "a retired key is refused",
+  "children of a changed key, ON UPDATE left out",
+  "children of a changed key, ON UPDATE CASCADE",
+  "children of a changed key, ON UPDATE SET NULL",
+  "children of a changed key, ON UPDATE SET DEFAULT",
+  "children of a changed key, ON UPDATE NO ACTION",
+  "children of a changed key, ON UPDATE RESTRICT",
+  "children of a deleted key, ON DELETE CASCADE",
+  "children of a deleted key, ON DELETE SET NULL",
+  "children of a deleted key, ON DELETE SET DEFAULT",
+  "children of a deleted key, ON DELETE NO ACTION",
+  "children of a deleted key, ON DELETE RESTRICT",
+  "a parent that references itself",
+  "a trigger of the children",
+  "a trigger of the parent",
+  "a deleted key goes to a changed row",
+  "a changed key goes to a changed row",
+  "a deleted key goes to a new row",
+  "a changed key goes to a new row",
+  "keys go in a circle",
+  "a row with old keys changes its key again",
+  "hundreds of rows",
+  "rolled back first",
+  "reopened",
+  "compacted and reopened",
+] as const;
+
 /** next/testing/reused-key-pglite.test.ts: a MERGE that gives a deleted key to another row. */
 export const REUSED_KEY_REACH = [
   "refused, the key goes to an UPDATE",
@@ -688,6 +761,36 @@ export const CROSSED_KEYS_REACH = [
   "a trigger, as it chooses",
   "a trigger, row by row",
   "a trigger, native commands",
+] as const;
+
+/** next/testing/rekey-paths-pglite.test.ts: keys that change where two foreign keys write one column. */
+export const REKEY_PATHS_REACH = [
+  "UPDATE",
+  "FROM",
+  "MERGE",
+  "upsert",
+  "update()",
+  "named by old keys",
+  "one row",
+  "several rows, new keys",
+  "a key passed along",
+  "a circle",
+  "a second key column changes",
+  "a parent moves to another tenant",
+  "a child written with an old key",
+  "a child written with an old key beside a NULL",
+  "a child found by its old key",
+  "an old key is refused",
+  "refused with 0A000",
+  "accepted between two keys",
+  "a reference that is not enforced has no parent",
+  "a trigger writes an old key",
+  "rolled back first",
+  "reopened",
+  "forwarding off",
+  "as it chooses",
+  "row by row",
+  "native commands",
 ] as const;
 
 /** next/testing/constraint-names-pglite.test.ts: the names of a table's constraints. */
@@ -3451,8 +3554,8 @@ export const FTS_ARRAY_RENDER_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader16 barrier",
-  "writer16 barrier",
+  "reader17 barrier",
+  "writer17 barrier",
   "manifest19 barrier",
   "commit body10",
   "wide sequence preserved",

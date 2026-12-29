@@ -1,7 +1,7 @@
 /** Implicit follow owns uniqueness of its captured original children until group completion.
  * Nested RI/reference work still runs. Membership and accepted versions share the root's
  * paged directory; no target-count-sized resident collection or per-group file exists. */
-import type { CatalogView } from "../access/catalog.js";
+import { updateAction, type CatalogView } from "../access/catalog.js";
 import type { CommandToken, ReferentialEntry } from "../access/statement-command.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -106,7 +106,7 @@ export class NativeFollowUnique {
       const slot = this.#groups[this.#depth];
       if (!slot || slot.command) invalid();
       const table = this.scope.catalog.tables.find((t) =>
-        t.foreignKeys.some((f) => f.id === entry.fkId && f.onUpdate === "follow"),
+        t.foreignKeys.some((f) => f.id === entry.fkId && updateAction(f) === "follow"),
       );
       if (!table) invalid();
       let found = false;

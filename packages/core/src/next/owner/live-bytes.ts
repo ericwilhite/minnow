@@ -5,7 +5,7 @@
  * heap beside this count for the worst shapes; Firefox and Safari cannot be measured that way, so
  * the figures below are rounded up from the measured ones.
  */
-import type { RekeyEffect } from "../access/changes.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { FramePayload, WireFlat, WireVector } from "./frame.js";
 import type { WireColumnMeta } from "./protocol.js";
 import type { PhysicalType } from "../types.js";
@@ -46,7 +46,7 @@ const BINARY = 384;
 const JOINED_TEXT = 176;
 const LONG_DECIMAL = 256;
 /** The record of one key change, with the names and types in it. */
-const KEY_CHANGE = 1024;
+const KEY_CHANGE = 256;
 /** Text of fewer characters is stored whole by every engine. */
 const SHORT_TEXT = 13;
 
@@ -295,20 +295,9 @@ function stringOverhead(type: PhysicalType, length: number): number {
   }
 }
 
-/** What a delivery's key changes hold while it is installed, and what a keyed snapshot keeps. */
-export function keyChangeBytes(changes: readonly RekeyEffect[], table: string | undefined) {
-  let work = 0,
-    kept = 0;
-  for (const change of changes) {
-    work += KEY_CHANGE;
-    for (const image of [...change.from, ...change.to]) {
-      work += TYPED_ARRAY + image.buffer.byteLength;
-      if (change.table === table) kept += STRING + 2 * image.length;
-    }
-    if (change.table === table) kept += KEY_CHANGE;
-  }
-  return { work, kept };
-}
+/** What the key changes of a delivery hold while it is installed (`readKeyChanges`). */
+export const rekeyBytes = (runs: readonly KeyChangeRun[]): number =>
+  runs.reduce((sum, run) => sum + run.count * (KEY_CHANGE + 2 * STRING) + 3 * run.bytes, 0);
 
 export function liveMetadataBytes(columns: readonly WireColumnMeta[]): number {
   let bytes = 256;

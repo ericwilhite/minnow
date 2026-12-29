@@ -105,6 +105,11 @@ export function prepareOwnerExport(
     durableLsn: 0,
     catalog: catalog.view,
     catalogFor: () => catalog.view,
+    // Nothing changes a key of a read-only fixture.
+    followsKeys: false,
+    hasKeyForwards: false,
+    keyForwards: () => null,
+    keyChanges: { last: () => 0, after: unsupported },
     ledger: new RequestLedger(),
     sequences: { next: unsupported, set: unsupported },
     failure: null,

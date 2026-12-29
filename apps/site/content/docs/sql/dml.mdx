@@ -154,7 +154,7 @@ A read transaction or cursor that started before the `TRUNCATE` keeps seeing the
 
 ## Rekeying offline records
 
-When an offline-first app creates rows with temporary client IDs (like `'tmp:42'`) and later receives permanent IDs from a server, you can rekey them cleanly with a regular `UPDATE`:
+An app that works offline creates rows with temporary keys (like `'tmp:42'`) and gets permanent ones from a server later. Change the key with an ordinary `UPDATE`:
 
 ```sql
 UPDATE orders
@@ -162,17 +162,9 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE`, Minnow updates the parent and all referencing child rows atomically in the same statement. The same happens if you leave `ON UPDATE` out, also for a `NOT ENFORCED` foreign key. A `NOT ENFORCED` key that names an action does not run it, as in PostgreSQL. Generated columns are computed again, and `CHECK`s are checked again, in the parent and in every child. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+All rows that reference the order change in the same commit, and for 10 days the old key still finds the row: `WHERE order_id = 'tmp:42'` returns the order with its new key. A child row that is added later with the old key is stored with the new one.
 
-To find the child rows, Minnow uses an index that starts with the referencing column. An enforced foreign key always has one. A `NOT ENFORCED` key does not get one by itself: without it, each `UPDATE` of a key reads that column of the child table and skips the parts that cannot hold the old key. For a child table with hundreds of thousands of rows, create the index:
-
-```sql
-CREATE INDEX shipments_order ON shipments (order_id)
-```
-
-A `NOT ENFORCED` key does not stop another tab from adding a child row with the old key after the `UPDATE`. That row keeps the old key, and there is no error.
-
-After the `UPDATE`, only the new key finds the row. A later `UPDATE`, `DELETE`, `db.update()`, or `db.delete()` that still uses the old key matches no row: it affects 0 rows and is not an error. So when your app keeps a queue of changes made with temporary IDs, replace the IDs in the queue too.
+See [Changing primary keys](/docs/sql/changing-keys) for the rules, for keys held outside the database, and for a server row that is already there.
 
 ### When two foreign keys write one column
 
@@ -199,13 +191,19 @@ A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPD
 - a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
 - the paths start from different columns of the changed table, or their shared columns are only a part of its key. One example is an `UPDATE` that moves several projects to another tenant when one table references both the tasks and the members of a project. A key column counts as changed when `SET` names it, also when its value stays the same, so leave out key columns you do not change.
 
-Change the rows one at a time instead. To swap two IDs, use a third one that is free:
+A `NOT ENFORCED` foreign key counts as one that follows, whatever its `ON UPDATE` says.
+
+Change the rows one at a time instead, and give each row a key that no row had before:
 
 ```sql
 UPDATE tenants SET id = 3 WHERE id = 1;
-UPDATE tenants SET id = 1 WHERE id = 2;
-UPDATE tenants SET id = 2 WHERE id = 3;
+UPDATE tenants SET id = 4 WHERE id = 2;
 ```
+
+`1` and `2` are now [old keys](/docs/sql/changing-keys#what-the-old-key-does): they still find their rows, and no
+row can take them (`23505`). They are free again [after 10 days](/docs/sql/changing-keys#how-long-old-keys-work).
+So two rows cannot swap their keys in such a schema, unless you turn old keys off with
+`keyForwardRetentionMs: 0`. Then swap them in three steps, through a third key that is free.
 
 This check follows foreign keys only, not what a trigger writes. Suppose a child column references two tables, and a trigger on the first one changes the key in the second one too. Then do not let one row take the key of another in the same `UPDATE`: a child row could end with the wrong key, without an error. Change the rows one at a time.
 

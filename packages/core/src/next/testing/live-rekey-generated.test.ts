@@ -1,12 +1,13 @@
 /**
  * Keyed live queries whose rows get other primary keys, several of them in one transaction.
  *
- * Law: extensions/live-queries.mdx. The rows are those of the newest result, whatever its columns
- * hold; with `table`, a row that got another key is told as a `rekey` from its old key to the new
- * one; the rows of an earlier snapshot never change; `patch` rebuilds the rows from those before.
- * live/README.md, "Rekey continuity": moves that are too many to be told one by one come as an
- * explicit full reset. Both also when the result itself stays: rows alike in everything but the
- * key changed places, or none of them is in the result.
+ * Law: extensions/live-queries.mdx and sql/changing-keys.mdx. The rows are those of the newest
+ * result, whatever its columns hold; the rows of an earlier snapshot never change; `patch` rebuilds
+ * the rows from those before. With `table`, a row that got another key is told as a `rekey` from its
+ * old key to the new one, when the last result had the old key and not the new one. Here
+ * `keyForwardRetentionMs` is 0, so that keys may change hands in any way over the statements of one
+ * transaction. Then no change is listed in `keyChanges`, and a subscriber hears nothing of keys that
+ * moved while its result stays. (mutable-keys-live.test.ts has the same with forwarding.)
  *
  * The oracle keeps the table itself, and who each row was when the transaction began.
  */
@@ -16,6 +17,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import type { LiveStore } from "../owner/live-store.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { WITHOUT_FORWARDS } from "./live-runtime.test-support.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -47,7 +49,7 @@ const reach = createReach("live queries whose rows get other keys", [
   "with the table",
   "many rows",
   "told as rekeys",
-  "told as a reset",
+  "a taken key is no rekey",
   "rows alike changed places",
   "rows outside the result moved",
 ]);
@@ -58,7 +60,7 @@ interface KeyedRow {
 }
 interface Watched {
   readonly store: LiveStore<KeyedRow>;
-  /** Whether it is told of keys that moved. */
+  /** Whether it names the table of its keys. */
   readonly told: boolean;
   /** The rows rebuilt from patches alone. */
   replica: readonly KeyedRow[];
@@ -75,7 +77,7 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
     reach.beginHistory();
     const random = mulberry32(seed);
     const int = (n: number) => Math.floor(random() * n);
-    const owner = await publicOwner();
+    const owner = await publicOwner({ keyForwarding: WITHOUT_FORWARDS });
     const client = new ProtocolClient();
     const channel = new MessageChannel();
     owner.server.accept(channel.port2);
@@ -141,10 +143,9 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
             for (const { index, row } of patch.changedRows) next[index] = row;
             seen.replica = next;
           }
-          if (outside) for (const { from, to } of now.keyChanges ?? []) seen.rekeys.set(from, to);
-          else
-            for (const change of changes)
-              if (change.type === "rekey") seen.rekeys.set(change.from, change.key);
+          expect(now.keyChanges ?? []).toEqual([]);
+          for (const change of changes)
+            if (change.type === "rekey") seen.rekeys.set(change.from, change.key);
         });
         stores.push(seen);
       }
@@ -226,27 +227,22 @@ for (const seed of seedsFor("next-live-rekey", [122811, 122812, 122813, 122814, 
         });
         await current(move);
         for (const [i, rows] of shown.entries()) expect(rows, move).toEqual(copies[i]);
-        const moved = [...table].flatMap(([who, id]) => {
-          const old = before.get(who);
-          return old === undefined || old === id ? [] : [[key(old), key(id)] as const];
-        });
-        const names = new Map([...moved].sort());
-        // More changes than the feed names one by one come as a reset.
-        for (const seen of stores.filter(({ told }) => told)) {
-          await vi.waitFor(() => expect(seen.calls, `${move}: told`).toBeGreaterThan(0), {
-            timeout: 10_000,
-            interval: 2,
-          });
+        const held = new Set(before.values());
+        const names = new Map<unknown, unknown>();
+        for (const [who, id] of table) {
+          const old = before.get(who) ?? id;
+          if (old === id) continue;
+          if (held.has(id)) reach.reach("a taken key is no rekey");
+          else names.set(key(old), key(id));
+        }
+        for (const [at, seen] of stores.entries()) {
+          const stays = JSON.stringify(shown[at]) === JSON.stringify(seen.store.getSnapshot().rows);
+          expect(seen.calls, `${move}: told`).toBe(stays ? 0 : 1);
+          expect(seen.resets, move).toBe(0);
           if (seen.outside) reach.reach("rows outside the result moved");
-          else if (alike && !changing && move === "many keys swapped")
-            reach.reach("rows alike changed places");
-          if (seen.resets > 0) reach.reach("told as a reset");
-          else {
-            reach.reach("told as rekeys");
-            // Without rows of its own a query hears of every step: from A to B, then from B to C.
-            if (seen.outside) for (const [from] of names) expect(seen.rekeys.has(from)).toBe(true);
-            else expect(new Map([...seen.rekeys].sort()), move).toEqual(names);
-          }
+          else if (stays) reach.reach("rows alike changed places");
+          expect(seen.rekeys, move).toEqual(seen.told && !seen.outside ? names : new Map());
+          if (seen.rekeys.size > 0) reach.reach("told as rekeys");
         }
       }
     } finally {

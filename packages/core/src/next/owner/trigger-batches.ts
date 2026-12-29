@@ -431,7 +431,7 @@ export class TriggerBatches implements TableRowTriggers {
         if (!ordered.has(at)) columns[at] = await kernels.rows.numbered(cell, batch, null);
       tuples.push(columns);
     }
-    const writer = statement.table(target.table.id);
+    const writer = statement.table(target.table.id, { inBody: true });
     const write = async (columns: readonly Vector[], length: number): Promise<void> => {
       triggerBatchWork.writes++;
       await writer.insert({ length, selection: null, columns }, null);

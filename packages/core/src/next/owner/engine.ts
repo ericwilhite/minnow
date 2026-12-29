@@ -1,3 +1,5 @@
+import type { MaybePromise } from "../access/key-index.js";
+import type { KeyChangeView } from "../live/key-stream.js";
 import type { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 /**
@@ -63,6 +65,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  * ignored and the run completes.
  */
 import type { CatalogView } from "../access/catalog.js";
+import type { CommittedChange } from "../access/changes.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
 import type { StatementHoldings } from "../memory/governor.js";
 import type { ResultRoom, SequenceSession } from "../exec/executor.js";
@@ -70,16 +73,17 @@ import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { PhysicalType } from "../types.js";
 import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize.js";
-import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
 import type {
+  BatchWrite,
   StatementSummary,
   TransactionState,
   WireColumnMeta,
-  WireUpsertConflictWhere,
   WireValue,
+  ResolvedKeys,
 } from "./protocol.js";
+import type { OwnedAdminReply } from "./admin-reply.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -134,6 +138,24 @@ export interface RunContext {
    * transaction the query runs in. A cancel without `close` (an `AbortSignal`) still does.
    */
   readonly closedEarly?: () => boolean;
+  /**
+   * Optional live-query gate sink: receives the skip gate bound to the executed plan and
+   * parameters of this run (including key-forwarding rewrites), or null when the query always runs.
+   */
+  readonly onLiveGate?: (gate: LiveQueryGate | null) => void;
+}
+
+/** Opaque skip gate derived from a live query's last executed plan and bound parameters. */
+export interface LiveQueryGate {
+  readonly columnsByTable: ReadonlyMap<number, readonly number[]>;
+  readonly bytes: number;
+  readonly shape: string;
+}
+
+/** Per-dispatch skip-gate evaluator backed by short-lived scratch buffers; call `close()` in finally. */
+export interface LiveGateEvaluator {
+  canSkip(gate: LiveQueryGate, event: CommittedChange): boolean;
+  close(): void;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */
@@ -224,22 +246,18 @@ export interface EngineSession {
     params: readonly WireValue[],
     context: RunContext,
   ): SyncRun | { readonly continued: Run } | null;
+  /** The current keys of `keys` of `table`, as this session sees them; absent on test doubles. */
+  resolveKeys?(
+    table: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>>;
+  /** The last key change its transaction's snapshot shows (access/key-changes.ts). */
+  lastKeyChange?(): MaybePromise<number>;
   /** Runs `statement` (re-planned by the engine if the catalog moved). */
   run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run;
   /** A batch write (protocol.ts `WriteRequest`); RETURNING follows the completions above. */
-  write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run;
+  write(input: BatchWrite, context: RunContext): Run;
   /**
    * Read-write: waits for the write path's writer slot (FIFO). Read-only: opens the transaction
    * synchronously, without a snapshot: its first statement that needs one takes it
@@ -287,6 +305,8 @@ export interface OwnerEngine {
   /** Exclusive replacement barrier: drain live execution and detach the old publication feed. */
   retireLive?(): Promise<void>;
   readonly snapshots?: OwnerSnapshotOperations | undefined;
+  /** Recorded key changes at the newest commit; absent on test doubles. */
+  keyChanges?(): KeyChangeView;
   /** Durable database incarnation; owner changes alone do not change it. */
   readonly databaseId: bigint;
   /** A connection-owned, governor-charged cache, closed when that connection ends. */
@@ -309,6 +329,11 @@ export interface OwnerEngine {
   readSet(statement: PlannedStatement): readonly number[];
   /** The rows of a table now, about: from its published statistics, without reading it. */
   tableRows?(tableId: number): number;
+  /** Per-dispatch evaluator for live-query skip gates; optional for test/mock engines. */
+  createGateEvaluator?(
+    maxRows: number,
+    charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+  ): LiveGateEvaluator;
   /** Calls `listener` after native publication. An empty list means globally dirty (catalog/unknown/reset). */
   onCommit(listener: (tables: readonly number[]) => void): () => void;
   /** Admin calls (protocol.ts `AdminOp`), each with its structured-clone value. */

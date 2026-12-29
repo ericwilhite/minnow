@@ -1247,10 +1247,11 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         sql: "SELECT name, score FROM keyed WHERE name = 'final'",
         expected: { columns: ["name", "score"], rows: [["final", 1]] },
       },
+      // An old key finds its row for ten days (docs: sql/changing-keys, "What the old key does").
       {
         kind: "query",
         sql: "SELECT name, score FROM keyed WHERE name = 'tmp'",
-        expected: { columns: ["name", "score"], rows: [] },
+        expected: { columns: ["name", "score"], rows: [["final", 1]] },
       },
       // Omission is the documented difference: keep this separate from explicit CASCADE.
       {

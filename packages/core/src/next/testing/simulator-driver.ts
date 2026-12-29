@@ -39,7 +39,8 @@ export async function createNextDriver(
     entry.port.close();
   };
   return {
-    // A rekeyed-away key is free at once, as in PostgreSQL.
+    // The write path under `publicOwner` keeps no forwards: a retired key is free at once, as in
+    // PostgreSQL. testing/next-driver.ts runs the same plans with forwards.
     keyForwarding: false,
     // PostgreSQL's DROP COLUMN takes the column's own indexes and constraints (lower/ddl.ts).
     dropColumnTakesOwnObjects: true,

@@ -9,6 +9,7 @@
  * `OwnerUnreachableError`, immediately fail queued client requests via `ProtocolClient.giveUp()`
  * instead of waiting for `unresponsiveAfterMs`, and still let an explicit `start()` connect once
  * the condition changed.
+ * A format that a newer build stored supersedes the page instead (owner-superseded-page.test.ts).
  */
 import { describe, expect, it } from "vitest";
 import { UnsupportedCatalogError } from "../access/catalog-capabilities.js";
@@ -508,16 +509,10 @@ describe("every deterministic startup refusal through OwnerConnector", () => {
       () => new ManifestCorruptionError("bad root"),
       ManifestCorruptionError,
     ],
-    ["DurableFormatError", () => new DurableFormatError("future root"), DurableFormatError],
     [
-      "UnsupportedCatalogError",
-      () => new UnsupportedCatalogError("future-feature"),
-      UnsupportedCatalogError,
-    ],
-    [
-      "UnsupportedEncodingError",
-      () => new UnsupportedEncodingError("run", 9, [1, 2]),
-      UnsupportedEncodingError,
+      "DurableFormatError of a development format",
+      () => new DurableFormatError("a beta's root", "older"),
+      DurableFormatError,
     ],
     ["StoreQuotaError", () => new StoreQuotaError(), StoreQuotaError],
     [

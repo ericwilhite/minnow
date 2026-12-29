@@ -18,10 +18,18 @@ import { createLowerer } from "../lower/create.js";
 import { Governor } from "../memory/governor.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
-import { STEP_DOWN_BOUND_MS, hostLockName, ownerLockName } from "../owner/election.js";
+import { LEASE_RELEASE_FAILURE_CONTEXT } from "../owner/protocol.js";
+import {
+  STEP_DOWN_BOUND_MS,
+  STEP_DOWN_CLOSE_MS,
+  WORKER_STARTED,
+  hostLockName,
+  ownerAliveLockName,
+  ownerLockName,
+} from "../owner/election.js";
 import { startOwnerHost, type OwnerHostStatus, type OwnerEngineFactory } from "../owner/host.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import { flushUntil, raw } from "./owner-harness.js";
+import { flushUntil, harness, raw } from "./owner-harness.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { StandinExecutor, StandinWritePath, withTestStatements } from "./owner-standins.js";
 
@@ -110,6 +118,45 @@ describe("the page steps its owner worker down before terminating it", () => {
     expect(fake.terminated()).toBe(1);
   });
 
+  it.each(["strict", "relaxed"] as const)(
+    "a worker that the browser ended keeps close() waiting for no longer than its last word may take (%s)",
+    async (durability) => {
+      const fake = fakeWorker("silent", true, durability);
+      const registry = new FakeLockRegistry();
+      const worker = registry.context();
+      const start = workerOwner(() => fake.worker, { mobile: false });
+      const { server } = harness();
+      const held = () => new Promise<void>(() => undefined);
+      worker.request(ownerAliveLockName("ended", "o"), {}, held).catch(() => undefined);
+      const connector = new OwnerConnector({
+        database: "ended",
+        client: new ProtocolClient(),
+        locks: registry.context(),
+        openBroker: null,
+        startOwner(init) {
+          server.accept(init.clientPort);
+          const { port2 } = new MessageChannel();
+          return start({ ...init, clientPort: port2 });
+        },
+        context: () => ({
+          kind: "page",
+          visible: true,
+          superseded: false,
+          platform: { mobile: false },
+        }),
+      });
+      await connector.start();
+      worker.kill();
+      const began = performance.now();
+      connector.close();
+      const lost = await connector.released;
+      expect(performance.now() - began).toBeLessThan(1_000);
+      // It cannot say any more whether it stored the last relaxed commits.
+      expect(lost?.name).toBe(durability === "strict" ? undefined : "OutcomeUnknownError");
+      expect(fake.terminated()).toBe(1);
+    },
+  );
+
   it.each(["pagehide", "freeze", "deadline"] as const)(
     "%s during startup requests release before terminating the worker",
     async (event) => {
@@ -137,6 +184,8 @@ describe("the page steps its owner worker down before terminating it", () => {
       const starting = connector.start().catch((error: unknown) => (error as Error).name);
       try {
         await spawned.promise;
+        // From its first word on it may hold the storage.
+        fake.status({ t: "minnow:progress", phase: WORKER_STARTED });
         if (event !== "deadline") connector.lifecycle(event);
         expect(await starting).toBe("OwnerUnreachableError");
         expect(fake.terminated()).toBe(0);
@@ -211,9 +260,9 @@ describe("the page steps its owner worker down before terminating it", () => {
       endsAt: [90_000, 90_000],
     },
     {
-      what: "counts the short bound from when nothing is owed any more",
+      what: "counts the bound from when nothing is owed any more",
       says: [...Array.from({ length: 10 }, (_, k) => [k * 1_000, life] as const), [10_000, paid]],
-      endsAt: [13_000, 13_000],
+      endsAt: [20_000, 20_000],
     },
     { what: "gives a silent worker 30 s", says: [], endsAt: [30_000, 32_000], rejects: true },
     {
@@ -235,16 +284,22 @@ describe("the page steps its owner worker down before terminating it", () => {
       rejects: true,
     },
     {
-      what: "does not wait with strict durability",
+      what: "gives a worker that cannot speak 10 s with strict durability",
       durability: "strict",
       says: [],
-      endsAt: [3_000, 3_000],
+      endsAt: [10_000, 10_000],
     },
     {
-      what: "does not wait as the page goes, or to replace the owner",
+      what: "lets one finish that a flush blocked for 9 s",
+      durability: "strict",
+      says: [[9_000, stopped]],
+      endsAt: [9_000, 9_000],
+    },
+    {
+      what: "gives it 10 s as the page goes, or to replace the owner",
       short: true,
       says: [[0, life]],
-      endsAt: [3_000, 3_000],
+      endsAt: [10_000, 10_000],
       rejects: true,
     },
   ];
@@ -555,9 +610,9 @@ describe("the complete step-down contract", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const stopping = h.started.stop("closing", true);
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(STEP_DOWN_CLOSE_MS);
       expect([...h.events]).toEqual(["release"]);
-      expect(h.statuses.at(-1)).toMatchObject({ reloadSuggested: true });
+      expect(h.statuses.at(-1)).toMatchObject({ unsettled: true });
       await stopping;
       engineClose.resolve(undefined);
       vi.useRealTimers();
@@ -619,7 +674,7 @@ describe("the complete step-down contract", () => {
       expect([...h.events]).toEqual([]);
       await vi.advanceTimersByTimeAsync(1);
       expect([...h.events]).toEqual(["release"]);
-      expect(h.statuses.at(-1)).toMatchObject({ reloadSuggested: true });
+      expect(h.statuses.at(-1)).toMatchObject({ unsettled: true });
       await stopping;
       work.resolve(null);
       vi.useRealTimers();
@@ -719,7 +774,7 @@ describe("the complete step-down contract", () => {
     await active;
   });
 
-  it("reports an unsettled release to pending strict commits as unknown, then suggests reload", async () => {
+  it("reports an unsettled release to pending strict commits as unknown", async () => {
     const failure = new ReleaseUnsettledError({
       drained: 0,
       aborted: 1,
@@ -740,14 +795,14 @@ describe("the complete step-down contract", () => {
     const pending = h.client.commit(1).catch((error: unknown) => error);
     await vi.waitFor(() => expect(path.appliedLsn).toBeGreaterThan(path.durableLsn));
     await h.started.stop("closing", true);
-    expect(h.statuses.at(-1)).toMatchObject({ t: "minnow:stopped", reloadSuggested: true });
+    expect(h.statuses.at(-1)).toMatchObject({ t: "minnow:stopped", unsettled: true });
     await diagnostic.promise;
     expect(h.client.pendingCount).toBe(0);
     expect(h.client.lostSessions.has(1)).toBe(true);
     const error = await pending;
     expect(error).toBeInstanceOf(SessionLostError);
     expect(error).toMatchObject({ effect: "unknown" });
-    expect(log.mock.calls.flat().map(String).join(" ")).toMatch(/reload/iu);
+    expect(log.mock.calls.flat().map(String).join(" ")).toContain("Owner release failed");
     await vi.waitFor(() => expect(h.registry.held(ownerLockName("controlled"))).toBe(false));
     await path.flush();
     await h.engine.close();
@@ -938,13 +993,13 @@ it.each(RELEASE_SEEDS)(
                 expect(h.registry.held(ownerLockName("controlled"))).toBe(false),
               );
               if (outcome === "throw" || outcome === "unsettled report") {
-                expect(status).toMatchObject({ reloadSuggested: true });
+                expect(status).toMatchObject({ unsettled: true });
                 expect(log.mock.calls.length).toBeGreaterThan(logCount);
                 if (workState !== "disconnected") {
                   const report = await diagnostic.promise;
                   expect(report.error).toBeInstanceOf(SessionLostError);
                   expect(report.error).toMatchObject({ effect: "unknown" });
-                  expect(report.context).toMatch(/reload/iu);
+                  expect(report.context).toBe(LEASE_RELEASE_FAILURE_CONTEXT);
                 }
                 entered.add(
                   outcome === "unsettled report"
@@ -954,7 +1009,7 @@ it.each(RELEASE_SEEDS)(
                       : "sync unsettled",
                 );
               } else {
-                expect(status).not.toHaveProperty("reloadSuggested");
+                expect(status).not.toHaveProperty("unsettled");
                 entered.add(outcome === "report" ? "clean report" : "clean void");
               }
               entered.add(reason);

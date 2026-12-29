@@ -91,8 +91,20 @@ export interface StatementOptions {
   readonly signal?: AbortSignal;
   /** Fires the row triggers of every table the statement writes, foreign-key actions included. */
   readonly triggers?: TableRowTriggers;
+  /** No row it writes fires a trigger (the target row of `mergeKey`). */
+  readonly skipsTriggers?: boolean;
   /** Runs the foreign-key actions that name a mode too. */
   readonly actions?: ReferentialActions | null;
+  /** Absent, it reads the clock itself, and refuses every retired key. */
+  readonly forwarding?: StatementForwarding;
+}
+
+/** What a statement does with key forwards. */
+export interface StatementForwarding {
+  /** When it runs (`ForwardingClock.now`). */
+  readonly now: number;
+  /** The keys it sets come from other rows (`mergeKey`): a retired one is taken back. */
+  readonly takesBack?: boolean;
 }
 
 /**
@@ -166,7 +178,7 @@ export interface Statement {
    * may take long; `rules` validates new CHECKs. Later statements see the new catalog.
    */
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
-  /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
+  /** The statement fires its row triggers itself, or skips them (`StatementOptions`). */
   readonly firesTriggers?: boolean;
   /** Row triggers run in batches (`StatementOptions.triggers`). */
   readonly triggers?: TableRowTriggers | undefined;
@@ -234,6 +246,8 @@ export interface TableWriteOptions {
   /** SQL streams without the unique-target proof require an admitted tracker. Refuse before
    * writer lookup when it is missing; the direct-native legacy Set is not a SQL fallback. */
   readonly requireTrackedTargets?: boolean;
+  /** Rows of a trigger body: they may name a key that the statement has just retired. */
+  readonly inBody?: boolean;
 }
 
 /**
@@ -276,9 +290,31 @@ export interface TableWriter {
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,
    * tried in order; an empty list means every unique index, for a bare `DO NOTHING`) is already
    * taken by a live row, considering everything written so far in the transaction, including this
-   * statement. Writes nothing. See `ConflictOutput`.
+   * statement. A retired primary key is taken too. Writes nothing. See `ConflictOutput`.
    */
   conflicts(batch: Batch, arbiters: readonly number[], out: ConflictOutput): MaybePromise<void>;
+  /**
+   * Complete proposed rows (every column, catalog order) as they will be stored: with the current
+   * keys in place of the retired ones their foreign keys name, and what is generated from them.
+   * `rows` itself when there are none. For a caller that shows or checks rows before it writes them;
+   * the writer does the same to what it is given.
+   */
+  followed?(rows: Batch, options?: FollowedOptions): MaybePromise<Batch>;
+}
+
+export interface FollowedOptions {
+  /** An update's rows as they were, and the columns it assigns. */
+  readonly update?: {
+    readonly old: ReadonlyArray<Vector | undefined>;
+    readonly assigned: readonly number[];
+  };
+  /**
+   * What becomes of a retired primary key. By default a row whose key holds a replaced reference is
+   * refused when the key was retired as given; any other is refused when it is written. `follow`:
+   * the row gets the key's current name (an upsert by primary key). `keep`: it stays as given, for
+   * `conflicts` to find.
+   */
+  readonly retired?: "follow" | "keep";
 }
 
 export const ConflictKind = {
@@ -287,7 +323,8 @@ export const ConflictKind = {
   /** A row that existed before this statement holds it: `locators[k]` (DO UPDATE / DO NOTHING). */
   existing: 1,
   /**
-   * A row this statement wrote holds it. It is not in the statement's view, so it has no locator:
+   * A row this statement wrote holds it, or it is a retired primary key, which leads to a row of
+   * another key. It is not in the statement's view, so it has no locator:
    * `locators[k]` is -1 and the kind decides alone. DO UPDATE must raise
    * `CardinalityViolationError`; DO NOTHING skips.
    */
@@ -406,10 +443,19 @@ export class UniqueViolationError extends ConstraintError {
       readonly constraintName?: string;
       readonly columnName?: string;
     },
+    /** No row has the key: it is an old key, kept for the row that had it. */
+    isOldKey = false,
   ) {
     const indexLabel = label(names?.indexName, indexId);
     const table = ofTable("on", names?.tableName);
-    super(`Duplicate key in unique index ${indexLabel}${table}`, tableId, names?.tableName);
+    const reason = isOldKey
+      ? ": a row had this key until its key changed, and it still stands for that row (keyForwardRetentionMs)"
+      : "";
+    super(
+      `Duplicate key in unique index ${indexLabel}${table}${reason}`,
+      tableId,
+      names?.tableName,
+    );
     this.name = "UniqueViolationError";
     if (names?.indexName !== undefined) this.indexName = names.indexName;
     const constraint = names?.constraintName ?? names?.indexName;

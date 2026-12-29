@@ -7,9 +7,15 @@ import { markMinnowError, MinnowError } from "../minnow-error.js";
 /** Raised when a persisted durable format header or feature flag is unsupported. */
 export class DurableFormatError extends MinnowError {
   readonly code: string = "MINNOW_FORMAT_UNSUPPORTED";
-  constructor(message: string) {
+  /**
+   * Which build wrote what this one cannot read. A build opens every format released before it, so
+   * it is a newer one, except for a development format (`"older"`), which only that build opens.
+   */
+  readonly writtenBy: "older" | "newer";
+  constructor(message: string, writtenBy: "older" | "newer" = "newer") {
     super(message);
     this.name = "DurableFormatError";
+    this.writtenBy = writtenBy;
   }
 }
 

@@ -1,6 +1,7 @@
 import { createReach, LIVE_ROW_VALUE_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { afterAll, expect, it } from "vitest";
+import type { KeyChange } from "../owner/api.js";
 import { LiveRows } from "./rows.js";
 import { stringBytes } from "../memory/governor.js";
 it("keeps stable rows and reconstructs patches, with exact keys and explicit resets", () => {
@@ -76,7 +77,7 @@ it("keeps stable rows and reconstructs patches, with exact keys and explicit res
   });
   expect(d.reset).toBe(true);
   expect(d.patch.type).toBe("reset");
-  expect(d.keyChanges).toEqual([]);
+  expect(d.keyChanges).toEqual([{ table: "t", from: 8n, to: 9n }]);
   expect(d.changes).toEqual([]);
   rows.close();
   expect(bytes).toBe(0);
@@ -112,26 +113,34 @@ it("retains the last good baseline when comparison memory is refused", () => {
   rows.close();
   expect(bytes).toBe(0);
 });
-it("uses accepted row identity across swaps, non-key updates and deleted/reused keys", () => {
+it("follows rows by the keys they had, through a chain and a merge", () => {
   const rows = new LiveRows<{ id: number }>({ allocate: () => true, free: () => undefined }, "id", {
     table: "t",
   });
-  rows.apply([{ id: 1 }, { id: 2 }], 1);
-  const swapped = rows.apply([{ id: 1 }, { id: 2 }], 2, {
-    keyChanges: [
-      { table: "t", from: 1, to: 2, fromRowId: 10, toRowId: 11 },
-      { table: "t", from: 2, to: 1, fromRowId: 20, toRowId: 21 },
-    ],
-  });
-  expect(swapped.changes.filter((change) => change.type === "rekey")).toHaveLength(2);
-  const reused = rows.apply([{ id: 3 }], 3, {
-    keyChanges: [
-      { table: "t", kind: "delete", from: 1, to: 1, fromRowId: 21, toRowId: 21 },
-      { table: "t", from: 1, to: 3, fromRowId: 30, toRowId: 31 },
-      { table: "t", kind: "delete", from: 2, to: 2, fromRowId: 11, toRowId: 11 },
-    ],
-  });
-  expect(reused.changes.some((change) => change.type === "rekey")).toBe(false);
+  const change = (from: number, to: number, table = "t") => ({ table, from, to });
+  const kinds = (ids: number[], keyChanges: KeyChange[]) =>
+    rows
+      .apply(
+        ids.map((id) => ({ id })),
+        ++version,
+        { keyChanges },
+      )
+      .changes.map((one) => [one.type, one.type === "rekey" ? one.from : null]);
+  let version = 1;
+  rows.apply([{ id: 1 }, { id: 2 }], version);
+  // Both keys were shown before: neither row is one under a new key.
+  expect(kinds([1, 2], [change(1, 2), change(2, 1)])).toEqual([]);
+  // Another table's key, and one that no row of the last result had.
+  expect(kinds([1, 2], [change(1, 9, "other"), change(8, 9)])).toEqual([]);
+  expect(kinds([3, 4], [change(2, 4), change(1, 5), change(5, 3)])).toEqual([
+    ["rekey", 1],
+    ["rekey", 2],
+  ]);
+  // 3 became 6, and 4 was merged into it.
+  expect(kinds([6], [change(3, 6), change(4, 6)])).toEqual([
+    ["delete", null],
+    ["rekey", 3],
+  ]);
   rows.close();
 });
 
@@ -170,8 +179,6 @@ for (const seed of seedsFor("next-live-row-values", [8840, 8841])) {
             table: "composite",
             from: [step, "old"],
             to: [step + 1, "new"],
-            fromRowId: step,
-            toRowId: step + 1,
           },
         ];
         const snapshot = rows.apply(input, step, { keyChanges });
@@ -180,7 +187,7 @@ for (const seed of seedsFor("next-live-row-values", [8840, 8841])) {
           previous?.rows.reduce((sum, row) => sum + stringBytes(row.payload), 0) ?? 0,
         );
         valueReach.reach("retained previous rows");
-        expect(snapshot.keyChanges).toEqual(step === 0 ? [] : keyChanges);
+        expect(snapshot.keyChanges).toEqual(keyChanges);
         expect(snapshot.changes.some((change) => change.type === "rekey")).toBe(false);
         valueReach.reach("composite notices");
         valueReach.reach("Date keys");

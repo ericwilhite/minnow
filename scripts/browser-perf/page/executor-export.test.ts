@@ -23,7 +23,7 @@ import type { PhysicalPlan, ScalarExpr } from "../../../packages/core/src/next/i
 import { numbers } from "../../../packages/core/src/next/exec/kernels/test-support.js";
 import { Governor } from "../../../packages/core/src/next/memory/governor.js";
 import { ReturnPool } from "../../../packages/core/src/next/exec/return-pool.js";
-import { recyclingFrame } from "../../../packages/core/src/next/owner/recycling-frame.js";
+import { recyclingFrame } from "../../../packages/core/src/next/testing/recycling-frame.js";
 import { StreamDictionaries } from "../../../packages/core/src/next/owner/frame.js";
 import { MemoryExtentSpace } from "../../../packages/core/src/next/page/memory-extents.js";
 import {

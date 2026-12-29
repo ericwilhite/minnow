@@ -14,6 +14,8 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   clientLockName,
   hostLockName,
+  ownerAliveLockName,
+  skewChannelName,
   type BrokerMessage,
   type HostContext,
 } from "./election.js";
@@ -276,6 +278,7 @@ function makeMockOwner(
     database: string;
     clientPort: MessagePort;
     brokerPort: MessagePort | null;
+    settings: Record<string, unknown>;
   }): OwnerHandle => {
     const workerLocks = registry.context();
     const ports: MessagePort[] = [];
@@ -333,6 +336,11 @@ function makeMockOwner(
     };
 
     const ready = new Promise<string>((resolve) => {
+      // As a real owner: its own lock first, by which the page knows who takes the host lock.
+      void workerLocks.request(
+        ownerAliveLockName(init.database, init.settings.ownerId as string),
+        () => new Promise<void>(() => undefined),
+      );
       void workerLocks.request(hostLockName(init.database), { steal: true }, () => {
         servePort(init.clientPort);
         if (init.brokerPort !== null) {
@@ -412,6 +420,7 @@ describe("self-hosted hung owner worker is terminated and replaced", () => {
       database: string;
       clientPort: MessagePort;
       brokerPort: MessagePort | null;
+      settings: Record<string, unknown>;
     }) => {
       spawned++;
       const id = `owner-${String(spawned)}`;
@@ -545,19 +554,27 @@ describe("a terminated hung worker that the browser frees late", () => {
   };
 
   it("keeps every tab's requests waiting for the successor instead of failing them", async () => {
-    // Freed after four dead-owner handshakes: WebKit took 0.2-3 s and more, the handshake is 3 s.
-    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 400);
+    // Freed after more than one whole give-up: WebKit took more than 10 s in some runs.
+    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 1_400);
+    const heard: unknown[] = [];
+    const channel = new BroadcastChannel(skewChannelName("freed-late"));
+    cleanups.push(() => {
+      channel.close();
+    });
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
     expect(await outcomes).toEqual(["owner-2", "owner-2"]);
+    // The words of 1.0.0, which every later build still says.
+    expect(heard).toContainEqual({ t: "terminated", ownerId: "owner-1" });
     expect(terminatedAt).toHaveLength(1);
     expect(spawned()).toBe(2);
   });
 
-  it("still fails every tab's requests one give-up after the termination when it is never freed", async () => {
+  it("still fails every tab's requests two give-ups after the termination when it is never freed", async () => {
     const { outcomes, terminatedAt } = await twoTabs("never-freed", 30_000);
     const errors = await outcomes;
     const waited = Date.now() - (terminatedAt[0] ?? 0);
     for (const error of errors) expect(error).toBeInstanceOf(OwnerUnreachableError);
-    expect(waited).toBeGreaterThanOrEqual(timings.unresponsiveAfterMs - 50);
+    expect(waited).toBeGreaterThanOrEqual(2 * timings.unresponsiveAfterMs - 50);
     expect(waited).toBeLessThan(5_000);
   });
 });
@@ -932,6 +949,13 @@ describe("3+ tab reconnection storm wakes immediately on registered during settl
         return ch.port2;
       };
 
+      // Tab B holds the host lock from before its registration.
+      await new Promise<void>((resolve) => {
+        void registry.context().request(hostLockName("storm-db"), {}, () => {
+          resolve();
+          return new Promise(() => undefined);
+        });
+      });
       const clientC = new ProtocolClient();
       const connC = new OwnerConnector({
         database: "storm-db",

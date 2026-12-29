@@ -31,6 +31,7 @@ import { RegistryFollowing } from "../owner/registry-following.js";
 import { NativePrefixImages, nativePrefixSourceBytes } from "../owner/prefix-images.js";
 import { NativeChildInputs } from "../owner/child-inputs.js";
 import { NativeCommandChecks } from "../owner/command-checks.js";
+import { NativeKeyMoves } from "../owner/native-key-moves.js";
 import { NativeRows } from "../owner/native-rows.js";
 import { NativeDefaults } from "../owner/native-defaults.js";
 import { NativeReferentialChecks } from "../owner/referential-checks.js";
@@ -288,6 +289,7 @@ export async function referentialFixture(
       finishRoot: async () => {
         try {
           await controller.finishRoot();
+          await keyMoves.finish(controller.root);
         } finally {
           releaseIdleStep();
         }
@@ -299,8 +301,10 @@ export async function referentialFixture(
         await execution.close();
       },
     }),
+    keyMoves = new NativeKeyMoves({ statement, primary, images, releaseIdleStep }),
     rows = new NativeRows({
       statement,
+      keyMoves,
       primary,
       commands,
       images,

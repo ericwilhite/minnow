@@ -9,11 +9,12 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openOwner } from "../owner/native-boot.js";
+import type { KeyStream } from "../live/key-stream.js";
 import type { LiveHandle } from "../live/runtime.js";
 import { until } from "./live-runtime.test-support.js";
 
 for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
-  it(`running totals equal the scan through subscribe, commit, ack and close (${String(seed)})`, async () => {
+  it(`running totals equal the scan through subscribe, commit, ack, close and key streams (${String(seed)})`, async () => {
     const random = mulberry32(seed);
     const owner = await openOwner({
       backend: new MemoryBackend(),
@@ -38,6 +39,21 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
     const audit = () => {
       const { tracked, scanned } = runtime.auditTotals();
       expect(tracked).toEqual(scanned);
+    };
+    const streams: KeyStream[] = [];
+    const openStream = () => {
+      const stream = runtime.openKeyStream(
+        {
+          opened: () => undefined,
+          send: ({ through }) => {
+            stream.acknowledge(through);
+          },
+          failed: () => undefined,
+          dropped: () => undefined,
+        },
+        null,
+      );
+      streams.push(stream);
     };
     const open: Array<{ handle: LiveHandle; pending: number[]; acks: boolean }> = [];
     try {
@@ -79,12 +95,17 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
           const [sub] = open.splice(Math.floor(random() * open.length), 1);
           sub?.handle.close();
         }
+        if (step % 7 === 3) {
+          if (streams.length > 1) streams.pop()?.close();
+          else openStream();
+        }
         audit();
         if (random() < 0.5) {
           await until(() => runtime.stats.running === 0);
           audit();
         }
       }
+      openStream();
       // Once every result is acknowledged the runtime keeps none of them, only the subscriptions.
       // Keep acknowledging: a subscription has one unacknowledged result at most, so one that
       // arrives after the others were acknowledged holds back the run its table's change asked for.
@@ -98,6 +119,7 @@ for (const seed of seedsFor("next-live-runtime-totals", [0x7071, 0x7072]))
       expect(runtime.auditTotals().tracked.unknown).toBeLessThanOrEqual(open.length);
     } finally {
       for (const sub of open) sub.handle.close();
+      for (const stream of streams) stream.close();
       audit();
       expect(runtime.auditTotals().tracked).toEqual({ pinned: 0, unknown: 0 });
       await db.close();

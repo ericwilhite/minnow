@@ -56,7 +56,13 @@ fails with an error that has a `sqlState`.
 
 **Statements**
 
+- `UNIQUE` and primary keys are checked when the statement ends, in `UPDATE`, `MERGE`, and
+  `ON CONFLICT ... DO UPDATE`. So `SET id = id + 1` works, and rows can swap a unique value. PostgreSQL
+  checks each row, and can refuse such a statement (`23505`) because of the order of its rows.
 - `MERGE` has no `WHEN NOT MATCHED BY SOURCE`. Run a `DELETE ... WHERE NOT EXISTS (...)` beside it.
+- After an `UPDATE` changes a primary key, the old key still finds the row for 10 days, and an `INSERT` of
+  it is refused. A foreign key without `ON UPDATE`, or with `NOT ENFORCED`, follows the new key. See
+  [Changing primary keys](/docs/sql/changing-keys).
 - A subquery in `RETURNING`, or in the `ON`, `WHEN`, or actions of `MERGE`, cannot read a column of the row
   it belongs to. A subquery that reads only its own tables works.
 - `ON CONFLICT ... DO UPDATE` cannot set a column of the conflict key or of the primary key, not even to
