@@ -18,6 +18,7 @@ import { deterministicAdmissionError } from "../memory-values.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { LiveStore } from "../owner/live-store.js";
+import { yieldTask } from "../task.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 180_000 });
@@ -571,6 +572,76 @@ for (const [grows, computes] of [
       await vi.waitFor(() => expect(large.every((one) => w.current(one))).toBe(true), 30_000);
       expect(slow).toBeGreaterThanOrEqual(large.length);
       expect(failed).toEqual([]);
+      w.right();
+      for (const { store } of w.watched) await store.close();
+    } finally {
+      vi.restoreAllMocks();
+      await w.close([here]);
+    }
+  });
+
+for (const [front, tells] of [
+  ["works for minutes before its first frame", false],
+  ["has its memory while the whole worker stands still", true],
+  ["has no memory yet while other work goes on", true],
+] as const)
+  it(`the queries behind a run that ${front} ${tells ? "say" : "do not say"} that they wait`, async () => {
+    reach.beginHistory();
+    const capBytes = 32 * MIB,
+      rows = 600;
+    // Two such results have no room at once.
+    const w = await world(capBytes, rows, Math.floor((capBytes / 5 / rows) * 0.6));
+    const here = await openTab(w.owner);
+    try {
+      const large = Array.from({ length: 3 }, (_, at) => w.watch(here, rows - at));
+      await w.within(20_000, w.watched, "loading");
+      const failed: string[] = [];
+      for (const { store } of large)
+        store.subscribe(() => {
+          const now = store.getSnapshot();
+          if (now.status === "error") failed.push(String(now.error));
+        });
+      /** Two minutes, and what the worker does meanwhile. */
+      let begun = false,
+        ended = false;
+      const minutes = async () => {
+        begun = true;
+        for (let at = 0; at < 12; at++) {
+          if (!front.includes("stands still")) await yieldTask();
+          await w.pass(10_000);
+        }
+        ended = true;
+      };
+      const { engine } = w.owner;
+      const openSession = engine.openSession.bind(engine);
+      vi.spyOn(engine, "openSession").mockImplementation((...of) => {
+        const session = openSession(...of);
+        if (of[0] !== "live") return session;
+        const begin = session.begin.bind(session),
+          run = session.run.bind(session);
+        if (front.includes("no memory"))
+          session.begin = async (...how) => {
+            await begin(...how);
+            if (!begun) await minutes();
+          };
+        else
+          session.run = (...how) => {
+            const made = run(...how),
+              next = made.results.next.bind(made.results);
+            made.results.next = async () => {
+              const frame = await next();
+              if (!begun) await minutes();
+              return frame;
+            };
+            return made;
+          };
+        return session;
+      });
+      await w.update(1, rows);
+      await vi.waitFor(() => expect(ended).toBe(true), 30_000);
+      if (tells) expect(failed.join()).toMatch(/other live queries hold for their results/u);
+      await vi.waitFor(() => expect(large.every((one) => w.current(one))).toBe(true), 30_000);
+      if (!tells) expect(failed).toEqual([]);
       w.right();
       for (const { store } of w.watched) await store.close();
     } finally {

@@ -19,9 +19,9 @@ export const LIVE_ERROR_MAX_BYTES = 64 * 1024;
 export const LIVE_REFUSAL_GRACE_MS = 5_000;
 /**
  * A shown one that waits for its turn, because the results of others have the room, is told once
- * nothing of theirs moved for `LIVE_REFUSAL_GRACE_MS`, or for this long while one of them runs: a
- * slow machine may sort for that long. And it is told once so many runs for each open query went
- * before it.
+ * nothing of theirs moved for `LIVE_REFUSAL_GRACE_MS`, or for this long while one of them runs. One
+ * that has its memory and works moves the line, however long it makes no frame. And it is told once so
+ * many runs for each open query went before it.
  */
 export const LIVE_IN_LINE_MS = 30_000;
 export const LIVE_PASSED_RUNS = 4;

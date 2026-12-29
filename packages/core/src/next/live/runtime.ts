@@ -42,6 +42,7 @@ import type {
 import type { FramePayload } from "../owner/frame.js";
 import type { WireColumnMeta, WireValue } from "../owner/protocol.js";
 import type { WireError } from "../owner/errors.js";
+import { taskClock } from "../task.js";
 import { prepareLiveError } from "./errors.js";
 import { KeptFrames } from "./join-frames.js";
 import { KeyStream, type KeyStreamPeer } from "./key-stream.js";
@@ -547,8 +548,13 @@ export class LiveRuntime {
   #turns = 0;
   #ran = 0;
   #sent = 0;
-  /** When a run last made a frame or ended, or a result was sent or gave its room back. */
+  /**
+   * When a run last made a frame or ended, or a result was sent or gave its room back, or a run that
+   * has its memory was seen to work (`#noteWork`).
+   */
   #movedAt = 0;
+  /** The steps of long work in this worker when that was last looked at. */
+  #worked = 0;
   /** Until then no slow query that rests tries whether the memory it lacks came back. */
   #triesAt = 0;
   /** The errors of queries that did not run, because the results of others had the live share. */
@@ -846,6 +852,21 @@ export class LiveRuntime {
     );
     this.#waitsInLine.add(error);
     return error;
+  }
+  /**
+   * A run may sort for minutes before its first frame, and that moves the line too. The steps are
+   * those of the whole worker: a run that waits for its first memory does not count, whatever else
+   * works meanwhile, and nothing counts once the worker stands still.
+   */
+  #noteWork(now: number): void {
+    const worked = taskClock.resumed;
+    if (worked === this.#worked) return;
+    this.#worked = worked;
+    for (const { grant, stores } of this.#places)
+      if (grant !== null && !stores) {
+        this.#movedAt = now;
+        return;
+      }
   }
   /** Whether a run does anything but wait for a commit to be stored. */
   #works(): boolean {
@@ -1680,8 +1701,9 @@ export class LiveRuntime {
     if (entry.closed) return;
     if (error instanceof MemoryAdmissionError) {
       // Memory that others hold may come back at once: that is not worth an error yet.
-      const now = performance.now(),
-        since = now - (entry.refusedSince ?? 0),
+      const now = performance.now();
+      this.#noteWork(now);
+      const since = now - (entry.refusedSince ?? 0),
         inLine = this.#waitsInLine.has(error),
         // It is out of date, but the others before it get their results one after the other, however
         // long that takes on this machine. Not for ever: each may run a few times before it.

@@ -3,7 +3,9 @@
  * of what there is, and all their results together are more than the owner keeps for live queries.
  *
  * Law (site docs, live queries, "How many fit"): every one of them loads and follows each commit,
- * without an error once it shows rows, for as long as each result fits by itself; statements beside them are served.
+ * without an error once it shows rows, for as long as each result fits by itself; statements beside
+ * them are served. And engine/memory, "Memory of live queries": one that shows rows says that it waits
+ * when other work keeps the memory for more than five seconds. On a slow machine two large SELECTs do.
  */
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
@@ -101,6 +103,8 @@ for (const { seed, slow } of cases)
           );
       }
       const errors = new Set<string>();
+      /** Large statements run beside the live queries, or none of those got a result since. */
+      let kept: () => boolean = () => false;
       const reader = await page();
       const stores = Array.from({ length: QUERIES }, (_, at) => {
         const store = reader.liveQuery<Record<string, unknown>>(query(at), []);
@@ -110,11 +114,15 @@ for (const { seed, slow } of cases)
           shown ||= now.status === "ready";
           if (now.status !== "error") return;
           // One without rows may say after five seconds that it waits.
-          const waits = !shown && now.error instanceof MemoryAdmissionError && !now.error.overCap;
+          const waits =
+            (!shown || (slow > 1 && kept())) &&
+            now.error instanceof MemoryAdmissionError &&
+            !now.error.overCap;
           if (!waits) errors.add(String(now.error));
         });
         return store;
       });
+      const results = () => owner.engine.live?.stats.results ?? 0;
       const rest = async (what: string) => {
         const idle = () => {
           const stats = owner.engine.live?.stats;
@@ -130,7 +138,6 @@ for (const { seed, slow } of cases)
           );
         };
         // Slow is not stuck: for as long as results come, it goes on.
-        const results = () => owner.engine.live?.stats.results ?? 0;
         for (let before = results(); ; before = results()) {
           const rests = await pollUntil(idle, 60_000, 5).then(
             () => true,
@@ -152,6 +159,8 @@ for (const { seed, slow } of cases)
             ]),
           );
         await new Promise((resolve) => setTimeout(resolve, random() * 300));
+        let ended = Infinity;
+        kept = () => results() <= ended;
         for (let table = 0; table < 2; table++)
           beside.push(
             writer.query(
@@ -160,6 +169,7 @@ for (const { seed, slow } of cases)
             ),
           );
         await Promise.all(beside);
+        ended = results();
         await rest(`commit ${String(commit)}`);
       }
       for (const [at, store] of stores.entries())
