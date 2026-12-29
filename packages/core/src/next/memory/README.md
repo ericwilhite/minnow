@@ -84,7 +84,8 @@ statement for something its own statement does not need.
   pages that its filter decodes. The room is what is free beside other statements, not only the cap.
   Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
   fixed part and a part for each operator. Where memory that the database holds for good grew while a
-  plan was sized, its joins take their least form before it is refused.
+  plan was sized, its joins take their least form before it is refused. A plan with an
+  optional late sort does so before the ordinary plan replaces it, and that one is sized anew.
 - **Smaller batches cost no more reads, and no more pieces of the result.** A query of one table
   gives about as many pieces under a small cap (`testing/filtered-scan-memory-pglite.test.ts`). How
   far a scan reads ahead follows the memory that is free, not its batches. Read-ahead has a grant

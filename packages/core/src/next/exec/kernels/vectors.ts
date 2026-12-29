@@ -102,6 +102,14 @@ export class OutputArena {
   /** Adaptive projection steps avoid geometric over-allocation across disjoint prefixes. */
   exactVarlenGrowth = false;
 
+  /** Throws if a batch's row indices would exceed this arena's allocated row capacity. */
+  assertBatch(length: number): void {
+    if (length > this.capacity)
+      throw new RangeError(
+        `Batch length ${String(length)} exceeds OutputArena capacity ${String(this.capacity)}`,
+      );
+  }
+
   /** Charges `bytes` or throws a `RangeError` (compile-time minimums are admitted first). */
   take(bytes: number): void {
     if (!this.charge.allocate(bytes)) throw new ExpressionMemoryError(bytes);
@@ -110,14 +118,25 @@ export class OutputArena {
 
   /** A flat output vector of `type` for `capacity` rows, with its own validity buffer. */
   flat(type: PhysicalType, varlenBytes = 0): OutputVector {
-    const words = (this.capacity + 31) >>> 5;
-    this.take(dataBytes(type, this.capacity, varlenBytes) + 4 * words);
+    const capacity = this.capacity;
+    const words = (capacity + 31) >>> 5;
+    this.take(dataBytes(type, capacity, varlenBytes) + 4 * words);
+    let length = 0;
     const vector: FlatVector = {
       form: "flat",
       type,
-      length: 0,
+      get length(): number {
+        return length;
+      },
+      set length(value: number) {
+        if (value > capacity)
+          throw new RangeError(
+            `OutputVector length ${String(value)} exceeds OutputArena capacity ${String(capacity)}`,
+          );
+        length = value;
+      },
       validity: null,
-      data: allocateData(type, this.capacity, varlenBytes),
+      data: allocateData(type, capacity, varlenBytes),
     };
     return { vector, validity: new Uint32Array(words) };
   }

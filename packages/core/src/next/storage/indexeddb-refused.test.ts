@@ -6,12 +6,15 @@
  * not stored, and reading them says so, never zeros or damage; cutting the log needs no space,
  * whatever else is queued; after the cut the log goes on, and no root is published any more.
  */
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { createReach, IDB_FAILED_QUEUE_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { StoreQuotaError } from "./contract.js";
-import { createIndexedDbBackend } from "./indexeddb.js";
+import { IDB_BATCH_BYTES, LOG_COALESCE_BYTES, createIndexedDbBackend } from "./indexeddb.js";
 import { QuotaDisk } from "./quota-disk.test-support.js";
-import { SimLocks } from "./sim-disk.js";
+import { SimDisk, SimLocks } from "./sim-disk.js";
 import { simIndexedDb } from "./sim-idb.js";
+import { countingMemory } from "./space-test-support.js";
 
 const BLOCK = 4096;
 const filled = (length: number, fill: number) => new Uint8Array(length).fill(fill);
@@ -122,4 +125,101 @@ it("keeps the stored log's end when a cut is refused", async () => {
   expect(await outcome(session.truncateLog(flushed))).toBe("ok");
   expect(session.logLength()).toBe(flushed);
   await session.close();
+});
+
+/**
+ * Law (indexeddb.ts `#commit`: a batch returns its charges "on success and every failure path";
+ * contract.ts "Refused space"): what waited behind a failed transaction is not stored either, so
+ * its memory comes back when that transaction ends, without another call, and every later write,
+ * flush and publish rejects with the same error.
+ */
+describe("writes queued behind a failed transaction", () => {
+  const reach = createReach("a queue behind a failure", IDB_FAILED_QUEUE_REACH);
+  const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  it.each(seedsFor("next-idb-failed-queue", [0xfa11, 0xfa12, 0xfa13, 0xfa14, 0xfa15, 0xfa16]))(
+    "returns their memory at once and tells every later writer (seed %i)",
+    async (seed) => {
+      reach.beginHistory();
+      const random = mulberry32(seed);
+      const refusal = random() < 0.5;
+      const failure = refusal ? new StoreQuotaError("no room") : new Error("The platform aborted");
+      reach.reach(refusal ? "refused space" : "another failure");
+      const inner = simIndexedDb(new SimDisk());
+      const memory = countingMemory(Infinity);
+      let failing = false;
+      let started!: () => void;
+      let end!: () => void;
+      const running = new Promise<void>((resolve) => (started = resolve));
+      const ended = new Promise<void>((resolve) => (end = resolve));
+      const backend = createIndexedDbBackend({
+        name: "db",
+        locks: new SimLocks(),
+        memory,
+        database: () => ({
+          close: () => undefined,
+          transaction: async (stores, mode, durability, body) => {
+            if (failing && mode === "readwrite") {
+              started();
+              await ended;
+              throw failure;
+            }
+            await inner.transaction(stores, mode, durability, body);
+          },
+        }),
+      });
+      const session = await backend.open(await backend.acquire());
+      await session.writeData(0, filled(BLOCK, 1));
+      await session.flushLog();
+      const before = memory.used;
+      failing = true;
+      const first = outcome(session.flushLog());
+      await running;
+      // Whole records only: a shorter append keeps its record's buffer with the session.
+      const pages: number[] = [];
+      for (let count = 2 + Math.floor(random() * 8); count > 0; count--) {
+        if (random() < 0.5) {
+          const block = 1 + pages.length * 16;
+          pages.push(block);
+          reach.reach("data behind it");
+          await session.writeData(block * BLOCK, filled(1 + Math.floor(random() * 9000), 2));
+        } else {
+          reach.reach("log bytes behind it");
+          await session.appendLog(filled(LOG_COALESCE_BYTES + Math.floor(random() * 90_000), 3));
+        }
+        if (random() < 0.5) await turn();
+      }
+      let full: Promise<string> | null = null;
+      if (random() < 0.5) {
+        // This one waits for its batch, so it hears of the failure itself.
+        reach.reach("a full batch behind it");
+        full = outcome(session.writeData(4096 * BLOCK, filled(IDB_BATCH_BYTES, 4)));
+        await session.appendLog(filled(LOG_COALESCE_BYTES, 5));
+      }
+      end();
+      expect(await first).toBe(failure.name);
+      if (full !== null) expect(await full).toBe(failure.name);
+      await turn();
+      expect(memory.used - before, "memory of the queued writes").toBe(0);
+      expect(await session.dataLength(), "nothing queued counts as stored").toBe(BLOCK);
+      for (const write of [
+        () => session.writeData(BLOCK, filled(1, 6)),
+        () => session.appendLog(filled(1, 6)),
+        () => session.flushLog(),
+        () => session.publish(filled(1, 6)),
+      ])
+        await expect(write()).rejects.toBe(failure);
+      if (refusal)
+        for (const block of pages)
+          await expect(session.readData([{ offset: block * BLOCK, length: 1 }])).rejects.toBe(
+            failure,
+          );
+      expect((await session.readData([{ offset: 0, length: BLOCK }]))[0]?.[0]).toBe(1);
+      await session.close();
+    },
+  );
+
+  it("the histories reached every kind of queue and failure", () => {
+    reach.assertReached();
+  });
 });

@@ -13,11 +13,14 @@
  * - Memory that is held for good may grow between the sizing of a plan and its admission: the plan
  *   takes its least joins then, and is not refused. The room that its caller wants for the rows
  *   (exec/executor.ts `ResultRoom`) is granted once, and the refused reservation keeps none of it.
+ * - A plan with an optional late sort runs in its least form before the ordinary plan replaces it,
+ *   and the ordinary plan is sized as if it had been the only one.
  */
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createReach, WIDE_PLAN_CAPS_REACH } from "../../testing/reach.js";
+import { createReach, LATE_LEAST_JOINS_REACH, WIDE_PLAN_CAPS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { createExecutor } from "../exec/create.js";
 import { QueryRuntime } from "../exec/run.js";
 import { type Grant, Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
@@ -253,6 +256,160 @@ it.each(seedsFor("wide-plan-drift", [0x71e1, 0x71e2]))(
     }
   },
 );
+
+const LATE_COLUMNS = Array.from({ length: 18 }, (_, i) => `c${String(i)}`);
+
+/**
+ * Joins over made values, above a Top-N that can sort its keys alone and read the rows later.
+ * Outer joins change to the ordinary plan while the plan is sized. The joins of the conditions bring
+ * aggregates, with which the plan changes only once it is refused.
+ */
+const lateSql = (joins: number, outer: boolean): string => {
+  const rows = `(SELECT s.*, repeat(s.c0, 2) AS made
+    FROM (SELECT * FROM w ORDER BY k, id LIMIT 40) s OFFSET 0) z`;
+  const each = (text: (i: string) => string, separator: string): string =>
+    Array.from({ length: joins }, (_, i) => text(String(i))).join(separator);
+  if (outer)
+    return `SELECT z.*, l0.b FROM ${rows}
+      ${each((i) => `LEFT JOIN l l${i} ON l${i}.id = z.k + ${i} AND z.made <> 'x${i}'`, " ")}`;
+  return `SELECT z.* FROM ${rows} WHERE z.made <> 'x' AND (${each(
+    (i) => `EXISTS (SELECT 1 FROM l WHERE l.b = z.k AND l.a = ${i})`,
+    " OR ",
+  )})`;
+};
+
+const stepDown = createReach("a late sort with joins above it", LATE_LEAST_JOINS_REACH);
+it.each(seedsFor("wide-plan-late-sort", [0x71e3, 0x71e4]))(
+  "a plan with a late sort takes its least joins first and the ordinary plan after that (seed %i)",
+  async (seed) => {
+    stepDown.beginHistory();
+    const core = await new StorageCore().open();
+    const late = core.executor,
+      ordinary = createExecutor({ lateSort: false });
+    for (const sql of [
+      `CREATE TABLE w(id INTEGER PRIMARY KEY, k INTEGER, ${LATE_COLUMNS.map((c) => `${c} TEXT`).join(", ")})`,
+      "CREATE TABLE l(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+      `INSERT INTO w SELECT g, g % 10, ${LATE_COLUMNS.map(
+        (_, i) => `repeat('v', g % ${String(i + 3)} * 9) || g`,
+      ).join(", ")} FROM generate_series(1, 400) s(g)`,
+      "INSERT INTO l SELECT g, g % 7, g % 9 FROM generate_series(1, 100) s(g)",
+    ])
+      await core.execute(sql);
+    interface Try {
+      readonly late: boolean;
+      readonly least: boolean;
+      readonly needed: number;
+      readonly free: number;
+    }
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+    const { reserve } = QueryRuntime.prototype;
+    /**
+     * What `sql` tried to reserve, and its rows, or null when it was refused. `held` bytes are held
+     * for good from the start, and at the first reservation as many more as leave `room` of it.
+     */
+    const run = async (
+      sql: string,
+      executor: typeof late,
+      cap: number,
+      held: number,
+      room?: (needed: number) => number,
+    ) => {
+      (core as { executor: typeof late }).executor = executor;
+      const governor = new Governor(cap);
+      const holder = await governor.admit({ label: "held", minimumBytes: 0, spillable: true });
+      expect(holder.tryGrow(held)).toBe(true);
+      const unregister = governor.registerPermanent(() => holder.held, "held for good", holder);
+      const tries: Try[] = [];
+      const spy = vi.spyOn(QueryRuntime.prototype, "reserve").mockImplementation(function (
+        this: QueryRuntime,
+        entries,
+      ) {
+        const needed = this.requiredBytes(entries),
+          free = (): number => governor.capBytes - governor.usedBytes;
+        if (room !== undefined && tries.length === 0)
+          expect(holder.tryGrow(free() - room(needed))).toBe(true);
+        tries.push({
+          late: this.reservationFallback !== null,
+          least: this.leastJoins,
+          needed,
+          free: free(),
+        });
+        return reserve.call(this, entries);
+      });
+      let rows: unknown[] | null = null;
+      try {
+        const result = await core.execute(sql, [], undefined, governor);
+        rows = oracleRows(result as Parameters<typeof oracleRows>[0]);
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+      } finally {
+        spy.mockRestore();
+        unregister();
+        held = holder.held;
+        holder.close();
+      }
+      expect(governor.usedBytes).toBe(0);
+      return { tries, rows, held };
+    };
+    /** `tight` ran the late plan, or did what the ordinary plan does in the same memory. */
+    const check = async (
+      sql: string,
+      cap: number,
+      rows: unknown[] | null,
+      tight: Awaited<ReturnType<typeof run>>,
+    ): Promise<boolean> => {
+      const last = tight.tries.at(-1);
+      if (last?.late === true) {
+        expect(tight.rows).toEqual(rows);
+        if (last.least) stepDown.reach("least form of the late plan");
+        return false;
+      }
+      const same = await run(sql, ordinary, cap, tight.held);
+      expect(tight.tries.filter((each) => !each.late)).toEqual(same.tries);
+      expect(tight.rows).toEqual(same.rows);
+      if (tight.rows === null) stepDown.reach("refused as the ordinary plan is");
+      else expect(tight.rows).toEqual(rows);
+      if (last?.least === true) stepDown.reach("least form of the ordinary plan");
+      else stepDown.reach("full form of the ordinary plan");
+      return true;
+    };
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 4, max: 10 }),
+          fc.boolean(),
+          fc.integer({ min: 64, max: 96 }),
+          fc.integer({ min: 1, max: 12 * MIB }),
+          fc.array(fc.integer({ min: 8 * MIB, max: 32 * MIB }), { minLength: 4, maxLength: 4 }),
+          async (joins, outer, capMib, short, frees) => {
+            const sql = lateSql(joins, outer),
+              cap = capMib * MIB;
+            const { tries, rows } = await run(sql, late, cap, 0);
+            expect(tries.map((each) => [each.late, each.least])).toEqual([[true, false]]);
+            // Memory grows while the plan is admitted: the least form of the same plan is next, and
+            // the ordinary plan runs only where that does not fit either.
+            const tight = await run(sql, late, cap, 0, (needed) => needed - short);
+            const [, least] = tight.tries;
+            expect([least?.late, least?.least]).toEqual([true, true]);
+            const ordinaryRan = await check(sql, cap, rows, tight);
+            expect(ordinaryRan).toBe((least?.needed ?? 0) > (least?.free ?? 0));
+            if (ordinaryRan) stepDown.reach("ordinary after a refusal");
+            // It is held from the start.
+            for (const free of frees) {
+              const sized = await run(sql, late, 48 * MIB, 48 * MIB - free);
+              if ((await check(sql, 48 * MIB, rows, sized)) && sized.tries[0]?.late === false)
+                stepDown.reach("ordinary while sized");
+            }
+          },
+        ),
+        { seed, numRuns: 8, endOnFailure: true },
+      );
+    } finally {
+      await core.close();
+    }
+  },
+);
+afterAll(() => stepDown.assertReached());
 
 /** Random text, which does not compress: the table takes as much of the cache as its rows. */
 const letter = (byte: number): number => 32 + (byte % 95);

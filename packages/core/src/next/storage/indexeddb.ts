@@ -701,6 +701,82 @@ class IdbLease implements OwnerLease {
 /** One queued relaxed write: issues its requests, then calls `next` (so writes keep their order). */
 type QueuedWrite = (tx: IdbTransactionLike, next: () => void) => void;
 
+type QueuedOp =
+  | {
+      readonly kind: "write";
+      readonly space: ByteStore;
+      readonly offset: number;
+      readonly bytes: Uint8Array;
+    }
+  | { readonly kind: "custom"; readonly run: QueuedWrite };
+
+/**
+ * Runs queued operations in call order, grouping contiguous runs of pairwise-disjoint byte-space
+ * writes to the same `ByteStore` so their lazy overlap probes run in one round-trip.
+ */
+function runQueuedOps(tx: IdbTransactionLike, ops: readonly QueuedOp[]): void {
+  const steps: QueuedWrite[] = [];
+  for (let at = 0; at < ops.length;) {
+    const first = ops[at];
+    if (first === undefined) break;
+    if (first.kind === "custom") {
+      steps.push(first.run);
+      at += 1;
+      continue;
+    }
+    const space = first.space;
+    const run: Array<{ readonly offset: number; readonly bytes: Uint8Array }> = [first];
+    const starts: number[] = [first.offset];
+    const ends: number[] = [first.offset + first.bytes.length];
+    at += 1;
+    for (; at < ops.length; at++) {
+      const candidate = ops[at];
+      if (candidate?.kind !== "write" || candidate.space !== space) break;
+      const start = candidate.offset;
+      const end = start + candidate.bytes.length;
+      const lastEnd = ends[ends.length - 1] ?? 0;
+      if (start >= lastEnd) {
+        starts.push(start);
+        ends.push(end);
+        run.push(candidate);
+        continue;
+      }
+      // Binary search for the first interval starting at or after `start`.
+      let low = 0;
+      let high = starts.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if ((starts[mid] ?? 0) < start) low = mid + 1;
+        else high = mid;
+      }
+      if (
+        (low > 0 && (ends[low - 1] ?? 0) > start) ||
+        (low < starts.length && (starts[low] ?? 0) < end)
+      )
+        break;
+      starts.splice(low, 0, start);
+      ends.splice(low, 0, end);
+      run.push(candidate);
+    }
+    if (run.length === 1) {
+      steps.push((innerTx, done) => {
+        space.write(innerTx, first.offset, first.bytes, done);
+      });
+    } else {
+      steps.push((innerTx, done) => {
+        space.writeDisjoint(innerTx, run, done);
+      });
+    }
+  }
+  inOrder(
+    steps.length,
+    (index, done) => {
+      steps[index]?.(tx, done);
+    },
+    () => undefined,
+  );
+}
+
 /** A write that ends a batch: committed after everything queued, in the same transaction. */
 interface Barrier {
   readonly durability: "strict" | "relaxed";
@@ -764,11 +840,13 @@ class IdbSession implements StoreSession {
   #logLength: number;
   #closed = false;
   #closing: Promise<void> | null = null;
-  #queue: QueuedWrite[] = [];
+  #queue: QueuedOp[] = [];
   #queuedSpaces = new Set<ByteStore>();
   #queuedExtra = new Set<string>();
   #queuedBytes = 0;
   #scheduled = false;
+  #drainQueued = false;
+  #inFlight = 0;
   /** Counts drained batches (`LogTail.queued`). */
   #batch = 0;
   #logTail: LogTail | null = null;
@@ -852,12 +930,30 @@ class IdbSession implements StoreSession {
     if (this.#failure !== null) throw this.#failure;
   }
 
+  /**
+   * Commits what is queued, unless a running transaction's end or `close` will. After a failed
+   * batch this stores nothing: `#commit` then records the ranges as lost and returns the memory.
+   */
+  #drain(): void {
+    if (this.#queue.length > 0 && this.#inFlight === 0 && !this.#closed)
+      this.#commit().catch(() => undefined);
+  }
+
+  #drainPending(): void {
+    if (this.#drainQueued || this.#inFlight > 0 || this.#closed) return;
+    this.#drainQueued = true;
+    queueMicrotask(() => {
+      this.#drainQueued = false;
+      this.#drain();
+    });
+  }
+
   /** Queues a relaxed write; waits only when the batch is full (or batching is off). */
   async #enqueue(
     spaces: readonly ByteStore[],
     extra: readonly string[],
     bytes: number,
-    write: QueuedWrite,
+    write: QueuedWrite | QueuedOp,
     releaseLog?: () => void,
   ): Promise<void> {
     try {
@@ -867,7 +963,7 @@ class IdbSession implements StoreSession {
       releaseLog?.();
       throw error;
     }
-    this.#queue.push(write);
+    this.#queue.push(typeof write === "function" ? { kind: "custom", run: write } : write);
     if (releaseLog !== undefined) this.#queuedLogReleases.push(releaseLog);
     for (const space of spaces) this.#queuedSpaces.add(space);
     for (const store of extra) this.#queuedExtra.add(store);
@@ -880,11 +976,13 @@ class IdbSession implements StoreSession {
       await this.#commit();
       return;
     }
-    if (!this.#scheduled) {
+    // While a commit transaction is already running on the serialized chain, keep coalescing
+    // relaxed writes into `#queue` and drain them together once the active transaction finishes.
+    if (this.#inFlight === 0 && !this.#scheduled && !this.#drainQueued) {
       this.#scheduled = true;
       setTimeout(() => {
         this.#scheduled = false;
-        this.#commit().catch(() => undefined);
+        this.#drain();
       }, 0);
     }
   }
@@ -909,13 +1007,16 @@ class IdbSession implements StoreSession {
     const pending = { end: this.#queuedDataEnd };
     this.#queuedDataEnd = 0;
     this.#pendingDataEnds.add(pending);
-    const all = barrier === null ? writes : [...writes, barrier.write];
+    const all: QueuedOp[] =
+      barrier === null ? writes : [...writes, { kind: "custom", run: barrier.write }];
+    const hasWork = all.length > 0;
+    if (hasWork) this.#inFlight += 1;
     const run = this.#committing.then(async () => {
       if (barrier?.revives === true && this.#refused !== null) {
         // It must need no space (contract.ts "Refused space"), and writes queued before it do.
         // Like the refused batch they are lost: nothing may count on them any more.
         this.#lose(ranges);
-        all.splice(0, all.length, barrier.write);
+        all.splice(0, all.length, { kind: "custom", run: barrier.write });
         if (this.#failure === this.#refused) this.#failure = null;
       }
       if (this.#failure !== null) {
@@ -932,13 +1033,7 @@ class IdbSession implements StoreSession {
             spaces,
             durability,
             (tx) => {
-              inOrder(
-                all.length,
-                (index, done) => {
-                  all[index]?.(tx, done);
-                },
-                () => undefined,
-              );
+              runQueuedOps(tx, all);
             },
             extra,
           );
@@ -964,6 +1059,10 @@ class IdbSession implements StoreSession {
       writes.length = 0;
       for (const release of releaseLogs) release();
       releaseLogs.length = 0;
+      if (hasWork) {
+        this.#inFlight -= 1;
+        if (this.#inFlight === 0 && this.#queue.length > 0) this.#drainPending();
+      }
     });
     const settled = completed.catch(() => undefined);
     void settled.then(() => this.#pendingDataEnds.delete(pending));
@@ -1145,8 +1244,11 @@ class IdbSession implements StoreSession {
     this.#queuedRanges.push({ offset, length: bytes.length });
     // Keep one ByteStore write per extent allocation so per-extent record keys remain intact for
     // interior crash-orphan reclamation; `#enqueue` still batches contiguous writes into one tx.
-    await this.#enqueue([this.#data], [], copy.length, (tx, next) => {
-      this.#data.write(tx, offset, copy, next);
+    await this.#enqueue([this.#data], [], copy.length, {
+      kind: "write",
+      space: this.#data,
+      offset,
+      bytes: copy,
     });
   }
 
@@ -1218,10 +1320,31 @@ class IdbSession implements StoreSession {
           spaces: [this.#data],
           extra: [],
           write: (tx, done) => {
+            const nonEmpty = chunk.filter((range) => range.length > 0);
+            if (nonEmpty.length > 1) {
+              const sorted = [...nonEmpty].sort((a, b) => a.offset - b.offset);
+              let disjoint = true;
+              for (let i = 1; i < sorted.length; i++) {
+                const prev = sorted[i - 1];
+                const cur = sorted[i];
+                if (
+                  prev !== undefined &&
+                  cur !== undefined &&
+                  cur.offset < prev.offset + prev.length
+                ) {
+                  disjoint = false;
+                  break;
+                }
+              }
+              if (disjoint) {
+                this.#data.clearDisjoint(tx, sorted, done);
+                return;
+              }
+            }
             inOrder(
-              chunk.length,
+              nonEmpty.length,
               (at, next) => {
-                const range = chunk[at];
+                const range = nonEmpty[at];
                 if (range === undefined) next();
                 else this.#data.clear(tx, range.offset, range.offset + range.length, next);
               },
@@ -1329,9 +1452,7 @@ class IdbSession implements StoreSession {
         [this.#log],
         [],
         bytes.length,
-        (tx, next) => {
-          this.#log.write(tx, offset, copy, next);
-        },
+        { kind: "write", space: this.#log, offset, bytes: copy },
         release ?? undefined,
       );
       if (release === null) await this.#commit();

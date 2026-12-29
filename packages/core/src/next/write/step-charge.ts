@@ -99,8 +99,8 @@ export interface StepTable {
    * the row account may give back. Absent, or a key too long for it: the key
    * counts as new. */
   readonly lookup?: () => KeyLookup | undefined;
-  /** The input vector of a key column. */
-  key(input: readonly Vector[], columnId: number): Vector;
+  /** The input vector of a key column (throws if the slot was unread). */
+  key(input: ReadonlyArray<Vector | undefined>, columnId: number): Vector;
 }
 
 export function inputBytes(vector: Vector, plan: RowPlan): number {
@@ -549,7 +549,7 @@ export function liveKeyBatchBytes(
  */
 function largestKeyBytes(
   t: StepTable,
-  columns: readonly Vector[],
+  columns: ReadonlyArray<Vector | undefined>,
   plan: RowPlan,
   columnIds: readonly number[],
 ): number {
@@ -588,7 +588,7 @@ function largestKeyBytes(
 /** Keys a step encodes into the live key batch, one set at a time: `columnIds` of `columns`, and
  * for arbiter keys (`decimals`) each decimal's width past the live bound's 32 bytes. */
 interface KeySet {
-  readonly columns: readonly Vector[];
+  readonly columns: ReadonlyArray<Vector | undefined>;
   readonly columnIds: readonly number[];
   readonly decimals?: true;
 }
@@ -620,7 +620,7 @@ export function keyBatchGrowth(
  * arbiter's key, encoded before a decimal past 128 bits is refused). */
 function decimalExcess(
   t: StepTable,
-  columns: readonly Vector[],
+  columns: ReadonlyArray<Vector | undefined>,
   plan: RowPlan,
   columnIds: readonly number[],
 ): number {
@@ -647,8 +647,8 @@ function decimalExcess(
  * and were refused 53200 part way beside a finite holder instead of waiting for it.
  */
 export interface DeleteStep {
-  /** The deleted rows' stored columns, in catalog order. */
-  readonly old: readonly Vector[];
+  /** The deleted rows' stored columns, in catalog order (`undefined` for unread columns). */
+  readonly old: ReadonlyArray<Vector | undefined>;
   /** An UPDATE's new versions, encoded here only for parent-key checks or a combined step. */
   readonly next?: readonly Vector[];
   /** The insert half runs under the same hold, so it may add keys to the tombstones' deltas. */
@@ -810,7 +810,7 @@ export function arbiterMetadata(
  */
 function arbiterKeyBytes(
   t: StepTable,
-  columns: readonly Vector[],
+  columns: ReadonlyArray<Vector | undefined>,
   plan: RowPlan,
   columnIds: readonly number[],
 ): number {
@@ -892,7 +892,7 @@ export function keyInputBytes(vector: Vector, plan: RowPlan): number {
  */
 export function keyBytes(
   t: StepTable,
-  columns: readonly Vector[],
+  columns: ReadonlyArray<Vector | undefined>,
   plan: RowPlan,
   columnIds: readonly number[],
 ): number {

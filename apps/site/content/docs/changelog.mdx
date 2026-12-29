@@ -179,8 +179,9 @@ written by 0.x or a beta are refused and left unchanged.
   ` 0,005.00`, not ` 0005.00`. In date and time templates, `TH` applies only to the number right before
   it and `FM` only to the field right after it. A field must be spelled in one case (or as `Month`,
   `Mon`, `Day`, `Dy`).
-- **Rows that tie (`@minnowdb/core`).** In `ORDER BY ... LIMIT` over a join, rows with equal sort values
-  can come in another order than before. Add a unique column to the `ORDER BY` if the order matters.
+- **Rows that tie (`@minnowdb/core`).** In `ORDER BY ... LIMIT` (including over a join or with
+  `DESC`), rows with equal sort values can come in another order than before. Add a unique column to
+  the `ORDER BY` if the order matters.
 - **`UPDATE ... FROM` with several matches (`@minnowdb/core`).** When more than one source row matches a
   row, Minnow uses the first one it reads. A statement that did not fit in memory could use another
   one; now it is always the same row. PostgreSQL does not say which row it uses, so make the match
@@ -426,7 +427,9 @@ written by 0.x or a beta are refused and left unchanged.
 - **Lists and pages (`@minnowdb/core`).** `ORDER BY ... LIMIT` with an index on the order reads only the
   page, also with joins, windows, JSON filters, and keyset paging, and computes subqueries for that page
   only. With an index on `(chat_id, sent_at)`, the newest 50 messages of a chat take about 3 ms in a
-  table of a million rows, from 50 to 70 ms before.
+  table of a million rows, from 50 to 70 ms before. Without an index, `ORDER BY ... LIMIT` skips stored
+  blocks that cannot hold a result row, and reads the other columns only for rows that can. It reads
+  every row when an expression in the query could fail, such as a division.
 - **Large tables under memory pressure (`@minnowdb/core`).** Freeing a large cache to make room no longer
   stops the database worker for a second or more. This showed on tables of about two million rows.
 - **Lookups (`@minnowdb/core`).** `min()` and `max()` read one end of an index, `count(*)` on an indexed
@@ -446,7 +449,9 @@ written by 0.x or a beta are refused and left unchanged.
   Most triggers that must run row by row take about 0.1 to 0.5 ms a row instead of several
   milliseconds. The same holds for a statement with triggers that ends in an error.
   Long writes and rollbacks run in short steps, mostly under 8 ms, so other work gets its turn.
-  A large upsert can still hold the thread for up to about 30 ms at a time, and undoing a large
+  A large upsert holds the worker for up to about 30 ms on narrow tables and up to about 250 ms on
+  100-column all-text tables (packing 5,000 wide rows on the page takes about 50 to 90 ms
+  synchronously so later edits to the caller's array cannot alter the write), and undoing a large
   `UPDATE` that failed or was cancelled for up to about 200 ms. See
   [speed of large writes](/docs/sql/triggers#speed-of-large-writes).
 - **Values (`@minnowdb/core`, `@minnowdb/export`, `@minnowdb/kysely`).** Reading and building JSON, text

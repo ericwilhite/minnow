@@ -2,7 +2,10 @@
 import type { TableDef } from "../access/catalog.js";
 import {
   CardinalityViolationError,
+  CheckViolationError,
+  ClosedSetViolationError,
   ConflictKind,
+  NotNullViolationError,
   type PrefetchedRows,
   type Statement,
 } from "../access/modify.js";
@@ -11,7 +14,7 @@ import { ParseBudgetError } from "../page/group-aggregate.js";
 import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { StatementRules } from "./statement-rules.js";
-import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError, type Grant } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -68,8 +71,13 @@ const ROW_BY_ROW = 8;
 function analyzeConflictExprs(
   exprs: readonly ScalarExpr[],
   tableColumnCount: number,
-): { readonly oldColumns: ReadonlySet<number>; readonly hasVolatileOrSequence: boolean } {
+): {
+  readonly oldColumns: ReadonlySet<number>;
+  readonly excludedColumns: ReadonlySet<number>;
+  readonly hasVolatileOrSequence: boolean;
+} {
   const oldColumns = new Set<number>();
+  const excludedColumns = new Set<number>();
   let hasVolatileOrSequence = false;
   const visit = (item: unknown): void => {
     if (item === null || typeof item !== "object" || ArrayBuffer.isView(item)) return;
@@ -79,14 +87,17 @@ function analyzeConflictExprs(
     }
     if ("op" in item) {
       const expr = item as ScalarExpr;
-      if (expr.op === "column" && expr.index < tableColumnCount) oldColumns.add(expr.index);
-      else if (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
+      if (expr.op === "column") {
+        if (expr.index < tableColumnCount) oldColumns.add(expr.index);
+        else if (expr.index < 2 * tableColumnCount)
+          excludedColumns.add(expr.index - tableColumnCount);
+      } else if (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn))
         hasVolatileOrSequence = true;
     }
     for (const value of Object.values(item)) visit(value);
   };
   for (const expr of exprs) visit(expr);
-  return { oldColumns, hasVolatileOrSequence };
+  return { oldColumns, excludedColumns, hasVolatileOrSequence };
 }
 
 export function upsertMetadata(rel: ModifyRel): number {
@@ -319,6 +330,42 @@ interface Updates {
   readonly values: readonly Vector[];
 }
 
+function gatherProposedColumn(
+  column: Vector,
+  rows: Uint16Array,
+  rowCodes: Int32Array,
+  length: number,
+  words: number,
+): Vector {
+  if (column.form === "constant") return { ...column, length };
+  const validity = column.validity === null ? null : new Uint32Array(words);
+  if (validity !== null)
+    for (let k = 0; k < length; k++)
+      if (isValidSlot(column, rows[k] ?? 0)) setValidity(validity, k, true);
+  if (column.form === "flat") {
+    return {
+      form: "dictionary",
+      type: column.type,
+      length,
+      codes: rowCodes,
+      validity,
+      dictionary: column,
+      dictionaryId: newDictionaryId(),
+    };
+  }
+  const codes = new Int32Array(length);
+  for (let k = 0; k < length; k++) codes[k] = column.codes[rows[k] ?? 0] ?? 0;
+  return {
+    form: "dictionary",
+    type: column.type,
+    length,
+    codes,
+    validity,
+    dictionary: column.dictionary,
+    dictionaryId: newDictionaryId(),
+  };
+}
+
 /** Bytes the values of `selection`, or all, take where they are written out one by one. */
 function varlenBytes(vector: Vector, selection: Selection | null): number {
   const { data } = flatOf(vector);
@@ -365,11 +412,27 @@ export class UpsertWriter implements Operator {
   readonly #hasOrderSensitiveConstraints: boolean;
   readonly #updatesArbiter: boolean;
   readonly #canBatchUpdate: boolean;
+  /**
+   * True when an updated composite index key cannot be size-checked in batch (e.g. keeps an
+   * unassigned dynamic column), but WHERE can still be evaluated in batch so skipped rows avoid
+   * row-by-row fetches and only matching rows fall through without halving.
+   */
+  readonly #canBatchWhere: boolean;
   /** Rows an update computes together: fewer once they took too much memory. */
   #togetherRows = BATCH_ROWS;
   /** Positions of the old row's columns the update reads. */
   readonly #oldColumns: ReadonlySet<number>;
+  /** Positions of the old row's columns WHERE alone reads. */
+  readonly #whereOldColumns: ReadonlySet<number>;
+  /** Catalog column ids fetched from old rows during batched DO UPDATE. */
+  readonly #readOldColumnIds: ReadonlySet<number>;
+  /** Catalog column ids fetched from old rows during WHERE-only filtering. */
+  readonly #whereOldColumnIds: ReadonlySet<number>;
   readonly #assignmentPositions: readonly number[];
+  readonly #generatedPositions: readonly number[];
+  readonly #unassignedPositions: readonly number[];
+  readonly #readsExcludedGenerated: boolean;
+  readonly #proposedGen: ColumnStore | null;
   readonly #locator: ReturnType<CompileContext["arena"]["flat"]>;
   readonly #old: ColumnStore;
   readonly #assigned: ColumnStore;
@@ -443,7 +506,27 @@ export class UpsertWriter implements Operator {
     this.#assignmentPositions = assignments.map((assignment) =>
       table.columns.findIndex((column) => column.id === assignment.column),
     );
+    this.#generatedPositions = table.columns.flatMap((column, pos) =>
+      column.generatedSql !== null ? [pos] : [],
+    );
+    const assignedSet = new Set(this.#assignmentPositions);
+    this.#unassignedPositions = table.columns.flatMap((_, pos) =>
+      assignedSet.has(pos) ? [] : [pos],
+    );
     this.#updateIndexLimitSpecs = buildUpdateIndexLimitSpecs(table, this.#assignmentPositions);
+    this.#proposedGen =
+      rel.deferGenerated === true && this.#generatedPositions.length > 0
+        ? new ColumnStore(
+            this.#generatedPositions.map((pos) => {
+              const column = table.columns[pos];
+              if (column === undefined) throw new TypeError("Missing generated column");
+              return column.type;
+            }),
+            pool,
+            { chunkRows: BATCH_ROWS },
+          )
+        : null;
+    this.#togetherRows = Math.min(BATCH_ROWS, context.arena.capacity);
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
     this.#columnIds = table.columns.map((c) => c.id);
     this.#old = new ColumnStore(
@@ -487,13 +570,52 @@ export class UpsertWriter implements Operator {
       ...(conflict?.where ? [conflict.where] : []),
       ...assignments.map((a) => a.expr),
     ];
-    const { oldColumns, hasVolatileOrSequence } = analyzeConflictExprs(
+    const { oldColumns, excludedColumns, hasVolatileOrSequence } = analyzeConflictExprs(
       conflictExprs,
       table.columns.length,
     );
     this.#oldColumns = oldColumns;
-    this.#canBatchUpdate =
+    const whereOldColumns = conflict?.where
+      ? analyzeConflictExprs([conflict.where], table.columns.length).oldColumns
+      : new Set<number>();
+    this.#whereOldColumns = whereOldColumns;
+    const readOldColumnIds = new Set<number>();
+    for (const pos of oldColumns) {
+      const col = table.columns[pos];
+      if (col !== undefined) readOldColumnIds.add(col.id);
+    }
+    for (const pos of this.#unassignedPositions) {
+      const col = table.columns[pos];
+      if (col !== undefined) readOldColumnIds.add(col.id);
+    }
+    // Every enforced FK has a supporting index in `table.indexes` (access/catalog.ts), so
+    // iterating `table.indexes` covers all indexed and enforced foreign-key columns.
+    for (const index of table.indexes) {
+      for (const id of index.columnIds) readOldColumnIds.add(id);
+    }
+    const triggerOld = statement.triggers?.oldColumns(table.id, "update");
+    if (triggerOld != null) {
+      for (const id of triggerOld) readOldColumnIds.add(id);
+    }
+    this.#readOldColumnIds = readOldColumnIds;
+    const whereOldColumnIds = new Set<number>();
+    for (const pos of whereOldColumns) {
+      const col = table.columns[pos];
+      if (col !== undefined) whereOldColumnIds.add(col.id);
+    }
+    this.#whereOldColumnIds = whereOldColumnIds;
+    this.#readsExcludedGenerated = this.#generatedPositions.some((pos) => excludedColumns.has(pos));
+    const hasUncheckableUpdateIndexKey = this.#updateIndexLimitSpecs.some(
+      (spec) =>
+        spec.alwaysExceeds ||
+        spec.hasUnchangedDynamic ||
+        (!spec.scalar && spec.fixedCost > spec.limit),
+    );
+    const canBatchExpr =
       !hasVolatileOrSequence && (context.params.pendingInitSlots?.size ?? 0) === 0;
+    this.#canBatchUpdate = canBatchExpr && !hasUncheckableUpdateIndexKey;
+    this.#canBatchWhere =
+      canBatchExpr && hasUncheckableUpdateIndexKey && this.#kernels.where !== null;
   }
   push(batch: Batch, transfer?: Transfer): "blocked" {
     this.#pending = this.#write(batch).finally(() => transfer?.release());
@@ -575,13 +697,38 @@ export class UpsertWriter implements Operator {
    * the first failing row's, and the rows before it are written.
    */
   async #updateRows(proposed: Batch, rows: Uint16Array): Promise<void> {
-    const together = this.#canBatchUpdate && rows.length > 1 && rows.length <= this.#togetherRows;
-    if (together && (await this.#updateTogether(proposed, rows))) return;
-    if (this.#canBatchUpdate && rows.length > ROW_BY_ROW) {
-      const half = rows.length >>> 1;
-      await this.#updateRows(proposed, rows.subarray(0, half));
-      await this.#updateRows(proposed, rows.subarray(half));
-      return;
+    if (this.#canBatchWhere && rows.length > 1 && this.#togetherRows > 1) {
+      if (rows.length > this.#togetherRows) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
+      const matched = await this.#filterMatchingRows(proposed, rows);
+      if (matched !== null) {
+        for (const row of matched) {
+          this.signal.throwIfAborted();
+          const locator = this.#batchConflicts.locators[row] ?? -1;
+          const values = proposed.columns.map((column) => sortRowView(column, row));
+          if (await this.#updateExistingRow(values, locator)) this.#updatedLocators.add(locator);
+        }
+        return;
+      }
+      if (rows.length > ROW_BY_ROW) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
+    } else {
+      const together = this.#canBatchUpdate && rows.length > 1 && rows.length <= this.#togetherRows;
+      if (together && (await this.#updateTogether(proposed, rows))) return;
+      if (this.#canBatchUpdate && rows.length > ROW_BY_ROW) {
+        const half = rows.length >>> 1;
+        await this.#updateRows(proposed, rows.subarray(0, half));
+        await this.#updateRows(proposed, rows.subarray(half));
+        return;
+      }
     }
     for (const row of rows) {
       this.signal.throwIfAborted();
@@ -590,11 +737,40 @@ export class UpsertWriter implements Operator {
       if (await this.#updateExistingRow(values, locator)) this.#updatedLocators.add(locator);
     }
   }
+  /** Evaluates WHERE for `rows` together and returns matching row indices, or null to retry smaller. */
+  async #filterMatchingRows(proposed: Batch, rows: Uint16Array): Promise<Uint16Array | null> {
+    this.signal.throwIfAborted();
+    const charge = { bytes: 0 };
+    try {
+      let updates: Updates | null;
+      try {
+        updates = await this.#compute(proposed, rows, charge, true);
+      } catch (error) {
+        if (this.signal.aborted) throw error;
+        if (rowValueError(error)) return null;
+        updates = null;
+      }
+      if (updates === null) {
+        this.#togetherRows = rows.length >>> 1;
+        return null;
+      }
+      const { selection } = updates;
+      if (selection.count === 0) return new Uint16Array(0);
+      const out = new Uint16Array(selection.count);
+      for (let i = 0; i < selection.count; i++) out[i] = rows[selection.rows[i] ?? 0] ?? 0;
+      return out;
+    } finally {
+      this.pool.free(charge.bytes);
+      this.context.arena.retireVarlen();
+    }
+  }
   /** Computes all of `rows` and then writes them, or gives false with nothing written. */
   async #updateTogether(proposed: Batch, rows: Uint16Array): Promise<boolean> {
     this.signal.throwIfAborted();
-    const { length } = proposed;
+    const length = rows.length;
+    this.context.arena.assertBatch(length);
     const charge = { bytes: 0 };
+    const generated = this.rel.deferGenerated === true;
     try {
       let updates: Updates | null;
       try {
@@ -610,75 +786,149 @@ export class UpsertWriter implements Operator {
       }
       const { selection, values, old } = updates;
       if (selection.count === 0) return true;
+      let writeValues: readonly Vector[] = values;
+      if (generated) {
+        const scope = this.scope;
+        if (!scope) throw new TypeError("Generated upsert needs bound row rules");
+        const nextCols: Vector[] = new Array<Vector>(this.table.columns.length);
+        for (const at of this.#unassignedPositions) {
+          const existing = old.values[at];
+          if (existing === undefined) throw new TypeError("Missing old column");
+          nextCols[at] = existing;
+        }
+        for (let j = 0; j < this.#assignmentPositions.length; j++) {
+          const at = this.#assignmentPositions[j] ?? -1;
+          const value = values[j];
+          if (at < 0 || value === undefined) throw new TypeError("Missing conflict assignment");
+          nextCols[at] = value;
+        }
+        const prepareSelection = selection.count === length ? null : selection;
+        let completed: readonly Vector[];
+        try {
+          completed = await scope.prepare(
+            this.table.id,
+            { length, selection: prepareSelection, columns: nextCols },
+            true,
+            this.pool,
+            this.grant,
+            this.signal,
+          );
+        } catch (error) {
+          if (this.signal.aborted) throw error;
+          if (error instanceof ExpressionMemoryError) {
+            this.#togetherRows = rows.length >>> 1;
+            return false;
+          }
+          if (
+            rowValueError(error) ||
+            error instanceof CheckViolationError ||
+            error instanceof NotNullViolationError ||
+            error instanceof ClosedSetViolationError
+          )
+            return false;
+          throw error;
+        }
+        writeValues = this.#assignmentPositions.map((at) => {
+          const value = completed[at];
+          if (at < 0 || value === undefined)
+            throw new TypeError("Missing generated conflict assignment");
+          return value;
+        });
+      }
       // The writer finds a key too long only once it has checked the values of every row.
-      if (this.#hasOversizedUpdatedIndexKey(values, selection, length)) return false;
+      if (this.#hasOversizedUpdatedIndexKey(writeValues, selection, length)) return false;
       const targets = this.#locator.vector;
       if (targets.data.layout !== "f64") throw new TypeError("Conflict locator layout");
       targets.length = length;
       for (let k = 0; k < selection.count; k++) {
         const row = selection.rows[k] ?? 0;
-        const locator = this.#batchConflicts.locators[row] ?? -1;
+        const locator = old.locators[row] ?? -1;
         targets.data.values[row] = locator;
         this.#updatedLocators.add(locator);
       }
       this.pool.trimStep();
       releaseIdle(this.grant);
-      // Not prevalidated: the writer adds the unassigned columns and checks the complete rows.
-      await this.#writeUpdates({ length, selection, columns: [targets, ...values] }, old);
+      const runUpdate = () =>
+        this.#writeUpdates({ length, selection, columns: [targets, ...writeValues] }, old);
+      if (generated && this.scope) await this.scope.withPrevalidated(this.table.id, runUpdate);
+      else await runUpdate();
       return true;
     } finally {
+      if (generated) this.scope?.retire(this.table.id);
       this.pool.free(charge.bytes);
       this.context.arena.retireVarlen();
     }
   }
   /**
-   * Reads the old rows of `rows` (`charge` counts them) and evaluates WHERE and the assignments.
+   * Reads the old rows of `rows` (`charge` counts them) and evaluates WHERE and the assignments
+   * over a dense `rows.length`-row batch (`<= arena.capacity`) aligned 1:1 with `read`.
    * Null where the values take more than a batch's worth of memory.
    */
   async #compute(
     proposed: Batch,
     rows: Uint16Array,
     charge: { bytes: number },
+    whereOnly = false,
   ): Promise<Updates | null> {
     const n = this.table.columns.length;
-    const { length } = proposed;
-    const tooLarge = (values: readonly Vector[], selection: Selection | null): boolean =>
+    const length = rows.length;
+    this.context.arena.assertBatch(length);
+    const tooLarge = (
+      values: ReadonlyArray<Vector | undefined>,
+      selection: Selection | null,
+    ): boolean =>
       rows.length > ROW_BY_ROW &&
-      values.reduce((sum, vector) => sum + varlenBytes(vector, selection), 0) > BATCH_TARGET_BYTES;
+      values.reduce(
+        (sum, vector) => (vector === undefined ? sum : sum + varlenBytes(vector, selection)),
+        0,
+      ) > BATCH_TARGET_BYTES;
     this.pool.trimStep();
     releaseIdle(this.grant);
     const locators = Array.from(rows, (row) => this.#batchConflicts.locators[row] ?? -1);
-    const read = await this.#update.read(locators);
+    const readCols = whereOnly ? this.#whereOldColumnIds : this.#readOldColumnIds;
+    const read = await this.#update.read(locators, readCols);
     if (tooLarge(read, null)) return null;
-    // Row k of what was read belongs where the row proposed for it is.
-    const codes = new Int32Array(length);
-    for (const [k, row] of rows.entries()) codes[row] = k;
+    let identity = proposed.length === length;
+    if (identity) {
+      for (let k = 0; k < length; k++) {
+        if ((rows[k] ?? -1) !== k) {
+          identity = false;
+          break;
+        }
+      }
+    }
     const words = Math.ceil(length / 32);
+    let gatherBytes = 0;
+    if (!identity) {
+      gatherBytes += 4 * length;
+      for (const column of proposed.columns) {
+        if (column.form === "constant") continue;
+        if (column.validity !== null) gatherBytes += 4 * words;
+        if (column.form === "dictionary") gatherBytes += 4 * length;
+      }
+    }
     const bytes = read.reduce(
-      (sum, column) => sum + flatBytes(column) + 4 * words,
-      codes.byteLength,
+      (sum, column) => (column?.form === "flat" ? sum + flatBytes(column) : sum),
+      gatherBytes,
     );
     await ensurePoolRoom(this.pool, this.grant, bytes, this.signal, this.#rowHost?.onRefuse);
     if (!this.pool.allocate(bytes)) throw new ExpressionMemoryError(bytes);
     charge.bytes = bytes;
-    const before = proposed.columns.slice(0, n);
-    for (const at of this.#oldColumns) {
-      const dictionary = read[at];
-      if (dictionary === undefined) throw new TypeError("Missing old column");
-      const validity = dictionary.validity === null ? null : new Uint32Array(words);
-      if (validity !== null)
-        for (const [k, row] of rows.entries())
-          if (isValidSlot(dictionary, k)) setValidity(validity, row, true);
-      const dictionaryId = newDictionaryId();
-      before[at] = {
-        form: "dictionary",
-        type: dictionary.type,
-        length,
-        codes,
-        validity,
-        dictionary,
-        dictionaryId,
-      };
+    let compactCols: readonly Vector[];
+    if (identity) {
+      compactCols = proposed.columns;
+    } else {
+      const rowCodes = new Int32Array(length);
+      for (let k = 0; k < length; k++) rowCodes[k] = rows[k] ?? 0;
+      compactCols = proposed.columns.map((column) =>
+        gatherProposedColumn(column, rows, rowCodes, length, words),
+      );
+    }
+    const before = compactCols.slice(0, n);
+    for (const at of whereOnly ? this.#whereOldColumns : this.#oldColumns) {
+      const existing = read[at];
+      if (existing === undefined) throw new TypeError("Missing old column");
+      before[at] = existing;
     }
     const { where, assignments } = this.#kernels;
     const input: Batch = {
@@ -686,9 +936,9 @@ export class UpsertWriter implements Operator {
       selection: null,
       columns: [
         ...before,
-        ...proposed.columns.slice(0, n),
+        ...compactCols.slice(0, n),
         ...assignments.map(() => this.#locator.vector),
-        ...proposed.columns.slice(n),
+        ...compactCols.slice(n),
       ],
     };
     return evalPoolWithRetry(
@@ -701,19 +951,28 @@ export class UpsertWriter implements Operator {
         host: this.#rowHost,
       },
       async () => {
-        let selection: Selection = { rows, count: rows.length };
+        let selection: Selection;
         if (where !== null) {
-          const condition = await this.#evaluate(where, input, selection);
+          const condition = await this.#evaluate(where, input, null);
           let count = 0;
-          for (const row of rows) if (isTrue(condition, row)) this.#matchedRows[count++] = row;
+          for (let k = 0; k < length; k++) if (isTrue(condition, k)) this.#matchedRows[count++] = k;
           selection = { rows: this.#matchedRows, count };
+        } else {
+          for (let k = 0; k < length; k++) this.#matchedRows[k] = k;
+          selection = { rows: this.#matchedRows, count: length };
         }
         const values: Vector[] = [];
-        if (selection.count > 0)
+        const evalSelection = selection.count === length ? null : selection;
+        if (!whereOnly && selection.count > 0)
           for (const kernel of assignments)
-            values.push(await this.#evaluate(kernel, input, selection));
-        const old = { locators, columnIds: this.#columnIds, values: read };
-        return tooLarge(values, selection) ? null : { selection, values, old };
+            values.push(await this.#evaluate(kernel, input, evalSelection));
+        const old: PrefetchedRows = {
+          locators,
+          columnIds: this.#columnIds,
+          values: read,
+          readColumns: readCols,
+        };
+        return tooLarge(values, evalSelection) ? null : { selection, values, old };
       },
     );
   }
@@ -960,8 +1219,7 @@ export class UpsertWriter implements Operator {
       this.#hooks === undefined &&
       batch.length <= this.#batchConflicts.kinds.length &&
       this.#project === null &&
-      !this.#updatesArbiter &&
-      !(this.rel.deferGenerated === true && conflict.action === "update");
+      !this.#updatesArbiter;
     if (!canTryBatch) {
       await this.#writeRowByRow(batch, conflict);
       return;
@@ -1032,6 +1290,14 @@ export class UpsertWriter implements Operator {
     }
     // Phase 1b: single-pass conflict arbitration inside Statement.guard(). Never catch and retry
     // after a guarded writer call fails — propagate constraint/writer errors unchanged.
+    if (
+      batch.length > this.#insertRows.length ||
+      batch.length > this.#existingRows.length ||
+      batch.length > this.#matchedRows.length
+    )
+      throw new RangeError(
+        `Upsert batch length ${String(batch.length)} exceeds fixed row buffer capacity`,
+      );
     const conflictBatch: Batch = {
       length: batch.length,
       selection: batch.selection,
@@ -1066,7 +1332,72 @@ export class UpsertWriter implements Operator {
         this.#seenLocators.add(locator);
       } else repeats = true;
     }
-    const all: Batch = { length: batch.length, selection: null, columns: preparedAllCols };
+    const twoWrites = !repeats && (turns <= 2 || !this.#hasOrderSensitiveConstraints);
+    const insertsFirst = twoWrites && kinds[rowAt(0)] === ConflictKind.none;
+    const needsSavedProposedGen =
+      this.rel.deferGenerated === true &&
+      conflict.action === "update" &&
+      existing > 0 &&
+      (this.#readsExcludedGenerated || (inserts > 0 && !insertsFirst));
+    if (needsSavedProposedGen && this.#proposedGen !== null) {
+      const store = this.#proposedGen;
+      store.reset(true);
+      const genVectors = this.#generatedPositions.map((pos) => {
+        const vector = preparedTableCols[pos];
+        if (vector === undefined) throw new TypeError("Missing proposed generated column");
+        return vector;
+      });
+      try {
+        const need =
+          store.fixedBytes(batch.length) + genVectors.reduce((s, v) => s + flatBytes(flatOf(v)), 0);
+        await ensurePoolRoom(
+          this.pool,
+          this.grant,
+          need + 65536,
+          this.signal,
+          this.#rowHost?.onRefuse,
+        );
+        if (store.append(genVectors, null, 0, batch.length) !== batch.length)
+          throw new ExpressionMemoryError(need);
+      } catch (error) {
+        store.reset(true);
+        this.scope?.retire(this.table.id);
+        this.context.arena.retireVarlen();
+        if (
+          !this.signal.aborted &&
+          (error instanceof ExpressionMemoryError || error instanceof MemoryAdmissionError)
+        ) {
+          await this.#writeRowByRow(batch, conflict);
+          return;
+        }
+        throw error;
+      }
+      const saved = store.vectors();
+      const copiedTableCols = [...preparedTableCols];
+      for (let i = 0; i < this.#generatedPositions.length; i++) {
+        const pos = this.#generatedPositions[i];
+        const vector = saved[i];
+        if (pos === undefined || vector === undefined)
+          throw new TypeError("Missing saved generated column");
+        copiedTableCols[pos] = vector;
+      }
+      preparedTableCols = copiedTableCols;
+      preparedAllCols =
+        batch.columns.length === n
+          ? preparedTableCols
+          : [...preparedTableCols, ...batch.columns.slice(n)];
+      this.scope?.retire(this.table.id);
+    }
+    const retireUnusedProposedGen = (): void => {
+      if (!this.rel.deferGenerated || needsSavedProposedGen) return;
+      const liveCols = [...preparedAllCols];
+      for (const pos of this.#generatedPositions) {
+        const placeholder = batch.columns[pos];
+        if (placeholder !== undefined) liveCols[pos] = placeholder;
+      }
+      preparedAllCols = liveCols;
+      this.scope?.retire(this.table.id);
+    };
     const insert = async (count: number): Promise<void> => {
       if (count === 0) return;
       const rows = count === activeCount ? batch.selection : { rows: this.#insertRows, count };
@@ -1074,44 +1405,54 @@ export class UpsertWriter implements Operator {
       this.context.arena.retireVarlen();
     };
     const update = (count: number): Promise<void> =>
-      this.#updateRows(all, this.#existingRows.subarray(0, count));
+      this.#updateRows(
+        { length: batch.length, selection: null, columns: preparedAllCols },
+        this.#existingRows.subarray(0, count),
+      );
     this.#updatedLocators.clear();
-    if (conflict.action === "nothing") await insert(inserts);
-    else if (!repeats && (turns <= 2 || !this.#hasOrderSensitiveConstraints)) {
-      // No row's outcome depends on another one's: all inserts and all updates are two writes.
-      const insertsFirst = kinds[rowAt(0)] === ConflictKind.none;
-      if (insertsFirst) await insert(inserts);
-      await update(existing);
-      if (!insertsFirst) await insert(inserts);
-    } else {
-      // In the proposed order, rows of one outcome at a time. PostgreSQL refuses a second update
-      // of a row, before it asks WHERE; a row that WHERE left alone may be proposed again.
-      for (let k = 0; k < activeCount;) {
-        this.signal.throwIfAborted();
-        const first = rowAt(k);
-        const kind = kinds[first];
-        if (kind === ConflictKind.none) {
+    try {
+      if (conflict.action === "nothing") await insert(inserts);
+      else if (twoWrites) {
+        // No row's outcome depends on another one's: all inserts and all updates are two writes.
+        if (insertsFirst) await insert(inserts);
+        if (existing > 0) {
+          retireUnusedProposedGen();
+          await update(existing);
+        }
+        if (!insertsFirst) await insert(inserts);
+      } else {
+        // In the proposed order, rows of one outcome at a time. PostgreSQL refuses a second update
+        // of a row, before it asks WHERE; a row that WHERE left alone may be proposed again.
+        for (let k = 0; k < activeCount;) {
+          this.signal.throwIfAborted();
+          const first = rowAt(k);
+          const kind = kinds[first];
+          if (kind === ConflictKind.none) {
+            let count = 0;
+            for (; k < activeCount && kinds[rowAt(k)] === kind; k++)
+              this.#insertRows[count++] = rowAt(k);
+            await insert(count);
+            continue;
+          }
+          if (kind !== ConflictKind.existing || this.#updatedLocators.has(locators[first] ?? -1))
+            throw new CardinalityViolationError(this.table.id, first, "ON CONFLICT DO UPDATE");
           let count = 0;
-          for (; k < activeCount && kinds[rowAt(k)] === kind; k++)
-            this.#insertRows[count++] = rowAt(k);
-          await insert(count);
-          continue;
+          this.#seenLocators.clear();
+          for (; k < activeCount && kinds[rowAt(k)] === kind; k++) {
+            const row = rowAt(k);
+            const locator = locators[row] ?? -1;
+            if (this.#seenLocators.has(locator) || this.#updatedLocators.has(locator)) break;
+            this.#seenLocators.add(locator);
+            this.#existingRows[count++] = row;
+          }
+          retireUnusedProposedGen();
+          await update(count);
         }
-        if (kind !== ConflictKind.existing || this.#updatedLocators.has(locators[first] ?? -1))
-          throw new CardinalityViolationError(this.table.id, first, "ON CONFLICT DO UPDATE");
-        let count = 0;
-        this.#seenLocators.clear();
-        for (; k < activeCount && kinds[rowAt(k)] === kind; k++) {
-          const row = rowAt(k);
-          const locator = locators[row] ?? -1;
-          if (this.#seenLocators.has(locator) || this.#updatedLocators.has(locator)) break;
-          this.#seenLocators.add(locator);
-          this.#existingRows[count++] = row;
-        }
-        await update(count);
       }
+    } finally {
+      this.#proposedGen?.reset(true);
+      this.scope?.retire(this.table.id);
     }
-    this.scope?.retire(this.table.id);
   }
   finish() {
     const finish = () => this.#project?.finish() ?? this.output.finish();
@@ -1129,6 +1470,7 @@ export class UpsertWriter implements Operator {
     this.#project = null;
     this.#assigned.close();
     this.#old.close();
+    this.#proposedGen?.close();
     this.#table = null;
   }
 }

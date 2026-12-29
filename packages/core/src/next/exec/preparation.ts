@@ -507,6 +507,14 @@ export class PreparationGovernor implements MemoryGovernor {
     this.#credit = credit;
   }
 
+  /** Resets preparation state after a refused regrow so a smaller fallback plan can prepare fresh. */
+  resetForFallback(): void {
+    this.returnCredit();
+    this.#peak = 0;
+    this.#progress = false;
+    this.#need = 0;
+  }
+
   /** The reservation is installed: release the unused credit and pass admissions through. */
   finish(): void {
     this.#preparing = false;
