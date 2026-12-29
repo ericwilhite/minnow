@@ -163,6 +163,36 @@ const EXPRESSION_FORMS: Readonly<Record<string, (q: string) => string>> = {
   "FILTER of a scalar subquery": (q) =>
     `SELECT d.k, (SELECT COUNT(*) FILTER (WHERE (${q})::text <> 'q') FROM f WHERE f.p = d.k)
      FROM d ORDER BY 1`,
+  // A subquery reads `q` of the rows that the WHERE around it keeps.
+  "outer column of a subquery of one row": (q) =>
+    `SELECT s.id, (SELECT e.k FROM d e WHERE e.t = s.q ORDER BY e.k LIMIT 1)
+     FROM (SELECT id, p, (${q})::text AS q FROM f) s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`,
+  "outer column of a count": (q) =>
+    `SELECT s.id, (SELECT COUNT(*) FROM d e WHERE e.t < s.q)
+     FROM (SELECT id, p, (${q})::text AS q FROM f) s
+     WHERE s.p IN (SELECT d.k FROM d) ORDER BY 1`,
+  "outer column of EXISTS": (q) =>
+    `SELECT s.id, EXISTS (SELECT 1 FROM d e WHERE e.t < s.q AND e.k <> s.p)
+     FROM (SELECT id, p, (${q})::text AS q FROM f) s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`,
+  "outer column in the result of a subquery": (q) =>
+    `SELECT s.id, (SELECT s.q FROM d e WHERE e.k = s.p)
+     FROM (SELECT id, p, (${q})::text AS q FROM f) s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`,
+  "outer column of a CTE": (q) =>
+    `WITH c AS (SELECT id, p, (${q})::text AS q FROM f), s (i, o, r) AS (SELECT * FROM c)
+     SELECT s.i, (SELECT COUNT(*) FROM d e WHERE e.t < s.r) FROM s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.o) ORDER BY 1`,
+  "outer column of a join side": (q) =>
+    `SELECT s.id, (SELECT COUNT(*) FROM d e WHERE e.t < s.q)
+     FROM (SELECT a.id, a.p, b.q FROM f a JOIN (SELECT id, (${q})::text AS q FROM f) b ON b.id = a.id) s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`,
+  // It computes both sides of a set operation whole.
+  "outer column of UNION ALL": (q) =>
+    `SELECT s.id, (SELECT COUNT(*) FROM d e WHERE e.t < s.q)
+     FROM (SELECT id, p, t AS q FROM f UNION ALL SELECT -id, p, (${q})::text FROM f) s
+     WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`,
   // The sort reads all rows of the outer row, where EXISTS alone stops at one that passes.
   "EXISTS in a scalar subquery": (q) =>
     `SELECT d.k, (SELECT COUNT(*) FROM d e WHERE e.w <= d.w AND EXISTS (SELECT 1 FROM (SELECT f.id FROM f
@@ -303,6 +333,32 @@ describe("errors of rows without a partner", () => {
       await pair.run(insert([plain(1, 1), extreme(9), extreme(9)]));
       for (const what of [...Object.values(EXPRESSIONS), ...Object.values(AGGREGATES)])
         expect(await pair.compare(`SELECT ${what} FROM f WHERE f.p = 9`), what).toMatch(/^22/u);
+    } finally {
+      await pair.close();
+    }
+  }, 60_000);
+
+  // Parsing a statement does not show that a name in it is a view.
+  it("raises nothing for a column of a view that a subquery reads for other rows", async () => {
+    const pair = await PostgresPair.open();
+    try {
+      for (const sql of PARTNERS) await pair.run(sql);
+      await pair.run(table(""));
+      await pair.run(insert([plain(1, 1), plain(3, 2), extreme(9), extreme(null)]));
+      const { "integer division": division, "text to integer": cast } = EXPRESSIONS;
+      await pair.run(`CREATE VIEW v AS SELECT id, p, ${division} AS q, ${cast} AS c FROM f`);
+      await pair.run('CREATE VIEW "V 2" AS SELECT * FROM v');
+      for (const from of ["v", "V", '"V 2"'])
+        for (const column of ["s.q", "s.c"])
+          for (const subquery of [
+            `(SELECT COUNT(*) FROM d e WHERE e.w < ${column})`,
+            `(SELECT e.k FROM d e WHERE e.k = ${column} ORDER BY e.w LIMIT 1)`,
+            `(SELECT ${column} FROM d e WHERE e.k = s.p)`,
+            `EXISTS (SELECT 1 FROM d e WHERE e.w < ${column} AND e.k <> s.p)`,
+          ]) {
+            const sql = `SELECT s.id, ${subquery} FROM ${from} s WHERE EXISTS (SELECT 1 FROM d WHERE d.k = s.p) ORDER BY 1`;
+            expect(await pair.compare(sql), sql).toBeNull();
+          }
     } finally {
       await pair.close();
     }

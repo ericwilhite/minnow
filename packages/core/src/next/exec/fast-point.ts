@@ -81,15 +81,8 @@ const FAST_MAX_KEYS = 16;
 const FAST_MAX_VARLEN_BYTES = 32 * 1024;
 const FAST_SCRATCH_BASE_BYTES = 128 * 1024;
 
-// Reusable synchronous-only scratch (never held across any await or passed to async calls).
 const EMPTY_LOCATORS = new Float64Array(0);
-const SCRATCH_POSITIONS = new Uint32Array(FAST_MAX_ROWS + 1);
-const SCRATCH_ORIG_IDX = new Int32Array(FAST_MAX_ROWS + 1);
 const ONE_ROW_SEL = { length: 1, selection: null } as const;
-
-function ownPos(pos: Uint32Array): Uint32Array {
-  return pos.buffer === SCRATCH_POSITIONS.buffer ? Uint32Array.from(pos) : pos;
-}
 
 function tableSegment(table: TableSnapshot, index: number): Segment | undefined {
   return table.segmentAt ? table.segmentAt(index) : table.segments[index];
@@ -3259,18 +3252,18 @@ function executeFastRowsAfterReserve(
 
     const finishFetch = (
       res: MaybePromise<FlatVector[] | null>,
-      origSnap: Int32Array | null,
+      origIdx: Int32Array | null,
     ): MaybePromise<void> =>
       isPromise(res)
         ? res.then(
-            (vecs) => emitFetched(vecs, origSnap),
+            (vecs) => emitFetched(vecs, origIdx),
             (error: unknown) => {
               cleanup();
               if (isFatalFastError(error, runtime.signal)) throw error;
               return fallback();
             },
           )
-        : emitFetched(res, origSnap);
+        : emitFetched(res, origIdx);
 
     if (singleSeg) {
       const seg = tableSegment(table, firstSegIdx);
@@ -3278,6 +3271,9 @@ function executeFastRowsAfterReserve(
         cleanup();
         return fallback();
       }
+      // This read's own: it can wait for storage while other statements read.
+      const positions = new Uint32Array(fetchCount);
+      const origIdx = new Int32Array(fetchCount);
       let asc = true;
       for (let i = 0; i < fetchCount; i++) {
         const pos = locatorPosition(locators[activeStart + i] ?? 0);
@@ -3285,31 +3281,30 @@ function executeFastRowsAfterReserve(
           cleanup();
           return fallback();
         }
-        SCRATCH_POSITIONS[i] = pos;
-        SCRATCH_ORIG_IDX[i] = i;
-        if (i > 0 && pos < (SCRATCH_POSITIONS[i - 1] ?? 0)) asc = false;
+        positions[i] = pos;
+        origIdx[i] = i;
+        if (i > 0 && pos < (positions[i - 1] ?? 0)) asc = false;
       }
       if (!asc) {
         for (let i = 1; i < fetchCount; i++) {
-          const p = SCRATCH_POSITIONS[i] ?? 0;
-          const o = SCRATCH_ORIG_IDX[i] ?? 0;
+          const p = positions[i] ?? 0;
+          const o = origIdx[i] ?? 0;
           let j = i - 1;
-          while (j >= 0 && (SCRATCH_POSITIONS[j] ?? 0) > p) {
-            SCRATCH_POSITIONS[j + 1] = SCRATCH_POSITIONS[j] ?? 0;
-            SCRATCH_ORIG_IDX[j + 1] = SCRATCH_ORIG_IDX[j] ?? 0;
+          while (j >= 0 && (positions[j] ?? 0) > p) {
+            positions[j + 1] = positions[j] ?? 0;
+            origIdx[j + 1] = origIdx[j] ?? 0;
             j--;
           }
-          SCRATCH_POSITIONS[j + 1] = p;
-          SCRATCH_ORIG_IDX[j + 1] = o;
+          positions[j + 1] = p;
+          origIdx[j + 1] = o;
         }
       }
-      const origSnap = asc ? null : Int32Array.from(SCRATCH_ORIG_IDX.subarray(0, fetchCount));
       return finishFetch(
         fetchFromOneSegment(
           seg,
           spec.fetchColumnIds,
           spec.fetchTypes,
-          SCRATCH_POSITIONS.subarray(0, fetchCount),
+          positions,
           runtime,
           scratchGrant,
           null,
@@ -3318,7 +3313,7 @@ function executeFastRowsAfterReserve(
           openedRoots,
           borrowedMemSegs,
         ),
-        origSnap,
+        asc ? null : origIdx,
       );
     }
     return finishFetch(
@@ -3429,7 +3424,6 @@ function gatherStoredChunk(
   scratchGrant: Grant,
   directories: ReturnType<typeof directoryCacheFor>,
   openReaders: ChunkPages[],
-  /** With it, `positions` are the caller's own, never the shared scratch: a read may retry. */
   ahead: FetchAhead | null,
   pagesOverride?: QueryRuntime["view"]["pages"],
 ): MaybePromise<FlatVector | null> {
@@ -3462,7 +3456,7 @@ function gatherStoredChunk(
     if (reader.dictionary === null) {
       const dict = reader.loadDictionary();
       if (isPromise(dict)) {
-        return dict.then(() => finishGather(reader, pages, ownPos(pos)));
+        return dict.then(() => finishGather(reader, pages, pos));
       }
     }
     return finishGather(reader, pages, pos);
@@ -3474,7 +3468,7 @@ function gatherStoredChunk(
     const load = (rows: Uint32Array): MaybePromise<FlatVector | null> => {
       const loaded = reader.load(pages);
       if (isPromise(loaded)) {
-        return loaded.then(() => afterLoad(reader, pages, ownPos(rows)));
+        return loaded.then(() => afterLoad(reader, pages, rows));
       }
       return afterLoad(reader, pages, rows);
     };
@@ -3493,7 +3487,7 @@ function gatherStoredChunk(
       },
     );
     if (isPromise(reader)) {
-      return reader.then((opened) => afterOpen(opened, ownPos(pos)));
+      return reader.then((opened) => afterOpen(opened, pos));
     }
     return afterOpen(reader, pos);
   };
@@ -3567,11 +3561,10 @@ function fetchFromOneSegment(
             pagesOverride,
           );
           if (isPromise(target)) {
-            const ownedPos = ownPos(activePos);
             return target.then((vec) => {
               if (vec === null) return null;
               out[c] = vec;
-              return stepCol(c + 1, ownedPos);
+              return stepCol(c + 1, activePos);
             });
           }
           if (target === null) return null;
@@ -3582,7 +3575,7 @@ function fetchFromOneSegment(
       if (ahead === null) return stepCol(0, pos);
       let fetched: MaybePromise<FlatVector[] | null>;
       try {
-        fetched = stepCol(0, ownPos(pos));
+        fetched = stepCol(0, pos);
       } catch (error) {
         ahead.drop();
         throw error;
@@ -3597,7 +3590,7 @@ function fetchFromOneSegment(
 
     const rootMaybe = meta.groupRoot(seg.group.root, scratchGrant);
     if (isPromise(rootMaybe)) {
-      return rootMaybe.then((held) => gatherCols(held, ownPos(positions)));
+      return rootMaybe.then((held) => gatherCols(held, positions));
     }
     return gatherCols(rootMaybe, positions);
   }

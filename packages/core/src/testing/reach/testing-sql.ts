@@ -5571,6 +5571,12 @@ export const DROPPED_ROW_ERRORS_REACH = [
   "unread window functions",
   "select list of EXISTS",
   "select list of EXISTS with OFFSET",
+  "outer column of a subquery of one row",
+  "outer column of a count",
+  "outer column of EXISTS",
+  "outer column in the result of a subquery",
+  "outer column of a CTE",
+  "outer column of a join side",
   "join condition",
   "select list",
   "group key",
@@ -7241,6 +7247,17 @@ export const GROUPING_SET_VIEW_REACH = [
   ...GROUPING_SET_VIEW_CONDITIONS,
   ...GROUPING_SET_VIEW_READERS,
   "a view of the view",
+] as const;
+
+/** The forms of concurrent-reads-generated.test.ts that must return rows beside other statements. */
+export const CONCURRENT_READS_REACH = [
+  "one key",
+  "several keys",
+  "a range of keys",
+  "a second index",
+  "a scan",
+  "a join",
+  "beside another",
 ] as const;
 
 /** What fast-point-pglite.test.ts must reach across relational and multi-type fast-path histories. */
