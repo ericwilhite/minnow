@@ -67,7 +67,7 @@
  * staged writers).
  */
 import { MinnowError } from "../../minnow-error.js";
-import type { Batch, FlatVector, Selection, Vector } from "../vector/vector.js";
+import type { Batch, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
@@ -112,7 +112,7 @@ export interface TableRowTriggers {
   capture(
     tableId: number,
     event: TriggerEvent,
-    old: readonly Vector[] | null,
+    old: ReadonlyArray<Vector | undefined> | null,
     next: readonly Vector[] | null,
     rows: Uint16Array | null,
     count: number,
@@ -168,6 +168,8 @@ export interface Statement {
   changeCatalog(change: CatalogChange): MaybePromise<{ readonly id: number | null }>;
   /** The statement fires its row triggers itself (`StatementOptions.triggers`). */
   readonly firesTriggers?: boolean;
+  /** Row triggers run in batches (`StatementOptions.triggers`). */
+  readonly triggers?: TableRowTriggers | undefined;
   /** It runs explicit foreign-key actions itself too (`StatementOptions.actions`). */
   readonly runsReferentialActions?: boolean;
   /** Whether a change feed is open, so that each row this statement writes is owed to it (a live
@@ -245,7 +247,10 @@ export interface TableWriteOptions {
 export interface PrefetchedRows {
   readonly locators: readonly number[];
   readonly columnIds: readonly number[];
-  readonly values: readonly Vector[];
+  /** Catalog-order vectors; slots outside `readColumns` are `undefined` (structurally unreadable). */
+  readonly values: ReadonlyArray<Vector | undefined>;
+  /** Columns populated in `values` (catalog column ids); absent means every column is populated. */
+  readonly readColumns?: ReadonlySet<number>;
 }
 
 export interface TableWriter {
@@ -258,8 +263,15 @@ export interface TableWriter {
     prefetched?: PrefetchedRows,
   ): MaybePromise<number>;
   delete(batch: Batch, written: Selection | null): MaybePromise<number>;
-  /** The rows at `locators` as the statement's view has them: a flat vector for every column. */
-  read(locators: readonly number[]): MaybePromise<readonly FlatVector[]>;
+  /**
+   * The rows at `locators` as the statement's view has them: a flat vector for every column
+   * (or, when `columns` is given, flat vectors for those column ids and `undefined` for unread
+   * columns so no downstream caller can mistake an unread column for a real value).
+   */
+  read(
+    locators: readonly number[],
+    columns?: ReadonlySet<number>,
+  ): MaybePromise<ReadonlyArray<Vector | undefined>>;
   /**
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,
    * tried in order; an empty list means every unique index, for a bare `DO NOTHING`) is already

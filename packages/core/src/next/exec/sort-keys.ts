@@ -21,7 +21,7 @@
  */
 import { encodeKeyBatch, enumRank, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { Collation } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import type { PhysicalType, StatValue } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -1188,10 +1188,26 @@ export class DirectKeyEncoder {
   }
 }
 
+/** Read-only view of a Top-N sorter's leading-key threshold shared with its input TableScan.
+ * TableScan never mutates the gate (only SortOperator updates it), so heap observations stay exact.
+ */
+export interface TopNScanGate {
+  readonly ready: boolean;
+  readonly direction: "asc" | "desc";
+  readonly nulls: "first" | "last";
+  filter(vector: Vector, ids: Uint16Array | null, count: number, out: Uint16Array): number;
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean;
+}
+
 /** Conservative first-key Top-N gate. Ties always reach the full key comparator.
  * The owner reserves BYTES for this fixed scalar snapshot; no input buffers are retained.
  */
-export class FirstKeyThreshold {
+export class FirstKeyThreshold implements TopNScanGate {
   static readonly BYTES = 128;
   static readonly MAX_HEAP_KEEP = 1024;
   static readonly HEAP_BYTES = FirstKeyThreshold.MAX_HEAP_KEEP * 8;
@@ -1219,6 +1235,56 @@ export class FirstKeyThreshold {
     this.#heapDisabled = keep === 0;
   }
 
+  get direction(): "asc" | "desc" {
+    return this.key.direction;
+  }
+
+  get nulls(): "first" | "last" {
+    return this.key.nulls;
+  }
+
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean {
+    if (!this.ready) return true;
+    if (rowCount <= 0) return false;
+    const nullsFirst = this.key.nulls === "first";
+    if (nullCount > 0) {
+      if (this.#null || nullsFirst) return true;
+      if (nullCount >= rowCount) return false;
+    }
+    if (this.#null) return !nullsFirst;
+    if (min === null || max === null) return true;
+    const desc = this.key.direction === "desc";
+    if (this.#integer) {
+      const lo =
+        typeof min === "bigint"
+          ? min
+          : typeof min === "number" && Number.isInteger(min)
+            ? BigInt(min)
+            : null;
+      const hi =
+        typeof max === "bigint"
+          ? max
+          : typeof max === "number" && Number.isInteger(max)
+            ? BigInt(max)
+            : null;
+      if (lo === null || hi === null) return true;
+      const bound = (BigInt(this.#hi) << 32n) | BigInt(this.#lo >>> 0);
+      return desc ? hi >= bound : lo <= bound;
+    }
+    const lo = typeof min === "number" ? min : typeof min === "boolean" ? (min ? 1 : 0) : null;
+    const hi = typeof max === "number" ? max : typeof max === "boolean" ? (max ? 1 : 0) : null;
+    if (lo === null || hi === null) return true;
+    const bound = this.#value;
+    if (bound !== bound) return !desc || hi !== hi;
+    if (desc) return hi !== hi || hi >= bound;
+    return lo === lo && lo <= bound;
+  }
+
   /**
    * Updates an exact binary heap of the best `keep` values of key 0 seen across batches, establishing
    * or tightening the conservative first-key threshold before encoding or copying any batch rows.
@@ -1227,11 +1293,13 @@ export class FirstKeyThreshold {
   observeBatch(vector: Vector, ids: Uint16Array | null, count: number): void {
     const heap = this.#heap;
     if (this.#heapDisabled || heap === null || count === 0) return;
-    if (vector.form !== "flat") {
-      this.#heapDisabled = true;
-      return;
-    }
-    const data = vector.data;
+    const flat =
+      vector.form === "flat"
+        ? vector
+        : vector.form === "dictionary"
+          ? vector.dictionary
+          : vector.value;
+    const data = flat.data;
     let values: ArrayLike<number>;
     let isInt64 = false;
     let mayHaveNaN = false;
@@ -1249,7 +1317,6 @@ export class FirstKeyThreshold {
     }
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
-    const validity = vector.validity;
     const keep = this.#heapKeep;
     let size = this.#heapSize;
     let nullBest = this.#nullBestCount;
@@ -1339,59 +1406,141 @@ export class FirstKeyThreshold {
       heap[i] = v;
     };
 
-    if (validity === null && !mayHaveNaN) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else if (validity === null) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (v !== v) {
-          if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
+    if (vector.form === "constant") {
+      const isNull = flat.validity !== null && ((flat.validity[0] ?? 0) & 1) === 0;
+      if (isNull) {
+        if (nullsFirst) {
+          nullBest += count;
+          need = Math.max(0, keep - nullBest - nanBest);
+          while (size > need) popWorst();
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
-          if (nullsFirst) {
-            nullBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
-        }
-        const v = values[row] ?? 0;
+      } else {
+        const v = values[0] ?? 0;
         if (mayHaveNaN && v !== v) {
           if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
+            nanBest += count;
+            need = Math.max(0, keep - nullBest - nanBest);
+            while (size > need) popWorst();
           }
-          continue;
+        } else {
+          const times = Math.min(count, need);
+          for (let i = 0; i < times; i++) {
+            if (size >= need && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0))) break;
+            pushVal(v);
+          }
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
+      }
+    } else if (vector.form === "dictionary") {
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = flat.validity;
+      if (validity === null && dictValidity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[codes[row] ?? 0] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const code = codes[row] ?? 0;
+          if (
+            dictValidity !== null &&
+            (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+          ) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[code] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      }
+    } else {
+      const validity = vector.validity;
+      if (validity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else if (validity === null) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[row] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
       }
     }
 
@@ -1465,6 +1614,122 @@ export class FirstKeyThreshold {
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
     let n = 0;
+    if (vector.form === "constant") {
+      if (!this.accepts(vector, 0)) return 0;
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (this.#null && !nullsFirst) {
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (vector.form === "dictionary" && !this.#null) {
+      const dict = vector.dictionary;
+      const data = dict.data;
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = dict.validity;
+      if (
+        !this.#integer &&
+        (data.layout === "f64" ||
+          data.layout === "f32" ||
+          data.layout === "i32" ||
+          data.layout === "bool")
+      ) {
+        const values = data.values;
+        const bound = this.#value;
+        const nanBound = bound !== bound;
+        if (validity === null && dictValidity === null) {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            const value = values[codes[row] ?? 0] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        }
+        return n;
+      }
+      if (
+        this.#integer &&
+        this.#safeInt &&
+        data.layout === "int64" &&
+        data.values.repr === "safe"
+      ) {
+        const values = data.values.values;
+        const bound = this.#value;
+        if (validity === null && dictValidity === null) {
+          if (desc) {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) >= bound) out[n++] = row;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) <= bound) out[n++] = row;
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (desc ? value >= bound : value <= bound) out[n++] = row;
+          }
+        }
+        return n;
+      }
+    }
     const plain = vector.form === "flat" ? vector : null;
     if (plain !== null && !this.#null) {
       const data = plain.data;
@@ -1700,14 +1965,29 @@ const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
  * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
- * operator (a sort job pauses between slices).
+ * operator (a sort job pauses between slices). Arrays are allocated lazily on first use — and
+ * 8-bit MSD passes (all sorts below 65,536 rows) use 257-word scratch instead of 65,537 words.
  */
 export class RadixScratch {
   static readonly BYTES = 2 * 65_537 * 4 + 4 * PREFIX_WORDS;
-  readonly counts = new Int32Array(65_537);
-  readonly starts = new Int32Array(65_537);
+  #counts: Int32Array | null = null;
+  #starts: Int32Array | null = null;
+  #smallCounts: Int32Array | null = null;
+  #smallStarts: Int32Array | null = null;
   /** Per prefix word, the bits in which some tuple of a range differs from its first. */
   readonly diffs = new Uint32Array(PREFIX_WORDS);
+  get counts(): Int32Array {
+    return (this.#counts ??= new Int32Array(65_537));
+  }
+  get starts(): Int32Array {
+    return (this.#starts ??= new Int32Array(65_537));
+  }
+  countsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallCounts ??= new Int32Array(257)) : this.counts;
+  }
+  startsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallStarts ??= new Int32Array(257)) : this.starts;
+  }
 }
 
 /** Synchronous bounded MSD kernels: called from the sliced generator so V8 compiles tight loops. */
@@ -1949,8 +2229,8 @@ export function* msdSort(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
@@ -2065,8 +2345,8 @@ export function* msdSort4(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);

@@ -131,9 +131,17 @@ async function retryPending<T>(
   onRetryError?: (error: DeferredInitPlanError | PendingSequenceError) => void,
 ): Promise<T> {
   let next: DeferredInitPlanError | PendingSequenceError = initial;
+  let resolvedSlots: Set<number> | null = null;
   for (;;) {
     if (next instanceof DeferredInitPlanError) {
       if (resolve === undefined) throw next;
+      if (resolvedSlots?.has(next.slot) === true) {
+        throw new Error(
+          `DeferredInitPlanError rethrown after resolving slot ${String(next.slot)}`,
+          { cause: next },
+        );
+      }
+      (resolvedSlots ??= new Set()).add(next.slot);
       await resolve(next.slot);
     } else {
       await next.wait;
@@ -173,6 +181,7 @@ async function evalRowWithProgress<T>(
   const guard = progress?.grow ? retryGuard(label) : null;
   let need = 0;
   let loan: Loan | null = null;
+  let resolvedSlots: Set<number> | null = null;
   try {
     let result: T;
     for (;;) {
@@ -183,6 +192,13 @@ async function evalRowWithProgress<T>(
       } catch (error) {
         if (error instanceof DeferredInitPlanError && context.resolveInitPlan !== undefined) {
           arena.retireVarlen();
+          if (resolvedSlots?.has(error.slot) === true) {
+            throw new Error(
+              `DeferredInitPlanError rethrown after resolving slot ${String(error.slot)}`,
+              { cause: error },
+            );
+          }
+          (resolvedSlots ??= new Set()).add(error.slot);
           await context.resolveInitPlan(error.slot);
           continue;
         }
@@ -271,6 +287,7 @@ export class FilterOperator implements Operator {
     return this.#hold.after(result, transfer);
   }
   push(batch: Batch, transfer?: Transfer): PushResult {
+    this.context.arena.assertBatch(batch.length);
     this.#pending = null;
     if (this.#rowByRowSequences) {
       this.#pending = this.#precise(batch).finally(() => transfer?.release());
@@ -572,6 +589,7 @@ export class ProjectOperator implements Operator {
     }
     if (this.progress?.host) this.#context.arena.retireVarlen();
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
+    if (this.#columnsOnly === null) this.#context.arena.assertBatch(batch.length);
     let evalStart = 0;
     const canResumeFrom = (from: number, to: number): boolean => {
       if (this.#sequenceAttempt !== null || this.progress?.host !== undefined) return false;

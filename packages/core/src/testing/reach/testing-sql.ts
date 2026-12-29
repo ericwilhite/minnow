@@ -4296,6 +4296,14 @@ export const UPDATE_PREFETCHED_ROW_REACH = [
   "23505",
   "children followed",
   "several conflicting rows",
+  "bulk computed integer key",
+  "bulk computed date key",
+  "bulk computed text key",
+  "bulk with generated column",
+  "bulk across multiple batches",
+  "bulk upsert",
+  "bulk merge",
+  "referenced key kept",
 ] as const;
 
 /** Prefix pin expiry can occur while the bounded target tracker awaits its own spill I/O. */
@@ -4990,6 +4998,30 @@ export const LATE_SORT_CAP_REACH = [
   "served at every cap",
   "late recipe",
   "generic recipe",
+] as const;
+
+/**
+ * Generated late Top-N key types and parameterized LIMIT coverage (executor-late-sort.test.ts).
+ */
+export const LATE_SORT_KEY_TYPES_REACH = [
+  "text",
+  "decimal",
+  "uuid",
+  "date",
+  "bool",
+  "timestamp",
+  "interval",
+  "enum",
+  "param-late",
+  "param-zero",
+  "param-null",
+  "param-over-batch",
+  "literal-late",
+  "offset",
+  "descending",
+  "ascending",
+  "nulls-first",
+  "nulls-last",
 ] as const;
 
 export const GROUP_AGGREGATE_NATIVE_REACH = [
@@ -6946,6 +6978,56 @@ export const KYSELY_NAMES_REACH = [
   "column: upper case",
 ] as const;
 
+/** Top-N scan boundary histories (`next/testing/topn-scan-boundaries-pglite.test.ts`). */
+export const TOPN_SCAN_BOUNDARIES_REACH = [
+  "group-pruned",
+  "page-pruned",
+  "snapshot-pruned",
+  "added-column",
+  "float8-specials",
+  "bigint-over-53bit",
+  "long-text-utf8",
+  "fat-rows",
+  "deletions",
+] as const;
+
+/** Exhaustive 3-block Top-N threshold orderings (`next/testing/topn-scan-blocks-pglite.test.ts`). */
+export const TOPN_SCAN_BLOCKS_REACH = [
+  "DOUBLE PRECISION",
+  "REAL",
+  "TEXT",
+  "BIGINT",
+  "DATE",
+  "BOOLEAN",
+  "group-or-page-pruned",
+  "offset-crossing-block",
+] as const;
+
+/** Multi-page key batches and fat dense-batch splits (`next/testing/topn-scan-edges-pglite.test.ts`). */
+export const TOPN_SCAN_EDGES_REACH = [
+  "multi-page-key-batch",
+  "multi-page-pruned",
+  "fat-dense-batch-fallback",
+  "fat-dense-filtered",
+] as const;
+
+/** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
+export const LATE_SORT_FALLBACK_REACH = [
+  "outer-reserve",
+  "outer-restart",
+  "inner-reserve",
+  "inner-restart",
+  "cancel-no-fallback",
+  "snapshot-insert",
+  "snapshot-delete",
+  "snapshot-compact",
+  "cursor-nested-json",
+  "cursor-nested-array",
+  "cursor-outer-agg",
+  "cursor-outer-json-phase",
+  "cursor-expanding-concat",
+] as const;
+
 /** What phase-wide-rows-pglite.test.ts must reach: each operator over each kind of wide group. */
 export const PHASE_WIDE_ROWS_REACH = [
   "sort over a wide key",
@@ -7044,4 +7126,16 @@ export const GROUPING_SET_SUBQUERY_REACH = [
   "DISTINCT",
   "a window",
   "a scalar subquery in the SELECT list",
+] as const;
+
+/** Step-down (`smaller(runtime, sink)`) after `computeFirst` over wide Top-N & expanding plans (`stepdown-compute-first-pglite.test.ts`). */
+export const STEPDOWN_COMPUTE_FIRST_REACH = [
+  "subquery computed first, then stepped down on the same runtime",
+  "late-sort step-down after computeFirst",
+  "spooled step-down after computeFirst",
+  "two subqueries over wide Top-N",
+  "materialized CTE self-join with subquery",
+  "ALL(ARRAY(subquery)) over wide Top-N",
+  "large ARRAY subquery at 80..100 MiB",
+  "legitimate many-subquery query",
 ] as const;

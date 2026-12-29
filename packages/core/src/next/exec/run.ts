@@ -243,6 +243,9 @@ function isPureBatchModifyInput(rel: Rel): boolean {
 
 /** Per-execution only: never retained by an immutable prepared plan. */
 export class QueryRuntime {
+  /** Test-only hook invoked whenever an optional plan falls back to its smaller twin on refusal. */
+  static onReservationFallback:
+    ((kind: "reserve" | "restart" | "inner-reserve" | "inner-restart") => void) | null = null;
   nativeInputTargets: NativeInputTargets | null = null;
   /** Input is materialized before native writes; only this bounded spool survives producer retirement. */
   modification: {
@@ -460,6 +463,7 @@ export class QueryRuntime {
     this.#writeParamSlot(slot, vector);
   }
   registerPendingInitPlan(slot: number, runner: () => Promise<void>, rel?: Rel): void {
+    if (this.#initPlanSlots?.has(slot) === true) return;
     (this.#pendingInitPlans ??= new Map()).set(slot, runner);
     const pendingSet = (this.#pendingInitSlotSet ??= new Set());
     pendingSet.add(slot);
@@ -484,6 +488,7 @@ export class QueryRuntime {
   /** An attempt at a page, or the plan of a CTE: `run` computes it once an operator asks for its
    * rows (`pageRows`, `cteRows`). */
   registerRowsPlan(slot: number, run: () => Promise<void>): void {
+    if (this.#initPlanSlots?.has(slot) === true) return;
     (this.#pendingInitPlans ??= new Map()).set(slot, run);
   }
   /** The rows of page attempt `slot`, computed on the first call; null when they are not kept. */
@@ -518,7 +523,14 @@ export class QueryRuntime {
     return parentSlot === undefined ? undefined : parent.initPlanValue(parentSlot);
   }
   resolveInitPlan(slot: number): Promise<void> {
-    if (this.#initPlanSlots?.has(slot) === true) return Promise.resolve();
+    if (this.#initPlanSlots?.has(slot) === true) {
+      if (this.#pendingInitSlotSet?.has(slot) === true) {
+        return Promise.reject(
+          new Error(`InitPlan slot ${String(slot)} is still marked pending after resolution`),
+        );
+      }
+      return Promise.resolve();
+    }
     const existing = this.#initPlanInFlight?.get(slot);
     if (existing !== undefined) return existing;
     const runner = this.#pendingInitPlans?.get(slot);
@@ -564,6 +576,7 @@ export class QueryRuntime {
     const first = [...slots];
     if (first.length === 0) return;
     this.beforeSizing = async () => {
+      this.beforeSizing = null;
       this.startsOver = false;
       for (const slot of first) await this.resolveInitPlan(slot);
       this.startsOver = true;
@@ -876,6 +889,45 @@ export class QueryRuntime {
   #resultCopySourceProgress: number | null = null;
   resultCopySourceProgress(bytes: number): void {
     this.#resultCopySourceProgress = bytes;
+  }
+  #reservationFallback: Program | null = null;
+  get reservationFallback(): Program | null {
+    return this.#reservationFallback;
+  }
+  setReservationFallback(program: Program | null): void {
+    this.#reservationFallback = program;
+  }
+  /** Clears per-recipe sizing state before switching to an alternative program. */
+  resetSizing(): void {
+    this.#readBounds = null;
+    this.#nonRetainingReads = false;
+    this.#readBytes = 0;
+    this.#progressBytes = 0;
+    this.#documentProgress = 0;
+    this.#savedProgressBytes = 0;
+    this.#savedSteps = null;
+    this.#restored = null;
+    this.#operatorInputs = null;
+    this.compactJoins.clear();
+    this.leastJoinSteps = false;
+    this.smallerBatches = 1;
+    this.#expressions = null;
+    this.#turns = null;
+    this.#resultCopySourceProgress = null;
+    this.#resultRowProgress = null;
+    this.#resultProgressOverride = null;
+    this.#resultOwnedMinimum = false;
+    this.#modifyResultRow = null;
+    this.#jsonDocumentSizing = null;
+    this.#hasMemorySegmentScan = false;
+    this.#stepOwners = null;
+    this.#aggregateLanes = null;
+    this.#operatorProgress = null;
+    this.#sharedAggregateSteps = null;
+    this.#parameterSlotBytes = undefined;
+    this.#growthSlack = 0;
+    this.fullBatches = false;
+    this.#reservationFallback = null;
   }
   resultCopies(copies: number): void {
     if (!Number.isSafeInteger(copies) || copies < 1)
@@ -2299,6 +2351,7 @@ export class QueryRuntime {
       // The reservation is installed: preparation ends, and its unused credit returns.
       const installed = (slots: ParameterSlots) => {
         attach(slots);
+        this.#reservationFallback = null;
         if (this.governor instanceof PreparationGovernor) this.governor.finish();
       };
       return bound instanceof Promise ? bound.then(installed) : installed(bound);
@@ -3661,8 +3714,10 @@ export class QueryExecution implements Execution {
     if (runtime === null || sink === null) throw new TypeError("execution runtime missing");
     const again = (error: unknown): Promise<void> => {
       if (error instanceof InnerPlanRefused) return this.#startOver(error, program);
-      if (!this.#restartable(error)) throw error;
-      return this.#restart(error, program);
+      if (this.#restartable(error)) return this.#restart(error, program);
+      const fallback = this.#fallbackable(error);
+      if (fallback !== null) return this.#fallbackTo(fallback);
+      throw error;
     };
     let work: MaybePromise<void>;
     try {
@@ -3705,6 +3760,46 @@ export class QueryExecution implements Execution {
     return this.#attempt(program);
   }
 
+  /** An unreserved optional recipe refused on admission can run its smaller twin cleanly. */
+  #fallbackable(error: unknown): Program | null {
+    const runtime = this.#runtime;
+    const fallback = runtime?.reservationFallback ?? null;
+    if (
+      !(error instanceof MemoryAdmissionError) ||
+      this.#aborted ||
+      runtime === null ||
+      fallback === null ||
+      this.#sink === null ||
+      this.#sink.rowCount !== 0 ||
+      runtime.modification !== null ||
+      runtime.sequenceLsn > 0
+    )
+      return null;
+    return fallback;
+  }
+
+  /** Closes the refused attempt cleanly and restarts from scratch on its smaller fallback plan. */
+  async #fallbackTo(fallback: Program): Promise<void> {
+    const runtime = this.#runtime;
+    if (runtime === null) throw new TypeError("execution runtime missing");
+    QueryRuntime.onReservationFallback?.("reserve");
+    this.#abandon(runtime, RESTART);
+    await runtime.close();
+    if (this.#controller !== null) await sizingSettled(this.#controller.signal);
+    this.#preparation?.resetForFallback();
+    this.#restartNeed = 0;
+    this.#restarts = 0;
+    this.#signal().throwIfAborted();
+    const fresh = this.#newRuntime();
+    if (this.#first.size > 0) fresh.computeFirst(this.#first);
+    this.#runtime = fresh;
+    if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
+    const grant = this.#result;
+    if (grant === null) throw new TypeError("execution result grant missing");
+    this.#bind(fresh, grant);
+    return this.#attempt(fallback);
+  }
+
   /** A would-wait before the reservation installed: the attempt can be prepared again. */
   #restartable(error: unknown): error is PreparationWouldWait {
     return (
@@ -3738,22 +3833,42 @@ export class QueryExecution implements Execution {
       this.#restarts = 0;
     } else this.#restarts++;
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
+    const fallback = runtime.sequenceLsn === 0 ? runtime.reservationFallback : null;
     this.#abandon(runtime, RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
+    let nextProgram = program;
     const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
     // The plans computed first need the room that the credit holds.
-    if (this.#first.size === 0) await regrow();
-    else preparation.returnCredit();
+    if (this.#first.size === 0) {
+      try {
+        await regrow();
+      } catch (regrowError) {
+        if (fallback !== null && regrowError instanceof MemoryAdmissionError && !this.#aborted) {
+          // An optional recipe (e.g. late-materialized wide Top-N) needed more memory than is
+          // available beside concurrent holders. Prepare again from scratch with its smaller
+          // ordinary fallback plan.
+          QueryRuntime.onReservationFallback?.("restart");
+          preparation.resetForFallback();
+          this.#restartNeed = 0;
+          this.#restarts = 0;
+          nextProgram = fallback;
+        } else {
+          throw regrowError;
+        }
+      }
+    } else preparation.returnCredit();
+    this.#signal().throwIfAborted();
     const fresh = this.#newRuntime();
-    fresh.computeFirst(this.#first, regrow);
+    if (nextProgram === program) fresh.computeFirst(this.#first, regrow);
+    else if (this.#first.size > 0) fresh.computeFirst(this.#first);
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
     const grant = this.#result;
     if (grant === null) throw new TypeError("execution result grant missing");
     this.#bind(fresh, grant);
-    return this.#attempt(program);
+    return this.#attempt(nextProgram);
   }
 
   /**
@@ -4124,6 +4239,7 @@ export async function runInnerPlan(
     await runtime?.close();
     runtime = null;
   };
+  let activeProgram = program;
   try {
     for (;;) {
       parent.signal.throwIfAborted();
@@ -4160,7 +4276,7 @@ export async function runInnerPlan(
       try {
         parent.enterInitPlan();
         try {
-          await program(runtime, rows.sink);
+          await activeProgram(runtime, rows.sink);
           await rows.settled();
         } finally {
           parent.leaveInitPlan();
@@ -4186,6 +4302,23 @@ export async function runInnerPlan(
           await rows.open();
           continue;
         }
+        const fallback = runtime.sequenceLsn === 0 ? runtime.reservationFallback : null;
+        if (
+          fallback !== null &&
+          error instanceof MemoryAdmissionError &&
+          !parent.signal.aborted &&
+          !rows.started()
+        ) {
+          QueryRuntime.onReservationFallback?.("inner-reserve");
+          waited = null;
+          await stop(error);
+          await settled();
+          preparation?.resetForFallback();
+          restartNeed = 0;
+          restarts = 0;
+          activeProgram = fallback;
+          continue;
+        }
         if (error instanceof PreparationWouldWait && parent.hasActiveInitPlans()) {
           throw new NestedInitPlanWouldWait(slot);
         }
@@ -4208,7 +4341,25 @@ export async function runInnerPlan(
         if (first.size > 0) {
           preparation.returnCredit();
           waited = error;
-        } else await preparation.regrow(error, parent.signal, holdings);
+        } else {
+          try {
+            await preparation.regrow(error, parent.signal, holdings);
+          } catch (regrowError) {
+            if (
+              fallback !== null &&
+              regrowError instanceof MemoryAdmissionError &&
+              !parent.signal.aborted
+            ) {
+              QueryRuntime.onReservationFallback?.("inner-restart");
+              preparation.resetForFallback();
+              restartNeed = 0;
+              restarts = 0;
+              activeProgram = fallback;
+              continue;
+            }
+            throw regrowError;
+          }
+        }
       }
     }
     preparation?.close();

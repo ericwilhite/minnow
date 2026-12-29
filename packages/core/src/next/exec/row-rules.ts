@@ -157,6 +157,11 @@ class Evaluator implements BoundTableRules {
   readonly #prefix: Selection;
   readonly #checks;
   readonly #generated;
+  readonly #restrictedColumns: ReadonlyArray<{
+    readonly index: number;
+    readonly column: TableDef["columns"][number];
+  }>;
+  readonly #hasClosedSet: boolean;
   #closed = false;
   constructor(
     readonly program: RuleProgram,
@@ -198,6 +203,12 @@ class Evaluator implements BoundTableRules {
         kernel: compileExpr(g.expr, context),
         store: null as ColumnStore | null,
       }));
+      this.#restrictedColumns = program.table.columns.flatMap((column, index) =>
+        !column.nullable || column.allowedValues !== undefined ? [{ index, column }] : [],
+      );
+      this.#hasClosedSet = this.#restrictedColumns.some(
+        ({ column }) => column.allowedValues !== undefined,
+      );
     } catch (e) {
       arena.close();
       throw e;
@@ -240,9 +251,23 @@ class Evaluator implements BoundTableRules {
     return data.values[slotIndex(result, row)] === 0;
   }
   #columnPrefix(batch: Batch): NotNullViolationError | ClosedSetViolationError | null {
+    const restricted = this.#restrictedColumns;
+    if (restricted.length === 0) return null;
+    if (!this.#hasClosedSet) {
+      let mayHaveNull = false;
+      for (const { index } of restricted) {
+        const vec = batch.columns[index];
+        if (vec?.form !== "flat" || vec.validity !== null) {
+          mayHaveNull = true;
+          break;
+        }
+      }
+      if (!mayHaveNull) return null;
+    }
     const prefix = this.#prefix;
     prefix.count = 0;
-    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+    const count = batch.selection?.count ?? batch.length;
+    for (let k = 0; k < count; k++) {
       const row = batch.selection?.rows[k] ?? k;
       const columnFailure = this.#columnFailure(batch, row);
       if (columnFailure) return columnFailure;
@@ -261,17 +286,20 @@ class Evaluator implements BoundTableRules {
     });
     try {
       const source = [value];
-      let active = 0;
-      for (let row = 0; row < batch.length; row++) {
-        this.options.signal?.throwIfAborted();
-        const take =
-          batch.selection === null ||
-          (active < batch.selection.count && batch.selection.rows[active] === row);
-        if (take) active++;
-        this.#one.rows[0] = row;
-        source[0] = take ? value : target;
-        if (store.append(source, this.#one.rows, 0, 1) !== 1)
+      if (batch.selection === null) {
+        if (store.append(source, null, 0, batch.length) !== batch.length)
           throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+      } else {
+        let active = 0;
+        for (let row = 0; row < batch.length; row++) {
+          this.options.signal?.throwIfAborted();
+          const take = active < batch.selection.count && batch.selection.rows[active] === row;
+          if (take) active++;
+          this.#one.rows[0] = row;
+          source[0] = take ? value : target;
+          if (store.append(source, this.#one.rows, 0, 1) !== 1)
+            throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+        }
       }
       const out = store.vectors()[0];
       if (!out) throw new TypeError("Missing generated result");
@@ -332,7 +360,7 @@ class Evaluator implements BoundTableRules {
     batch: Batch,
     row: number,
   ): NotNullViolationError | ClosedSetViolationError | null {
-    for (const [c, column] of this.program.table.columns.entries()) {
+    for (const { index: c, column } of this.#restrictedColumns) {
       const value = batch.columns[c];
       if (!value) throw new TypeError("Missing complete-row column");
       if (!isValidSlot(value, row)) {

@@ -10,7 +10,7 @@ import { createReach } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
-import { newDictionaryId, type Batch, type FlatVector } from "../vector/vector.js";
+import { BATCH_ROWS, newDictionaryId, type Batch, type FlatVector } from "../vector/vector.js";
 import {
   ArraySource,
   CollectSink,
@@ -1301,7 +1301,9 @@ describe("sort scratch admission", () => {
         const native = globalThis.Int32Array;
         const allocate = ctx.grant.allocate.bind(ctx.grant);
         let calls = 0;
-        const observed: number[] = [];
+        const observedEager: number[] = [];
+        const observedSmallRadix: number[] = [];
+        const observedWideRadix: number[] = [];
         const allocation = vi.spyOn(ctx.grant, "allocate").mockImplementation((bytes) => {
           calls++;
           return calls === refuseAt ? false : allocate(bytes);
@@ -1311,7 +1313,9 @@ describe("sort scratch admission", () => {
           new Proxy(native, {
             construct(target, args, newTarget) {
               const value = Reflect.construct(target, args, newTarget) as Int32Array;
-              if (value.length === 65_537) observed.push(calls);
+              if (value.length === BATCH_ROWS) observedEager.push(calls);
+              else if (value.length === 257) observedSmallRadix.push(calls);
+              else if (value.length === 65_537) observedWideRadix.push(calls);
               return value;
             },
           }),
@@ -1332,12 +1336,24 @@ describe("sort scratch admission", () => {
                 );
           if (refuseAt === 0) {
             op = make();
-            expect(observed).toEqual([2, 2]);
-            await drive(new ArraySource([]), op);
+            // Eager constructor scratch (`partLengths` and group emitter scratch) allocates only
+            // after pool + scratch admission (`calls >= 2`); RadixScratch histograms allocate
+            // lazily on first MSD pass.
+            expect(observedEager.length).toBeGreaterThanOrEqual(1);
+            expect(observedEager.every((at) => at >= 2)).toBe(true);
+            expect(observedSmallRadix).toEqual([]);
+            expect(observedWideRadix).toEqual([]);
+            const rows: Row[] = Array.from({ length: 128 }, (_, i) => [128 - i]);
+            await drive(new ArraySource(batchesOf([INT], rows)), op);
             await op.closed;
+            expect(observedSmallRadix.length).toBe(2);
+            expect(observedSmallRadix.every((at) => at >= 2)).toBe(true);
+            expect(observedWideRadix).toEqual([]);
           } else {
             expect(make).toThrow(RangeError);
-            expect(observed).toEqual([]);
+            expect(observedEager).toEqual([]);
+            expect(observedSmallRadix).toEqual([]);
+            expect(observedWideRadix).toEqual([]);
             // Scratch refusal must unwind the pool reservation already made by this constructor.
             expect(ctx.grant.allocated).toBe(0);
           }
