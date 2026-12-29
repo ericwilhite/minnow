@@ -21,7 +21,7 @@ import {
   type ChunkReads,
   type ColumnChunkRef,
 } from "../exec/scan.js";
-import { TableScan } from "../exec/table-scan.js";
+import { stepRefused, TableScan } from "../exec/table-scan.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { writeGroup } from "../page/test-support.js";
@@ -30,6 +30,7 @@ import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { PageCache } from "../storage/page-cache.js";
 import { SimDisk, SimLocks } from "../storage/sim-disk.js";
+import { at } from "../storage/space-test-support.js";
 import { simIndexedDb } from "../storage/sim-idb.js";
 import type { PhysicalType } from "../types.js";
 
@@ -418,5 +419,183 @@ describe("Top-N sparse coalescing memory and one-interval laws", () => {
       );
     },
     180_000,
+  );
+});
+
+/** Reads each interval on its own: only the scan's own way of emitting rows joins intervals. */
+class AloneScan extends TableScan {
+  protected override *emitReserved(...args: Parameters<TableScan["emitReserved"]>) {
+    return yield* super.emitReserved(...args);
+  }
+}
+
+/** One stored group of `count` rows: an id, a text key that starts with "0" for hits, wide texts. */
+async function wideGroup(
+  count: number,
+  widths: readonly number[],
+  hit: (id: number) => boolean,
+  rnd: () => number,
+) {
+  const defs = [I32, TEXT, ...widths.map(() => TEXT)].map((type, c) => ({
+    ...at(SCAN_DEFS, 0),
+    id: c + 1,
+    name: `c${String(c)}`,
+    type,
+  }));
+  const ids = Array.from({ length: count }, (_, id) => id);
+  const texts = widths.map((width) => ids.map(() => encoder.encode(rndText(rnd, width))));
+  const space = new MemoryExtentSpace();
+  const { group } = await writeGroup(
+    [
+      { type: I32, values: ids },
+      { type: TEXT, values: ids.map((id) => encoder.encode((hit(id) ? "0" : "z") + "k")) },
+      ...texts.map((values) => ({ type: TEXT, values })),
+    ],
+    { space, batch: 700 },
+  );
+  const segment: GroupSegment = {
+    kind: "group",
+    index: 0,
+    rowCount: count,
+    liveRowCount: count,
+    staged: false,
+    group: {} as GroupSegment["group"],
+    root: () => ({}) as Awaited<ReturnType<GroupSegment["root"]>>,
+    chunk: (columnId) => group.columns[columnId - 1] ?? null,
+    deletions: () => null,
+    statistics: () => null,
+    pages: NO_PAGES,
+  };
+  return { defs, space, segment, count };
+}
+
+/** The ids that `Scan` gives within `budgetBytes`, or null where it is refused memory. */
+async function idsWithin(
+  Scan: typeof TableScan,
+  { defs, space, segment, count }: Awaited<ReturnType<typeof wideGroup>>,
+  budgetBytes: number,
+  intervalRows: number,
+  transactional: boolean,
+) {
+  const stored = space.view({ cache: false });
+  let held = 0,
+    refusals = 0,
+    most = 0;
+  const scan = new Scan({
+    table: {
+      tableId: 42,
+      schemaVersion: 1,
+      columns: defs,
+      liveRowCount: count,
+      segments: [segment],
+    },
+    columns: defs.map(({ id }) => id),
+    filter: null,
+    pages: {
+      transactionalReads: transactional,
+      peek: () => null,
+      read: (refs, options) => stored.read(refs, options),
+    },
+    reads: transactional ? directChunkReads : chunkReads,
+    intervalRows,
+    yieldIntervalMs: Infinity,
+    emitLocator: false,
+    budget: {
+      allocate(bytes) {
+        if (held + bytes > budgetBytes) {
+          refusals++;
+          return false;
+        }
+        held += bytes;
+        return true;
+      },
+      free(bytes) {
+        held -= bytes;
+      },
+    },
+    context: { arena: new OutputArena(UNCHARGED, 2048), params: { slots: [] }, input: [] },
+    topN: {
+      column: 1,
+      gate: {
+        ready: true,
+        direction: "asc",
+        nulls: "last",
+        mayMatchStats: () => true,
+        filter(vector, ids, n, out) {
+          let kept = 0;
+          for (let i = 0; i < n; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (String(valueAt(vector, row)).startsWith("0")) out[kept++] = row;
+          }
+          return kept;
+        },
+      },
+    },
+  });
+  const ids: number[] = [];
+  try {
+    for (let item = await scan.next(); item !== null; item = await scan.next()) {
+      const { columns, length, selection } = item.batch;
+      const rows = selection === null ? length : selection.count;
+      for (let k = 0; k < rows; k++)
+        ids.push(
+          Number(valueAt(at(columns, 0), selection === null ? k : (selection.rows[k] ?? 0))),
+        );
+      most = Math.max(most, rows);
+    }
+    return { ids, refusals, most };
+  } catch (error) {
+    if (!stepRefused(error)) throw error;
+    return null;
+  } finally {
+    scan.close();
+    expect(held).toBe(0);
+  }
+}
+
+describe("a Top-N scan that joins intervals", () => {
+  it.each(seedsFor("next-topn-joined-intervals", [0x7401, 0x7402, 0x7403]))(
+    "is answered in the memory that is enough without joining (seed %i)",
+    { timeout: 180_000 },
+    async (seed) => {
+      const tables = fc.record({
+        widths: fc.array(fc.constantFrom(20, 300, 1000, 2500), { minLength: 1, maxLength: 10 }),
+        every: fc.constantFrom(7, 40, 97, 500),
+        intervalRows: fc.constantFrom(4, 32, 256),
+        transactional: fc.boolean(),
+        inner: fc.integer({ min: 1, max: 10_000 }),
+      });
+      await fc.assert(
+        fc.asyncProperty(tables, async ({ widths, every, intervalRows, transactional, inner }) => {
+          reach.beginHistory();
+          const hit = (id: number): boolean => id % every === 3;
+          const table = await wideGroup(1500, widths, hit, mulberry32(inner));
+          const expected = Array.from({ length: 1500 }, (_, id) => id).filter(hit);
+          const within = (Scan: typeof TableScan, bytes: number) =>
+            idsWithin(Scan, table, bytes, intervalRows, transactional);
+          // The least memory of the scan alone, to 4 KiB.
+          let low = 0,
+            high = 4096;
+          while (high - low > 1)
+            if ((await within(AloneScan, ((low + high) >> 1) * 4096)) === null)
+              low = (low + high) >> 1;
+            else high = (low + high) >> 1;
+          for (const more of [0, 1, 2, 4, 8, 16, 32, 64, 128]) {
+            const bytes = (high + more) * 4096;
+            const alone = await within(AloneScan, bytes);
+            if (alone === null) continue;
+            expect(alone.ids).toEqual(expected);
+            if (more === 0) reach.reach("least memory of the scan alone");
+            const joined = await within(TableScan, bytes);
+            expect(joined, `${String(bytes)} bytes`).not.toBeNull();
+            expect(joined?.ids).toEqual(expected);
+            if ((joined?.most ?? 0) > alone.most) reach.reach("intervals joined");
+            if ((joined?.refusals ?? 0) > alone.refusals)
+              reach.reach("refused beside joined intervals");
+          }
+        }),
+        { seed, numRuns: 12 },
+      );
+    },
   );
 });

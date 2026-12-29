@@ -2110,7 +2110,7 @@ export class TableScan implements BatchSource {
           group.pendingFrom = from;
           group.pendingTo = to;
           group.fresh = true;
-          const item = yield* this.#emitPositions(group, from, to);
+          const item = yield* this.#emitPending(group);
           if (item !== null) return item;
           // Rejected by the residual: its working set ends here (no borrow will end it).
           this.#endBorrow();
@@ -2203,7 +2203,7 @@ export class TableScan implements BatchSource {
             group.pendingFrom = from;
             group.pendingTo = to;
             group.fresh = true;
-            const item = yield* this.#emitPositions(group, from, to);
+            const item = yield* this.#emitPending(group);
             if (item !== null) return item;
             // Rejected by the residual: its working set ends here (no borrow will end it).
             this.#endBorrow();
@@ -2262,9 +2262,16 @@ export class TableScan implements BatchSource {
     group.releaseAt.fill(-1);
   }
 
-  /** Memory was refused beside other intervals' pages: they go, and none is held again. */
+  /**
+   * Memory was refused beside what other intervals hold: all of it goes, with the buffers that they
+   * grew, and none is held again. No page stays: those of one read may share its lease, which only
+   * the last of them gives back.
+   */
   #oneInterval(group: OpenGroup): void {
     this.#dropPages(group);
+    for (const target of this.#targets) target.shrink();
+    this.#memory.settle();
+    group.windowRows = 0;
     group.oneInterval = true;
   }
 
@@ -2289,25 +2296,30 @@ export class TableScan implements BatchSource {
   /**
    * Emits from the pending positions, which may span several read intervals: their pages are held
    * together when they fit. When memory refuses any part of that (a page, a buffer, the row's
-   * progress lane), the pages go back and the positions leave one interval at a time.
+   * progress lane), the pages go back and the positions leave one interval at a time. The last
+   * interval is taken again too: pages of the ones before it may have been in its way.
    */
   *#emitPending(group: OpenGroup): Step<SourceItem | null> {
-    const { taken, from } = group;
+    const { taken, fresh } = group;
     this.#releaseBefore(group, group.pendingAll ? group.pendingFrom : (this.#pending[0] ?? 0));
     try {
       return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
     } catch (error) {
-      // Positions taken already cannot be taken again, nor intervals the scan has gone past; one
-      // interval's have no smaller step.
-      if (
-        !stepRefused(error) ||
-        group.oneInterval ||
-        group.pendingAll ||
-        group.taken !== taken ||
-        group.from !== from ||
-        this.#inFirstInterval(group.pendingCount) === group.pendingCount
-      )
-        throw error;
+      // Positions taken already cannot be taken again. The scan goes on after the pending range
+      // (`group.from`), however far that has grown.
+      if (!stepRefused(error) || group.taken !== taken || group.pendingCount === 0) throw error;
+      // A consumer may have counted some of the rows, a sequence has gone on, and a row that was
+      // refused with a loan has no better chance.
+      const again =
+        this.#options.pageConsumer === undefined &&
+        this.#sequenceAttempt === null &&
+        this.#loan === null;
+      const parts =
+        !group.oneInterval &&
+        !group.pendingAll &&
+        this.#inFirstInterval(group.pendingCount) < group.pendingCount;
+      if (!again && !parts) throw error;
+      group.fresh = again && fresh && !group.pendingFiltered;
     }
     this.#oneInterval(group);
     return yield* this.#emitPositions(group, group.pendingFrom, group.pendingTo);
@@ -2439,9 +2451,11 @@ export class TableScan implements BatchSource {
       if (group.retired && group.retained > 0) for (const { reader } of loads) reader.release();
     };
     // A range loads column by column (its window, `#prefetch`, is what groups it), and so does a
-    // gather whose reads are grouped ahead of it.
+    // gather whose reads are grouped ahead of it. So does one after memory was refused: a page that
+    // stays (a small column has one for the whole group) must not keep the others of its read.
     const { reads } = this.#options;
-    const gather = !("from" in spec) && !this.#transactional && cols.length > 1;
+    const gather =
+      !("from" in spec) && !this.#transactional && !group.oneInterval && cols.length > 1;
     if (gather && reads.loadTogether !== undefined) {
       for (const { pages } of loads) this.stats.pagesRead += pages.length;
       yield* this.#wait(reads.loadTogether(loads), retired);
@@ -3179,7 +3193,6 @@ export class TableScan implements BatchSource {
               if (!mayMatch) {
                 this.stats.pagesPruned += stopPage - firstPage;
                 coalescedTo = nextTo;
-                group.from = coalescedTo;
                 releaseEmptyKeyPages(nextTo);
                 continue;
               }
@@ -3231,41 +3244,24 @@ export class TableScan implements BatchSource {
             }
             totalCount += nextKept;
             coalescedTo = nextTo;
-            group.from = coalescedTo;
             releaseEmptyKeyPages(nextTo);
           }
         } finally {
           releaseEmptyKeyPages(null);
         }
       }
-      const releaseOutsideFirstInterval = (): void => {
-        for (let c = 0; c < group.columns.length; c++) {
-          const pages = at(group.columns, c).pages;
-          if (pages === null) continue;
-          const keep = new Set(pages.pagesForRows(survivors, 0, kept));
-          const [, totalPages] = pages.pagesInRange(0, pages.rowCount);
-          let extra: number[] | null = null;
-          for (let p = 0; p < totalPages; p++) {
-            if (!keep.has(p) && pages.isLoaded(p)) (extra ??= []).push(p);
-          }
-          if (extra !== null) pages.release(extra);
-          group.releasedThrough[c] = 0;
-          group.releaseAt[c] = -1;
-        }
-        group.oneInterval = true;
-      };
-      const spec = specForRows(survivors, totalCount);
-      let loadedOther = !(group.oneInterval && totalCount > kept);
-      if (loadedOther) {
-        try {
-          yield* this.#loadPagesFor(group, spec, otherCols, false, aheadDense);
-        } catch (error) {
-          if (!stepRefused(error) || totalCount === kept) throw error;
-          loadedOther = false;
-          releaseOutsideFirstInterval();
-        }
-      }
-      if (loadedOther) {
+      // These are the pending rows from here on: a step that is refused below is taken again for
+      // all of them (`#emitPending`).
+      positions.set(survivors.subarray(0, totalCount));
+      group.pendingCount = totalCount;
+      group.pendingAll = false;
+      group.pendingFiltered = true;
+      group.pendingFrom = from;
+      group.pendingTo = coalescedTo;
+      group.from = coalescedTo;
+      if (!group.oneInterval || totalCount === kept) {
+        const spec = specForRows(survivors, totalCount);
+        yield* this.#loadPagesFor(group, spec, otherCols, false, aheadDense);
         const fitsTarget = this.#bytesFor(group, spec) <= this.#target;
         if (fitsTarget && (yield* this.#prepay(group, spec))) {
           yield* this.#decode(group, spec, this.#all, columns, owned, true);
@@ -3282,18 +3278,12 @@ export class TableScan implements BatchSource {
           };
         }
         if (totalCount > kept) {
-          const firstWs = fitsTarget ? null : this.#workingSet(group, specForRows(survivors, kept));
-          if (fitsTarget || (firstWs !== null && !this.#memory.prepay(firstWs.input))) {
-            releaseOutsideFirstInterval();
-          }
+          // Several batches: the later pages stay if the first batch has room beside them.
+          const first = fitsTarget ? null : this.#workingSet(group, specForRows(survivors, kept));
+          if (first === null || !this.#memory.prepay(first.input)) this.#oneInterval(group);
+          else this.#memory.settle();
         }
       }
-      positions.set(survivors.subarray(0, totalCount));
-      group.pendingCount = totalCount;
-      group.pendingAll = false;
-      group.pendingFiltered = true;
-      group.pendingFrom = from;
-      group.pendingTo = coalescedTo;
       this.stats.topNFallbacks += 1;
       if (count < span) this.stats.topNFilteredFallbacks += 1;
       return { done: false };
@@ -3450,6 +3440,7 @@ export class TableScan implements BatchSource {
         takeSpec = { from: pendingFrom, to: pendingFrom + take };
       }
       if (take < count) this.stats.splits += 1;
+      group.taken += 1;
       group.pendingFrom = pendingFrom + take;
       group.pendingCount = count - take;
       if (group.pendingCount === 0) {
