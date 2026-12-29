@@ -6251,7 +6251,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       const planner = aggregatePlanners.get(id);
       if (planner) runtime.aggregateProgress(id, strategy.kind, aggregateLayout(planner.rel));
     };
-    /** The cap less what is held now. */
+    /** The cap less what is held now, and less the room its caller wants. */
     const unusedRoom = (): number => {
       const { governor } = runtime.request;
       // A query can share its governor with the native write owner too. Try
@@ -6264,7 +6264,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           : 0;
       return Math.min(
         runtime.sizingBytes,
-        Math.max(0, governor.capBytes - governor.usedBytes + creditBytes),
+        Math.max(
+          0,
+          governor.capBytes - governor.usedBytes - runtime.resultRoomWanted + creditBytes,
+        ),
       );
     };
     /**
@@ -6295,11 +6298,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
       };
       if (runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
-      const room = Math.min(unusedRoom(), servableCap());
+      const room = Math.min(unusedRoom(), runtime.servableBytes());
       compact((id) => runtime.readsStoredValues(id));
       if (runtime.requiredBytes(entries) > room) compact(() => true);
       // Without a source, no smaller read can make room.
-      if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap()) leastJoinSteps();
+      if (sources.length === 0 && runtime.requiredBytes(entries) > runtime.servableBytes())
+        leastJoinSteps();
     };
     /** Gives the aggregates that may spill the least buffers to do it with. */
     const leastSpillBuffers = (): void => {
@@ -6384,12 +6388,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 entry.loanSlots = strategy.loans;
                 if (
                   direct.minimum < strategy.minimum &&
-                  runtime.minimumBytes(entries) >
-                    Math.min(
-                      runtime.sizingBytes,
-                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
-                        Infinity,
-                    )
+                  runtime.minimumBytes(entries) > runtime.servableBytes()
                 )
                   strategy = direct;
               }
@@ -6467,7 +6466,10 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             restored,
             (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
           );
-      if (runtime.requiredBytes(entries) + restored > Math.min(unusedRoom(), servableCap()))
+      if (
+        runtime.requiredBytes(entries) + restored >
+        Math.min(unusedRoom(), runtime.servableBytes())
+      )
         leastSpillBuffers();
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
@@ -6835,18 +6837,12 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           }
         })();
       });
-    /** The most admission can grant this statement now: the cap less lifetime holdings. */
-    const servableCap = (): number =>
-      Math.min(
-        runtime.sizingBytes,
-        runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
-      );
     /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
     const smallerProgram = (least: () => number, other: Program | null): Program | null => {
       const smaller = options.spooled ?? other;
-      // Most statements have neither, and `servableCap` is not cheap.
+      // Most statements have neither, and `servableBytes` is not cheap.
       if (smaller === null && !expansionTightens(runtime)) return null;
-      if (least() <= servableCap()) return null;
+      if (least() <= runtime.servableBytes()) return null;
       if (smaller === null) tightenExpansion(runtime);
       return smaller ?? genericProgram;
     };
@@ -7444,8 +7440,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         if (needsChoices) yield* readValue(chooseAggregates());
         else fitJoins();
         const minimum = runtime.requiredBytes(entries);
-        const servable =
-          runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+        const servable = runtime.servableBytes();
         const room = Math.min(unusedRoom(), servable);
         const overCap = minimum > room;
         // Leave at least one row-width (`progress`) of headroom, so single-row expressions such as
@@ -7534,8 +7529,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         }
         if (
           !compactValues &&
-          (minimum > Math.min(runtime.sizingBytes, servable) ||
-            (progress > 0 && minimum + progress > Math.min(runtime.sizingBytes, servable)))
+          (minimum > servable || (progress > 0 && minimum + progress > servable))
         ) {
           // Over the cap (or leaving less than one row-width of headroom beside servable memory):
           // size out-of-line values at the two copies a scan holds rather than the four-copy
@@ -7810,7 +7804,11 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         };
         runtime.sourceBounds(new Map([[project.id, payload]]));
         runtime.readMinimum(payload.io, payload.progress);
-        if (runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) > cap) {
+        // Its batches do not shrink further: those of the generic recipe do, down to single rows.
+        if (
+          runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) >
+          runtime.servableBytes()
+        ) {
           runtime.sourceBounds(new Map());
           runtime.readMinimum(0, 0);
           return yield* readValue(genericProgram(runtime, sink));

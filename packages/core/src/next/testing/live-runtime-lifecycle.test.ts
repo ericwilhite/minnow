@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_LIFECYCLE_REACH } from "../../testing/reach.js";
+import { sleep } from "../async.test-support.js";
 import type { LiveHandle } from "../live/runtime.js";
 import { LIVE_REFUSAL_GRACE_MS } from "../live/constants.js";
 import { MemoryAdmissionError, type Governor } from "../memory/governor.js";
@@ -411,64 +412,202 @@ describe("native live registration and dependency lifetimes", () => {
       reach.reach("zero charges");
     });
 
-    it(`tells of refused memory only when it goes on, and recovers alone seed=${String(seed)}`, async () => {
+    it(`memory other work holds: a shown result stays, each query tells once and catches up seed=${String(seed)}`, async () => {
       reach.beginHistory();
       let refuse = false;
       let refusals = 0;
+      let passes = 0;
       const active = await setup(64 * 1024 * 1024, (engine, governor) => {
         hookLiveCharge(engine, governor, {
           before() {
-            if (refuse) refusals++;
-            return !refuse;
+            if (!refuse || passes-- > 0) return true;
+            refusals++;
+            return false;
           },
         });
       });
       const now = performance.now.bind(performance);
       let ahead = 0;
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + ahead);
-      const seen: string[] = [];
-      let handle: ClientLiveHandle | undefined;
       const rows = 1 + (seed % 5);
-      try {
-        await active.client.query("CREATE TABLE lifecycle_refused (v INTEGER)");
-        handle = active.client.subscribeLive(
+      const watch = () => {
+        const seen: string[] = [];
+        const handle = active.client.subscribeLive(
           "SELECT count(*)::int AS n FROM lifecycle_refused",
           [],
           {
             onResult: (result) => void seen.push(`n=${String(result.rows()[0]?.[0])}`),
-            onError: (error) => void seen.push(error.name),
+            onError: (error) =>
+              void seen.push(
+                error instanceof MemoryAdmissionError
+                  ? error.overCap
+                    ? "never fits"
+                    : "waits for memory"
+                  : error.name,
+              ),
           },
         );
-        await until(() => seen.length === 1);
-        const change = () =>
-          active.client.query(
-            `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
-          );
-        // Refused for a moment: nothing is heard of it, and no later write is needed.
+        return { seen, handle };
+      };
+      const change = () =>
+        active.client.query(
+          `INSERT INTO lifecycle_refused SELECT g FROM generate_series(1, ${String(rows)}) s(g)`,
+        );
+      /**
+       * Tried again twice more, so that whatever a try has to say has been said. Once it has rested
+       * the owner tries every two seconds, which need not be real ones after the grace.
+       */
+      const tried = async (graceOver: boolean) => {
+        const before = refusals;
+        await until(() => {
+          if (graceOver) ahead += 2_000;
+          return refusals > before + 2;
+        });
+      };
+      // Other work: memory that moves.
+      const others = await active.h.governor.admit({
+        label: "other work",
+        minimumBytes: 1024,
+        spillable: false,
+      });
+      const working = setInterval(() => {
+        others.allocate(1);
+        others.free(1);
+      }, 1);
+      const open: ClientLiveHandle[] = [];
+      try {
+        await active.client.query("CREATE TABLE lifecycle_refused (v INTEGER)");
+        const shown = watch();
+        open.push(shown.handle);
+        await until(() => shown.seen.length === 1);
+        // No memory for it: its subscriber keeps what it shows, and after the grace hears once that
+        // this is out of date.
+        passes = 0;
         refuse = true;
         await change();
-        await until(() => refusals > 0);
-        refuse = false;
-        await until(() => seen.length === 2);
-        expect(seen).toEqual(["n=0", `n=${String(rows)}`]);
+        await tried(false);
+        expect(shown.seen).toEqual(["n=0"]);
         reach.reach("refusal passed unheard");
-        // Refused for longer than the grace: told once, however often it is tried again.
-        refuse = true;
-        refusals = 0;
-        await change();
-        await until(() => refusals > 0);
-        ahead = LIVE_REFUSAL_GRACE_MS;
-        await until(() => seen.length === 3);
-        const told = refusals;
-        await until(() => refusals > told + 1);
-        expect(seen.slice(2)).toEqual(["MemoryAdmissionError"]);
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await until(() => shown.seen.length > 1);
+        await tried(true);
+        expect(shown.seen).toEqual(["n=0", "waits for memory"]);
+        reach.reach("refusal told beside a result");
+        // Room again, without a write: it catches up.
         refuse = false;
-        await until(() => seen.length === 4);
-        expect(seen[3]).toBe(`n=${String(2 * rows)}`);
+        await until(() => shown.seen.length === 3);
+        expect(shown.seen[2]).toBe(`n=${String(rows)}`);
+
+        // One that has shown nothing yet says so after the grace, once, and then loads by itself.
+        await until(() => active.engine.live?.stats.waiting === 0);
+        // Its registration has the memory; its first result has not.
+        passes = 1;
+        refuse = true;
+        const first = watch();
+        open.push(first.handle);
+        await tried(false);
+        expect(first.seen).toEqual([]);
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await until(() => first.seen.length > 0);
+        await tried(true);
+        expect(first.seen).toEqual(["waits for memory"]);
         reach.reach("refusal told once");
+        refuse = false;
+        await until(() => first.seen.at(-1) === `n=${String(rows)}`);
+
+        // The same with nothing else running, and a write brings it back as well.
+        first.handle.close();
+        clearInterval(working);
+        refuse = true;
+        await change();
+        await tried(false);
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await until(() => shown.seen.at(-1) === "waits for memory");
+        expect(shown.seen).toHaveLength(4);
+        refuse = false;
+        await change();
+        await until(() => shown.seen.at(-1) === `n=${String(3 * rows)}`);
+        reach.reach("refusal with nothing else running");
       } finally {
         clock.mockRestore();
-        handle?.close();
+        clearInterval(working);
+        others.close();
+        for (const handle of open) handle.close();
+        await active.close();
+      }
+      expect(active.h.governor.usedBytes).toBe(0);
+      reach.reach("zero charges");
+    });
+
+    it(`an error that must wait for the room of another one lets the owner work on seed=${String(seed)}`, async () => {
+      reach.beginHistory();
+      let refuse = false;
+      const active = await setup(64 * 1024 * 1024, (engine, governor) => {
+        hookLiveCharge(engine, governor, { before: () => !refuse });
+      });
+      // Every look at the clock counts until the next turn: a loop that never ends would hang here.
+      const now = performance.now.bind(performance);
+      let ahead = 0,
+        looks = 0,
+        endless = false;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+        if (++looks > 5_000) {
+          endless = true;
+          throw new Error("The live runtime does not end its turn");
+        }
+        return now() + ahead;
+      });
+      const turns = setInterval(() => (looks = 0), 1);
+      const handles: LiveHandle[] = [];
+      try {
+        await active.client.query("CREATE TABLE lifecycle_turns (v INTEGER)");
+        const runtime = active.engine.live;
+        if (runtime === undefined) throw new Error("Missing live runtime");
+        const told: Array<{ readonly query: number; readonly version: number }> = [];
+        const shown = new Set<number>();
+        const queries = 2 + (seed % 3);
+        for (let query = 0; query < queries; query++) {
+          const handle = runtime.subscribe(
+            "SELECT v FROM lifecycle_turns",
+            [],
+            (result) => {
+              shown.add(query);
+              handle.ack(result.version);
+            },
+            // It is not taken yet, so the room for errors stays with the first.
+            (_error, version) => void told.push({ query, version }),
+            () => undefined,
+          );
+          handles.push(handle);
+        }
+        await until(() => shown.size === queries);
+        refuse = true;
+        await active.client.query("INSERT INTO lifecycle_turns VALUES (1)");
+        // Not due yet, and later due without room: either way it waits, and the owner works on.
+        await sleep(1500);
+        expect(endless).toBe(false);
+        expect(told).toEqual([]);
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        await until(() => told.length === 1 || endless);
+        await sleep(1500);
+        expect(endless).toBe(false);
+        expect(told).toHaveLength(1);
+        reach.reach("error waits for room");
+        // Each one taken makes room for the next.
+        for (let taken = 0; taken < queries; taken++) {
+          await until(() => told.length > taken);
+          const { query, version } = told[taken] ?? { query: -1, version: -1 };
+          handles[query]?.ack(version);
+        }
+        expect(new Set(told.map(({ query }) => query)).size).toBe(queries);
+      } finally {
+        // Room for all errors, so that also a loop that never ends without it comes to an end.
+        refuse = false;
+        ahead += LIVE_REFUSAL_GRACE_MS;
+        looks = 0;
+        for (const handle of handles) handle.close();
+        clearInterval(turns);
+        clock.mockRestore();
         await active.close();
       }
       expect(active.h.governor.usedBytes).toBe(0);

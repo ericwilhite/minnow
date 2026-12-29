@@ -14,7 +14,7 @@ import type { KeyChange, LiveKey } from "../live/rows.js";
 import { decodeResult } from "./result.js";
 import { captureLiveParams } from "./live-params.js";
 import { sameLiveResult } from "../live/equal.js";
-import { liveMetadataBytes, liveResultBytes } from "./live-bytes.js";
+import { keyChangeBytes, liveMetadataBytes } from "./live-bytes.js";
 import { DeliveredRows } from "./live-source.js";
 import { LiveAccount } from "./live-account.js";
 import { LiveState, type LiveSnapshot } from "../live/state.js";
@@ -23,6 +23,7 @@ import {
   HeldValues,
   applyLiveRowSource,
   clonedLiveRows,
+  liveIndexBytes,
   liveValueBytes,
   type Charge,
   type LiveBudget,
@@ -32,15 +33,15 @@ import {
 } from "../live/rows.js";
 import { MemoryAdmissionError, deterministicAdmissionError } from "../memory-values.js";
 import { prepareLiveError } from "../live/errors.js";
-import { LIVE_ERROR_SCRATCH_BYTES, LIVE_REFUSAL_GRACE_MS } from "../live/constants.js";
 import {
-  ClientClosedError,
-  DatabaseReplacedError,
-  fromWireError,
-  defaultErrorRegistry,
-} from "./errors.js";
+  LIVE_ERROR_ROOM_BYTES,
+  LIVE_ERROR_SCRATCH_BYTES,
+  LIVE_REFUSAL_GRACE_MS,
+} from "../live/constants.js";
+import { ClientClosedError, DatabaseReplacedError, errorClasses, fromWireError } from "./errors.js";
 /** What one live query keeps before it has a result: itself, its state and its subscription. */
 const STORE_BYTES = 6144;
+const isByteCount = (bytes: number): boolean => Number.isSafeInteger(bytes) && bytes >= 0;
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 // Shared pre-built abort reason so aborting from inside `LiveStore.#stop()` / `#loading()` never
 // captures a V8 stack frame whose receiver strongly retains the `LiveStore` via `#gcToken.abort`.
@@ -65,6 +66,7 @@ const liveStoreGc =
         token.abort = null;
         const { used } = token;
         token.used = 0;
+        token.account.updates(token, null);
         if (used > 0) token.account.free(used);
       })
     : null;
@@ -79,6 +81,21 @@ function liveStoreClosedError(): ClientClosedError {
 const STORE_RESULT_BYTES = 2048;
 /** A row's places in the list of rows and in the decode's. */
 const ROW_PLACE_BYTES = 16;
+/** The same while it is decoded. */
+const ROW_WORK_BYTES = 24;
+/**
+ * How an update is installed. It keeps the unchanged rows of the last result, and with them may keep
+ * storage that they share with others: not if later updates then have no room (`leaves room`). In
+ * that case all rows are made anew, and the last result goes completely (`anew`). That takes more
+ * for a moment, so a small change may still fit only the first way (`any`).
+ */
+type Way = "leaves room" | "anew" | "any";
+/** A first result this many times smaller than the largest update need not leave the room for it. */
+const SMALL = 8;
+/** What a larger one leaves free beside that room, as a share of it: for small ones that come later. */
+const SMALL_ROOM = 0.25;
+/** What updates leave free beside that room. */
+const GROWTH = SMALL_ROOM / 2;
 
 /** What a keyed snapshot says about rows that all stayed as they were. */
 function sameRows<R>(rows: readonly R[], version: number, reset: boolean): RowsSnapshot<R> {
@@ -178,8 +195,14 @@ export class LiveStore<R extends object = Row> {
   #settled = 0;
   /** What it would have had to keep at the last refusal. */
   #refused = 0;
-  /** The last refusal that ends when other live queries make room. */
-  #crowded: MemoryAdmissionError | null = null;
+  /** What had to stay free beside that. */
+  #beside: (() => number) | null = null;
+  /** Its first result had no room on the page: it subscribes again once there is some. */
+  #unheld = false;
+  /** Says after a while that a result has no room; `told` once it did. */
+  #late: ReturnType<typeof setTimeout> | "told" | null = null;
+  /** The last refusal of this live query's own. */
+  #refusedBy: MemoryAdmissionError | null = null;
   #source = 0;
   #diagnostic = 0;
   #sql: string;
@@ -259,29 +282,52 @@ export class LiveStore<R extends object = Row> {
   #current(token = this.#token, signal?: AbortSignal): boolean {
     return !this.#closed && this.#replacement === null && token === this.#token && !signal?.aborted;
   }
-  /** The refusal of `bytes` more. Permanent when this live query could not have them alone. */
-  #refusal(label: string, bytes: number): MemoryAdmissionError {
-    this.#refused = this.#used + bytes;
-    if (this.#refused > this.#cap)
-      return deterministicAdmissionError(
+  /**
+   * The refusal of `bytes` more, when `reserve` has to stay free beside them. Permanent when this
+   * live query could not have them alone; otherwise a delivery waits until others free memory.
+   */
+  #refusal(
+    label: string,
+    bytes: number,
+    reserve: (() => number) | null = null,
+  ): MemoryAdmissionError {
+    if (!isByteCount(bytes))
+      return (this.#refusedBy = deterministicAdmissionError(
         label,
-        this.#refused,
+        bytes,
         this.#cap,
-        this.#cap < this.#limit
-          ? "needs more than this live query's memoryBytes: select fewer rows or columns, or raise it"
-          : "needs more than the page keeps for live queries: select fewer rows or columns, or raise memoryLimitBytes",
-      );
+        "has a size that is not a whole number of bytes, so it cannot be kept: please report this",
+      ));
+    this.#refused = this.#used + bytes;
+    this.#beside = reserve;
     // The figures of the whole delivery, not those of its last step alone.
-    return (this.#crowded = new MemoryAdmissionError(
-      label,
-      this.#refused - this.#settled,
-      Math.max(0, this.#limit - this.#account.used + this.#used - this.#settled),
-      "needs memory other live queries keep: close those you no longer show, or select fewer rows or columns",
-    ));
+    const needed = this.#refused - this.#settled;
+    return (this.#refusedBy =
+      this.#refused > this.#cap
+        ? deterministicAdmissionError(
+            label,
+            this.#refused,
+            this.#cap,
+            this.#cap < this.#limit
+              ? "needs more than this live query's memoryBytes: select fewer rows or columns, or raise it"
+              : "needs more than the page keeps for live queries: select fewer rows or columns, or raise memoryLimitBytes",
+          )
+        : new MemoryAdmissionError(
+            label,
+            needed,
+            Math.max(
+              0,
+              this.#limit - this.#account.used + this.#used - this.#settled - (reserve?.() ?? 0),
+            ),
+            "needs memory other live queries keep, or need for their next result: close those you no longer show, or select fewer rows or columns",
+          ));
   }
-  #allocate(bytes: number): boolean {
-    if (this.#closed || !Number.isSafeInteger(bytes) || bytes < 0) return false;
-    if (bytes > this.#cap - this.#used || bytes > this.#limit - this.#account.used) return false;
+  #allocate(bytes: number, always = false): boolean {
+    // A refusal would say that room is missing, and wait for it.
+    if (!isByteCount(bytes)) throw new RangeError("A live query keeps a whole number of bytes");
+    if (this.#closed) return false;
+    if (!always && (bytes > this.#cap - this.#used || bytes > this.#limit - this.#account.used))
+      return false;
     this.#used += bytes;
     this.#gcToken.used = this.#used;
     this.#account.used += bytes;
@@ -371,8 +417,16 @@ export class LiveStore<R extends object = Row> {
     controller?.abort(LIVE_ABORT_REASON);
     this.#handle?.close();
     this.#handle = null;
+    this.#unheld = false;
+    this.#onTime();
+    this.#account.wake();
     this.#wait?.resolve();
     this.#wait = null;
+  }
+  /** Its first result is there, or it is not wanted any more. */
+  #onTime(): void {
+    if (this.#late !== null && this.#late !== "told") clearTimeout(this.#late);
+    this.#late = null;
   }
   #loading(): void {
     if (this.#closed || this.#replacement !== null) return;
@@ -381,6 +435,8 @@ export class LiveStore<R extends object = Row> {
     this.#abort = ownedController();
     this.#gcToken.abort = this.#abort;
     previous?.abort(LIVE_ABORT_REASON);
+    if (this.#unheld) return;
+    this.#onTime();
     // A query that is shown and only runs again keeps its rows and stays ready.
     if (!this.#refreshing || this.#state.getSnapshot().status !== "ready") this.#state.loading();
   }
@@ -406,6 +462,7 @@ export class LiveStore<R extends object = Row> {
     this.#keyed = null;
     this.#retained = 0;
     this.#diagnostic = 0;
+    this.#account.updates(this.#gcToken, null);
     this.#details = null;
     this.#result = null;
     this.#input = null;
@@ -423,21 +480,25 @@ export class LiveStore<R extends object = Row> {
       this.#settle();
       return;
     }
+    if (this.#late !== "told") this.#onTime();
     const token = this.#token;
     let charged = 0;
     const wire = prepareLiveError(error, (bytes) => {
-      if (!this.#allocate(bytes)) return false;
+      // A small one is always kept, and counted, even with no room left: that is when there is
+      // something to say.
+      if (!this.#allocate(bytes, bytes <= LIVE_ERROR_ROOM_BYTES)) return false;
       charged += bytes;
       return true;
     });
-    const owned = fromWireError(wire, defaultErrorRegistry);
+    const owned = fromWireError(wire, errorClasses(error, wire));
     this.#free(this.#diagnostic);
     this.#diagnostic = charged;
     this.#state.error(owned);
     if (this.#current(token)) this.#settle();
   }
-  #start(): void {
-    if (this.#handle !== null || this.#starting || this.#closed) return;
+  /** `again`: there may be room now for the first result that was given back. */
+  #start(again = false): void {
+    if (this.#handle !== null || this.#starting || this.#closed || (this.#unheld && !again)) return;
     if (this.#replacement !== null) {
       this.#state.error(this.#replacement);
       this.#settle();
@@ -491,9 +552,10 @@ export class LiveStore<R extends object = Row> {
     }
   }
   /**
-   * Installs a delivery, once other live queries leave the room for it. Its acknowledgement waits
-   * as long, so the owner sends no newer one meanwhile. Rows already shown stay: they are late,
-   * not wrong. A query that has none yet says after a while why it still loads.
+   * Installs a delivery, once other live queries leave the room for it. The acknowledgement of an
+   * update waits as long, so the owner sends no newer one meanwhile. Rows already shown stay, and
+   * after a while the error says that they are out of date. A first result is given back when nothing
+   * at work here will make room: the owner would keep its memory from the queries that are shown.
    */
   async #deliver(
     input: ClientResult,
@@ -501,41 +563,83 @@ export class LiveStore<R extends object = Row> {
     signal: AbortSignal,
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
   ): Promise<void> {
-    let late: ReturnType<typeof setTimeout> | null = null;
+    this.#account.started();
+    let way = "leaves room" as Way;
     try {
       for (;;) {
         this.#settled = this.#used;
         try {
-          await this.#accept(input, token, signal, delivery);
+          await this.#accept(input, token, signal, delivery, way);
+          if (this.#current(token)) this.#onTime();
           return;
         } catch (error) {
           // Not a refusal from inside the application's decoder: room on the page ends none.
-          if (error === null || error !== this.#crowded) throw error;
+          if (error === null || error !== this.#refusedBy) throw error;
           if (!this.#current(token, signal)) return;
-          late ??= setTimeout(() => {
-            if (!this.#current(token, signal)) return;
-            if (this.#input === null) this.#error(error);
-            else this.#settle();
+          way =
+            this.#input === null || way === "any" ? "leaves room" : way === "anew" ? "any" : "anew";
+          if (way !== "leaves room") continue;
+          if (this.#refusedBy.overCap) throw error;
+          this.#late ??= setTimeout(() => {
+            this.#late = "told";
+            this.#error(error);
           }, LIVE_REFUSAL_GRACE_MS);
-          const needed = this.#refused - this.#settled;
-          await this.#account.room(this.#limit - needed, this.#input === null, signal);
+          const beside = this.#beside,
+            most = this.#refused - this.#settled,
+            bytes = () => most + (beside?.() ?? 0),
+            kind = this.#input === null ? "first" : "update";
+          this.#account.ended();
+          const room = await this.#account.room(bytes, this.#limit, kind, signal);
+          this.#account.started();
+          if (room) continue;
+          this.#giveBack(bytes, signal);
+          return;
         }
       }
     } finally {
-      if (late !== null) clearTimeout(late);
-      this.#account.wake();
+      this.#account.ended();
     }
+  }
+  /** What stays free beside a first result of `whole` bytes, so that all shown can be updated. */
+  #reserve(whole: number): number {
+    const { headroom } = this.#account,
+      update = Math.max(headroom, whole),
+      free = this.#limit - this.#used - whole;
+    if (whole * SMALL <= update) return Math.min(whole, free);
+    const reserve = Math.ceil(update * (1 + SMALL_ROOM));
+    // One too large to leave room for its own next result loads all the same.
+    return reserve <= free ? reserve : headroom;
+  }
+  /** Ends the subscription of a first result that has no room, until there are `bytes` for it. */
+  #giveBack(bytes: () => number, signal: AbortSignal): void {
+    this.#unheld = true;
+    this.#handle?.close();
+    this.#handle = null;
+    void this.#account.room(bytes, this.#limit, "unheld", signal).then(() => {
+      if (signal.aborted || this.#closed) return;
+      try {
+        this.#start(true);
+      } catch (error) {
+        this.#error(error);
+      } finally {
+        this.#unheld = false;
+      }
+    });
   }
   async #accept(
     input: ClientResult,
     token: number,
     signal: AbortSignal,
     delivery: Parameters<ClientLiveOptions["onResult"]>[3],
+    way: Way,
   ): Promise<void> {
     if (!this.#current(token, signal)) return;
     if (
       this.#input !== null &&
-      delivery.keyChanges.every((effect) => effect.table !== this.#options.table) &&
+      !(delivery.moved === true && this.#options.table !== undefined) &&
+      !delivery.keyChanges.some(
+        (effect) => effect.keyChanged && effect.table === this.#options.table,
+      ) &&
       sameLiveResult(this.#input, input)
     ) {
       this.#unchanged(input.summary.lsn ?? 0, delivery.reset);
@@ -544,32 +648,57 @@ export class LiveStore<R extends object = Row> {
     }
     const decode = this.#options.decode;
     const result = decodeResult<R>(input);
+    const keyChanges = keyChangeBytes(delivery.keyChanges, this.#options.table);
     // The frames are kept for the snapshot's `result`, the rows apart from them.
-    const count = liveResultBytes(input.columns, input.frames);
+    const count = delivery.size;
+    for (const bytes of Object.values(count) as number[])
+      if (!isByteCount(bytes)) throw this.#refusal("live query result", bytes);
     const kept =
-      STORE_RESULT_BYTES +
-      liveMetadataBytes(input.columns) +
-      delivery.keyChanges.reduce((sum, effect) => sum + 2 * effect.bytes, 0) +
-      count.frames;
+      STORE_RESULT_BYTES + liveMetadataBytes(input.columns) + keyChanges.kept + count.frames;
     // A transform gets a copy of the frames of its own, and rows of it.
     let bytes =
       kept +
+      keyChanges.work +
       (decode === undefined
         ? 0
         : count.frames +
           2 * (count.values + count.text + result.rowCount * count.row) +
           count.work);
+    // All that a first result takes, and any other one that is decoded anew.
+    const whole =
+      bytes +
+      (decode === undefined
+        ? count.values + count.text + count.work + result.rowCount * (count.row + ROW_WORK_BYTES)
+        : 0) +
+      (this.#keyed === null ? 0 : liveIndexBytes(result.rowCount));
+    // Updates come one after the other: the room for the largest is enough for each.
+    const update = Math.max(this.#account.headroom, whole);
+    if (this.#input === null) {
+      const reserve = () => this.#reserve(whole);
+      if (whole + reserve() > this.#limit - this.#account.used)
+        throw this.#refusal("live client decode", whole, reserve);
+    }
+    /** Refuses `more` that would stay in the room of later updates, which may grow a little too. */
+    const staying = (more: number) => {
+      if (
+        way === "leaves room" &&
+        this.#input !== null &&
+        this.#used + more > this.#settled &&
+        more > this.#limit - this.#account.used - update * (1 + GROWTH)
+      )
+        throw this.#refusal("live client decode", whole);
+    };
     if (!this.#allocate(bytes)) throw this.#refusal("live client decode", bytes);
     let retained = false;
     try {
       const last =
-        this.#input === null ? null : { input: this.#input, rows: this.#state.getSnapshot().rows };
+        this.#input === null || way === "anew"
+          ? null
+          : { input: this.#input, rows: this.#state.getSnapshot().rows };
       let open: (charge: Charge) => LiveRowSource<R>;
       if (decode === undefined) {
-        // Plain rows may stay the same objects over a reset; keyed ones never do.
-        const before = this.#keyed !== null && delivery.reset ? null : last;
         open = (charge) =>
-          new DeliveredRows<R>(input, count, before, this.#options.key ?? null, charge);
+          new DeliveredRows<R>(input, count, last, this.#options.key ?? null, charge);
       } else {
         // Plugins may mutate their rows and binary views. The admitted copy is separate
         // from the canonical Result and rebuilds its own dictionaries from complete frames.
@@ -590,7 +719,7 @@ export class LiveStore<R extends object = Row> {
       }
       if (!this.#current(token, signal)) return;
       const version = input.summary.lsn ?? 0;
-      let reset = delivery.reset;
+      let reset = delivery.reset || (way === "anew" && this.#keyed !== null);
       const changes: KeyChange[] = [];
       for (const effect of delivery.keyChanges) {
         if (effect.table !== this.#options.table) continue;
@@ -626,6 +755,7 @@ export class LiveStore<R extends object = Row> {
         this.#diagnostic = 0;
         this.#free(this.#retained + bytes - held);
         this.#retained = held;
+        this.#account.updates(this.#gcToken, whole);
         // Canonical labels/values remain raw even when the adapter changes R.
         this.#result = result as unknown as Result;
         this.#input = input;
@@ -637,6 +767,7 @@ export class LiveStore<R extends object = Row> {
         const reconciled = applyLiveRowSource(this.#keyed, open, version, {
           reset,
           keyChanges: changes,
+          staying: (more) => staying(more + kept - this.#retained - bytes),
         });
         const unchanged = reconciled === previous;
         previous = null;
@@ -678,8 +809,17 @@ export class LiveStore<R extends object = Row> {
           if (this.#current(token)) this.#settle();
           return;
         }
+        const places = kept + len * (source.rowBytes + ROW_PLACE_BYTES);
+        staying(
+          places +
+            this.#values.bytes +
+            delivered.sharedText +
+            delivered.values -
+            this.#retained -
+            bytes,
+        );
         this.#values.install(delivered, next, [], (row) => source.measure(row));
-        install(kept + len * (source.rowBytes + ROW_PLACE_BYTES) + this.#values.bytes);
+        install(places + this.#values.bytes);
         retained = true;
         this.#state.ready(
           allSame && !delivery.reset ? previous : Object.freeze(next),
@@ -714,8 +854,10 @@ export class LiveStore<R extends object = Row> {
     });
     this.#wait = { promise, resolve };
     try {
-      if (this.#handle === null) this.#start();
-      else if (this.#state.getSnapshot().status !== "loading") {
+      if (this.#handle === null) {
+        this.#unheld = false;
+        this.#start();
+      } else if (this.#state.getSnapshot().status !== "loading") {
         this.#refreshing = true;
         try {
           this.#handle.refresh();
@@ -825,6 +967,7 @@ export class LiveStore<R extends object = Row> {
       this.#free(this.#diagnostic);
       this.#diagnostic = 0;
       this.#gcToken.closed = true;
+      this.#account.updates(this.#gcToken, null);
       liveStoreGc?.unregister(this.#gcToken);
       this.#sql = "";
       this.#params = [];

@@ -28,7 +28,7 @@ Every major consumer in the engine is accounted under this one cap:
 - Live and flushing memtables
 - Decoded page and metadata caches
 - Active query operators (hash joins, grouped aggregations, sorts, window functions, JSON workspaces, and batch write buffers)
-- The encoded results that the worker keeps for live queries (at most a quarter of the cap)
+- New results of live queries until your page has them (at most a quarter of the cap)
 
 Once a query completes and transfers its `Result` to your app, those result buffers belong to your application code (not the engine's working cap).
 

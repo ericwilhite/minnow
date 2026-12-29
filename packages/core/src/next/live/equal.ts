@@ -1,12 +1,13 @@
 /**
  * Whether two results of one live query hold the same values. A commit that changes nothing the
- * query selects can still move a value to another place in the encoded frames, so equal bytes are
- * only the fast answer. Decodes nothing: the owner asks before it sends a result, the page before
- * it decodes one. The answer may be "different" for equal decimals when one of them needed wider
- * storage beside its neighbours: at worst a result is delivered once more.
+ * query selects can still move a value to another place in the encoded frames, so values are
+ * compared, not bytes. Decodes nothing: the page asks before it decodes a result. The answer may be
+ * "different" for equal decimals when one of them needed wider storage beside its neighbours: at
+ * worst a result is shown once more.
  */
 import type { FramePayload, WireFlat } from "../owner/frame.js";
 import type { WireColumnMeta } from "../owner/protocol.js";
+import { sameLiveValue } from "./rows.js";
 
 type Data = WireFlat["data"];
 type Validity = NonNullable<WireFlat["validity"]>;
@@ -16,50 +17,6 @@ type DecimalData = Extract<Data, { layout: "decimal" }>;
 export interface EncodedLiveResult {
   readonly columns: readonly WireColumnMeta[];
   readonly frames: readonly FramePayload[];
-}
-
-function bytesEqual(left: ArrayBufferView, right: ArrayBufferView): boolean {
-  if (left.constructor !== right.constructor || left.byteLength !== right.byteLength) return false;
-  const a =
-    left instanceof Uint8Array
-      ? left
-      : new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
-  const b =
-    right instanceof Uint8Array
-      ? right
-      : new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-/** The same plain data, field by field. */
-function equal(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (left === null || right === null || typeof left !== "object" || typeof right !== "object")
-    return false;
-  if (ArrayBuffer.isView(left)) {
-    return ArrayBuffer.isView(right) && bytesEqual(left, right);
-  }
-  if (ArrayBuffer.isView(right)) return false;
-  if (Array.isArray(left)) {
-    if (!Array.isArray(right) || left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i++) if (!equal(left[i], right[i])) return false;
-    return true;
-  }
-  if (Array.isArray(right)) return false;
-  const leftRec = left as Record<string, unknown>;
-  const rightRec = right as Record<string, unknown>;
-  let leftCount = 0;
-  for (const key in leftRec) {
-    if (!Object.hasOwn(leftRec, key)) continue;
-    leftCount++;
-    if (!Object.hasOwn(rightRec, key) || !equal(leftRec[key], rightRec[key])) return false;
-  }
-  let rightCount = 0;
-  for (const key in rightRec) {
-    if (Object.hasOwn(rightRec, key)) rightCount++;
-  }
-  return leftCount === rightCount;
 }
 
 const isValid = (validity: Validity | null, row: number): boolean =>
@@ -213,11 +170,10 @@ export class LiveRowComparer {
 }
 
 export const sameLiveColumns = (left: EncodedLiveResult, right: EncodedLiveResult): boolean =>
-  equal(left.columns, right.columns);
+  sameLiveValue(left.columns, right.columns);
 
 export function sameLiveResult(left: EncodedLiveResult, right: EncodedLiveResult): boolean {
   if (!sameLiveColumns(left, right)) return false;
-  if (equal(left.frames, right.frames)) return true;
   const count = (frames: readonly FramePayload[]) =>
     frames.reduce((rows, frame) => rows + frame.rowCount, 0);
   const rows = count(left.frames);

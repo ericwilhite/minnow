@@ -30,7 +30,8 @@
  *   and its per-subscription records lie in a cache nothing evicts. Two ways:
  *   - records no figure names (any outside holder the governor cannot see): the order counts them
  *     as finite: released, `s` is served; kept, the write path's wait for `s` beside them
- *     (`WritePathImpl.#admitBeside`) is refused 53200, deterministic, at once (its no-progress
+ *     (`WritePathImpl.#admitBeside`) is refused 53200, transient (memory/README.md, "The
+ *     refusal's label": it fits once the subscription closes), at once (its no-progress
  *     backstop), also beside a reader queued behind it that holds nothing (a second client's
  *     read must not turn the backstop off), and served once they go (no refusal beside a holder
  *     that does release);
@@ -371,7 +372,7 @@ async function scenario(
       if (before.live && records !== null) {
         // The subscription stays: its records come back. The order still counts them as finite,
         // so the write path's wait for what it says is servable waits for bytes nothing running
-        // will free: its backstop refuses it, deterministic, at once; never left waiting.
+        // will free: its backstop refuses it at once, to be tried again once they go; never left waiting.
         expect(records.charge(LIVE_RECORDS)).toBe(true);
         recordsHeld = LIVE_RECORDS;
         const sb = governor.servableNow(holdings);
@@ -390,7 +391,7 @@ async function scenario(
           expect(kept).toMatchObject({
             name: "MemoryAdmissionError",
             sqlState: "53200",
-            overCap: true,
+            overCap: false,
           });
           expect(performance.now() - started).toBeLessThan(2_000);
           reach.reach("a wait nothing running frees refused");
@@ -443,7 +444,7 @@ async function scenario(
           expect(besideReaders, `${String(sb)} bytes beside queued readers`).toMatchObject({
             name: "MemoryAdmissionError",
             sqlState: "53200",
-            overCap: true,
+            overCap: false,
           });
           expect(performance.now() - besideStarted).toBeLessThan(2_000);
           cancel.abort(new Error("done"));

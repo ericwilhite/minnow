@@ -1,6 +1,12 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
-import { ChangeFeed, CHANGE_FEED_BYTES, CHANGE_TABLE_LIMIT } from "../access/changes.js";
+import {
+  ChangeFeed,
+  CHANGE_FEED_BYTES,
+  CHANGE_TABLE_LIMIT,
+  REKEY_HISTORY_LIMIT,
+  type RekeyEffect,
+} from "../access/changes.js";
 import {
   autocommit,
   batch,
@@ -136,5 +142,40 @@ describe("native committed changes", () => {
     expect(bytes).toBe(CHANGE_FEED_BYTES);
     feed.close();
     expect(bytes).toBe(0);
+  });
+  it("tells whether a key may have moved in a commit it cannot name row by row", () => {
+    const feed = ChangeFeed.create({ allocate: () => true, free: () => undefined }, 0);
+    const effect = (keyChanged: boolean): RekeyEffect => ({
+      ...{ lsn: 0, tableId: 1, table: "t", fromRowId: 1, toRowId: 2, keyChanged },
+      ...{ kind: "update", bytes: 1, columns: [], from: [], to: [] },
+    });
+    let lsn = 0;
+    const commit = (liveRekeys: "reset" | "moved" | null | readonly RekeyEffect[]) => {
+      feed.prepare(++lsn, [{ kind: "deletes", tableId: 1, liveRekeys }]);
+      feed.install(lsn, lsn);
+      return feed.movedSince(lsn - 1);
+    };
+    const many = (keyChanged: boolean) =>
+      Array.from({ length: REKEY_HISTORY_LIMIT + 1 }, () => effect(keyChanged));
+    // Named one by one: `rekeysSince` tells it.
+    expect(commit([effect(true)])).toBe(false);
+    expect(feed.rekeysSince(0, 1).rekeys).toHaveLength(1);
+    expect(commit(many(false))).toBe(false);
+    // The history was dropped, and the first commit's move with it.
+    expect(feed.rekeysSince(0, 2)).toEqual({ reset: true, rekeys: [] });
+    expect(feed.movedSince(0)).toBe(true);
+    expect(feed.movedSince(1)).toBe(false);
+    expect(commit("reset")).toBe(false);
+    expect(commit(many(true))).toBe(true);
+    expect(commit("moved")).toBe(true);
+    expect(commit(null)).toBe(true);
+    // Commit by commit, until the first one no longer fits.
+    const before = lsn;
+    commit([effect(true)]);
+    for (let n = 0; n < REKEY_HISTORY_LIMIT; n++) expect(commit([effect(false)])).toBe(false);
+    expect(feed.rekeysSince(before, lsn).reset).toBe(true);
+    expect(feed.movedSince(before)).toBe(true);
+    expect(feed.movedSince(before + 1)).toBe(false);
+    feed.close();
   });
 });

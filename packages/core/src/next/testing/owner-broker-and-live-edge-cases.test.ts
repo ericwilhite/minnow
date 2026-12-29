@@ -379,7 +379,7 @@ describe("LiveRuntime 0-row durability and unchanged-sweep watermark advancement
       if (triggerDeleteAtLsn !== null && !probedIntercepted && lsn >= triggerDeleteAtLsn) {
         probedIntercepted = true;
         // Resolve the probed LSN wait ONLY AFTER a second commit (DELETE) lands at snapshotLsn = lsn + 1,
-        // while holding engine.durable(lsn + 1). The cohort pins its snapshot AFTER this await, so
+        // while holding engine.durable(lsn + 1). The run pins its snapshot AFTER this await, so
         // snapshotLsn > probedLsn and the query returns 0 rows. Only the 0-row snapshotLsn durability
         // check waits for lsn + 1.
         holdSnapshotLsn = lsn + 1;

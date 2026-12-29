@@ -77,22 +77,6 @@ export class ReservedGrant implements Grant {
       true,
     );
   }
-  /** A terminal result frame may move its ordinary fixed allocation to a retention cache.
-   * Progress and mixed accounts remain nontransferable; a refusal changes no ownership. */
-  adopt(take: (source: Grant, bytes: number) => boolean, bytes: number): boolean {
-    if (
-      this.#closed ||
-      bytes > this.#used ||
-      this.extra.allocated !== 0 ||
-      (this.progress?.budget.allocated ?? 0) !== 0 ||
-      this.#loaned !== 0
-    )
-      return false;
-    if (!take(this.fixed, bytes)) return false;
-    this.#used -= bytes;
-    this.#credit -= bytes;
-    return true;
-  }
   get label(): string {
     return this.extra.label;
   }

@@ -38,6 +38,7 @@ import {
   type LentHoldings,
   type Loan,
   type MemoryGovernor,
+  type NativeGrantGroupOptions,
   type StatementHoldings,
 } from "../memory/governor.js";
 import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
@@ -113,6 +114,8 @@ function progressCopies(rel: OperatorIdentity): number {
 /** Operators that borrow the memory of one row that does not fit their buffers. */
 const STEP_OPERATORS = ["sort", "aggregate", "join", "window", "setOp", "modify", "jsonRows"];
 
+/** One grant of an admission. */
+type AdmissionPart = NativeGrantGroupOptions["grants"][number];
 /** Bytes of values that an aggregate's input expressions make, beyond the sources' own. */
 export interface ExpressionEnvelope {
   readonly bytes: number;
@@ -389,6 +392,8 @@ export class QueryRuntime {
   readonly profiles = new Map<number, MutableOperatorProfile>();
   #operatorGrants: Map<number, Grant[]> | null = null;
   readonly #grants: Grant[] = [];
+  /** The room for the rows its caller keeps, once admitted. */
+  #resultRoom: Grant | null = null;
   #dispose: Array<() => MaybePromise<void>> | null = null;
   #aborters: Array<(reason: unknown) => void> | null = null;
   #aborted = false;
@@ -800,6 +805,63 @@ export class QueryRuntime {
   get sizingBytes(): number {
     const governor = this.request.governor;
     return Math.min(governor.capBytes, governor.sizingBytes ?? governor.capBytes);
+  }
+  /** The room its caller wants beside the plan (`ResultRoom`): nothing once it was granted. */
+  get resultRoomWanted(): number {
+    return this.#resultRoom === null ? (this.request.resultRoom?.bytes ?? 0) : 0;
+  }
+  /**
+   * The most that admission can ever grant this plan: the cap less lifetime holdings, what its
+   * statement keeps, and the room its caller wants.
+   */
+  servableBytes(): number {
+    return (
+      Math.min(
+        this.sizingBytes,
+        this.request.governor.servableNow?.(this.waitingHoldings(), true) ?? Infinity,
+      ) - this.resultRoomWanted
+    );
+  }
+  /** The part of an admission that asks for that room beside the `plan` bytes; null for none. */
+  #resultRoomPart(plan: number): AdmissionPart | null {
+    const wanted = this.resultRoomWanted;
+    if (wanted === 0) {
+      this.#cutResultRoom(plan);
+      return null;
+    }
+    const servable =
+      this.request.governor.servableNow?.(this.waitingHoldings(), true) ??
+      this.request.governor.capBytes;
+    // Not to the last byte: what is held for good can still grow a little while it waits.
+    const most = servable - plan - Math.ceil(servable / 64);
+    return {
+      label: `query#${String(this.request.queryId)}/result/room`,
+      minimumBytes: Math.max(0, Math.min(wanted, most)),
+      spillable: false,
+    };
+  }
+  /** The caller has the room from here on. It stays held while this plan waits. */
+  #grantResultRoom(room: Grant): void {
+    this.#resultRoom = room;
+    this.#meter(room);
+    this.request.resultRoom?.granted(room);
+  }
+  /**
+   * Gives back what the plan lacks of `bytes` that it asks for beside the room: a later phase can
+   * need more than the first, which the room was cut to, and nothing else will make space for it.
+   */
+  #cutResultRoom(bytes: number): void {
+    const room = this.#resultRoom;
+    if (room === null) return;
+    const unused = room.held - room.allocated,
+      servable = this.request.governor.servableNow?.(this.waitingHoldings(), true) ?? Infinity,
+      missing = bytes - servable;
+    if (missing > 0 && unused > 0)
+      room.release(Math.min(unused, missing + Math.ceil((servable + room.held) / 64)));
+  }
+  /** Its caller has nothing in the room, and this plan never gives it anything (`ResultRoom`). */
+  closeResultRoom(): void {
+    this.#resultRoom?.close();
   }
   #growthRoom(): number {
     return Math.max(
@@ -1954,7 +2016,7 @@ export class QueryRuntime {
         ? this.#resultLanes(effectiveLogical, effectiveLargest, effectiveSlotBytes ?? [])
         : { window: this.#leastResult, progress: 0 };
     const prefix = `query#${String(this.request.queryId)}`;
-    const parts: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [];
+    const parts: AdmissionPart[] = [];
     const add = (label: string, minimumBytes: number, spillable = false) => {
       const index = parts.length;
       parts.push({ label: `${prefix}/${label}`, minimumBytes, spillable });
@@ -2051,6 +2113,10 @@ export class QueryRuntime {
     });
     const poolPart =
       turns === null || byNode === null ? null : add("operators", turns.peak(byNode));
+    const roomPart = this.#resultRoomPart(
+      parts.reduce((sum, { minimumBytes }) => sum + minimumBytes, 0),
+    );
+    if (roomPart !== null) parts.push(roomPart);
     const resultSaving =
       this.#resultProgressOverride === null
         ? Math.max(
@@ -2082,7 +2148,14 @@ export class QueryRuntime {
       this.dispose(() => {
         for (const grant of grants) if (!retained.has(grant)) grant.close();
       });
-      for (const grant of grants) this.#meter(grant, undefined, true, grant === grants.at(-1));
+      const room = roomPart === null ? undefined : grants[parts.length - 1];
+      const own = room === undefined ? grants : grants.slice(0, -1);
+      for (const grant of own)
+        this.#meter(grant, undefined, true, room === undefined && grant === own.at(-1));
+      if (room !== undefined) {
+        retained.add(room);
+        this.#grantResultRoom(room);
+      }
       const governor = baseGovernor(this.governor);
       const pool =
         turns === null ||
@@ -2252,15 +2325,18 @@ export class QueryRuntime {
   }
 
   #admitFastWorkingSet(
-    grantsSpec: ReadonlyArray<{ label: string; minimumBytes: number; spillable: boolean }>,
+    plan: readonly AdmissionPart[],
     includesProgress: boolean,
     install: (grants: readonly Grant[]) => void,
   ): MaybePromise<void> {
     const prefix = `query#${String(this.request.queryId)}`;
+    const roomPart = this.#resultRoomPart(
+      plan.reduce((sum, { minimumBytes }) => sum + minimumBytes, 0),
+    );
     const started = performance.now();
     const admitted = admitWorkingSet(this.governor, {
       label: `${prefix}/fixed-buffers`,
-      grants: grantsSpec,
+      grants: roomPart === null ? plan : [...plan, roomPart],
       includesProgress,
       signal: this.signal,
       holdings: () => this.heldWhileWaiting(),
@@ -2271,6 +2347,8 @@ export class QueryRuntime {
         this.signal.throwIfAborted();
         throw new TypeError("admission completed after query disposal");
       }
+      const room = grants[plan.length];
+      if (room !== undefined) this.#grantResultRoom(room);
       install(grants);
     };
     const reserved =
@@ -2288,6 +2366,7 @@ export class QueryRuntime {
     if (
       !this.isAborted &&
       !this.#closed &&
+      this.resultRoomWanted === 0 &&
       Number.isSafeInteger(resultBytes) &&
       resultBytes >= 0 &&
       resultBytes <= this.governor.capBytes - this.governor.reserveBytes
@@ -2321,6 +2400,7 @@ export class QueryRuntime {
     if (
       !this.isAborted &&
       !this.#closed &&
+      this.resultRoomWanted === 0 &&
       Number.isSafeInteger(scratchBytes) &&
       scratchBytes >= 0 &&
       (!atomic || (Number.isSafeInteger(resultBytes) && resultBytes >= 0))
@@ -2389,7 +2469,7 @@ export class QueryRuntime {
         }
       }
     }
-    const grantsSpec: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [
+    const grantsSpec: AdmissionPart[] = [
       { label: `${prefix}/fast-scratch`, minimumBytes: scratchBytes, spillable: false },
     ];
     if (atomic) {
@@ -2647,6 +2727,7 @@ export class QueryRuntime {
     };
     const immediate = governor.tryAdmit(options);
     if (immediate !== null) return this.#adopt(immediate, rel);
+    this.#cutResultRoom(options.minimumBytes);
     const start = performance.now();
     // The plan's reservation covers most operators. The rest (an operator inside a recursive CTE
     // once a later phase runs, `Phases` in exec/plan.ts) are admitted beside what it already
@@ -2847,6 +2928,7 @@ export class QueryRuntime {
             this.#sourceRecipes.delete(tableId);
           }
       }
+      if (this.#resultRoom !== null) this.#grants.push(this.#resultRoom);
       if (this.#recipeGrants !== null) {
         for (const grant of this.#recipeGrants) this.#grants.push(grant);
       }
@@ -3563,6 +3645,15 @@ export class QueryExecution implements Execution {
     return runtime;
   }
 
+  /**
+   * Ends an attempt that has not succeeded. Whatever comes after it (another attempt, or the read
+   * once more when others have ended: owner/starting-over.ts) waits beside nothing that it held.
+   */
+  #abandon(runtime: QueryRuntime, reason: unknown): void {
+    runtime.abort(reason);
+    if (!this.results.offered) runtime.closeResultRoom();
+  }
+
   /** One preparation attempt; a would-wait restarts it from scratch (exec/preparation.ts). */
   #attempt(program: Program): MaybePromise<void> {
     const runtime = this.#runtime,
@@ -3598,7 +3689,7 @@ export class QueryExecution implements Execution {
     )
       throw refusal;
     this.#first.add(slot);
-    runtime.abort(RESTART);
+    this.#abandon(runtime, RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     this.#sink.abort(RESTART);
@@ -3647,13 +3738,14 @@ export class QueryExecution implements Execution {
       this.#restarts = 0;
     } else this.#restarts++;
     checkRetries(`query#${String(this.request.queryId)} preparation`, this.#restarts);
-    runtime.abort(RESTART);
+    this.#abandon(runtime, RESTART);
     await runtime.close();
     if (this.#controller !== null) await sizingSettled(this.#controller.signal);
     const view = runtime.view;
     const regrow = () => preparation.regrow(error, this.#signal(), () => this.#beside(view));
-    // The plans computed first need the room that the credit would hold.
+    // The plans computed first need the room that the credit holds.
     if (this.#first.size === 0) await regrow();
+    else preparation.returnCredit();
     const fresh = this.#newRuntime();
     fresh.computeFirst(this.#first, regrow);
     this.#runtime = fresh;
@@ -3854,7 +3946,7 @@ export class QueryExecution implements Execution {
     if (!this.#aborted) this.#abortSignal(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();
-    this.#runtime?.abort(error);
+    if (this.#runtime !== null) this.#abandon(this.#runtime, error);
     this.request.statement?.rollback();
     this.#sink?.abort(error);
     if (this.#cancelled) this.results.cancel(error);
@@ -3923,12 +4015,14 @@ export function initPlanRequest(
     input: _dropInput,
     statement: _dropStatement,
     snapshot: _dropSnapshot,
+    resultRoom: _dropResultRoom,
     ...baseRequest
   } = parent.request;
   void _dropRowRules;
   void _dropInput;
   void _dropStatement;
   void _dropSnapshot;
+  void _dropResultRoom;
   const subParameters: Array<ExecuteRequest["parameters"][number]> = [];
   for (const parentSlot of referencedSlots) {
     if (parentSlot < parent.plan.placeholderCount) {
@@ -4111,8 +4205,10 @@ export async function runInnerPlan(
         checkRetries(`${label} preparation`, restarts);
         await stop(error);
         await settled();
-        if (first.size > 0) waited = error;
-        else await preparation.regrow(error, parent.signal, holdings);
+        if (first.size > 0) {
+          preparation.returnCredit();
+          waited = error;
+        } else await preparation.regrow(error, parent.signal, holdings);
       }
     }
     preparation?.close();

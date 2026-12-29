@@ -397,6 +397,7 @@ import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
 import {
   GroupDeletes,
+  groupDeletedCount,
   groupDeletions,
   groupHasDeletesAfter,
   ReaderRegistry,
@@ -8483,7 +8484,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let rowCount = state.view.groups.liveRowCount;
     const changed = new Set<number>(state.view.groupDeletes.byGroup.keys());
     for (const groupId of state.view.groupSources.keys()) changed.add(groupId);
-    for (const groupId of changed) rowCount -= groupDeletions(state.view, groupId, MAX_LSN).length;
+    for (const groupId of changed) rowCount -= groupDeletedCount(state.view, groupId, MAX_LSN);
     for (const memtable of state.view.memtables)
       rowCount += memtable.rowCount - memtable.deletions.size;
     const totals = this.#summaries.get(tableId);

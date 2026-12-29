@@ -4666,13 +4666,15 @@ export const LIVE_LIFECYCLE_REACH = [
   "unknown proof widens globally",
   "recovered proof excludes unaffected tables",
   "refusal passed unheard",
+  "refusal told beside a result",
   "refusal told once",
+  "refusal with nothing else running",
+  "error waits for room",
   "scratch oracle after commits",
   "zero charges",
 ] as const;
 
 export const LIVE_ERROR_REACH = [
-  "error baseline evictable",
   "diagnostic admission retirement",
   "one unacknowledged error",
   "error burst coalesced",
@@ -4715,16 +4717,15 @@ export const LIVE_RUNTIME_REACH = [
 ] as const;
 
 export const LIVE_ADMISSION_CLOSE_REACH = [
-  "cohort durability",
+  "commit durability",
   "begin",
+  "room",
   "next frame",
   "next end",
   "frame durability",
-  "adoption",
   "done",
   "cleaned",
   "dependencies",
-  "history",
   "copy",
   "deliver",
   "handle",
@@ -6968,6 +6969,7 @@ export const START_OVER_REACH = [
   "joined to groups",
   "joined on computed values",
   "a wide parameter",
+  "room for the rows",
 ] as const;
 
 /** What plan-minimum-pglite.test.ts must reach: plans of many operators, by what they are made of. */
