@@ -5890,6 +5890,9 @@ export const PAGE_SUBQUERIES_REACH = [
   "tried and too few",
 ] as const;
 
+/** Attempts at a page that find no memory for a scan (next/testing/page-joins-pglite.test.ts). */
+export const PAGE_REFUSED_SCANS_REACH = ["no scan", "a small part looked up", "ended"] as const;
+
 /** The first rows of each key, read from an index's ends (next/testing/key-ends-pglite.test.ts). */
 export const KEY_ENDS_REACH = [
   "left lateral",

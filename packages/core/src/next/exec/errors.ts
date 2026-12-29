@@ -134,3 +134,9 @@ export class DatetimeOverflowError extends ExecutionError {
     this.name = "DatetimeOverflowError";
   }
 }
+
+/**
+ * A plan that nothing needs (`QueryRuntime.optional`) has too little memory to scan a table, and
+ * would look up a large part of its rows one by one.
+ */
+export class ScanRefused extends Error {}
