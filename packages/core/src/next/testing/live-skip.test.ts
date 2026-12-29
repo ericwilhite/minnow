@@ -477,12 +477,19 @@ describe("live-query runtime skip", () => {
           );
         }
 
-        // Once current again, an unrelated commit skips normally.
+        // Once current again, an unrelated commit skips normally, and the result at rest matches
+        // a fresh read.
         live.resetSkipStats();
         await db.execute("UPDATE t SET v = 8 WHERE id = 99999");
         await waitIdle();
         expect(live.skipStats.skipped).toBe(1);
         expect(live.skipStats.ran).toBe(0);
+        const fresh = (
+          await db.query<{ id: number; v: number; pad: string }>(
+            "SELECT id, v, pad FROM t WHERE g = 1 ORDER BY id",
+          )
+        ).rows();
+        expect(readyRows(q)).toEqual(fresh);
       } finally {
         await q.close();
       }
@@ -543,12 +550,18 @@ describe("live-query runtime skip", () => {
         expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
         expect(live.stats.runs).toBe(runsBefore);
 
-        // Shrink back so q fits again, advance past the rest window, and verify recovery.
+        // Shrink back so q fits again, advance past the rest window, and verify recovery matches
+        // a fresh read.
         await db.execute("DELETE FROM t WHERE id > 50 AND g = 1");
-        ahead += 65_000;
+        ahead += 605_000;
         await until(() => q.getSnapshot().status === "ready");
         await waitQuiet(active);
-        expect(readyRows(q)).toHaveLength(50);
+        const fresh = (
+          await db.query<{ id: number; pad: string }>(
+            "SELECT id, pad FROM t WHERE g = 1 ORDER BY id",
+          )
+        ).rows();
+        expect(readyRows(q)).toEqual(fresh);
       } finally {
         await q.close();
       }
@@ -778,6 +791,10 @@ describe("live-query runtime skip", () => {
             q.getSnapshot().rows[0]?.v === 11,
         );
         expect(live.stats.runs).toBe(runsDuring1);
+        const fresh1 = (
+          await db.query<{ id: number; v: number }>("SELECT id, v FROM t WHERE g = 1 ORDER BY id")
+        ).rows();
+        expect(readyRows(q)).toEqual(fresh1);
 
         // 2. A matching commit during Run 2 MUST dirty q so a follow-up run delivers the new row.
         let run2Entered = false;
@@ -802,6 +819,10 @@ describe("live-query runtime skip", () => {
             live.stats.waiting === 0 &&
             q.getSnapshot().rows[0]?.v === 13,
         );
+        const fresh2 = (
+          await db.query<{ id: number; v: number }>("SELECT id, v FROM t WHERE g = 1 ORDER BY id")
+        ).rows();
+        expect(readyRows(q)).toEqual(fresh2);
         expect(readyRows(q)).toEqual([{ id: 1, v: 13 }]);
       } finally {
         releaseGate();
