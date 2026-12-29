@@ -7231,14 +7231,16 @@ export const GROUPING_SET_SUBQUERY_REACH = [
   "a scalar subquery in the SELECT list",
 ] as const;
 
-/** Step-down (`smaller(runtime, sink)`) after `computeFirst` over wide Top-N & expanding plans (`stepdown-compute-first-pglite.test.ts`). */
+/** Step-down (`smaller(runtime, sink)`) after `computeFirst` over wide Top-N & expanding plans (`stepdown-compute-first-pglite.test.ts`). Every state requires a counted step-down. */
 export const STEPDOWN_COMPUTE_FIRST_REACH = [
   "subquery computed first, then stepped down on the same runtime",
   "late-sort step-down after computeFirst",
   "spooled step-down after computeFirst",
+  "nested-topn scalar subquery",
+  "ALL(ARRAY(subquery)) over wide Top-N",
+  "string_agg subquery over wide Top-N",
+  "ARRAY subquery in SELECT over wide Top-N",
   "two subqueries over wide Top-N",
   "materialized CTE self-join with subquery",
-  "ALL(ARRAY(subquery)) over wide Top-N",
   "large ARRAY subquery at 80..100 MiB",
-  "legitimate many-subquery query",
 ] as const;

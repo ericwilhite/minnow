@@ -30,7 +30,6 @@ import { drive, type Operator, type PushResult, type Transfer } from "./pipeline
 import { reclaimingReader } from "./reclaim-reader.js";
 import { chunkReads, directChunkReads, type ChunkReads } from "./scan.js";
 import type { SpaceReader } from "../access/space.js";
-import type { ByteCharge } from "../vector/varlen.js";
 import { ownedController, withLinkedSignal } from "../signals.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
 import { TableScan, type TableScanOptions } from "./table-scan.js";
@@ -448,12 +447,22 @@ export class LateFetchOperator implements Operator {
       while (fastChunkRows < count && fastChunkRows < BATCH_ROWS) fastChunkRows <<= 1;
       const allColIndices = Array.from({ length: context.types.length }, (_, i) => i);
       const restoreSortMin = sortMinimumBytes([...context.types, ORDINAL_TYPE]);
+      // While rows are collected, the sort they may still have to go to keeps its minimum: it is
+      // allocated, since a grant's `held` also counts bytes that only its loans may use.
+      let sortRoomKept = false;
+      const keepSortRoom = (): boolean =>
+        (sortRoomKept ||= context.restoreGrant.allocate(restoreSortMin));
+      const handOverSortRoom = (): void => {
+        if (sortRoomKept) context.restoreGrant.free(restoreSortMin);
+        sortRoomKept = false;
+      };
       const closeFastStores = (): void => {
-        const had = collected !== null || reordered !== null;
+        const had = collected !== null || reordered !== null || sortRoomKept;
         collected?.close();
         collected = null;
         reordered?.close();
         reordered = null;
+        handOverSortRoom();
         if (had) {
           const unused =
             context.restoreGrant.held -
@@ -463,21 +472,9 @@ export class LateFetchOperator implements Operator {
           if (unused > 0) context.restoreGrant.release(unused);
         }
       };
-      // Multi-batch collection may need to drain into `ensureSort()` while still open, so keep
-      // `restoreSortMin` headroom in `restoreGrant` (growing the grant if needed before allocating).
-      const collectedCharge: ByteCharge = {
-        allocate(bytes) {
-          const need =
-            bytes + restoreSortMin - (context.restoreGrant.held - context.restoreGrant.allocated);
-          if (need > 0 && !context.restoreGrant.tryGrow(need)) return false;
-          return context.restoreGrant.allocate(bytes);
-        },
-        free(bytes) {
-          context.restoreGrant.free(bytes);
-        },
-      };
       const ensureSort = (): SortOperator => {
         if (sort === null) {
+          handOverSortRoom();
           sort = new SortOperator(
             {
               types: [...context.types, ORDINAL_TYPE],
@@ -623,10 +620,10 @@ export class LateFetchOperator implements Operator {
                 return pushed;
               }
               store.close();
-            } else {
+            } else if (keepSortRoom()) {
               const store =
                 collected ??
-                (collected = new ColumnStore(context.types, collectedCharge, {
+                (collected = new ColumnStore(context.types, context.restoreGrant, {
                   chunkRows: fastChunkRows,
                   varlenBytes: 256,
                 }));
@@ -689,7 +686,7 @@ export class LateFetchOperator implements Operator {
               }
               inv[rank] = k;
             }
-            const dst = new ColumnStore(context.types, collectedCharge, {
+            const dst = new ColumnStore(context.types, context.restoreGrant, {
               chunkRows: fastChunkRows,
               varlenBytes: 256,
             });
