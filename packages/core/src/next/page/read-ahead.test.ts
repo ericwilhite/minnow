@@ -235,4 +235,20 @@ describe("ReadAhead", () => {
     await expect(ahead.read(() => blobs(4, KIB))).rejects.toBe(failure);
     expect(state.used).toBe(0);
   });
+
+  it("reads each missing blob once when wanted() names duplicates and counts it once toward the slab limit", async () => {
+    const { space, reads } = store();
+    const { state, admit } = memory(Infinity);
+    const ahead = new ReadAhead(space, { signal, admit });
+    const refs = blobs(4, 256 * KIB);
+    const [a, b, c, d] = refs;
+    if (!a || !b || !c || !d) throw new Error("missing refs");
+    await ahead.read(() => [a, b, a, b, c, d, c]);
+    // 4 distinct 256 KiB blobs = 1 MiB (MAX_SLAB); counting duplicates would truncate before d.
+    expect(reads).toEqual([4]);
+    expect(state.asked).toEqual([MAX_SLAB]);
+    for (const ref of refs) expect(ahead.peek(ref)).not.toBeNull();
+    ahead.drop();
+    expect(state.used).toBe(0);
+  });
 });

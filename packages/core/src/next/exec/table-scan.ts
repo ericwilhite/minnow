@@ -3118,6 +3118,7 @@ export class TableScan implements BatchSource {
       let totalCount = kept;
       let coalescedTo = to;
       const end = this.#locatorRun?.to ?? group.segment.rowCount;
+      const keyPages = at(group.columns, topN.column).pages;
       const canCoalesce =
         !group.anyLarge &&
         this.#options.filter === null &&
@@ -3126,77 +3127,127 @@ export class TableScan implements BatchSource {
         coalescedTo < end;
       if (canCoalesce) {
         const cap = Math.min(BATCH_ROWS, this.#options.rowsNeeded?.() ?? BATCH_ROWS, 32);
-        const keyPages = at(group.columns, topN.column).pages;
         const intervalRows = this.#intervalRows;
         const nextSurvivors = this.#positions;
-        while (totalCount < cap && coalescedTo < end && !this.#clock.due(this.#interval)) {
-          const nextFrom = coalescedTo;
-          const nextTo = Math.min(nextFrom + intervalRows, end);
-          const nextSpan = nextTo - nextFrom;
-          if (keyPages?.pageEntry !== undefined) {
-            const [firstPage, stopPage] = keyPages.pagesInRange(nextFrom, nextTo);
-            if (stopPage - firstPage > 1) this.stats.topNMultiPageBatches += 1;
-            let mayMatch = false;
-            for (let p = firstPage; p < stopPage; p++) {
-              const entry = keyPages.pageEntry(p);
-              if (topN.gate.mayMatchStats(entry.rowCount, entry.nullCount, entry.min, entry.max)) {
-                mayMatch = true;
-                break;
+        const keepKeyPages =
+          keyPages === null ? null : new Set(keyPages.pagesForRows(survivors, 0, kept));
+        const totalKeyPages =
+          keyPages === null ? 0 : keyPages.pagesInRange(0, keyPages.rowCount)[1];
+        let keyReleaseFrom = keyPages === null ? 0 : keyPages.pagesInRange(from, from + 1)[0];
+        const releaseEmptyKeyPages = (upToRow: number | null): void => {
+          if (keyPages === null || keepKeyPages === null) return;
+          let extra: number[] | null = null;
+          let p = upToRow === null ? 0 : keyReleaseFrom;
+          for (; p < totalKeyPages; p++) {
+            if (upToRow !== null) {
+              const entry = keyPages.pageEntry?.(p);
+              if (entry === undefined || entry.firstRow + entry.rowCount > upToRow) break;
+            }
+            if (!keepKeyPages.has(p) && keyPages.isLoaded(p)) (extra ??= []).push(p);
+          }
+          if (upToRow !== null) keyReleaseFrom = p;
+          if (extra !== null) {
+            keyPages.release(extra);
+            group.releasedThrough[topN.column] = 0;
+            group.releaseAt[topN.column] = -1;
+          }
+        };
+        try {
+          while (totalCount < cap && coalescedTo < end && !this.#clock.due(this.#interval)) {
+            const nextFrom = coalescedTo;
+            const nextTo = Math.min(nextFrom + intervalRows, end);
+            const nextSpan = nextTo - nextFrom;
+            if (keyPages?.pageEntry !== undefined) {
+              const [firstPage, stopPage] = keyPages.pagesInRange(nextFrom, nextTo);
+              if (stopPage - firstPage > 1) this.stats.topNMultiPageBatches += 1;
+              let mayMatch = false;
+              for (let p = firstPage; p < stopPage; p++) {
+                const entry = keyPages.pageEntry(p);
+                if (
+                  topN.gate.mayMatchStats(entry.rowCount, entry.nullCount, entry.min, entry.max)
+                ) {
+                  mayMatch = true;
+                  break;
+                }
+              }
+              if (!mayMatch) {
+                this.stats.pagesPruned += stopPage - firstPage;
+                coalescedTo = nextTo;
+                group.from = coalescedTo;
+                releaseEmptyKeyPages(nextTo);
+                continue;
               }
             }
-            if (!mayMatch) {
-              this.stats.pagesPruned += stopPage - firstPage;
-              coalescedTo = nextTo;
-              group.from = coalescedTo;
-              continue;
+            try {
+              yield* this.#loadPagesFor(
+                group,
+                { from: nextFrom, to: nextTo },
+                keyCols,
+                false,
+                aheadDense,
+              );
+            } catch (error) {
+              if (!stepRefused(error)) throw error;
+              break;
             }
-          }
-          try {
-            yield* this.#loadPagesFor(
+            if (
+              this.#bytesForCols(group, { from: nextFrom, to: nextTo }, keyCols) > this.#target ||
+              !this.#prepayCols(group, { from: nextFrom, to: nextTo }, keyCols)
+            ) {
+              break;
+            }
+            yield* this.#decode(
               group,
               { from: nextFrom, to: nextTo },
               keyCols,
-              false,
-              aheadDense,
+              columns,
+              undefined,
+              true,
             );
-          } catch (error) {
-            if (!stepRefused(error)) throw error;
-            break;
+            let nextSelRows: Uint16Array | null = null;
+            let nextCount = nextSpan;
+            if (group.deletions !== null) {
+              group.deletions.liveRows(nextFrom, nextSpan, null, this.#live);
+              nextCount = this.#live.count;
+              nextSelRows = this.#live.rows;
+            }
+            const nextKept =
+              nextCount === 0
+                ? 0
+                : topN.gate.filter(at(columns, topN.column), nextSelRows, nextCount, nextSurvivors);
+            if (nextKept >= nextSpan * DENSE_SELECTION) break;
+            if (totalCount + nextKept > cap) break;
+            for (let k = 0; k < nextKept; k++)
+              survivors[totalCount + k] = nextFrom + (nextSurvivors[k] ?? 0);
+            if (!group.oneInterval && nextKept > 0 && keyPages !== null && keepKeyPages !== null) {
+              for (const p of keyPages.pagesForRows(survivors, totalCount, totalCount + nextKept))
+                keepKeyPages.add(p);
+            }
+            totalCount += nextKept;
+            coalescedTo = nextTo;
+            group.from = coalescedTo;
+            releaseEmptyKeyPages(nextTo);
           }
-          if (
-            this.#bytesForCols(group, { from: nextFrom, to: nextTo }, keyCols) > this.#target ||
-            !this.#prepayCols(group, { from: nextFrom, to: nextTo }, keyCols)
-          ) {
-            break;
-          }
-          yield* this.#decode(
-            group,
-            { from: nextFrom, to: nextTo },
-            keyCols,
-            columns,
-            undefined,
-            true,
-          );
-          let nextSelRows: Uint16Array | null = null;
-          let nextCount = nextSpan;
-          if (group.deletions !== null) {
-            group.deletions.liveRows(nextFrom, nextSpan, null, this.#live);
-            nextCount = this.#live.count;
-            nextSelRows = this.#live.rows;
-          }
-          const nextKept =
-            nextCount === 0
-              ? 0
-              : topN.gate.filter(at(columns, topN.column), nextSelRows, nextCount, nextSurvivors);
-          if (nextKept >= nextSpan * DENSE_SELECTION) break;
-          if (totalCount + nextKept > cap) break;
-          for (let k = 0; k < nextKept; k++)
-            survivors[totalCount + k] = nextFrom + (nextSurvivors[k] ?? 0);
-          totalCount += nextKept;
-          coalescedTo = nextTo;
-          group.from = coalescedTo;
+        } finally {
+          releaseEmptyKeyPages(null);
         }
       }
+      const releaseOutsideFirstInterval = (): void => {
+        for (let c = 0; c < group.columns.length; c++) {
+          const pages = at(group.columns, c).pages;
+          if (pages === null) continue;
+          const keep = new Set(pages.pagesForRows(survivors, 0, kept));
+          const [, totalPages] = pages.pagesInRange(0, pages.rowCount);
+          let extra: number[] | null = null;
+          for (let p = 0; p < totalPages; p++) {
+            if (!keep.has(p) && pages.isLoaded(p)) (extra ??= []).push(p);
+          }
+          if (extra !== null) pages.release(extra);
+          group.releasedThrough[c] = 0;
+          group.releaseAt[c] = -1;
+        }
+        group.oneInterval = true;
+      };
       const spec = specForRows(survivors, totalCount);
       let loadedOther = !(group.oneInterval && totalCount > kept);
       if (loadedOther) {
@@ -3205,39 +3256,31 @@ export class TableScan implements BatchSource {
         } catch (error) {
           if (!stepRefused(error) || totalCount === kept) throw error;
           loadedOther = false;
-          for (let c = 0; c < group.columns.length; c++) {
-            const pages = at(group.columns, c).pages;
-            if (pages === null) continue;
-            const keep = new Set(pages.pagesForRows(survivors, 0, kept));
-            const [, totalPages] = pages.pagesInRange(0, pages.rowCount);
-            let extra: number[] | null = null;
-            for (let p = 0; p < totalPages; p++) {
-              if (!keep.has(p) && pages.isLoaded(p)) (extra ??= []).push(p);
-            }
-            if (extra !== null) pages.release(extra);
-            group.releasedThrough[c] = 0;
-            group.releaseAt[c] = -1;
-          }
-          group.oneInterval = true;
+          releaseOutsideFirstInterval();
         }
       }
-      if (
-        loadedOther &&
-        this.#bytesFor(group, spec) <= this.#target &&
-        (yield* this.#prepay(group, spec))
-      ) {
-        yield* this.#decode(group, spec, this.#all, columns, owned, true);
-        this.stats.gatherBatches += 1;
-        return {
-          done: true,
-          item: {
-            batch: this.#withLocators(
-              { length: totalCount, columns, selection: null },
-              group,
-              (k) => survivors[k] ?? 0,
-            ),
-          },
-        };
+      if (loadedOther) {
+        const fitsTarget = this.#bytesFor(group, spec) <= this.#target;
+        if (fitsTarget && (yield* this.#prepay(group, spec))) {
+          yield* this.#decode(group, spec, this.#all, columns, owned, true);
+          this.stats.gatherBatches += 1;
+          return {
+            done: true,
+            item: {
+              batch: this.#withLocators(
+                { length: totalCount, columns, selection: null },
+                group,
+                (k) => survivors[k] ?? 0,
+              ),
+            },
+          };
+        }
+        if (totalCount > kept) {
+          const firstWs = fitsTarget ? null : this.#workingSet(group, specForRows(survivors, kept));
+          if (fitsTarget || (firstWs !== null && !this.#memory.prepay(firstWs.input))) {
+            releaseOutsideFirstInterval();
+          }
+        }
       }
       positions.set(survivors.subarray(0, totalCount));
       group.pendingCount = totalCount;

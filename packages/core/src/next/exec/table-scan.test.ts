@@ -36,6 +36,7 @@ import { ChunkReader } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteBudget, SpaceReader } from "../access/space.js";
+import { blobAddress } from "../storage/extents.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   F64,
@@ -629,11 +630,13 @@ describe("table scan: pushdown, gather and late materialization never change the
     };
     const stored = space.view({ cache: false });
     let reads = 0;
+    let duplicateRefs = 0;
     const pages: SpaceReader = {
       transactionalReads: true,
       peek: () => null,
       read(refs, options) {
         reads++;
+        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
         return stored.read(refs, options);
       },
     };
@@ -655,6 +658,7 @@ describe("table scan: pushdown, gather and late materialization never change the
     const rows = await collect(scan);
     scan.close();
     expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
     expect(rows).toEqual(source.filter(({ i }) => i === 7).map((row) => expectedRow(row, false)));
     // Not one for each of the 29 rows.
     expect(reads).toBeLessThanOrEqual(12);
@@ -674,11 +678,13 @@ describe("table scan: pushdown, gather and late materialization never change the
     };
     const stored = space.view({ cache: false });
     let reads = 0;
+    let duplicateRefs = 0;
     const pages: SpaceReader = {
       transactionalReads: true,
       peek: () => null,
       read(refs, options) {
         reads++;
+        if (new Set(refs.map(blobAddress)).size !== refs.length) duplicateRefs++;
         return stored.read(refs, options);
       },
     };
@@ -718,6 +724,7 @@ describe("table scan: pushdown, gather and late materialization never change the
     const rows = await collect(scan);
     scan.close();
     expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
     expect(rows).toEqual(
       source.filter(({ i }) => i !== null && i <= -97).map((row) => expectedRow(row, false)),
     );

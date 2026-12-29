@@ -7088,6 +7088,16 @@ export const TOPN_SCAN_EDGES_REACH = [
   "fat-dense-filtered",
 ] as const;
 
+/** Tight-budget Top-N sparse coalescing with wide text keys (`next/testing/topn-coalesce-memory.test.ts`). */
+export const TOPN_COALESCE_MEMORY_REACH = [
+  "wide-text-key-unpruned",
+  "parallel-1-to-2",
+  "parallel-3-to-6",
+  "empty-key-pages-released",
+  "one-interval-entered",
+  "one-interval-reused",
+] as const;
+
 /** Unified reservation fallback paths across outer, phased, and inner plans (`next/testing/late-sort-fallback.test.ts`). */
 export const LATE_SORT_FALLBACK_REACH = [
   "outer-reserve",
