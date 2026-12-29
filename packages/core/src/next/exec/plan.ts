@@ -6100,6 +6100,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             ? entry.minimum
             : entry.minimum(runtime.sizingBytes, runtime),
       }));
+    runtime.compactSavings = compactSavings;
     const activeJsonParamSlots = new Set<number>();
     if (hasInputSizedJson)
       for (const [id, slots] of jsonWorkspaces) {
@@ -6268,17 +6269,6 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       );
     };
     /**
-     * The least step for the compact joins that read values the plan makes too, for a plan that
-     * admission could never grant with more. False when that changes nothing.
-     */
-    const leastJoinSteps = (): boolean => {
-      if (runtime.leastJoinSteps) return false;
-      runtime.leastJoinSteps = [...runtime.compactJoins].some(
-        (id) => !runtime.readsStoredValues(id),
-      );
-      return runtime.leastJoinSteps;
-    };
-    /**
      * Gives the plan's joins compact buffers when the full ones would take a large part of the
      * room: first those that read stored values alone, whose steps are bounded, and the others
      * only where the plan would not fit.
@@ -6294,12 +6284,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           runtime.compactJoins.add(id);
         }
       };
-      if (runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom()) return;
-      const room = Math.min(unusedRoom(), servableCap());
-      compact((id) => runtime.readsStoredValues(id));
-      if (runtime.requiredBytes(entries) > room) compact(() => true);
+      if (!runtime.leastJoins && runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom())
+        return;
+      compact((id) => runtime.leastJoins || runtime.readsStoredValues(id));
+      if (runtime.requiredBytes(entries) > Math.min(unusedRoom(), servableCap()))
+        compact(() => true);
       // Without a source, no smaller read can make room.
-      if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap()) leastJoinSteps();
+      if (sources.length === 0 && runtime.requiredBytes(entries) > servableCap())
+        runtime.takeLeastJoins();
     };
     /** Gives the aggregates that may spill the least buffers to do it with. */
     const leastSpillBuffers = (): void => {
@@ -6568,6 +6560,25 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       choicesReady = true;
     };
     const needsChoices = aggregatePlanners.size + percentilePlanners.size > 0;
+    /**
+     * Reserves the plan's buffers. What the database holds for good can grow between the sizing
+     * and the admission (a wide plan is sized for seconds): a plan is refused in its least form only.
+     */
+    const reserve = (chosen: typeof entries): MaybePromise<void> => {
+      const refused = (error: unknown): MaybePromise<void> => {
+        if (!(error instanceof MemoryAdmissionError && error.overCap && runtime.takeLeastJoins()))
+          throw error;
+        fitJoins();
+        return runtime.reserve(chosen);
+      };
+      let reserved: MaybePromise<void>;
+      try {
+        reserved = runtime.reserve(chosen);
+      } catch (error) {
+        return refused(error);
+      }
+      return reserved instanceof Promise ? reserved.catch(refused) : reserved;
+    };
     const execute = () =>
       then(needsChoices && !choicesReady ? chooseAggregates() : undefined, () => {
         if (
@@ -6580,7 +6591,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             unionAllRecipes.size === 0
               ? entries
               : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
-          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+          return then(reserve(direct), () => recipe(runtime, sink, []));
         }
         runtime.enablePhases();
         const state: Phases = {
@@ -6610,7 +6621,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           let failed = false,
             failure: unknown;
           try {
-            await runtime.reserve(entries);
+            await reserve(entries);
             await recipe(runtime, guarded, []);
             while (state.pending) {
               const cut: Cut = state.pending;
@@ -7532,19 +7543,14 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           usualSizes();
           continue;
         }
-        if (
-          !compactValues &&
-          (minimum > Math.min(runtime.sizingBytes, servable) ||
-            (progress > 0 && minimum + progress > Math.min(runtime.sizingBytes, servable)))
-        ) {
-          // Over the cap (or leaving less than one row-width of headroom beside servable memory):
-          // size out-of-line values at the two copies a scan holds rather than the four-copy
+        if ((overCap || tightHeadroom) && !compactValues) {
+          // Size out-of-line values at the two copies a scan holds rather than the four-copy
           // envelope (e.g. a 64 MiB value at 256 MiB, or 4 x 5 MiB SELECT upper(body) at 64 MiB).
           compactValues = true;
           windows = false;
           continue;
         }
-        if (minimum > Math.min(runtime.sizingBytes, servable) && leastJoinSteps()) continue;
+        if (minimum > Math.min(runtime.sizingBytes, servable) && runtime.takeLeastJoins()) continue;
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without

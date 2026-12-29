@@ -214,21 +214,21 @@ describe("projection expression memory classification and warm-cache eviction", 
           expect(res.error, `k=${String(k)} r=${String(round)}`).toBeNull();
         }
       }
-      // Park five cursors (~165 MiB held) so a 60 MiB projection (repeat(body, 12)) cannot fit
-      // beside them (fixed-width scalar max() no longer wastes a phantom progress reservation),
-      // yet fits once they close: must be refused transient (overCap: false).
+      // Park cursors until a 60 MiB projection (repeat(body, 12)), which fits once they close, does
+      // not fit beside them: it must be refused as transient (overCap: false). How much each one
+      // keeps depends on what was free when it opened.
       const sql = "SELECT max(length(repeat(body, 12))) FROM t";
       const cursors: Array<ReturnType<Db["cursor"]>> = [];
-      for (let i = 0; i < 5; i++) {
-        const client = (await opened.connect()).db;
-        const cur = client.cursor("SELECT id, body FROM t", [], { frameRows: 1 });
-        await cur[Symbol.asyncIterator]().next();
-        cursors.push(cur);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 400));
       let closed = false;
       try {
-        const beside = await timed("beside the cursors", opened.db.query(sql));
+        let beside: Awaited<ReturnType<typeof timed>>;
+        do {
+          const client = (await opened.connect()).db;
+          const cur = client.cursor("SELECT id, body FROM t", [], { frameRows: 1 });
+          cursors.push(cur);
+          await cur[Symbol.asyncIterator]().next();
+          beside = await timed("beside the cursors", opened.db.query(sql));
+        } while (beside.error === null && cursors.length < 12);
         expect(beside.error).toMatchObject(TRANSIENT);
         expect(classifyError(beside.error)).toMatchObject({ retryable: true });
         for (const cur of cursors) await cur.close();

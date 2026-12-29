@@ -3678,6 +3678,19 @@ export const CAP_WALK_REACH = [
   "stored rows, then rows in memory",
 ] as const;
 
+/** Wide plans over few rows, each in a fresh database, at caps around what they reserve. */
+export const WIDE_PLAN_CAPS_REACH = [
+  "stored values alone",
+  "a condition over a made value",
+  "a made value in the rows",
+  "hundreds of operators",
+  "rows in memory",
+  "stored rows only",
+  "refused at the smaller caps",
+  "a cap above 512 MiB",
+  "more than its least with memory free",
+] as const;
+
 /** next/testing/compact-join-pglite.test.ts: joins with compact buffers in the memory they reserve. */
 export const COMPACT_JOIN_REACH = [
   "inner",

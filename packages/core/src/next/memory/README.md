@@ -76,11 +76,15 @@ statement for something its own statement does not need.
   after the other, so the plan reserves for the largest input and not for the sum
   (`exec/turns.ts`).
 - **Smaller before refused.** Where the usual buffers would take a large part of the room, the joins
-  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`).
+  of a plan start with small ones, which grow with the rows that come (`HashJoinSpec.compact`). So a
+  wide query of a few rows leaves the pages in the cache (`testing/wide-plan-caps.test.ts`). A join
+  over values that the plan makes keeps its usual ones while they fit, because a small one cannot take
+  a value wider than its step. A condition over a made value does not put it in the rows.
   Where a plan is still over its room, its scans take smaller batches, with room beside each for the
   pages that its filter decodes. The room is what is free beside other statements, not only the cap.
   Only the smallest form of a plan is refused: `testing/plan-minimum-pglite.test.ts` holds it to a
-  fixed part and a part for each operator.
+  fixed part and a part for each operator. Where memory that the database holds for good grew while a
+  plan was sized, its joins take their least form before it is refused.
 - **Smaller batches cost no more reads, and no more pieces of the result.** A query of one table
   gives about as many pieces under a small cap (`testing/filtered-scan-memory-pglite.test.ts`). How
   far a scan reads ahead follows the memory that is free, not its batches. Read-ahead has a grant

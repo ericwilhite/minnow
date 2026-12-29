@@ -94,15 +94,18 @@ export function operatorInputs(root: Rel, plan: PlanInputs): Map<number, Operato
     json ||= plan.buildsJson(rel);
     wide ||= plan.widens(rel);
     expressions = widest(expressions, plan.expressions(rel));
-    stored &&= !json && !wide && !plan.makes(rel);
+    stored &&= !json && !wide;
+    const makes = plan.makes(rel);
     known &&= !together && rel.op !== "workTableScan" && rel.op !== "cteScan";
     if (known && !enclosed)
       out.set(rel.id, {
         progress: json ? plan.documents(progress) : progress,
         expressions,
         expanded: wide ? plan.widened(progress) : 0,
-        stored,
+        stored: stored && !makes,
       });
+    // A condition or a join key is dropped where it is computed: the rows go on as they came.
+    if (rel.op !== "filter" && rel.op !== "join") stored &&= !makes;
     return { progress, json, wide, expressions, stored, known };
   };
   reach(root, false);
