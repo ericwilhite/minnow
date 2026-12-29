@@ -104,6 +104,7 @@ for (const seed of seedsFor(
     const attempts: Attempt[] = [];
     const refusals: string[] = [];
     let beside: (() => Promise<void>) | null = null,
+      besides = Promise.resolve(),
       meanwhile: (() => Promise<unknown>) | null = null;
     const openSession = owner.engine.openSession.bind(owner.engine);
     vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
@@ -133,13 +134,13 @@ for (const seed of seedsFor(
           const frame = await next();
           if (mine.rows === 0) {
             ahead += COSTS[cost];
-            // Stopped here, a sort cannot give the memory back that it took while nobody asked.
-            const { capBytes: cap, usedBytes, evictableCacheBytes } = owner.core.harness.governor;
-            if (beside !== null && usedBytes - evictableCacheBytes < cap / 2) {
-              const others = beside;
+            if (beside !== null) {
+              // Where they have no room beside it, they wait until it goes on.
+              besides = beside();
               beside = null;
-              await others();
-              reach.reach("ran beside the others");
+              const held = new Promise<false>((resolve) => setTimeout(resolve, 1_000, false));
+              if (await Promise.race([besides.then(() => true), held]))
+                reach.reach("ran beside the others");
             }
           }
           mine.rows += frame?.payload.rowCount ?? 0;
@@ -223,6 +224,7 @@ for (const seed of seedsFor(
       for (let turn = 3 + int(6); turn > 0; turn--) {
         beside = write;
         await write();
+        await besides;
         await pass(int(8));
         await until(idle);
       }
@@ -231,9 +233,12 @@ for (const seed of seedsFor(
       if (attempts.length === known) {
         reach.reach("rested while its table changed");
         await pass(Math.max(0, due()));
-        await until(() => attempts.length > known);
+        // The runtime counts a little more as the run, and rests ten times as long.
+        for (let turn = 0; turn < 60 && attempts.length === known; turn++) await pass(1);
+        expect(attempts.length).toBeGreaterThan(known);
       }
       await until(idle);
+      await besides;
       beside = null;
       for (const [at, attempt] of attempts.entries()) {
         if (at < known) continue;
