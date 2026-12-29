@@ -3,9 +3,11 @@
  * with others, while their table is written.
  *
  * Law (site docs, live queries, "When a result is too large"): its run stops as soon as it is over
- * that size. It then rests ten times as long as the run took, from 2 to 60 seconds, also when its
- * tables change; new parameters or `refresh()` start it at once. It recovers after that wait when
- * the result fits again. The other queries of the page do not wait for it.
+ * that size, or before it sorts more rows than can fit. It then rests ten times as long as the run
+ * took, from 2 seconds to 10 minutes, also when its tables change. New parameters and `refresh()`
+ * start it at once, and so does a table that lost an eighth of its rows, but not within 2 seconds.
+ * It recovers after that wait when the result fits again. The other queries of the page do not wait
+ * for it.
  *
  * The clock of the owner is moved here, so that a run takes as long as the test says.
  */
@@ -36,6 +38,9 @@ const reach = createReach("live queries that are too large", [
   "ran beside the others",
   "rested while its table changed",
   "went on after a rest",
+  "went on when rows were deleted",
+  "long before its rest was over",
+  "stopped before the sort",
   "went on by refresh()",
   "new parameters while it rests",
 ]);
@@ -51,7 +56,7 @@ interface Attempt {
   rows: number;
   readonly first: number;
 }
-const rest = (ran: number) => Math.min(60_000, Math.max(2_000, 10 * ran));
+const rest = (ran: number) => Math.min(600_000, Math.max(2_000, 10 * ran));
 
 for (const seed of seedsFor(
   "next-live-too-large",
@@ -78,11 +83,18 @@ for (const seed of seedsFor(
         await new Promise((resolve) => setTimeout(resolve, 2));
       }
     };
-    const idle = () =>
-      live.stats.running + live.stats.waiting === 0 && live.seenLsn === live.feed.probe();
+    const idle = () => {
+      // Maintenance commits too, and tells nobody: that is seen at a look at the clock.
+      if (live.seenLsn !== live.feed.probe()) vi.advanceTimersByTime(1_000);
+      return live.stats.running + live.stats.waiting === 0 && live.seenLsn === live.feed.probe();
+    };
 
     const shape = (Object.keys(SHAPES) as Shape[])[seed % 4] ?? "plain rows";
-    const cost = (Object.keys(COSTS) as Cost[])[int(3)] ?? "short";
+    const way = Math.floor(seed / 4) % (shape === "a result without end" ? 2 : 3);
+    // Where rows are deleted its rest is long, so that it is seen to end early.
+    const costs: readonly Cost[] =
+      way === 1 ? ["middling", "long", "long"] : ["short", "middling", "long"];
+    const cost = costs[int(3)] ?? "short";
     reach.reach(shape);
     reach.reach(cost);
     const sql = SHAPES[shape];
@@ -214,16 +226,28 @@ for (const seed of seedsFor(
       for (const [at, attempt] of attempts.entries()) {
         if (at < known) continue;
         const { from, to, first } = last(at);
-        expect(attempt.from - to, `run ${String(at)}`).toBeGreaterThan(rest(to - first) - 100);
+        // What the runtime itself does at both ends is not in its count of the run.
+        const least = rest(Math.max(0, to - first - 200)) - 100;
+        expect(attempt.from - to, `run ${String(at)}`).toBeGreaterThan(least);
         // Nobody needs more of it.
         expect(attempt.rows * ROW_BYTES).toBeLessThan(share * 1.25);
         expect(from).toBeLessThanOrEqual(to);
       }
       expect(failed()).toBe(true);
-      // Without a change it has nothing to find out.
-      await pass(Math.max(0, due()));
-      await until(idle);
-      const now2 = attempts.length;
+      if (shape === "sorted rows" && attempts.length > known) {
+        // It has as many rows as before, and was measured then.
+        expect(attempts.some(({ rows }) => rows === 0)).toBe(true);
+        reach.reach("stopped before the sort");
+      }
+      // Without a change it has nothing to find out, once it was measured again.
+      let now2 = 0;
+      for (let turn = 0; turn < 6 && now2 !== attempts.length; turn++) {
+        now2 = attempts.length;
+        // It rests a minute at most before it finds that out.
+        await pass(Math.max(65, due()));
+        await until(idle);
+      }
+      expect(attempts.length).toBe(now2);
       await pass(130);
       await until(idle);
       expect(attempts.length).toBe(now2);
@@ -232,19 +256,31 @@ for (const seed of seedsFor(
       await write();
       await until(() => attempts.length === now2 + 1);
       await until(idle);
-      await db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      if (way < 2) await db.execute("DELETE FROM t WHERE id > $1", [fitting]);
+      else await db.execute("UPDATE t SET v = '' WHERE id > $1", [fitting]);
       await until(idle);
       expect(attempts.length).toBe(now2 + 1);
-      if (random() < 0.5) {
+      const ready = () => store.getSnapshot().status === "ready";
+      if (way === 0) {
         reach.reach("went on by refresh()");
         void store.refresh();
+        await until(ready);
+      } else if (way === 1) {
+        reach.reach("went on when rows were deleted");
+        if (due() > 6) reach.reach("long before its rest was over");
+        await pass(3);
+        await until(ready);
       } else {
         reach.reach("went on after a rest");
-        await pass(Math.max(0, due()));
+        // By the number of its rows it is still too large, until it is measured again.
+        for (let turn = 0; turn < 6 && !ready(); turn++) {
+          await pass(Math.max(65, due()));
+          await until(idle);
+        }
       }
-      await until(() => store.getSnapshot().status === "ready");
-      expect(store.getSnapshot().rows).toHaveLength(expected);
-      expect(attempts.length).toBeLessThanOrEqual(now2 + 3);
+      expect(ready()).toBe(true);
+      expect(store.getSnapshot().rows).toHaveLength(way < 2 ? expected : total);
+      expect(attempts.length).toBeLessThanOrEqual(now2 + (way < 2 ? 3 : 6));
       for (const each of stores) await each.close();
     } finally {
       vi.useRealTimers();

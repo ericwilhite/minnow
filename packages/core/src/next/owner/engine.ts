@@ -307,6 +307,8 @@ export interface OwnerEngine {
   openSession(clientId: string, generation: number, sessionId?: string): EngineSession;
   /** Tables a statement's result depends on: subscriptions re-run after commits touching them. */
   readSet(statement: PlannedStatement): readonly number[];
+  /** The rows of a table now, about: from its published statistics, without reading it. */
+  tableRows?(tableId: number): number;
   /** Calls `listener` after native publication. An empty list means globally dirty (catalog/unknown/reset). */
   onCommit(listener: (tables: readonly number[]) => void): () => void;
   /** Admin calls (protocol.ts `AdminOp`), each with its structured-clone value. */

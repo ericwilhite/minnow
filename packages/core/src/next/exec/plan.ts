@@ -880,6 +880,7 @@ function retryInitPlan(
 
 function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   let pending: Promise<void> | null = null;
   return {
     get reclassifiesTransfers() {
@@ -889,6 +890,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       pending = null;
       try {
         return sink.push(batch, transfer);
@@ -924,6 +926,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   const base = counted(runtime, rel, sink);
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
@@ -940,6 +943,7 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       runtime.readBoundary();
       profile.rowsOut += count;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       const consumer = sink.pageConsumer;
       if (!consumer) throw new Error("Page consumer changed after preflight");
       return consumer.consumePages(columns, rows, count, columnsMap);

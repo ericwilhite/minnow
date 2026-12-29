@@ -147,6 +147,10 @@ class Entry {
   /** The memory that a run of it takes, about, and what its last one seemed to take. */
   estimatedBytes = 0;
   #observedBytes = 0;
+  /** The least that a row of a result too large took when it was last measured, or 0. */
+  rowBytes = 0;
+  /** Runs since then that ended at the number of rows. */
+  judged = 0;
   /** What its last result took, also one that was refused: set aside before it runs. */
   resultBytes = FIRST_RESULT_BYTES;
   /** What its frames took when there was no memory to join them, or 0. */
@@ -238,6 +242,7 @@ class Entry {
   admitted(): void {
     this.tries = this.alone = this.woken = this.restsUntil = 0;
     this.over = false;
+    this.rowBytes = this.judged = 0;
     this.refusedSince = null;
     this.told = null;
   }
@@ -309,10 +314,14 @@ const LITTLE_BYTES = 512 * 1024;
 const REST_MS = 2_000;
 /**
  * A query whose result can never fit rests so many times as long as its run took, within these
- * bounds: it takes a tenth of the time at most, however often its tables change.
+ * bounds: it takes a tenth of the time at most, however often its tables change. The rest ends
+ * early when one of its tables lost this part of its rows, for the result may fit then.
  */
 const REST_RUNS = 10;
-const REST_MAX_MS = 60_000;
+const REST_MAX_MS = 600_000;
+const FEWER_ROWS = 1 / 8;
+/** So often its size is judged by the number of its rows before it is measured again. */
+const JUDGED_RUNS = 3;
 
 /** One run's place among those that run at once. */
 interface Place {
@@ -448,6 +457,9 @@ export class LiveRuntime {
       free: number | null;
       readonly again: number;
       readonly waits: boolean;
+      /** Not before this, and the rows its tables had when it was refused (`#endRest`). */
+      readonly least: number;
+      readonly rows: readonly number[];
     }
   >();
   /** Set while queries rest: tells of memory that comes back. */
@@ -632,7 +644,7 @@ export class LiveRuntime {
     bytes: number,
     own: number,
     left = this.#left(),
-    /** Its run stopped there: `bytes` is what there was of it. */
+    /** Its run stopped there: `bytes` is what there was of it, or known of it. */
     stopped = false,
   ): MemoryAdmissionError {
     const alone = this.#limit - LIVE_RUNTIME_BASE_BYTES;
@@ -834,6 +846,10 @@ export class LiveRuntime {
   #inUse(): number {
     return this.governor.usedBytes - (this.governor.evictableCacheBytes ?? 0);
   }
+  /** The rows of the tables that `entry` reads. */
+  #rowsOf(entry: Entry): number[] {
+    return entry.tables.map((table) => this.engine.tableRows?.(table) ?? 0);
+  }
   /**
    * Queries that rest run again once what they missed may be free. At a look at the clock (`look`)
    * so does one that has rested for its while: if it gets its memory, the others follow (`#run`).
@@ -845,15 +861,25 @@ export class LiveRuntime {
     let due = look;
     for (const [entry, short] of this.#short) {
       if (short.free !== null && free - short.free >= short.missing) entry.woken++;
-      else if (now < short.again) continue;
       else if (!short.waits) {
+        if (look) this.#endRest(entry, now);
         this.#enqueue(entry);
         continue;
-      } else if (due) due = false;
+      } else if (now < short.again) continue;
+      else if (due) due = false;
       else continue;
       this.#wake(entry);
     }
     this.#watchFreed();
+  }
+  /** One that can never fit rests no longer once a table it reads lost a good part of its rows. */
+  #endRest(entry: Entry, now: number): void {
+    const short = this.#short.get(entry);
+    if (entry.restsUntil === 0 || short === undefined || now < short.least) return;
+    const rows = this.#rowsOf(entry);
+    if (!short.rows.some((had, at) => had > 0 && (rows[at] ?? 0) <= had * (1 - FEWER_ROWS))) return;
+    entry.restsUntil = 0;
+    entry.invalidate();
   }
   /** A query that rests has one more try. */
   #wake(entry: Entry): void {
@@ -954,6 +980,7 @@ export class LiveRuntime {
   }
   #dirty(entry: Entry): void {
     entry.invalidate();
+    if (entry.restsUntil > 0) this.#endRest(entry, performance.now());
     this.#enqueue(entry);
   }
   /** Whether `entry` waits for a place. */
@@ -1186,21 +1213,24 @@ export class LiveRuntime {
     entry.alone = 0;
     // The shortage is an estimate, and small statements come and go all the time: each time that was
     // not enough it takes more to try again, up to twice the result.
-    const least = Math.min(LITTLE_BYTES * 2 ** entry.woken, 2 * entry.resultBytes),
+    const more = Math.min(LITTLE_BYTES * 2 ** entry.woken, 2 * entry.resultBytes),
       waits = !error.overCap && !entry.over,
       now = performance.now(),
       ran = place === null ? 0 : now - place.at,
+      // The memory of others is no help to one that is too large for the live share. Whether a plan
+      // fits may change with the tables' statistics, which no commit tells of; and a run that ended
+      // before its result was known has not seen the last change.
+      unasked = !waits && (place?.seen !== true || (entry.over && !error.overCap)),
       again = now + (waits ? REST_MS : Math.min(REST_MAX_MS, Math.max(REST_MS, REST_RUNS * ran)));
     entry.restsUntil = waits ? 0 : again;
-    // The memory of others is no help to one that is too large for the live share. Whether a plan
-    // fits may change with the tables' statistics, which no commit tells of; and a run that ended
-    // before its result was known has not seen the last change.
-    if (!waits && (place?.seen !== true || (entry.over && !error.overCap))) entry.dirty = true;
+    if (unasked) entry.dirty = true;
     this.#short.set(entry, {
-      missing: entry.over ? Infinity : Math.max(least, error.bytes - error.capacity),
+      missing: entry.over ? Infinity : Math.max(more, error.bytes - error.capacity),
       free: place?.alone === true ? place.free : null,
       again,
       waits,
+      least: now + REST_MS,
+      rows: waits ? [] : this.#rowsOf(entry),
     });
     this.#watchFreed();
     return false;
@@ -1594,6 +1624,12 @@ export class LiveRuntime {
           granted: (room) => {
             place.grant = room;
           },
+          expects: (rows) => {
+            const bytes = rows * entry.rowBytes;
+            if (entry.judged >= JUDGED_RUNS || bytes <= alone()) return;
+            entry.judged++;
+            throw (refusal = this.#refusal("live query result", bytes, own(), undefined, true));
+          },
         },
       });
       // Observe the rejection while draining the stream; it may fail before next().
@@ -1684,6 +1720,10 @@ export class LiveRuntime {
       entry.learn(place.observed);
       const over = size.least > alone();
       entry.over = over;
+      if (over) {
+        entry.rowBytes = size.least / size.rows;
+        entry.judged = 0;
+      }
       if (left !== undefined) {
         // It is more than there was room for, whatever the count says, unless its frames could have
         // been joined.
