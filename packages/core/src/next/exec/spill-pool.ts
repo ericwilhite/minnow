@@ -184,17 +184,16 @@ export class Pool implements ByteCharge {
    * that freeing as much as a step borrowed repays it. Not with `splitOverflow`: there a step
    * prepays all its room, and overflow freed within the step must not return it early.
    *
-   * While a step is pinned, the pool's own bytes go first: the step was measured with the room of
-   * the buffers it replaces, which would otherwise return to the grant.
+   * With `ownFirst` the pool's own bytes go first. So it is while a step is pinned: the step was
+   * measured with the room of the buffers it replaces, which would otherwise return to the grant.
    */
-  free(bytes: number): void {
+  free(bytes: number, ownFirst = this.#pins > 0): void {
     if (bytes > this.used) throw new RangeError("A pool was given back more than it lent");
-    const lent =
-      this.#pins > 0
-        ? this.#used
-        : this.#loan === null || this.splitOverflow
-          ? 0
-          : Math.max(0, this.#used - Math.max(0, this.#size - this.#extra));
+    const lent = ownFirst
+      ? this.#used
+      : this.#loan === null || this.splitOverflow
+        ? 0
+        : Math.max(0, this.#used - Math.max(0, this.#size - this.#extra));
     const fromOverflow = Math.min(Math.max(0, bytes - lent), this.#overflow);
     if (fromOverflow > 0) {
       this.charge.free(fromOverflow);

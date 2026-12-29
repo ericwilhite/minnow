@@ -57,7 +57,7 @@ import { SortOperator } from "./sort.js";
 import { bindParameter, nullParameter } from "./parameters.js";
 import { ModifyTargetSet, targetSetRoom } from "./modify-target-set.js";
 import { TableScan } from "./table-scan.js";
-import { noRoom } from "./errors.js";
+import { noRoom, ScanRefused } from "./errors.js";
 
 export type IndexRel = Extract<Rel, { op: "keyLookup" | "indexRange" }>;
 const EMPTY = new Uint8Array(0);
@@ -2294,6 +2294,7 @@ export async function runIndexAccess(
       // (`readLookup`), and a scan reads them all. For several keys that is asked there.
       scanRows = count > 1 ? limits.rows : Math.max(BATCH_ROWS, limits.rows);
     }
+    let refused = false;
     for (;;) {
       for await (const plan of plans()) {
         if (stopped()) return;
@@ -2302,8 +2303,10 @@ export async function runIndexAccess(
         if (entries > scanRows) break;
       }
       if (entries < 0) return;
-      if (entries > scanRows) {
+      const many = entries > scanRows;
+      if (many) {
         gathered = 0;
+        if (refused) throw new ScanRefused();
         if (
           (await tryFallbackRange(fallbackRangeLimit(liveRows, scanRows), scan)) ||
           (await scan?.()) === true ||
@@ -2312,8 +2315,10 @@ export async function runIndexAccess(
           return;
       }
       // Not that many, or no room for a scan: from the first key again. None of the rows went on.
+      // A plan that nothing needs reads only a small part of the table without a scan.
       gathered = 0;
-      scanRows = Infinity;
+      refused = many && runtime.optional;
+      scanRows = refused ? fallbackRangeLimit(liveRows, scanRows) : Infinity;
       entries = -1;
     }
   };
@@ -2398,6 +2403,7 @@ export async function runIndexAccess(
             const scanned = overflowScan !== null && (await overflowScan());
             if (!scanned && !(await tryFallbackRange(Infinity, null))) {
               // No memory for a scan's filter workspace: the whole index range, through the fetch.
+              if (runtime.optional) throw new ScanRefused();
               const range: KeyRange =
                 prefix === null
                   ? { lower: null, upper: null }

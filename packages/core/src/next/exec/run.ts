@@ -566,6 +566,8 @@ export class QueryRuntime {
    * `InnerPlanRefused`, and is computed before this plan takes memory of its own (`computeFirst`).
    */
   startsOver = false;
+  /** Nothing needs this plan: it may end (`ScanRefused`) instead of taking a slow way. */
+  optional = false;
   #beside(slot: number, work: Promise<void>): Promise<void> {
     return work.catch((error: unknown) => {
       if (!refusedMemory(error)) throw error;

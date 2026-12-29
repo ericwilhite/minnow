@@ -6821,6 +6821,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       }
     };
     let choicesReady = false;
+    /** A probe had no memory: the choice made without its answer is for this run only. */
+    let probeRefused = false;
     const chooseAggregates = () => runSliced(choose(), new Slice(Infinity), () => undefined);
     const choose = function* (): SlicedJob<void> {
       const selectedPercentiles = new Map<number, { bound: PercentileBound; minimum: number }>();
@@ -6907,6 +6909,9 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 read,
                 runtime.signal,
                 `query#${String(runtime.request.queryId)}/aggregate-domain-planning`,
+                undefined,
+                undefined,
+                () => (probeRefused = true),
               ),
             );
             if (proof !== null) {
@@ -8431,6 +8436,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       runtime.setHasMemorySegmentScan(hasMemorySegmentScan);
       if (
         canUsePlanSizingCache &&
+        !probeRefused &&
         !pressuredRetry &&
         !lastSized.overCap &&
         !lastSized.tightHeadroom &&

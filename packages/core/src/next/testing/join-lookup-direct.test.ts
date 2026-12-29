@@ -12,7 +12,9 @@ import { ReadDeniedError } from "../access/space.js";
 import { DirectJoinLookup, DirectUniqueJoin } from "../exec/join-lookup.js";
 import { QueryRuntime } from "../exec/run.js";
 import { directChunkReads } from "../exec/scan.js";
+import { ParseBudgetError } from "../format/manifest-codec.js";
 import { Governor } from "../memory/governor.js";
+import { PageBudgetError } from "../page/reader.js";
 import { oracleRows, type NextStatementResult } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -264,7 +266,11 @@ describe("DirectJoinLookup adaptive probe-first joins", () => {
           "reader.loadDictionary",
         ] as const;
 
-        for (const point of points) {
+        // Each account that a read passes through refuses with its own error.
+        const errors = [ReadDeniedError, PageBudgetError, ParseBudgetError] as const;
+        for (const [point, Refusal] of points.flatMap((point) =>
+          errors.map((error) => [point, error] as const),
+        )) {
           activeJoinGrant = null;
           const origDjlOpen = Object.getOwnPropertyDescriptor(DirectJoinLookup.prototype, "open")
             ?.value as typeof DirectJoinLookup.prototype.open;
@@ -286,7 +292,7 @@ describe("DirectJoinLookup adaptive probe-first joins", () => {
           const denyOnce = () => {
             if (refused === 0) {
               refused++;
-              throw new ReadDeniedError(65536);
+              throw new Refusal(65536);
             }
           };
 
@@ -388,8 +394,9 @@ describe("DirectJoinLookup adaptive probe-first joins", () => {
           const queryGovernor = new Governor(256 << 20);
           try {
             const actual = rowsOf(await core.execute(sql, [], undefined, queryGovernor));
-            expect(refused, `${name} refusal at ${point} must trigger`).toBe(1);
-            expect(actual, `${name} rows after refusal at ${point}`).toEqual(expected);
+            const where = `${name}, ${Refusal.name} at ${point}`;
+            expect(refused, `${where} must trigger`).toBe(1);
+            expect(actual, where).toEqual(expected);
           } finally {
             vi.restoreAllMocks();
           }
