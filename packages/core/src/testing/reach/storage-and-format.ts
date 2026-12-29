@@ -778,6 +778,15 @@ export const IDB_WRITE_ORDER_REACH = [
   "queued behind a running transaction",
 ] as const;
 
+/** next/storage/indexeddb-refused.test.ts: what waited behind the failed transaction. */
+export const IDB_FAILED_QUEUE_REACH = [
+  "log bytes behind it",
+  "data behind it",
+  "a full batch behind it",
+  "refused space",
+  "another failure",
+] as const;
+
 /** next/storage/space.test.ts: the write that failed while a writer sealed its builders. */
 export const FAILED_SEAL_REACH = [
   "the last partial sector",
