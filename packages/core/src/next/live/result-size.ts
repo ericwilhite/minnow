@@ -50,12 +50,14 @@ const LARGEST_FRAME_BYTES = JOINED_BYTES + LIVE_FRAME_BYTES;
  * The size of a result, frame by frame. When memory is short a run makes many small frames, each
  * with its objects and headers, and the same rows then take several times as much until they are
  * joined (join-frames.ts): `bytes` is about what they take then. `least` is what they take in the
- * largest frames there are, which a run with more memory might make: it never takes less.
+ * largest frames there are, which a run with more memory might make: it never takes less. A row can
+ * be larger than such a frame, so `least` is never more than `bytes`.
  */
 export class ResultSize {
   /** Of all frames, and of the small ones. */
   readonly #all = { counted: 0, data: 0 };
   readonly #small = { counted: 0, data: 0 };
+  rows = 0;
   /** What the frames take as they are, one by one. */
   apart = 0;
   #around = 0;
@@ -64,6 +66,7 @@ export class ResultSize {
   /** Returns what `frame` itself takes. */
   add({ payload, transfer, unused }: TightFrame): number {
     const bytes = valueBytes(payload);
+    this.rows += payload.rowCount;
     this.apart += bytes;
     let data = 0;
     for (const { byteLength } of transfer) {
@@ -89,6 +92,8 @@ export class ResultSize {
   }
   get least(): number {
     const { counted, data } = this.#all;
-    return counted === 0 ? 0 : data + this.#leastAround * Math.ceil(data / LARGEST_FRAME_BYTES);
+    if (counted === 0) return 0;
+    const joined = data + this.#leastAround * Math.ceil(data / LARGEST_FRAME_BYTES);
+    return Math.min(this.bytes, joined);
   }
 }
