@@ -210,7 +210,8 @@ it.each(seedsFor("next-agg-decimal-sum-growth", [0x6711, 0x6712, 0x6713]))(
           const long = longest > 1000,
             model = new Map<number, { sum: bigint; scale: number; special: boolean }>();
           let groups = 0,
-            large = false;
+            large = false,
+            wide = false;
           const coefficient = (most: number): bigint => {
             const length = random() < 0.3 ? most : 1 + under(most);
             const text = Array.from({ length: Math.min(length, 20) }, () => String(under(10)));
@@ -256,8 +257,17 @@ it.each(seedsFor("next-agg-decimal-sum-growth", [0x6711, 0x6712, 0x6713]))(
             const widest = Math.max(
               ...values.map((value) => (Array.isArray(value) ? bits(value[0] as bigint) : 1)),
             );
+            // A cast can keep small values in the form of large ones.
             const tier =
-              widest <= 52 ? "safe" : widest <= 60 ? "int64" : widest <= 124 ? "int128" : "wide";
+              random() < 0.1
+                ? "wide"
+                : widest <= 52
+                  ? "safe"
+                  : widest <= 60
+                    ? "int64"
+                    : widest <= 124
+                      ? "int128"
+                      : "wide";
             const flat = decimals(type, values, tier, uniform);
             const slots = Array.from({ length }, (_, i) => (form === "flat" ? i : under(entries)));
             const vector: Vector =
@@ -278,15 +288,18 @@ it.each(seedsFor("next-agg-decimal-sum-growth", [0x6711, 0x6712, 0x6713]))(
             const gids = Int32Array.from({ length }, () => under(groups));
 
             const before = held,
-              bound = state.growthBytes?.(groups, vector, count, selection);
-            if (bound === undefined) throw new Error("No growth bound");
+              bound = state.growthBytes?.(groups, vector, count, selection),
+              byType = state.growthBytes?.(groups, null, count, selection);
+            if (bound === undefined || byType === undefined) throw new Error("No growth bound");
             peak = held;
             state.grow(groups);
             const grown = peak;
             state.update(vector, gids, rows, count, false);
             const where = `${fn}(${String(precision)}), ${tier}, ${form}, ${String(count)} rows, ${String(groups)} groups`;
             expect(peak - before, where).toBeLessThanOrEqual(bound);
-            if (longest <= 18 && precision !== null)
+            expect(peak - before, `${where}, from the type`).toBeLessThanOrEqual(byType);
+            wide ||= tier === "wide";
+            if (longest <= 18 && precision !== null && !wide)
               expect(bound, where).toBeLessThanOrEqual(4096 + SMALL_SUM_BYTES * groups);
 
             let past = false,

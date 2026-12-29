@@ -2725,12 +2725,8 @@ class DecimalSumAccumulator implements Accumulator {
       touched = Math.min(rows, groups),
       most = touched * LARGEST_SUM_BYTES + sums.offsetArrayBytes(groups),
       declared = this.#precision === null ? Infinity : 10 ** this.#precision;
-    // An argument that is computed later has only its type.
-    if (reader === null)
-      return sums.wide === null &&
-        this.#aligned(this.#declaredScale) + rows * declared < CARRY_LIMIT
-        ? 0
-        : most;
+    // An argument that is computed later has only its type, and its values can be of any form.
+    if (reader === null) return most;
     const data = reader.flat.data as DecimalData,
       coefficients = data.coefficients,
       active = selection?.rows ?? null;
@@ -2804,7 +2800,6 @@ class DecimalSumAccumulator implements Accumulator {
   #scale = SCALE_NONE;
   #least = Infinity;
   #most = 0;
-  readonly #declaredScale: number;
   /** |coefficient| < 10^precision, accounting for a negative declared scale stored at scale 0. */
   readonly #precision: number | null;
   constructor(
@@ -2819,7 +2814,6 @@ class DecimalSumAccumulator implements Accumulator {
       inputType.kind === "decimal" && inputType.precision !== null
         ? inputType.precision + Math.max(0, -(inputType.scale ?? 0))
         : null;
-    this.#declaredScale = inputType.kind === "decimal" ? Math.max(0, inputType.scale ?? 0) : 0;
   }
   grow(groups: number): void {
     this.#sums.grow(groups);
