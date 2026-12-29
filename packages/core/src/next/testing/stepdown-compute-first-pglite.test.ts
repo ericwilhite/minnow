@@ -1,6 +1,6 @@
 /**
  * Wide Top-N, materialized CTE, and expanding-expression queries combined with one or two
- * subqueries across memory caps from 20 to 100 MiB, compared against PostgreSQL (PGlite).
+ * subqueries across seed-drawn memory cap sweeps, compared against PostgreSQL (PGlite).
  *
  * Law (exec/run.ts `InnerPlanRefused` / `computeFirst`, next/memory/README.md): when an inner plan
  * is refused memory beside its outer query, the query restarts and computes that inner plan first.
@@ -9,10 +9,13 @@
  * computed init-plan slot must remain resolved and never be re-marked pending; every query must
  * terminate promptly with PostgreSQL's exact rows or a clean 53200 refusal (never spin).
  *
+ * Every reach state requires a counted step-down (`resetSizing` on a runtime that ran
+ * `computeFirst`) and verified PostgreSQL-matching rows.
+ *
  * Limits: in-memory store, single session, no concurrent writers.
  */
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createReach, STEPDOWN_COMPUTE_FIRST_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { QueryRuntime } from "../exec/run.js";
@@ -27,11 +30,22 @@ const MiB = 1024 * 1024;
 const COLS = Array.from({ length: 18 }, (_, i) => `c${String(i)}`);
 const reach = createReach("step-down after computeFirst", STEPDOWN_COMPUTE_FIRST_REACH);
 
+type ReachState = (typeof STEPDOWN_COMPUTE_FIRST_REACH)[number];
+
+let widePg: PGlite;
+let wideBackend: MemoryBackend;
+
+beforeAll(async () => {
+  widePg = await PGlite.create();
+  wideBackend = await seedTable(3_000, 300, widePg);
+}, 120_000);
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-afterAll(() => {
+afterAll(async () => {
+  await widePg.close();
   reach.assertReached();
 });
 
@@ -42,29 +56,64 @@ function normalizeValue(v: unknown): unknown {
   return v;
 }
 
-function normalizeTuples(tuples: ReadonlyArray<readonly unknown[]>): string[] {
-  return tuples.map((row) => JSON.stringify(row.map(normalizeValue)));
+function normalizeTuples(tuples: ReadonlyArray<readonly unknown[]>, ordered: boolean): unknown[][] {
+  const rows = tuples.map((row) => row.map(normalizeValue));
+  if (!ordered) rows.sort((a, b) => Number(a[0]) - Number(b[0]));
+  return rows;
 }
 
 function normalizePgRows(
   rows: ReadonlyArray<Record<string, unknown>>,
   fields: ReadonlyArray<{ readonly name: string }>,
-): string[] {
-  return rows.map((row) =>
-    JSON.stringify(fields.map((field) => normalizeValue(row[field.name] ?? null))),
-  );
+  ordered: boolean,
+): unknown[][] {
+  const out = rows.map((row) => fields.map((field) => normalizeValue(row[field.name] ?? null)));
+  if (!ordered) out.sort((a, b) => Number(a[0]) - Number(b[0]));
+  return out;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function assertRowsEqual(actual: unknown[][], expected: unknown[][], label: string): void {
+  if (valuesEqual(actual, expected)) return;
+  expect(actual, label).toEqual(expected);
+}
+
+function drawCapSweep(
+  r: () => number,
+  minMiB: number,
+  maxMiB: number,
+  minStep: number,
+  maxStep: number,
+): number[] {
+  const caps: number[] = [];
+  let cap = minMiB + Math.round(r() * minStep * 4) / 4;
+  while (cap <= maxMiB + 1e-9) {
+    caps.push(Math.round(cap * 4) / 4);
+    cap += minStep + r() * (maxStep - minStep);
+  }
+  return caps;
 }
 
 interface QuerySpec {
   readonly label: string;
   readonly sql: string;
-  readonly capsMiB: readonly number[];
-  readonly kind: "late-topn" | "all-array" | "cte-join" | "two-subq" | "spooled";
-  readonly ordered?: boolean;
+  readonly reachState: ReachState;
+  readonly ordered: boolean;
 }
 
 function makeWideQueries(r: () => number): QuerySpec[] {
-  const lim = r() < 0.5 ? 40 : 60;
+  const lim = r() < 0.5 ? 40 : 48;
   const limBig = r() < 0.5 ? 200 : 180;
   const colA = COLS[Math.floor(r() * 6) + 2] ?? "c3";
   const colB = COLS[Math.floor(r() * 6) + 4] ?? "c5";
@@ -75,10 +124,9 @@ function makeWideQueries(r: () => number): QuerySpec[] {
       label: "nested-topn-scalar",
       sql:
         `SELECT s.*, (SELECT max(y.${colB}) FROM (SELECT * FROM t ORDER BY c7, id LIMIT 500) y) AS m ` +
-        `FROM (${topN(limBig)}) s ORDER BY s.k, s.id`,
-      capsMiB: [20, 22, 26],
-      kind: "late-topn",
-      ordered: true,
+        `FROM (${topN(limBig)}) s`,
+      reachState: "nested-topn scalar subquery",
+      ordered: false,
     },
     {
       label: "all-array-topn",
@@ -86,27 +134,24 @@ function makeWideQueries(r: () => number): QuerySpec[] {
         `SELECT s.* FROM (${topN(lim)}) s ` +
         `WHERE s.id <> ALL(ARRAY(SELECT x.id + 100000 FROM t x ORDER BY x.${colA}, x.id)) ` +
         `ORDER BY s.id`,
-      capsMiB: [20, 22, 28],
-      kind: "all-array",
+      reachState: "ALL(ARRAY(subquery)) over wide Top-N",
       ordered: true,
     },
     {
       label: "string-agg-subq",
       sql:
         `SELECT s.*, (SELECT string_agg(x.${colB}, ',' ORDER BY x.k, x.id) FROM t x WHERE x.id < 1500) AS m ` +
-        `FROM (${topN(lim)}) s ORDER BY s.k, s.id`,
-      capsMiB: [24, 30, 36],
-      kind: "late-topn",
-      ordered: true,
+        `FROM (${topN(lim)}) s`,
+      reachState: "string_agg subquery over wide Top-N",
+      ordered: false,
     },
     {
       label: "array-subq-select",
       sql:
         `SELECT s.*, ARRAY(SELECT x.${colB} FROM t x WHERE x.id < 1500 ORDER BY x.${colB}, x.id) AS m ` +
-        `FROM (${topN(lim)}) s ORDER BY s.k, s.id`,
-      capsMiB: [24, 30, 40],
-      kind: "late-topn",
-      ordered: true,
+        `FROM (${topN(lim)}) s`,
+      reachState: "ARRAY subquery in SELECT over wide Top-N",
+      ordered: false,
     },
     {
       label: "two-subqueries-topn",
@@ -114,8 +159,7 @@ function makeWideQueries(r: () => number): QuerySpec[] {
         `SELECT s.*, (SELECT count(DISTINCT x.c4) FROM t x) AS m ` +
         `FROM (${topN(lim)}) s ` +
         `WHERE s.id < (SELECT max(x.id) + 1 FROM t x) ORDER BY s.k, s.id`,
-      capsMiB: [20, 22, 30],
-      kind: "two-subq",
+      reachState: "two subqueries over wide Top-N",
       ordered: true,
     },
     {
@@ -124,18 +168,7 @@ function makeWideQueries(r: () => number): QuerySpec[] {
         `WITH w AS MATERIALIZED (${topN(lim)}) ` +
         `SELECT a.*, b.id AS b2, (SELECT count(DISTINCT x.c4) FROM t x) AS m ` +
         `FROM w a JOIN w b ON a.id = b.id ORDER BY a.id`,
-      capsMiB: [21.5, 24, 28],
-      kind: "cte-join",
-      ordered: true,
-    },
-    {
-      label: "spooled-expanding-subq",
-      sql:
-        `SELECT s.id, repeat(s.${colA}, 12) || s.c4 AS e, ` +
-        `ARRAY(SELECT x.${colB} FROM t x WHERE x.id < 1500 ORDER BY x.${colB}, x.id) AS m ` +
-        `FROM t s WHERE s.id <= 40 ORDER BY s.id`,
-      capsMiB: [22, 24, 26, 28, 32],
-      kind: "spooled",
+      reachState: "materialized CTE self-join with subquery",
       ordered: true,
     },
   ];
@@ -232,91 +265,92 @@ async function seedTable(rows: number, width: number, pg: PGlite | null): Promis
 const SEEDS = seedsFor("next-stepdown-compute-first", [0xf301, 0xf302, 0xf303]);
 
 it.each(SEEDS)(
-  "wide Top-N and expanding queries with subqueries step down after computeFirst without spinning (seed %i)",
+  "wide Top-N queries with subqueries step down after computeFirst without spinning (seed %i)",
   async (seed) => {
     reach.beginHistory();
     const r = mulberry32(seed);
-    const pg = await PGlite.create();
-    const backend = await seedTable(3_000, 300, pg);
     const watchdog = installWatchdog();
+    const specs = makeWideQueries(r);
+    const caps = drawCapSweep(r, 21, 40, 0.75, 1.25);
 
-    try {
-      const specs = makeWideQueries(r);
-      for (const spec of specs) {
-        const pgRes = await pg.query<Record<string, unknown>>(spec.sql);
-        const expected = normalizePgRows(pgRes.rows, pgRes.fields);
-        if (!spec.ordered) expected.sort();
+    const expectedBySpec = new Map<QuerySpec, unknown[][]>();
+    for (const spec of specs) {
+      const pgRes = await widePg.query<Record<string, unknown>>(spec.sql);
+      expectedBySpec.set(spec, normalizePgRows(pgRes.rows, pgRes.fields, spec.ordered));
+    }
 
-        for (const capMiB of spec.capsMiB) {
-          let db: MinnowDatabase;
-          try {
-            db = await MinnowDatabase.open({
-              backend,
-              memoryLimitBytes: Math.round(capMiB * MiB),
-            });
-          } catch (error: unknown) {
-            if (error instanceof MemoryAdmissionError) continue;
-            throw error;
-          }
+    for (const capMiB of caps) {
+      let db: MinnowDatabase;
+      try {
+        db = await MinnowDatabase.open({
+          backend: wideBackend,
+          memoryLimitBytes: Math.round(capMiB * MiB),
+        });
+      } catch (error: unknown) {
+        if (error instanceof MemoryAdmissionError) continue;
+        throw error;
+      }
+      try {
+        for (const spec of specs) {
+          const expected = expectedBySpec.get(spec);
+          if (expected === undefined) continue;
           watchdog.resetQuery();
           try {
             const res = await db.query(spec.sql);
-            const actual = normalizeTuples(res.tuples());
-            if (!spec.ordered) actual.sort();
-            expect(actual, `${spec.label} @ ${String(capMiB)} MiB`).toEqual(expected);
+            const actual = normalizeTuples(res.tuples(), spec.ordered);
+            assertRowsEqual(actual, expected, `${spec.label} @ ${String(capMiB)} MiB`);
 
             if (watchdog.steppedDown > 0) {
               reach.reach("subquery computed first, then stepped down on the same runtime");
-              if (spec.kind === "spooled") reach.reach("spooled step-down after computeFirst");
-              else reach.reach("late-sort step-down after computeFirst");
+              reach.reach("late-sort step-down after computeFirst");
+              reach.reach(spec.reachState);
             }
-            if (spec.kind === "two-subq") reach.reach("two subqueries over wide Top-N");
-            if (spec.kind === "cte-join") reach.reach("materialized CTE self-join with subquery");
-            if (spec.kind === "all-array") reach.reach("ALL(ARRAY(subquery)) over wide Top-N");
           } catch (error: unknown) {
             if (error instanceof MemoryAdmissionError) {
               expect(error.sqlState, `${spec.label} @ ${String(capMiB)} MiB`).toBe("53200");
             } else {
               throw error;
             }
-          } finally {
-            await db.close();
           }
         }
+      } finally {
+        await db.close();
       }
-    } finally {
-      await pg.close();
     }
   },
 );
 
-it("handles 8,000-row 1,000-char wide Top-N with large ARRAY subquery at 80..100 MiB and legitimate many-subquery queries", async () => {
+it("steps down on 8,000-row 1,000-char wide Top-N with all-rows two-column ARRAY subquery at 80..100 MiB and passes many-subquery queries", async () => {
   reach.beginHistory();
   const pg = await PGlite.create();
   const backend = await seedTable(8_000, 1_000, pg);
   const watchdog = installWatchdog();
 
   try {
+    const r = mulberry32(SEEDS[0] ?? 0xf301);
     const largeSql =
-      `SELECT s.*, ARRAY(SELECT x.c5 FROM t x WHERE x.id <= 1500 ORDER BY x.c5, x.id) AS m ` +
-      `FROM (SELECT * FROM t ORDER BY k, id LIMIT 40) s ORDER BY s.k, s.id`;
+      `SELECT s.*, array_length(ARRAY(SELECT x.c5 || x.c6 FROM t x), 1) AS m ` +
+      `FROM (SELECT * FROM t ORDER BY k, id LIMIT 40) s ORDER BY s.id`;
     const pgRes = await pg.query<Record<string, unknown>>(largeSql);
-    const expected = normalizePgRows(pgRes.rows, pgRes.fields);
+    const expected = normalizePgRows(pgRes.rows, pgRes.fields, true);
+    const largeCaps = drawCapSweep(r, 79, 100, 6, 8);
 
-    for (const capMiB of [80, 96, 100]) {
+    let largeSteppedDown = 0;
+    for (const capMiB of largeCaps) {
       const db = await MinnowDatabase.open({
         backend,
-        memoryLimitBytes: capMiB * MiB,
+        memoryLimitBytes: Math.round(capMiB * MiB),
       });
       watchdog.resetQuery();
       try {
         const res = await db.query(largeSql);
-        const actual = normalizeTuples(res.tuples());
-        expect(actual, `large ARRAY @ ${String(capMiB)} MiB`).toEqual(expected);
-        reach.reach("large ARRAY subquery at 80..100 MiB");
+        const actual = normalizeTuples(res.tuples(), true);
+        assertRowsEqual(actual, expected, `large ARRAY @ ${String(capMiB)} MiB`);
         if (watchdog.steppedDown > 0) {
+          largeSteppedDown += watchdog.steppedDown;
           reach.reach("subquery computed first, then stepped down on the same runtime");
           reach.reach("late-sort step-down after computeFirst");
+          reach.reach("large ARRAY subquery at 80..100 MiB");
         }
       } catch (error: unknown) {
         if (error instanceof MemoryAdmissionError) {
@@ -328,6 +362,9 @@ it("handles 8,000-row 1,000-char wide Top-N with large ARRAY subquery at 80..100
         await db.close();
       }
     }
+    expect(largeSteppedDown, "large ARRAY query must count at least one step-down").toBeGreaterThan(
+      0,
+    );
 
     // Legitimate query with 10 distinct subqueries must not trip any spin guard.
     const manySql =
@@ -339,13 +376,12 @@ it("handles 8,000-row 1,000-char wide Top-N with large ARRAY subquery at 80..100
       ).join(", ") +
       ` FROM (SELECT * FROM t ORDER BY k, id LIMIT 10) s ORDER BY s.k, s.id`;
     const pgMany = await pg.query<Record<string, unknown>>(manySql);
-    const expectedMany = normalizePgRows(pgMany.rows, pgMany.fields);
+    const expectedMany = normalizePgRows(pgMany.rows, pgMany.fields, true);
     const db = await MinnowDatabase.open({ backend, memoryLimitBytes: 128 * MiB });
     watchdog.resetQuery();
     try {
       const res = await db.query(manySql);
-      expect(normalizeTuples(res.tuples())).toEqual(expectedMany);
-      reach.reach("legitimate many-subquery query");
+      expect(normalizeTuples(res.tuples(), true)).toEqual(expectedMany);
     } finally {
       await db.close();
     }
@@ -371,7 +407,7 @@ it("covers spooled expansion step-down after computeFirst on the same runtime", 
         `(SELECT count(DISTINCT x.c4) FROM t x) AS m ` +
         `FROM t s WHERE s.id <= 40 ORDER BY s.id`;
       const pgRes = await pg.query<Record<string, unknown>>(spooledSql);
-      const expected = normalizePgRows(pgRes.rows, pgRes.fields);
+      const expected = normalizePgRows(pgRes.rows, pgRes.fields, true);
 
       // Force computeFirst (first init-plan admission fails with 53200), then force spooled
       // step-down on the same runtime (servableNow reports tight room until resetSizing).
@@ -409,7 +445,7 @@ it("covers spooled expansion step-down after computeFirst on the same runtime", 
 
       watchdog.resetQuery();
       const res = await db.query(spooledSql);
-      expect(normalizeTuples(res.tuples())).toEqual(expected);
+      expect(normalizeTuples(res.tuples(), true)).toEqual(expected);
       expect(watchdog.steppedDown).toBeGreaterThan(0);
       reach.reach("subquery computed first, then stepped down on the same runtime");
       reach.reach("spooled step-down after computeFirst");
