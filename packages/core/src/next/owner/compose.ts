@@ -327,7 +327,7 @@ function deferredRun(columns: readonly WireColumnMeta[], beginning: Promise<Run>
 interface Bound<Lowered> {
   readonly lowered: Lowered;
   readonly params: readonly WireValue[];
-  /** True when a table whose key this query can forward keeps stored forwards at its snapshot. */
+  /** True when at least one key named by this query resolved through a stored forward at its snapshot. */
   readonly hasForwards?: boolean;
   /** A batch write's rows, when they are not the caller's, and what gives back their memory. */
   readonly input?: BatchInput;
@@ -2097,14 +2097,7 @@ class ComposedSession implements EngineSession {
     context: RunContext,
   ): Promise<Followed> {
     const replaced = await this.#currentKeys(uses, params, forwards, view, writer, context);
-    if (replaced.size === 0) {
-      if (context.onLiveGate !== undefined) {
-        for (const tableId of forwardedTablesOf(view.catalog, uses.uses)) {
-          if (await forwards.hasTable(tableId)) return { statement, params, hasForwards: true };
-        }
-      }
-      return { statement, params };
-    }
+    if (replaced.size === 0) return { statement, params };
     const { text, parameters, views } = rewritten(
       uses,
       new Map(

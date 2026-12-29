@@ -520,13 +520,6 @@ export class ForwardView implements KeyForwards {
     return rowKey(decodeKeyValues(values, keyTypes(need(this.catalog.table(tableId)))), 0);
   }
 
-  /** Whether `tableId` currently keeps any stored forward row (active, expired, or spent). */
-  async hasTable(tableId: number): Promise<boolean> {
-    if (!this.any) return false;
-    const rows = await this.#index(ForwardIndex.from).first(refsOf(tableId), 1);
-    return rows.length > 0;
-  }
-
   /** A table's stored forwards, spent ones too, in the order of their refs; at most a step. */
   async after(tableId: number, last: StoredForward | null): Promise<StoredForward[]> {
     const { lower, upper } = refsOf(tableId);

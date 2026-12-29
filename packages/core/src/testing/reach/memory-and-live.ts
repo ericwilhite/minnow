@@ -296,6 +296,8 @@ export const LIVE_SKIP_REACH = [
   "forwardNewKeyWrite",
   "forwardExpiredOtherRowWrite",
   "forwardOtherTableStillSkips",
+  "forwardUnrelatedQuerySkipped",
+  "forwardParentTableWokeChild",
   "forwardUpsertMergeReuse",
   "keyChange",
   "smallCap",

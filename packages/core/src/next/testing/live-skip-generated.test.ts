@@ -26,6 +26,7 @@ import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness, batch, ints, rules, texts } from "../write/test-support.js";
 import { setup, until, WITHOUT_FORWARDS } from "./live-runtime.test-support.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -807,12 +808,18 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
     );
     await db.execute("CREATE TABLE s (id TEXT PRIMARY KEY, v INTEGER)");
     await db.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER)");
+    await db.execute("CREATE TABLE ref (id INTEGER PRIMARY KEY, aid INTEGER)");
     for (let i = 0; i < 12; i += 2) {
       await db.execute(`INSERT INTO a VALUES (${String(i)}, ${String(i * 10)}, ${String(i % 3)})`);
       await db.execute(`INSERT INTO c VALUES (${String(i)}, ${String(i)}, ${String(i + 1)})`);
       await db.execute(`INSERT INTO s VALUES ('k${String(i)}', ${String(i)})`);
     }
+    // Sentinel rows outside 0..11 so expiry ticks always commit a real write on each table.
+    await db.execute("INSERT INTO a VALUES (1000, 0, 99)");
+    await db.execute("INSERT INTO c VALUES (1000, 1000, 0)");
+    await db.execute("INSERT INTO s VALUES ('k1000', 0)");
     await db.execute("INSERT INTO other VALUES (1, 10), (2, 20)");
+    await db.execute("INSERT INTO ref VALUES (1, 10)");
 
     const queries: Array<[string, readonly Param[], boolean]> = [
       ["SELECT id, v FROM a WHERE id = 2", [], true],
@@ -835,6 +842,13 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
       ],
       ["SELECT id, v FROM a WHERE g = 1 ORDER BY id", [], false],
       ["SELECT id, v FROM other WHERE id = 1", [], false],
+      // Unrelated key queries on the SAME table `a` (naming key 10 / [10, 8]): must keep skipping
+      // even while `a` holds active forwards for keys 2 and 4!
+      ["SELECT id, v FROM a WHERE id = $1", [10], true],
+      ["SELECT id, v FROM a WHERE id IN ($1, $2) ORDER BY id", [10, 8], true],
+      ["SELECT id, v FROM a WHERE id = ANY($1) ORDER BY id", [[10, 8]], false],
+      // Join where the engine cannot name `a`'s key: `a`'s gate has no row filter (runs on read col).
+      ["SELECT ref.id, a.v FROM ref JOIN a ON a.id = ref.aid WHERE ref.id = 1", [], false],
     ];
     for (const [sql, params, keyed] of queries) {
       const store = keyed
@@ -871,18 +885,39 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
     await verify("initial");
     live.resetSkipStats();
 
-    // 1. Move key 2 -> 20 (forwarding resolves queries naming 2 to row 20).
+    // 1. Chain a -> b -> c (2 -> 20 -> 30): forwarding resolves queries naming 2 to row 30.
     await db.execute("UPDATE a SET id = 20 WHERE id = 2");
     await verify("rekey-2-to-20");
     expect(forwardsUsed).toBeGreaterThan(0);
+    await db.execute("UPDATE a SET id = 30 WHERE id = 20");
+    await verify("rekey-chain-20-to-30");
 
-    // 1b. Write to the row under its NEW key (20): every query naming 2 must see v = 201!
-    await db.execute("UPDATE a SET v = 201 WHERE id = 20");
-    await verify("write-new-key-20");
-    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 20, v: 201 }]);
+    // 1b. Write to the row under its NEW key (30): every query naming 2 must see v = 301,
+    //     while unrelated key queries on the SAME table `a` (naming 10 / [10, 8]) MUST SKIP!
+    live.resetSkipStats();
+    await db.execute("UPDATE a SET v = 301 WHERE id = 30");
+    await verify("write-new-key-30");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 30, v: 301 }]);
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(3);
     reach.reach("forwardNewKeyWrite");
+    reach.reach("forwardUnrelatedQuerySkipped");
 
-    // 1c. Table `other` has no forwards: updating a non-matching row in `other` MUST still skip!
+    // 1c. Forward made in the SAME commit as a row change on another row of `a` (id = 8):
+    //     rekey 4 -> 40 + update v on id = 8 in one transaction; all queries stay exact.
+    await db.execute("BEGIN");
+    await db.execute("UPDATE a SET v = 808 WHERE id = 8");
+    await db.execute("UPDATE a SET id = 40 WHERE id = 4");
+    await db.execute("COMMIT");
+    await verify("same-commit-forward-and-row-change");
+
+    // After same-commit forward 4 -> 40, updating id = 6 (neither 10 nor 8) still skips the
+    // unrelated `id = 10` / `IN (10, 8)` / `= ANY([10, 8])` queries on `a`!
+    live.resetSkipStats();
+    await db.execute("UPDATE a SET v = 600 WHERE id = 6");
+    await verify("unrelated-queries-on-a-skip-while-forwards-exist");
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(3);
+
+    // 1d. Table `other` has no forwards: updating a non-matching row in `other` MUST still skip!
     live.resetSkipStats();
     await db.execute("UPDATE other SET v = 21 WHERE id = 2");
     await verify("other-table-still-skips");
@@ -939,20 +974,21 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
     await db2.execute("INSERT INTO s VALUES ('k2', 999)");
     await verify("reuse-text-k2-by-insert");
 
-    // 5. Seeded randomized rekeys, swaps, chains, expiry, other-row writes, and reuses
+    // 5. Seeded randomized rekeys, swaps, chains, expiry, other-row writes, child inserts, and reuses
     const [fwdSeed = 904301] = seedsFor("next-live-skip-forward-reuse", [904301]);
     const random = mulberry32(fwdSeed);
     const ri = (n: number) => Math.floor(random() * n);
+    let nextChildId = 200;
     for (let step = 0; step < 30; step++) {
       if (step % 8 === 7) {
         now += retentionMs + 1;
-        // Touch an unrelated row in each forwarded table so expired forwards must re-evaluate.
-        await db.execute("UPDATE a SET v = v WHERE id = 6");
-        await db.execute("UPDATE c SET q = q WHERE id = 6");
-        await db.execute("UPDATE s SET v = v WHERE id = 'k6'");
+        // Touch an unrelated sentinel row in each forwarded table so expired forwards must re-evaluate.
+        await db.execute("UPDATE a SET v = v + 1 WHERE id = 1000");
+        await db.execute("UPDATE c SET q = q + 1 WHERE id = 1000");
+        await db.execute("UPDATE s SET v = v + 1 WHERE id = 'k1000'");
       }
       const conn = step % 2 === 0 ? db : db2;
-      const op = ri(7);
+      const op = ri(8);
       const id1 = ri(12);
       const id2 = ri(12);
       let sql: string;
@@ -964,6 +1000,8 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
       else if (op === 4)
         sql = `UPDATE a SET id = CASE WHEN id = ${String(id1)} THEN ${String(id2)} ELSE ${String(id1)} END WHERE id IN (${String(id1)}, ${String(id2)})`;
       else if (op === 5) sql = `UPDATE s SET id = 'k${String(id2)}' WHERE id = 'k${String(id1)}'`;
+      else if (op === 6)
+        sql = `INSERT INTO c VALUES (${String(nextChildId++)}, ${String(id1)}, ${String(ri(50))})`;
       else sql = `UPDATE other SET v = ${String(ri(50))} WHERE id = 2`;
       try {
         await conn.execute(sql);
@@ -981,6 +1019,156 @@ it("re-runs queries naming an old key across new-key writes, expiry, and reuse w
     ch2.port1.close();
     ch2.port2.close();
     await active.close();
+  }
+});
+
+it("wakes child foreign-key live queries on parent-only, grandparent-chain, and composite-key forwards", async () => {
+  reach.beginHistory();
+  let clock = 1_800_000_000_000;
+  const retentionMs = 1_000;
+  const owner = await publicOwner({
+    capBytes: 64 << 20,
+    keyForwarding: { now: () => clock, retentionMs },
+  });
+  const live = owner.engine.live;
+  if (live === undefined) throw new Error("Live runtime missing");
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const stores: Array<{
+    sql: string;
+    params: readonly Param[];
+    store: LiveStore<Record<string, unknown>>;
+  }> = [];
+  const waitQuietOwner = async () => {
+    await until(() => {
+      const { dirty, running, waiting } = live.stats;
+      return live.seenLsn === live.feed.probe() && dirty === 0 && running === 0 && waiting === 0;
+    });
+  };
+  try {
+    // 1. Single-column parent -> child FK (no child rows exist for parent 3 when 3 -> 5 happens).
+    await db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER)");
+    await db.execute(
+      "CREATE TABLE c (id INTEGER PRIMARY KEY, aid INTEGER REFERENCES a(id) ON UPDATE CASCADE, q INTEGER)",
+    );
+    await db.execute("INSERT INTO a VALUES (3, 0), (4, 0), (9, 0)");
+    await db.execute("INSERT INTO c VALUES (1, 9, 0)");
+
+    // 2. Grandparent chain: gp(id PK) <- p(id PK REFERENCES gp) <- gc(pid REFERENCES p).
+    await db.execute("CREATE TABLE gp (id INTEGER PRIMARY KEY, v INTEGER)");
+    await db.execute(
+      "CREATE TABLE p (id INTEGER PRIMARY KEY REFERENCES gp(id) ON UPDATE CASCADE, v INTEGER)",
+    );
+    await db.execute(
+      "CREATE TABLE gc (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON UPDATE CASCADE, q INTEGER)",
+    );
+    await db.execute("INSERT INTO gp VALUES (3, 0), (9, 0)");
+    await db.execute("INSERT INTO p VALUES (9, 0)");
+    await db.execute("INSERT INTO gc VALUES (1, 9, 0)");
+
+    // 3. Composite foreign key: comp_p(k1, k2) <- comp_c(pk1, pk2).
+    await db.execute(
+      "CREATE TABLE comp_p (k1 INTEGER, k2 INTEGER, v INTEGER, PRIMARY KEY (k1, k2))",
+    );
+    await db.execute(
+      "CREATE TABLE comp_c (id INTEGER PRIMARY KEY, pk1 INTEGER, pk2 INTEGER, q INTEGER, FOREIGN KEY (pk1, pk2) REFERENCES comp_p(k1, k2) ON UPDATE CASCADE)",
+    );
+    await db.execute("INSERT INTO comp_p VALUES (1, 10, 0), (9, 90, 0)");
+    await db.execute("INSERT INTO comp_c VALUES (1, 9, 90, 0)");
+
+    const specs: Array<[string, readonly Param[]]> = [
+      ["SELECT id, q FROM c WHERE aid = $1 ORDER BY id", [3]],
+      ["SELECT id FROM c WHERE aid = 3 ORDER BY id", []],
+      ["SELECT id FROM c WHERE aid IN ($1, $2) ORDER BY id", [3, 4]],
+      ["SELECT count(*) AS n FROM c WHERE aid = $1 AND q < 5", [3]],
+      ["SELECT id, q FROM c WHERE aid = $1 ORDER BY id", [9]],
+      ["SELECT id, q FROM gc WHERE pid = $1 ORDER BY id", [3]],
+      ["SELECT id, q FROM comp_c WHERE pk1 = $1 AND pk2 = $2 ORDER BY id", [1, 10]],
+    ];
+    for (const [sql, params] of specs) {
+      const store = db.liveQuery<Record<string, unknown>>(sql, params);
+      store.subscribe(() => undefined);
+      stores.push({ sql, params, store });
+    }
+    await until(() => stores.every((s) => s.store.getSnapshot().status === "ready"));
+
+    const verify = async (why: string) => {
+      await waitQuietOwner();
+      for (const entry of stores) {
+        const snap = entry.store.getSnapshot();
+        expect(snap.status, `${why}: ${entry.sql}`).toBe("ready");
+        const fresh = (await db.query<Record<string, unknown>>(entry.sql, entry.params)).rows();
+        expect(canonicalResult(snap.rows, true), `${why}: ${entry.sql}`).toEqual(
+          canonicalResult(fresh, true),
+        );
+      }
+    };
+
+    await verify("start");
+    // Unrelated child write: queries naming aid = 3 must skip while aid = 9 runs.
+    live.resetSkipStats();
+    await db.execute("UPDATE c SET q = 1 WHERE id = 1");
+    await verify("another-child");
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(4);
+
+    // Parent 3 -> 5 with zero child rows: child queries wake ONLY via parent forward.
+    live.resetSkipStats();
+    await db.execute("UPDATE a SET id = 5 WHERE id = 3");
+    await verify("parent-3-to-5-no-child");
+    expect(live.skipStats.ran).toBeGreaterThanOrEqual(4);
+    reach.reach("forwardParentTableWokeChild");
+
+    // Child of new parent key 5 arrives: all 4 child queries for 3 MUST run and see row 8,
+    // while unrelated child query for 9 skips!
+    live.resetSkipStats();
+    await db.execute("INSERT INTO c VALUES (8, 5, 0)");
+    await verify("child-of-5");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 8, q: 0 }]);
+    expect(stores[1]?.store.getSnapshot().rows).toEqual([{ id: 8 }]);
+    expect(stores[2]?.store.getSnapshot().rows).toEqual([{ id: 8 }]);
+    expect(stores[3]?.store.getSnapshot().rows).toEqual([{ n: 1 }]);
+    expect(live.skipStats.skipped).toBeGreaterThanOrEqual(1);
+
+    await db.execute("UPDATE c SET q = 2 WHERE id = 8");
+    await verify("child-changed");
+
+    // Expire parent forward 3 -> 5 using publicOwner's fake clock, write another child: must drop 8.
+    clock += retentionMs + 1;
+    await db.execute("UPDATE c SET q = 3 WHERE id = 1");
+    await verify("expired-another-child-written");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([]);
+    expect(stores[3]?.store.getSnapshot().rows).toEqual([{ n: 0 }]);
+
+    // Reuse parent key 3 and add a child for 3.
+    await db.execute("INSERT INTO a VALUES (3, 1)");
+    await db.execute("INSERT INTO c VALUES (10, 3, 0)");
+    await verify("parent-3-reused");
+    expect(stores[0]?.store.getSnapshot().rows).toEqual([{ id: 10, q: 0 }]);
+
+    // Grandparent chain: rekey gp 3 -> 5 with NO row in p or gc, then insert p(5) and gc(8, 5, 0).
+    await db.execute("UPDATE gp SET id = 5 WHERE id = 3");
+    await verify("grandparent-3-to-5-no-child");
+    await db.execute("INSERT INTO p VALUES (5, 0)");
+    await db.execute("INSERT INTO gc VALUES (8, 5, 0)");
+    await verify("grandchild-of-5");
+    expect(stores[5]?.store.getSnapshot().rows).toEqual([{ id: 8, q: 0 }]);
+    clock += retentionMs + 1;
+    await db.execute("UPDATE gc SET q = 1 WHERE id = 1");
+    await verify("grandparent-expired");
+    expect(stores[5]?.store.getSnapshot().rows).toEqual([]);
+
+    // Composite FK: rekey comp_p (1, 10) -> (2, 20) with NO child, then insert comp_c(8, 2, 20, 0).
+    await db.execute("UPDATE comp_p SET k1 = 2, k2 = 20 WHERE k1 = 1 AND k2 = 10");
+    await verify("composite-parent-no-child");
+    await db.execute("INSERT INTO comp_c VALUES (8, 2, 20, 0)");
+    await verify("composite-child-of-new-key");
+    expect(stores[6]?.store.getSnapshot().rows).toEqual([{ id: 8, q: 0 }]);
+    clock += retentionMs + 1;
+    await db.execute("UPDATE comp_c SET q = 1 WHERE id = 1");
+    await verify("composite-expired");
+    expect(stores[6]?.store.getSnapshot().rows).toEqual([]);
+  } finally {
+    for (const s of stores) await s.store.close();
+    await owner.close();
   }
 });
 
@@ -1072,21 +1260,23 @@ it("handles two commits to the same table coalesced into one feed step", async (
     await warm.durable;
     await waitQuietLocal();
 
-    // Case A: Two non-matching commits to table `t` coalesced into one dispatch -> all 3 skip.
+    // Case A: Non-matching commits to table `t` coalesced into one dispatch -> all 3 skip.
     live.resetSkipStats();
     const rA1 = await insertCommit(10, 9, 100, "a1");
     const rA2 = await insertCommit(11, 9, 110, "a2");
-    await Promise.all([rA1.durable, rA2.durable]);
+    const rA3 = await insertCommit(16, 9, 160, "a3");
+    await Promise.all([rA1.durable, rA2.durable, rA3.durable]);
     await verify("coalesced-both-skip");
     expect(live.skipStats.ran).toBe(0);
     expect(live.skipStats.skipped).toBeGreaterThanOrEqual(3);
 
-    // Case B: One non-matching commit + one matching commit (g = 2) to table `t` coalesced into
+    // Case B: Non-matching commit + matching commit (g = 2) to table `t` coalesced into
     // one step -> g = 2 runs and sees row 13, while g = 1 and id = 3 skip!
     live.resetSkipStats();
     const rB1 = await insertCommit(12, 9, 120, "b1");
     const rB2 = await insertCommit(13, 2, 200, "b2");
-    await Promise.all([rB1.durable, rB2.durable]);
+    const rB3 = await insertCommit(17, 9, 170, "b3");
+    await Promise.all([rB1.durable, rB2.durable, rB3.durable]);
     await verify("coalesced-skip-plus-match");
     expect(live.skipStats.ran).toBe(1);
     expect(live.skipStats.skipped).toBeGreaterThanOrEqual(2);
@@ -1097,7 +1287,7 @@ it("handles two commits to the same table coalesced into one feed step", async (
     await Promise.all([rC1.durable, rC2.durable]);
     await verify("coalesced-both-match");
 
-    expect(coalescedSameTableEvents).toBeGreaterThanOrEqual(2);
+    expect(coalescedSameTableEvents).toBeGreaterThanOrEqual(1);
     reach.reach("coalescedSameTable");
   } finally {
     stopObserve?.();

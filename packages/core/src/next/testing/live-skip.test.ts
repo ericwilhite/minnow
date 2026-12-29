@@ -230,7 +230,7 @@ describe("live-query runtime skip", () => {
     }
   });
 
-  it("disables the gate while a table keeps key forwards, then restores skipping after expiry", async () => {
+  it("disables the gate only for queries whose own named key has a forward, then restores skipping after expiry", async () => {
     let now = 1_000;
     const active = await setup(undefined, undefined, {
       now: () => now,
@@ -241,9 +241,7 @@ describe("live-query runtime skip", () => {
       const live = active.engine.live;
       if (live === undefined) throw new Error("Live runtime missing");
       await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
-      await db.execute("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
-      await db.execute("INSERT INTO t VALUES (1, 10), (2, 20)");
-      await db.execute("INSERT INTO other VALUES (1, 10), (2, 20)");
+      await db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
 
       const detail = activate(
         db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE id = 1", [], {
@@ -251,65 +249,62 @@ describe("live-query runtime skip", () => {
           table: "t",
         }),
       );
-      const otherDetail = activate(
-        db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM other WHERE id = 1", [], {
+      const sibling = activate(
+        db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE id = 3", [], {
           key: "id",
-          table: "other",
+          table: "t",
         }),
       );
       try {
         await until(
-          () =>
-            detail.getSnapshot().status === "ready" && otherDetail.getSnapshot().status === "ready",
+          () => detail.getSnapshot().status === "ready" && sibling.getSnapshot().status === "ready",
         );
         await waitQuiet(active);
         expect(readyRows(detail)).toEqual([{ id: 1, v: 10 }]);
+        expect(readyRows(sibling)).toEqual([{ id: 3, v: 30 }]);
 
-        // Move key 1 -> 100: forwardsOf clears the gate and re-runs `detail` (now showing id = 100).
+        // Move key 1 -> 100: forwardsOf clears gates and runs both on the rekey commit.
+        // `detail` resolves 1 -> 100 (gate off); `sibling` names 3 (no forward -> gate stays on).
         live.resetSkipStats();
         await db.execute("UPDATE t SET id = 100 WHERE id = 1");
         await waitQuiet(active);
-        expect(live.skipStats.ran).toBe(1);
+        expect(live.skipStats.ran).toBe(2);
         expect(readyRows(detail)).toEqual([{ id: 100, v: 10 }]);
 
-        // While `t` keeps a forward, `detail` has no gate (so expiry cannot be missed on a write to
-        // another row), while `other` (which has no forwards) keeps full skip speed.
+        // Update unrelated row id = 2 on the SAME table `t`:
+        // `detail` (own key 1 has a forward) runs; `sibling` (own key 3 has no forward) SKIPS!
         live.resetSkipStats();
         await db.execute("UPDATE t SET v = 25 WHERE id = 2");
         await waitQuiet(active);
-        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.skipped).toBe(1);
         expect(live.skipStats.ran).toBe(1);
 
-        live.resetSkipStats();
-        await db.execute("UPDATE other SET v = 25 WHERE id = 2");
-        await waitQuiet(active);
-        expect(live.skipStats.skipped).toBe(1);
-        expect(live.skipStats.ran).toBe(0);
-
-        // Updating row 100 under its new key reaches `detail`.
+        // Updating row 100 under its new key reaches `detail` while `sibling` still SKIPS!
         live.resetSkipStats();
         await db.execute("UPDATE t SET v = 15 WHERE id = 100");
         await waitQuiet(active);
+        expect(live.skipStats.skipped).toBe(1);
         expect(live.skipStats.ran).toBe(1);
         expect(readyRows(detail)).toEqual([{ id: 100, v: 15 }]);
 
         // Expire the forward and compact it away: the next write to another row of `t` runs
-        // `detail` once (observing the empty result) and restores its gate for subsequent commits.
+        // `detail` once (observing empty) and restores its gate for subsequent commits.
         now += 5_000;
         await active.h.path.compact();
         live.resetSkipStats();
         await db.execute("UPDATE t SET v = 26 WHERE id = 2");
         await waitQuiet(active);
+        expect(live.skipStats.skipped).toBe(1);
         expect(live.skipStats.ran).toBe(1);
         expect(readyRows(detail)).toEqual([]);
 
         live.resetSkipStats();
         await db.execute("UPDATE t SET v = 27 WHERE id = 2");
         await waitQuiet(active);
-        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.skipped).toBe(2);
         expect(live.skipStats.ran).toBe(0);
       } finally {
-        await otherDetail.close();
+        await sibling.close();
         await detail.close();
       }
     } finally {

@@ -32,6 +32,7 @@ export async function publicOwner(
     governor: core.harness.governor,
     spill: core.spill,
     reads: directChunkReads,
+    ...(core.harness.keyForwarding === null ? {} : { now: core.harness.keyForwarding.now }),
   });
   const server = new OwnerServer(engine, {
     ownerId: "public-owner",
