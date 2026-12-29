@@ -502,8 +502,8 @@ describe("fast-point regressions", () => {
           const queryGov = new Governor(32 * 1024 * 1024);
           const controller = new AbortController();
           const query = core.execute(sql, [], controller.signal, queryGov).then(
-            (res) => ({ rejected: false as const, text: formatRows(res) }),
-            () => ({ rejected: true as const, text: "REJECTED" }),
+            (res) => ({ rejected: false as const, text: formatRows(res), error: null }),
+            (error: unknown) => ({ rejected: true as const, text: "REJECTED", error }),
           );
           const first = await Promise.race([
             hit.then(() => "hit" as const),
@@ -520,7 +520,15 @@ describe("fast-point regressions", () => {
           await new Promise((resolve) => setTimeout(resolve, 2));
           releaseGate();
           const settled = await query;
-          if (settled.rejected) rejected++;
+          expect(settled.rejected, `${sql} must reject when aborted at read #${String(n)}`).toBe(
+            true,
+          );
+          if (settled.rejected) {
+            rejected++;
+            const msg =
+              settled.error instanceof Error ? settled.error.message : String(settled.error);
+            expect(msg, `${sql} abort error at read #${String(n)}`).toMatch(/cancel|abort|stop/iu);
+          }
           await new Promise((resolve) => setTimeout(resolve, 2));
           space.read = realRead;
 
@@ -530,7 +538,7 @@ describe("fast-point regressions", () => {
           expect(again, `${sql} follow-up mismatch at read #${String(n)}`).toBe(want);
         }
         expect(points, `${sql} intercepted at least one cold page read`).toBeGreaterThan(0);
-        expect(rejected, `${sql} rejected at least one cancelled read`).toBeGreaterThan(0);
+        expect(rejected, `${sql} rejected every cancelled read`).toBe(points);
       }
     } finally {
       await core.close();

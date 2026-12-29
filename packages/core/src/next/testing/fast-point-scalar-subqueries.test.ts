@@ -522,38 +522,81 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
         }
         await core.execute(`INSERT INTO item VALUES (99, 99, '${"z".repeat(40 * 1024)}')`);
         const snap = core.harness.path.pin();
-        const memSegOf = (
-          tableId: number,
-        ): MemorySegment & {
-          readonly borrowing?: boolean;
-          endBorrow?: () => void;
-        } => {
+        const observedSegs: Array<
+          MemorySegment & { readonly borrowing?: boolean; endBorrow?: () => void }
+        > = [];
+        let sharedOnce = new Map<number, ReturnType<typeof snap.table>>();
+        const trackedSnap = new Proxy(snap, {
+          get(target, prop) {
+            if (prop === "table") {
+              return (tableId: number, options: Parameters<typeof snap.table>[1]) => {
+                const pinned = sharedOnce.get(tableId);
+                if (pinned !== undefined) {
+                  sharedOnce.delete(tableId);
+                  return pinned;
+                }
+                const tbl = target.table(tableId, options);
+                if (!(tbl instanceof Promise)) {
+                  for (const s of tbl.segments) {
+                    if (s.kind === "memory") observedSegs.push(s);
+                  }
+                }
+                return tbl;
+              };
+            }
+            const v: unknown = Reflect.get(target, prop, target);
+            return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+          },
+        });
+        const makeTable = (tableId: number) => {
           const tbl = snap.table(tableId, {
             budget: { allocate: () => false, free: () => undefined },
           });
           if (tbl instanceof Promise) throw new Error("Expected sync table");
-          const seg = tbl.segments.find((s): s is MemorySegment => s.kind === "memory");
+          const seg = tbl.segments.find((s): s is MemorySegment => s.kind === "memory") as
+            (MemorySegment & { readonly borrowing?: boolean; endBorrow?: () => void }) | undefined;
           if (seg === undefined)
             throw new Error(`Missing memory segment for table ${String(tableId)}`);
-          return seg;
+          return { tbl, seg };
         };
         try {
-          const itemSeg = memSegOf(itemTableDef.id);
-          const dupSeg = memSegOf(dupTableDef.id);
+          const { tbl: itemTbl, seg: itemSeg } = makeTable(itemTableDef.id);
+          const { tbl: dupTbl, seg: dupSeg } = makeTable(dupTableDef.id);
           expect(itemSeg.borrowing).toBe(false);
           expect(dupSeg.borrowing).toBe(false);
 
-          // Non-retained read (`coversFullLeaf === false` via LIMIT 1) must end borrows it starts.
+          // 1) When no outer borrow is held, varlen sizing reads (including >32 KiB bail) and
+          // fast-point/initPlan row fetches must return every borrow they started.
+          observedSegs.length = 0;
+          const prepWideClean = core.prepare("SELECT id, pad FROM item WHERE id = 99");
+          const wideCleanRes = await core.read(
+            prepWideClean,
+            [],
+            undefined,
+            core.harness.governor,
+            trackedSnap,
+          );
+          expect(oracleRows(wideCleanRes)[0]?.id).toBe(99);
+          expect(observedSegs.length).toBeGreaterThan(0);
+          for (const seg of observedSegs) expect(seg.borrowing).toBe(false);
+
+          observedSegs.length = 0;
           const prepRead = core.prepare(
             "SELECT id, pad, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id >= 1 ORDER BY id LIMIT 1",
           );
-          const readRes = await core.read(prepRead, [], undefined, core.harness.governor, snap);
+          const readRes = await core.read(
+            prepRead,
+            [],
+            undefined,
+            core.harness.governor,
+            trackedSnap,
+          );
           expect(oracleRows(readRes)).toEqual([{ id: 1, pad: "a", lbl: "z" }]);
-          expect(itemSeg.borrowing).toBe(false);
-          expect(dupSeg.borrowing).toBe(false);
+          expect(observedSegs.length).toBeGreaterThan(0);
+          for (const seg of observedSegs) expect(seg.borrowing).toBe(false);
 
-          // Hold an outer borrow on both segments; fast-point varlen sizing (including >32 KiB bail),
-          // non-varlen non-retained row fetch, and initPlan fetch must preserve it.
+          // 2) Hold an outer borrow on both segments; fast-point varlen sizing (including >32 KiB
+          // bail), non-varlen non-retained row fetch, and initPlan fetch must preserve it.
           const itemIdCol = itemTableDef.columns[0]?.id ?? 0;
           const dupIdCol = dupTableDef.columns[0]?.id ?? 0;
           await itemSeg.portableChunk?.(itemIdCol, 0);
@@ -562,21 +605,39 @@ describe("fast-point scalar subqueries, literals, and lookupSegments", () => {
           expect(dupSeg.borrowing).toBe(true);
 
           try {
-            // Varlen sizing bail (>32 KiB) preserves outer borrow.
+            // Varlen sizing bail (>32 KiB) sees the outer-borrowed segment and preserves its borrow.
+            sharedOnce = new Map([[itemTableDef.id, itemTbl]]);
             const prepWide = core.prepare("SELECT id, pad FROM item WHERE id = 99");
-            const wideRes = await core.read(prepWide, [], undefined, core.harness.governor, snap);
+            const wideRes = await core.read(
+              prepWide,
+              [],
+              undefined,
+              core.harness.governor,
+              trackedSnap,
+            );
             expect(oracleRows(wideRes)[0]?.id).toBe(99);
             expect(itemSeg.borrowing).toBe(true);
 
             // Non-varlen, non-retained row fetch + initPlan fetch preserves outer borrows.
+            sharedOnce = new Map([
+              [itemTableDef.id, itemTbl],
+              [dupTableDef.id, dupTbl],
+            ]);
             const prepFetch = core.prepare(
               "SELECT id, k, (SELECT label FROM dup WHERE id = 3) AS lbl FROM item WHERE id >= 1 ORDER BY id LIMIT 1",
             );
-            const fetchRes = await core.read(prepFetch, [], undefined, core.harness.governor, snap);
+            const fetchRes = await core.read(
+              prepFetch,
+              [],
+              undefined,
+              core.harness.governor,
+              trackedSnap,
+            );
             expect(oracleRows(fetchRes)).toEqual([{ id: 1, k: 10, lbl: "z" }]);
             expect(itemSeg.borrowing).toBe(true);
             expect(dupSeg.borrowing).toBe(true);
           } finally {
+            sharedOnce.clear();
             itemSeg.endBorrow?.();
             dupSeg.endBorrow?.();
           }
