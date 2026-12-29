@@ -156,8 +156,15 @@ describe("parameterize: what is lifted", () => {
       "SELECT name FROM customers WHERE name = 'unterminated",
       // In an escape string `\'` is a quote: `= 1` is inside the string, not a comparison.
       "SELECT id FROM customers WHERE name = E'a\\' = 1 --'",
+      // Constant `literal = literal` predicates belong to constant folding, not parameterization.
+      "SELECT name FROM customers WHERE 1 = 1 AND name = $1",
+      "SELECT name FROM customers WHERE (1 = 1) AND name = $1",
+      "SELECT name FROM customers WHERE 'a' = 'a'",
+      "SELECT name FROM customers WHERE -1 = -1",
     ])
       expect(parameterize(sql), sql).toBeNull();
+    // Compound left-hand expressions ending in a literal still lift the right-hand literal.
+    expect(parameterize("SELECT name FROM customers WHERE id + 1 = 42")?.values).toEqual([42]);
   });
 
   // Text without `=` returns before the scan (parameterize.ts): it can lift nothing, since every

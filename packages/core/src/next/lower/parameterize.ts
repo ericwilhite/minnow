@@ -101,6 +101,8 @@ const INT8_MAX = 9223372036854775807n;
 
 /** Statements whose `=` operands are expressions (not DDL options or SET values). */
 const LEADING = new Set(["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"]);
+/** Words that may precede a standalone left-hand literal in `literal = literal`. */
+const BEFORE_LITERAL_EQ = new Set(["WHERE", "AND", "OR", "ON", "HAVING", "WHEN", "NOT"]);
 /** Words that may follow a lifted literal: it is then the whole operand. */
 const AFTER = new Set([
   "AND",
@@ -335,7 +337,8 @@ export function parameterize(text: string, dmlValues = false): ParameterizedText
     }
     if (token.kind !== "integer" && token.kind !== "string") continue;
     if (assigning && (!dmlValues || first.text !== "UPDATE")) continue;
-    let operator = tokens[index - 1];
+    let opIndex = index - 1;
+    let operator = tokens[opIndex];
     let negative = false;
     if (
       token.kind === "integer" &&
@@ -344,13 +347,37 @@ export function parameterize(text: string, dmlValues = false): ParameterizedText
       operator.end === token.start
     ) {
       negative = true;
-      operator = tokens[index - 2];
+      opIndex = index - 2;
+      operator = tokens[opIndex];
     }
     const inValTuple = inValues && valuesDepth === 1;
     if (inValTuple) {
       if (operator?.kind !== "other" || (operator.text !== "(" && operator.text !== ",")) continue;
-    } else if (operator?.kind !== "other" || operator.text !== "=") {
-      continue;
+    } else {
+      if (operator?.kind !== "other" || operator.text !== "=") continue;
+      // Constant `literal = literal` predicates (such as `WHERE 1 = 1`) belong to constant
+      // folding, never to literal parameterization.
+      const lhs = tokens[opIndex - 1];
+      if (lhs?.kind === "integer" || lhs?.kind === "string") {
+        let beforeLhsIndex = opIndex - 2;
+        const maybeMinus = tokens[beforeLhsIndex];
+        if (
+          lhs.kind === "integer" &&
+          maybeMinus?.kind === "other" &&
+          maybeMinus.text === "-" &&
+          maybeMinus.end === lhs.start
+        ) {
+          beforeLhsIndex -= 1;
+        }
+        const beforeLhs = tokens[beforeLhsIndex];
+        if (
+          beforeLhs === undefined ||
+          (beforeLhs.kind === "other" && (beforeLhs.text === "(" || beforeLhs.text === ",")) ||
+          (beforeLhs.kind === "word" && BEFORE_LITERAL_EQ.has(beforeLhs.text))
+        ) {
+          continue;
+        }
+      }
     }
     const after = tokens[index + 1];
     const ends = inValTuple
