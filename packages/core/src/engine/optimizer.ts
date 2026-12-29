@@ -79,6 +79,7 @@ import {
 import { isMinted, mint, NUL } from "./minted-names.js";
 import { rowsCondition, rowsOf, takeRowsDocument } from "./json-row-sources.js";
 import {
+  blockReadsOuterWorkTable,
   nameSetColumns,
   probeLateralSource,
   readsSpellings,
@@ -9287,31 +9288,6 @@ export function outerProbeBlockWithMeta(
   };
 }
 
-/** Whether `block` reads the rows of the step before, in a recursion that stands around it. */
-function readsWorkTable(block: CompiledQuery, own: ReadonlySet<string> = new Set()): boolean {
-  for (const source of [block.base, ...block.joins]) {
-    if (source.workTable === true && !own.has(source.table)) return true;
-    const { recursive } = source;
-    const rows = [source.derived, ...(source.union?.blocks ?? []), source.windowed?.block];
-    if (rows.some((nested) => nested !== undefined && readsWorkTable(nested, own))) return true;
-    if (
-      recursive !== undefined &&
-      (readsWorkTable(recursive.base, own) ||
-        readsWorkTable(recursive.step, new Set([...own, recursive.reference])))
-    )
-      return true;
-  }
-  let found = false;
-  const visit = (expression: Expression): void => {
-    if (found) return;
-    if (expression.kind === "subquery" || expression.kind === "exists")
-      found = readsWorkTable(expression.block, own);
-    else forEachChildExpression(expression, visit);
-  };
-  forEachBlockExpression(block, visit);
-  return found;
-}
-
 /**
  * Makes the rows of a joined query a CTE that the statement computes once, so a copy of the join
  * reads the same rows and holds no copy of the query. A query that reads the rows around it stays,
@@ -9319,7 +9295,7 @@ function readsWorkTable(block: CompiledQuery, own: ReadonlySet<string> = new Set
  */
 function shareRows(join: JoinPlan): void {
   const { derived } = join;
-  if (derived === undefined || join.lateral === true || readsWorkTable(derived)) return;
+  if (derived === undefined || join.lateral === true || blockReadsOuterWorkTable(derived)) return;
   const cte: SharedCte = { ...registerSharedCte("filter", derived), ofJoin: true };
   if (outsideReferencesOf(cte).length > 0) return;
   // A copy that a rewrite has changed since is another query, and stays one.

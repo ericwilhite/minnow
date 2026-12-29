@@ -187,6 +187,13 @@ export class SharedCtes {
       if (lowered !== null) plans.set(lowered.slot, lowered.rel.rel);
     return plans;
   }
+
+  /** The slots of `plans` that hold the rows of a subquery that became a join. */
+  joinSlots(): readonly number[] {
+    return [...this.#entries.values()].flatMap(({ cte, lowered }) =>
+      cte.ofJoin === true && lowered !== null ? [lowered.slot] : [],
+    );
+  }
 }
 
 /** A name that is not in the query of a CTE, or not clear there. */

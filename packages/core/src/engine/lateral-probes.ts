@@ -733,7 +733,8 @@ function sourceReadsOuterWorkTable(source: TableSource, own: ReadonlySet<string>
   );
 }
 
-function blockReadsOuterWorkTable(
+/** Whether `block` reads the rows of the step before, in a recursion that stands around it. */
+export function blockReadsOuterWorkTable(
   block: CompiledQuery,
   own: ReadonlySet<string> = new Set(),
 ): boolean {

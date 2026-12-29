@@ -254,8 +254,17 @@ function physicalPlan(
     query = eliminateCommonSubexpressions(query, nextId, main ? lazySlots : initSlots);
     return narrowReads(markEitherJoins(markNearestRows(query, plan.builder), initSlots));
   };
+  const cteQueries: ReadonlyMap<number, Rel> = new Map(
+    [...(ctes?.plans() ?? [])].map(([slot, rel]) => [slot, simplified(rel)]),
+  );
   const { root: pages, attempts } = paged
-    ? pageFirst(simplified(root), plan.builder, initSlots, lazySlots)
+    ? pageFirst(
+        simplified(root),
+        plan.builder,
+        initSlots,
+        lazySlots,
+        new Map([...cteQueries].filter(([slot]) => ctes?.joinSlots().includes(slot) === true)),
+      )
     : { root: simplified(root), attempts: [] };
   const optimizedRoot = placed(pages, true);
   const attempted = attempts.map((attempt) => ({ ...attempt, plan: placed(attempt.plan, true) }));
@@ -263,11 +272,10 @@ function physicalPlan(
     slot: entry.slot,
     plan: placed(simplified(entry.plan), false),
   }));
-  const loweredCtes: ReadonlyMap<number, Rel> = ctes?.plans() ?? new Map();
   const withCtes = placeCtes(
     optimizedRoot,
     optimizedInitPlans,
-    new Map([...loweredCtes].map(([slot, rel]) => [slot, placed(simplified(rel), false)])),
+    new Map([...cteQueries].map(([slot, query]) => [slot, placed(query, false)])),
     () => plan.builder.slot({ kind: "bool" }),
     attempted,
   );
@@ -295,7 +303,7 @@ function physicalPlan(
     volatile: plan.state.volatile,
     hasRowLocking: plan.builder.rowLocking !== undefined,
   };
-  if (result.ctePlans !== undefined || loweredCtes.size > 0) assertPlacedSubplans(result);
+  if (result.ctePlans !== undefined || cteQueries.size > 0) assertPlacedSubplans(result);
   return result;
 }
 

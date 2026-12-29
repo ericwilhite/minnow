@@ -12,13 +12,14 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach, PAGE_JOINS_REACH } from "../../testing/reach.js";
+import { createReach, PAGE_JOINS_REACH, PAGE_SUBQUERIES_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { observeIndexReads } from "../exec/index-access.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import { Governor } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { checkPlan } from "./ir-check.js";
+import { mapInputs } from "../lower/tree.js";
 import { StorageCore } from "./storage-core.js";
 
 type State = (typeof PAGE_JOINS_REACH)[number];
@@ -375,6 +376,71 @@ describe("pages over joins", () => {
   });
 });
 
+/** Conditions with a subquery on a message `o`. */
+const CONDITIONS = [
+  "EXISTS (SELECT 1 FROM mi AS l WHERE l.chat = o.chat AND l.at > o.at)",
+  "NOT EXISTS (SELECT 1 FROM u WHERE u.id = o.usr AND u.kind > o.n)",
+  "o.usr IN (SELECT u.id FROM u WHERE u.kind < 3)",
+  "(SELECT count(*) FROM mi AS l WHERE l.tag = o.tag AND l.id < o.id) < 9",
+  "(SELECT max(l.at) FROM mi AS l WHERE l.chat = o.chat) > o.at + 20",
+  "(SELECT c.updated FROM c WHERE c.id = o.chat) > 60",
+  "(SELECT count(*) FROM mi AS l WHERE l.chat = o.chat AND l.at <= o.at) > 1",
+  "EXISTS (SELECT 1 FROM mi AS l WHERE l.tag = o.tag AND l.n > 2)",
+  // 18 messages, or fewer.
+  "o.id IN (SELECT c.id * 90 FROM c WHERE c.grp = 2)",
+];
+const VALUES = [
+  "(SELECT l.body FROM mi AS l WHERE l.chat = o.chat ORDER BY l.id DESC LIMIT 1)",
+  "(SELECT count(*) FROM mi AS l WHERE l.chat = o.chat AND l.id <> o.id)",
+  "(SELECT c.title FROM c WHERE c.id = o.chat)",
+];
+
+describe("pages whose rows several subqueries choose", () => {
+  it.each(seedsFor("next-page-subqueries", [0xa2d1, 0xa2d2]))(
+    "agree with PostgreSQL (seed %i)",
+    { timeout: 240_000 },
+    async (seed) => {
+      const reach = createReach<(typeof PAGE_SUBQUERIES_REACH)[number]>(
+        "page subqueries",
+        PAGE_SUBQUERIES_REACH,
+      );
+      const pages = fc.record({
+        conditions: fc.shuffledSubarray(CONDITIONS, { minLength: 2, maxLength: 5 }),
+        values: fc.shuffledSubarray(VALUES, { maxLength: 2 }),
+        order: fc.constantFrom("o.id", "o.id DESC", "o.at, o.id", "o.at DESC, o.id DESC"),
+        limit: fc.constantFrom(1, 5, 5, 30),
+        offset: fc.constantFrom(0, 0, 0, 12),
+      });
+      await fc.assert(
+        fc.asyncProperty(pages, async ({ conditions, values, order, limit, offset }) => {
+          reach.beginHistory();
+          const sql = `SELECT ${["o.id", ...values.map((value, k) => `${value} AS v${String(k)}`)].join(", ")} FROM mi AS o
+            WHERE ${conditions.join(" AND ")} ORDER BY ${order} LIMIT ${String(limit)} OFFSET ${String(offset)}`;
+          const { plan } = stored.prepare(sql);
+          checkPlan(plan, stored.harness.path.catalog);
+          const result = await stored.execute(sql);
+          if (!("batches" in result)) throw new Error("no rows");
+          const rows = oracleRows(result);
+          expect(text(rows), sql).toEqual(text(await postgres(sql)));
+
+          const filters = (["two", "three", "four", "five"] as const)[conditions.length - 2];
+          if (filters !== undefined) reach.reach(`${filters} that filter`);
+          if (values.length > 0)
+            reach.reach(values.length === 1 ? "one in the SELECT list" : "two in the SELECT list");
+          if (offset > 0 && rows.length > 0) reach.reach("offset");
+          if (rows.length > 0 && rows.length < limit) reach.reach("fewer rows than the page");
+          if (plan.pageAttempts !== undefined && plan.ctePlans !== undefined)
+            reach.reach("tried beside shared rows");
+          const outcome = outcomeOf(stored, plan);
+          if (outcome === "tried and kept" || outcome === "tried and too few") reach.reach(outcome);
+        }),
+        { seed, numRuns: 60 },
+      );
+      reach.assertReached();
+    },
+  );
+});
+
 describe("the work of a page over joins", () => {
   /** The most rows an operator gave for `sql`. */
   async function most(sql: string): Promise<number> {
@@ -395,6 +461,77 @@ describe("the work of a page over joins", () => {
     // All 600 chats; every message would be 9,000.
     expect(await most(sql)).toBeLessThanOrEqual(CHATS);
   });
+
+  // The conditions after it and the column read the rows of a condition, so the page's own plan
+  // computes those for every message. The plan of its first messages looks them up by key.
+  it.each([
+    [[7]],
+    [[1, 7]],
+    [[1, 3]],
+    [[1, 6]],
+    [[3, 6]],
+    [[3, 7]],
+    [[6, 7]],
+    [[1, 3, 6]],
+    [[1, 6, 7]],
+  ])("looks up the rows of conditions %j for the first messages", async (conditions) => {
+    for (const columns of [["o.id"], ["o.id", String(VALUES[0])]]) {
+      const sql = `SELECT ${columns.join(", ")} FROM mi AS o
+          WHERE ${conditions.map((k) => CONDITIONS[k]).join(" AND ")} ORDER BY o.id LIMIT 1`;
+      const { plan } = stored.prepare(sql);
+      const attempts = plan.pageAttempts ?? [];
+      expect(attempts, sql).toHaveLength(1);
+      await stored.execute(sql);
+      expect(outcomeOf(stored, plan), sql).toBe("tried and kept");
+      // The first messages themselves are one scan.
+      expect(messageScans(plan, attempts[0]?.plan), sql).toBe(1);
+      expect(messageScans(plan, plan.root), sql).toBe(0);
+      // Every key of the page is tested where messages are read, before any are joined.
+      for (const rel of [plan.root, ...attempts.map((attempt) => attempt.plan)].flatMap(operators))
+        if (rel.op === "filter" && JSON.stringify(rel.predicate).includes('"array_any"')) {
+          let below = rel.input;
+          while (below.op === "project") below = below.input;
+          expect(["scan", "indexRange", "keyLookup"], sql).toContain(below.op);
+        }
+    }
+  });
+
+  // Each condition reads the rows of those before it: copies for all of them double with each.
+  it("plans no copy for each of many conditions", () => {
+    const sizes = [6, 9, 12].map((n) => {
+      const conditions = Array.from(
+        { length: n },
+        (_, k) =>
+          `(SELECT count(*) FROM mi AS l WHERE l.chat = o.chat AND l.at <= o.at + ${String(k)}) > 1`,
+      );
+      const { plan } = stored.prepare(
+        `SELECT o.id, ${String(VALUES[0])} FROM mi AS o WHERE ${conditions.join(" AND ")} ORDER BY o.id LIMIT 5`,
+      );
+      return [plan.root, ...(plan.pageAttempts ?? []).map((attempt) => attempt.plan)].flatMap(
+        operators,
+      ).length;
+    });
+    const [six = 0, nine = 0, twelve = 0] = sizes;
+    expect(twelve - nine).toBeLessThanOrEqual((nine - six) * 1.5);
+  });
+
+  /** The scans of all messages below `rel`, without the page's own plan if `rel` tries another. */
+  function messageScans(plan: PhysicalPlan, rel: Rel | undefined): number {
+    if (rel === undefined || (rel.op === "project" && rel.attempt !== undefined)) return 0;
+    if (rel.op === "scan")
+      return stored.harness.path.catalog.table(rel.tableId)?.name === "mi" &&
+        !JSON.stringify(rel.filter).includes('"array_any"')
+        ? 1
+        : 0;
+    if (rel.op === "cteScan")
+      return messageScans(plan, plan.ctePlans?.find(({ slot }) => slot === rel.slot)?.plan);
+    let scans = 0;
+    mapInputs(rel, (input) => {
+      scans += messageScans(plan, input);
+      return input;
+    });
+    return scans;
+  }
 
   // A key slot that the page's own plan does not know makes the lookup read every message.
   it("reads the messages of each page by key in a statement of several", async () => {

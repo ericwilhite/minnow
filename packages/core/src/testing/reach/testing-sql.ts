@@ -5679,6 +5679,21 @@ export const PAGE_JOINS_REACH = [
   "tried and every outer row read",
 ] as const;
 
+/** A page whose rows several subqueries choose (next/testing/page-joins-pglite.test.ts). */
+export const PAGE_SUBQUERIES_REACH = [
+  "two that filter",
+  "three that filter",
+  "four that filter",
+  "five that filter",
+  "one in the SELECT list",
+  "two in the SELECT list",
+  "offset",
+  "fewer rows than the page",
+  "tried beside shared rows",
+  "tried and kept",
+  "tried and too few",
+] as const;
+
 /** The first rows of each key, read from an index's ends (next/testing/key-ends-pglite.test.ts). */
 export const KEY_ENDS_REACH = [
   "left lateral",
