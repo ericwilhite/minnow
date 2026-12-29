@@ -7611,6 +7611,17 @@ export const STEPDOWN_COMPUTE_FIRST_REACH = [
 ] as const;
 
 /**
+ * What index-key-subquery-pglite.test.ts must reach: subqueries' values computed before the plan
+ * reserved its memory, values the reservation has no room for, and those the cap has none for.
+ */
+export const INDEX_KEY_SUBQUERY_REACH = [
+  "wide value known before the reservation",
+  "room for a wide key taken as growth",
+  "a key larger than its workspace, with no memory free",
+  "no room for the values",
+] as const;
+
+/**
  * What wide-list-pglite.test.ts must reach: deferred direct-wide JSON sort projections,
  * wide >16-column columnar sorts (varying-scale decimal, uuid, wide int64 interval),
  * exact microsecond timestamps, CASE varlen NULL preservation, and live updates across

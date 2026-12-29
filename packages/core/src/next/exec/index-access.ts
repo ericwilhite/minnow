@@ -21,7 +21,7 @@ import {
 import type { ByteBudget, SpaceReader } from "../access/space.js";
 import { FEW_LOOKUP_KEYS, LOOKUP_BATCH_ROWS, lookupLimits } from "../ir/costs.js";
 import type { KeyEnds, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
-import { encodeKeyBatch, KeyBatch, type KeyWriter } from "../keys/key-encoding.js";
+import { encodeKeyBatch, KeyBatch, KeyWriterStop, type KeyWriter } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { MemoryAdmissionError, OBJECT_OVERHEAD_BYTES, batchTargetFor } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
@@ -41,7 +41,9 @@ import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { BATCH_ROWS, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
 import { compileExpr, DeferredInitPlanError, type CompileContext } from "./kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
-import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
+import { releaseIdle } from "./admission.js";
+import { growRequiredStep } from "./required-step.js";
+import { allocatableFree, RowExpressionHost, grantGrow } from "./row-expr-host.js";
 import { selectedSegment } from "./late-fetch.js";
 import {
   isPromise,
@@ -504,8 +506,7 @@ function writeArrayElementKey(
         throw new TypeError(`Unsupported array key type ${type.kind}`);
     }
   } catch (error) {
-    if (error instanceof Error && (error.message === "denied" || error.message === "full"))
-      throw noRoom("index key", writer.length, "its bytes");
+    if (error instanceof KeyWriterStop) throw noRoom("index key", error.requiredBytes, "its bytes");
     throw error;
   }
   return writer.view();
@@ -1871,6 +1872,8 @@ export async function runIndexAccess(
     return;
   }
   const keyGrant = await keyBudget();
+  const keyCredit = keyGrant.held;
+  let keysGrew = false;
   let keyLoan: Loan | null = null;
   const keyScratch = new OutputArena(keyGrant, 1);
   const keys: KeyBatch[] = [];
@@ -1881,10 +1884,13 @@ export async function runIndexAccess(
     for (const key of keys) key.close();
     keyScratch.close();
     keyLoan?.repay();
+    if (keysGrew) releaseIdle(keyGrant, keyCredit);
   };
   runtime.dispose(closeKeys);
+  // As much of its room as the reservation has: a step that needs more asks for it (`growKeys`).
+  const keyBytes = keyMinimum + runtime.operatorLoanBytes(keyIdentity);
   keyLoan = await keyGrant.borrow(
-    keyMinimum + runtime.operatorLoanBytes(keyIdentity),
+    Math.min(keyBytes, keyGrant.lendable ?? keyBytes),
     runtime.signal,
   );
   keyScratch.take(indexMetadata(rel));
@@ -1950,22 +1956,38 @@ export async function runIndexAccess(
     runtime.dispose(() => sort.closed);
   }
   const expressions = indexTuples(rel);
-  const encode = async (
-    tuple: readonly ScalarExpr[],
-    out: KeyBatch,
-  ): Promise<Uint8Array | null> => {
-    for (;;) {
+  /**
+   * Room for `bytes` more in the key workspace. A subquery's value is known only after the plan
+   * reserved its memory, and can take far more than was reserved for it.
+   */
+  const growKeys = async (bytes: number): Promise<void> => {
+    keysGrew = true;
+    await growRequiredStep(runtime, keyGrant, "index key", bytes, { allowProgress: false });
+  };
+  /** What `step` makes of the keys, once the subqueries it reads have run and it has its room. */
+  const withKeys = <T>(step: () => T): MaybePromise<T> => {
+    try {
+      return step();
+    } catch (error) {
+      return afterRefusal(error, step);
+    }
+  };
+  const afterRefusal = async <T>(refusal: unknown, step: () => T): Promise<T> => {
+    for (let error = refusal; ;) {
+      if (error instanceof DeferredInitPlanError) await runtime.resolveInitPlan(error.slot);
+      else if (error instanceof MemoryAdmissionError)
+        // The step gave back what it held, so it needs that again beside what it was refused.
+        await growKeys(allocatableFree(keyGrant) + error.bytes);
+      else throw error;
       try {
-        return encodeIndexKey(tuple, context, keyGrant, out);
-      } catch (error) {
-        if (error instanceof DeferredInitPlanError) {
-          await runtime.resolveInitPlan(error.slot);
-          continue;
-        }
-        throw error;
+        return step();
+      } catch (next) {
+        error = next;
       }
     }
   };
+  const encode = async (tuple: readonly ScalarExpr[], out: KeyBatch): Promise<Uint8Array | null> =>
+    withKeys(() => encodeIndexKey(tuple, context, keyGrant, out));
   let activeCursor: IndexCursor | null = null;
   runtime.onAbort(() => activeCursor?.close());
   // Entries of one range or of many keys gather here, so that their rows are read together.
@@ -2005,6 +2027,8 @@ export async function runIndexAccess(
     rel.columns.length === 0 && rel.emitLocator !== true && seen === null && sort === null;
   const run = async (plan: IndexRangePlan, open = opening(rel)) => {
     runtime.signal.throwIfAborted();
+    // Wide keys may have used what was reserved for the cursor.
+    if (keyGrant.held - keyGrant.allocated < plan.minimumBytes) await growKeys(plan.minimumBytes);
     const cursor = plan.open({ budget: keyGrant, signal: runtime.signal, ...open });
     activeCursor = cursor;
     try {
@@ -2359,19 +2383,7 @@ export async function runIndexAccess(
           ? await encode(prefixTuple, secondKey)
           : null;
       const prefix = prefixRaw === null ? null : Uint8Array.from(prefixRaw);
-      let evaluated: { readonly bytes: Uint8Array | null; readonly arena: OutputArena | null };
-      for (;;) {
-        try {
-          evaluated = evaluateArrayKey(arrayExpr, context, keyGrant);
-          break;
-        } catch (error) {
-          if (error instanceof DeferredInitPlanError) {
-            await runtime.resolveInitPlan(error.slot);
-            continue;
-          }
-          throw error;
-        }
-      }
+      const evaluated = await withKeys(() => evaluateArrayKey(arrayExpr, context, keyGrant));
       let scratchHeld = 0;
       const releaseScratch = () => {
         if (scratchHeld > 0) {
@@ -2445,18 +2457,20 @@ export async function runIndexAccess(
                   if (isArrayDecodeScratch(item)) {
                     releaseScratch();
                     if (item.scratchBytes > 0) {
-                      if (!keyGrant.allocate(item.scratchBytes))
-                        throw new MemoryAdmissionError(
-                          "index array key decode",
-                          item.scratchBytes,
-                          keyGrant.held,
-                        );
+                      if (!keyGrant.allocate(item.scratchBytes)) {
+                        await growKeys(item.scratchBytes);
+                        if (!keyGrant.allocate(item.scratchBytes))
+                          throw noRoom("index array key decode", item.scratchBytes, "an element");
+                      }
                       scratchHeld = item.scratchBytes;
                     }
                     continue;
                   }
                   if (item === null) continue;
-                  const key = writeArrayElementKey(firstKey.writer, prefix, elemType, item);
+                  const made = withKeys(() =>
+                    writeArrayElementKey(firstKey.writer, prefix, elemType, item),
+                  );
+                  const key = isPromise(made) ? await made : made;
                   releaseScratch();
                   yield key;
                 }
