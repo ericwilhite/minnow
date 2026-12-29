@@ -8404,6 +8404,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               !pressuredRetry &&
               runtime.sourceView() === runtime.view
             ) {
+              // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+              // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
               preRetainStamps = captureTableStamps(
                 runtime.view,
                 runtime.view.catalog,
@@ -8439,6 +8441,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
       ) {
         if (retainedTables.size === 0 && preRetainStamps === null) {
+          // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+          // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
           preRetainStamps =
             runtime.sourceView() === runtime.view
               ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)
