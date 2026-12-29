@@ -207,6 +207,8 @@ UPDATE tenants SET id = 1 WHERE id = 2;
 UPDATE tenants SET id = 2 WHERE id = 3;
 ```
 
+This check follows foreign keys only, not what a trigger writes. Suppose a child column references two tables, and a trigger on the first one changes the key in the second one too. Then do not let one row take the key of another in the same `UPDATE`: a child row could end with the wrong key, without an error. Change the rows one at a time.
+
 One more case can fail, with `23503` and nothing changed: an `UPDATE` of several rows where a table references the changed table without an `ON UPDATE` clause, and also reaches it through other tables whose keys have `ON UPDATE CASCADE`, and one of these tables has a trigger. Write these keys in one form, all with `CASCADE` or all without a clause.
 
 Two foreign keys can also share a column and reference different keys of one parent table, such as `(x)` and `(x)`, or `(x, y)` and `(y, z)`. If one of them has `SET NULL`, `SET DEFAULT`, `NO ACTION`, or `RESTRICT`, an `UPDATE` fails with `23505`, or with the code of the foreign key, when the row that takes the key of another one is changed first. PostgreSQL refuses that order of rows for every key. A child column that is `UNIQUE`, takes its value from two foreign keys, and is itself referenced can fail with `23505` whatever the actions are, when one row takes the key that another leaves.
