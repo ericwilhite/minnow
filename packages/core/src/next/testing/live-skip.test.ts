@@ -558,11 +558,14 @@ describe("live-query runtime skip", () => {
     }
   });
 
-  it("never skips a query with an unacknowledged result even after its copy room is taken back", async () => {
+  it("skips unrelated commits while a result is unacknowledged without moving watermarks, while delivering real changes", async () => {
     const real = performance.now.bind(performance);
     let ahead = 0;
     const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + ahead);
-    const owner = await publicOwner({ capBytes: 32 << 20 });
+    const owner = await publicOwner({
+      capBytes: 32 << 20,
+      keyForwarding: WITHOUT_FORWARDS,
+    });
     const live = owner.engine.live;
     if (live === undefined) throw new Error("Live runtime missing");
 
@@ -589,7 +592,11 @@ describe("live-query runtime skip", () => {
       await writerDb.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)");
 
       const q = activate(
-        tabDb.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE g = 1 ORDER BY id"),
+        tabDb.liveQuery<{ id: number; v: number }>(
+          "SELECT id, v FROM t WHERE g = 1 ORDER BY id",
+          [],
+          { key: "id", table: "t" },
+        ),
       );
       try {
         await until(
@@ -599,29 +606,22 @@ describe("live-query runtime skip", () => {
             live.stats.running === 0,
         );
 
-        // Baseline: skips when current and acknowledged.
-        live.resetSkipStats();
-        await writerDb.execute("UPDATE t SET v = 21 WHERE id = 2");
-        await until(() => live.seenLsn === live.feed.probe() && live.stats.running === 0);
-        expect(live.skipStats.skipped).toBe(1);
-        expect(live.skipStats.ran).toBe(0);
-
-        // Stop ACKs from reaching the owner, then commit a change to q's row.
+        // Phase 1: unrelated commit while result is unacknowledged (even after `#takeBack`) skips
+        // without triggering a rerun or advancing `version`/`sentLsn`/`acknowledgedLsn`.
         holdAcks = true;
         await writerDb.execute("UPDATE t SET v = 11 WHERE id = 1");
+        const write1Lsn = live.feed.probe();
         await until(() => live.stats.waiting === 1 && heldOut.length > 0);
-        // Advance clock past LIVE_HELD_MS so poll reclaims cloneBytes (`#takeBack`).
+        const runsAfterWrite1 = live.stats.runs;
         ahead += LIVE_HELD_MS + 500;
         await new Promise((resolve) => setTimeout(resolve, 1_100));
 
-        // Exactly ONE unrelated commit while result is still unacknowledged: MUST NOT skip!
         live.resetSkipStats();
         await writerDb.execute("UPDATE t SET v = 22 WHERE id = 2");
         await until(() => live.seenLsn === live.feed.probe());
-        expect(live.skipStats.skipped).toBe(0);
-        expect(live.skipStats.ran).toBeGreaterThanOrEqual(1);
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
 
-        // Release ACKs: q catches up cleanly and resumes skipping afterwards.
         holdAcks = false;
         for (const msg of heldOut.splice(0)) server.port1.postMessage(msg);
         await until(
@@ -631,8 +631,52 @@ describe("live-query runtime skip", () => {
             live.stats.dirty === 0 &&
             q.getSnapshot().rows[0]?.v === 11,
         );
+        expect(live.stats.runs).toBe(runsAfterWrite1);
+        const phase1 = q.getSnapshot();
+        expect(phase1.status).toBe("ready");
+        if (phase1.status === "ready") expect(phase1.version).toBe(write1Lsn);
+
+        // Phase 2: while a newer result is unacknowledged, an unrelated commit skips without moving
+        // watermarks, and a subsequent real change (with rekey) still dirties q and reaches the page
+        // with its rekey intact after the page acknowledges.
+        holdAcks = true;
+        await writerDb.execute("UPDATE t SET v = 12 WHERE id = 1");
+        await until(() => live.stats.waiting === 1 && heldOut.length > 0);
+
         live.resetSkipStats();
         await writerDb.execute("UPDATE t SET v = 23 WHERE id = 2");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(1);
+        expect(live.skipStats.ran).toBe(0);
+
+        live.resetSkipStats();
+        await writerDb.execute("UPDATE t SET id = 101, v = 13 WHERE id = 1");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBe(1);
+
+        holdAcks = false;
+        for (const msg of heldOut.splice(0)) server.port1.postMessage(msg);
+        await until(
+          () =>
+            live.stats.waiting === 0 &&
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            q.getSnapshot().rows[0]?.id === 101 &&
+            q.getSnapshot().rows[0]?.v === 13,
+        );
+        const snap = q.getSnapshot();
+        expect(snap.status).toBe("ready");
+        if (snap.status === "ready") {
+          expect(snap.rows).toEqual([{ id: 101, v: 13 }]);
+          expect(snap.changes).toContainEqual(
+            expect.objectContaining({ type: "rekey", from: 1, key: 101 }),
+          );
+        }
+
+        // Current again: subsequent unrelated commit skips cleanly.
+        live.resetSkipStats();
+        await writerDb.execute("UPDATE t SET v = 24 WHERE id = 2");
         await until(() => live.seenLsn === live.feed.probe() && live.stats.running === 0);
         expect(live.skipStats.skipped).toBe(1);
         expect(live.skipStats.ran).toBe(0);
@@ -646,6 +690,240 @@ describe("live-query runtime skip", () => {
       for (const p of [page.port1, page.port2, server.port1, server.port2]) p.close();
       await owner.close();
       clock.mockRestore();
+    }
+  });
+
+  it("skips unrelated commits during an active run while still dirtying on matching commits", async () => {
+    const owner = await publicOwner({ capBytes: 32 << 20 });
+    const live = owner.engine.live;
+    if (live === undefined) throw new Error("Live runtime missing");
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+
+    let pauseNextRun = false;
+    let enteredRun: (() => void) | null = null;
+    const gateCtrl: { release: (() => void) | null } = { release: null };
+    const releaseGate = () => {
+      const fn = gateCtrl.release;
+      gateCtrl.release = null;
+      fn?.();
+    };
+    const openSession = owner.engine.openSession.bind(owner.engine);
+    const spy = vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = openSession(...args);
+      if (args[0] !== "live") return session;
+      const run = session.run.bind(session);
+      vi.spyOn(session, "run").mockImplementation((...input) => {
+        const exec = run(...input);
+        if (!pauseNextRun) return exec;
+        pauseNextRun = false;
+        const gate = new Promise<void>((resolve) => {
+          gateCtrl.release = resolve;
+        });
+        const next = exec.results.next.bind(exec.results);
+        let first = true;
+        vi.spyOn(exec.results, "next").mockImplementation(async () => {
+          if (first) {
+            first = false;
+            enteredRun?.();
+            await gate;
+          }
+          return next();
+        });
+        return exec;
+      });
+      return session;
+    });
+
+    try {
+      await db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v INTEGER NOT NULL)",
+      );
+      await db.execute("INSERT INTO t VALUES (1, 1, 10), (2, 2, 20)");
+
+      const q = activate(
+        db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE g = 1 ORDER BY id"),
+      );
+      try {
+        await until(
+          () =>
+            q.getSnapshot().status === "ready" &&
+            live.stats.running === 0 &&
+            live.stats.waiting === 0,
+        );
+
+        // 1. Unrelated commits during Run 1 must all skip and must NOT trigger a follow-up run.
+        let run1Entered = false;
+        enteredRun = () => {
+          run1Entered = true;
+        };
+        pauseNextRun = true;
+        await db.execute("UPDATE t SET v = 11 WHERE id = 1");
+        await until(() => run1Entered);
+        const runsDuring1 = live.stats.runs;
+
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 21 WHERE id = 2");
+        await db.execute("UPDATE t SET v = 22 WHERE id = 2");
+        await db.execute("UPDATE t SET v = 23 WHERE id = 2");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(3);
+        expect(live.skipStats.ran).toBe(0);
+
+        releaseGate();
+        await until(
+          () =>
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            live.stats.waiting === 0 &&
+            q.getSnapshot().rows[0]?.v === 11,
+        );
+        expect(live.stats.runs).toBe(runsDuring1);
+
+        // 2. A matching commit during Run 2 MUST dirty q so a follow-up run delivers the new row.
+        let run2Entered = false;
+        enteredRun = () => {
+          run2Entered = true;
+        };
+        pauseNextRun = true;
+        await db.execute("UPDATE t SET v = 12 WHERE id = 1");
+        await until(() => run2Entered);
+
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 13 WHERE id = 1");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBe(1);
+
+        releaseGate();
+        await until(
+          () =>
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            live.stats.waiting === 0 &&
+            q.getSnapshot().rows[0]?.v === 13,
+        );
+        expect(readyRows(q)).toEqual([{ id: 1, v: 13 }]);
+      } finally {
+        releaseGate();
+        await q.close();
+      }
+    } finally {
+      spy.mockRestore();
+      await db.close();
+      await owner.close();
+    }
+  });
+
+  it("never reinstalls a cleared key-forward gate from an in-flight run (gateVoid)", async () => {
+    const owner = await publicOwner({
+      capBytes: 32 << 20,
+      keyForwarding: { now: () => 1_800_000_000_000, retentionMs: 10 * 86_400_000 },
+    });
+    const live = owner.engine.live;
+    if (live === undefined) throw new Error("Live runtime missing");
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+
+    let pauseNextRun = false;
+    let enteredRun: (() => void) | null = null;
+    const gateCtrl: { release: (() => void) | null } = { release: null };
+    const releaseGate = () => {
+      const fn = gateCtrl.release;
+      gateCtrl.release = null;
+      fn?.();
+    };
+    const openSession = owner.engine.openSession.bind(owner.engine);
+    const spy = vi.spyOn(owner.engine, "openSession").mockImplementation((...args) => {
+      const session = openSession(...args);
+      if (args[0] !== "live") return session;
+      const run = session.run.bind(session);
+      vi.spyOn(session, "run").mockImplementation((...input) => {
+        const exec = run(...input);
+        if (!pauseNextRun) return exec;
+        pauseNextRun = false;
+        const gate = new Promise<void>((resolve) => {
+          gateCtrl.release = resolve;
+        });
+        const next = exec.results.next.bind(exec.results);
+        let first = true;
+        vi.spyOn(exec.results, "next").mockImplementation(async () => {
+          if (first) {
+            first = false;
+            enteredRun?.();
+            await gate;
+          }
+          return next();
+        });
+        return exec;
+      });
+      return session;
+    });
+
+    try {
+      await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)");
+      await db.execute("INSERT INTO t VALUES (1, 10), (2, 20)");
+
+      const q = activate(
+        db.liveQuery<{ id: number; v: number }>("SELECT id, v FROM t WHERE id = 1"),
+      );
+      try {
+        await until(
+          () =>
+            q.getSnapshot().status === "ready" &&
+            live.stats.running === 0 &&
+            live.stats.waiting === 0,
+        );
+        expect(readyRows(q)).toEqual([{ id: 1, v: 10 }]);
+
+        // Start Run 1 (its planned gate still names key 1) and pause it mid-flight.
+        let run1Entered = false;
+        enteredRun = () => {
+          run1Entered = true;
+        };
+        pauseNextRun = true;
+        await db.execute("UPDATE t SET v = 11 WHERE id = 1");
+        await until(() => run1Entered);
+
+        // While Run 1 is in flight, rekey 1 -> 10: clears gate and sets gateVoid = true.
+        await db.execute("UPDATE t SET id = 10 WHERE id = 1");
+        await until(() => live.seenLsn === live.feed.probe());
+
+        // Arm a pause on Run 2, then let Run 1 finish. Run 1 MUST NOT reinstall its stale `id = 1`
+        // gate; Run 2 starts with the forward 1 -> 10.
+        let run2Entered = false;
+        enteredRun = () => {
+          run2Entered = true;
+        };
+        pauseNextRun = true;
+        releaseGate();
+        await until(() => run2Entered);
+
+        // While Run 2 is in flight, update the row under its NEW key 10: must NOT be skipped by
+        // Run 1's stale `id = 1` gate!
+        live.resetSkipStats();
+        await db.execute("UPDATE t SET v = 99 WHERE id = 10");
+        await until(() => live.seenLsn === live.feed.probe());
+        expect(live.skipStats.skipped).toBe(0);
+        expect(live.skipStats.ran).toBe(1);
+
+        // Release Run 2: a follow-up run must deliver the updated row `{ id: 10, v: 99 }`.
+        releaseGate();
+        await until(
+          () =>
+            live.stats.running === 0 &&
+            live.stats.dirty === 0 &&
+            live.stats.waiting === 0 &&
+            q.getSnapshot().rows[0]?.id === 10 &&
+            q.getSnapshot().rows[0]?.v === 99,
+        );
+        expect(readyRows(q)).toEqual([{ id: 10, v: 99 }]);
+      } finally {
+        releaseGate();
+        await q.close();
+      }
+    } finally {
+      spy.mockRestore();
+      await db.close();
+      await owner.close();
     }
   });
 });

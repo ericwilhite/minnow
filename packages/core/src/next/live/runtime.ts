@@ -155,6 +155,8 @@ class Entry {
   acknowledgedLsn: number | null = null;
   /** The snapshot of the last result sent, and what is left of that result here. */
   sentLsn: number | null = null;
+  /** The gate was cleared since the run was planned: the one that the run brings is no longer right. */
+  gateVoid = false;
   fingerprint: LiveFingerprint | null = null;
   /** A finished result, until it is sent. */
   stage: LiveDelivery | null = null;
@@ -689,6 +691,7 @@ export class LiveRuntime {
     if (delta < 0) this.#free(-delta);
   }
   #clearGate(entry: Entry): void {
+    entry.gateVoid = true;
     entry.unwatchGate?.();
     entry.unwatchGate = null;
     entry.gate = null;
@@ -1068,6 +1071,13 @@ export class LiveRuntime {
               entry.acknowledgedLsn = Math.max(entry.acknowledgedLsn ?? -1, event.lsn);
               if (entry.sentLsn !== null) entry.sentLsn = Math.max(entry.sentLsn, event.lsn);
               this.#recordSkip(gate.shape);
+            } else if (
+              gate !== null &&
+              this.#isUnderway(entry) &&
+              ensureEvaluator()?.canSkip(gate, event) === true
+            ) {
+              // The result on its way stays right. It is current up to its own snapshot.
+              this.#recordSkip(gate.shape);
             } else {
               this.#dirty(entry);
               this.#recordRun(gate?.shape ?? "alwaysRun");
@@ -1218,6 +1228,25 @@ export class LiveRuntime {
   #dirty(entry: Entry): void {
     entry.invalidate();
     this.#enqueue(entry);
+  }
+  /** Its run, or the result of its last run, is on its way to the page, and nothing asks for another run. */
+  #isUnderway(entry: Entry): boolean {
+    return (
+      !entry.closed &&
+      !entry.dirty &&
+      !entry.queued &&
+      (entry.running || entry.finished || entry.stage !== null || entry.waitingResult) &&
+      !entry.errored &&
+      !entry.failed &&
+      entry.failure === null &&
+      !entry.over &&
+      !entry.resting &&
+      entry.told === null &&
+      !this.#refused.has(entry) &&
+      !this.#short.has(entry) &&
+      !this.#unheard.has(entry) &&
+      entry.keys()?.waits !== true
+    );
   }
   /** Whether `entry` has no pending dirty/queue/stage/refusal/rest/key-wait state. */
   #isSettled(entry: Entry, allowRunning = false): boolean {
@@ -1829,6 +1858,8 @@ export class LiveRuntime {
       if (entry.plan.kind !== "query") throw new TypeError("Live queries require SELECT");
       entry.planError = false;
       this.#dependencies(entry, entry.plan, hadKnownDeps);
+      // The gate that this run brings is of this plan.
+      entry.gateVoid = false;
       return !entry.failed;
     } catch (error) {
       const sqlState = (error as { sqlState?: unknown } | null)?.sqlState;
@@ -1999,7 +2030,7 @@ export class LiveRuntime {
       const { frames, transfer } = joined.result();
       await run.done;
       await run.cleaned;
-      if (nextGate !== undefined) this.#setGate(entry, nextGate);
+      if (nextGate !== undefined && !entry.gateVoid) this.#setGate(entry, nextGate);
       const snapshotLsn = session.snapshotLsn ?? this.feed.probe();
       // 0-row results skip per-frame durability checks above; ensure the pinned snapshot is
       // durable before publishing an empty result.
