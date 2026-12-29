@@ -5,6 +5,8 @@
  * browser-tests/next-storage.spec.ts.
  */
 import { describe, expect, it } from "vitest";
+import { createReach, IDB_WRITE_ORDER_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { expectBytes } from "./space-test-support.js";
 import {
   OwnershipLostError,
@@ -388,6 +390,57 @@ describe("IndexedDB epochs, fencing, batching and empty ranges", () => {
     for (let i = 1; i <= 7; i++)
       expectBytes(all?.subarray(i * 4096, (i + 1) * 4096), bytes(4096, i + 1), `slot ${String(i)}`);
     await session.close();
+  });
+
+  // Law (contract.ts guarantee 2): a read returns the bytes last written, so writes that overlap
+  // apply in call order, in one batch as across batches.
+  const orderReach = createReach("overlapping queued writes", IDB_WRITE_ORDER_REACH);
+  it.each(seedsFor("next-idb-write-order", [0x6c01, 0x6c02, 0x6c03, 0x6c04]))(
+    "6c: overlapping writes apply in call order, whatever shares their batch (seed %i)",
+    async (seed) => {
+      orderReach.beginHistory();
+      const random = mulberry32(seed);
+      const session = await (async () => {
+        const backend = backendOver(new SimDisk());
+        return backend.open(await backend.acquire());
+      })();
+      const image = new Uint8Array(48 * 4096);
+      let fill = 0;
+      let stored = 0;
+      for (let batch = 0; batch < 8; batch++) {
+        // Half of the batches queue up behind the transaction of a write already issued.
+        const before = random() < 0.5 ? session.flushLog() : null;
+        if (before !== null) orderReach.reach("queued behind a running transaction");
+        const queued: Array<{ start: number; end: number }> = [];
+        for (let count = 3 + Math.floor(random() * 20); count > 0; count--) {
+          const start = Math.floor(random() * 40) * 4096;
+          const end = start + 1 + Math.floor(random() * 6 * 4096);
+          const data = new Uint8Array(end - start).fill(1 + (fill++ % 255));
+          for (const other of queued) {
+            if (start < other.start && end > other.start && end < other.end)
+              orderReach.reach("ends inside a write that starts later");
+            if (start > other.start && start < other.end)
+              orderReach.reach("starts inside a write that starts earlier");
+            if (start <= other.start && end >= other.end) orderReach.reach("covers a whole write");
+          }
+          queued.push({ start, end });
+          await session.writeData(start, data);
+          image.set(data, start);
+          stored = Math.max(stored, end);
+        }
+        await before;
+        await session.flushLog();
+        const length = await session.dataLength();
+        expect(length).toBe(stored);
+        const [all] = await session.readData([{ offset: 0, length }]);
+        expectBytes(all, image.subarray(0, length), `seed ${String(seed)}, batch ${String(batch)}`);
+        await session.audit?.();
+      }
+      await session.close();
+    },
+  );
+  it("6c: the histories reached every kind of overlap", () => {
+    orderReach.assertReached();
   });
 
   it("4: flushLog makes appends durable even when their batch already committed (the flush marker)", async () => {

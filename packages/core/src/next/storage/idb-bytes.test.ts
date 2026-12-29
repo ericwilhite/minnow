@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { createReach, IDB_LAZY_CLEAR_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { ByteStore, IDB_RECORD_BYTES, READ_MANY_BYTES } from "./idb-bytes.js";
 import type { IdbTransactionLike } from "./idb-like.js";
 import { SimDisk } from "./sim-disk.js";
 import { simIndexedDb } from "./sim-idb.js";
+
+/** An entry of the index store. */
+interface IndexRecord {
+  readonly offset: number;
+  readonly length: number;
+}
 
 const SEEDS = seedsFor("next-idb-bytes", [0xb17e, 5]);
 
@@ -193,13 +200,25 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
     await expect(read([0, 8200])).rejects.toThrow("missing or disagrees");
   });
 
+  const lazyReach = createReach("lazy batch clears", IDB_LAZY_CLEAR_REACH);
   it.each(seedsFor("next-idb-bytes-lazy", [0x1a27, 19]))(
-    "lazy mode matches a byte image under random writes, clears, writeDisjoint and aborts (seed %i)",
+    "lazy mode matches a byte image under random writes, clears, disjoint batches and aborts (seed %i)",
     async (seed) => {
+      lazyReach.beginHistory();
       const random = mulberry32(seed);
       const db = simIndexedDb(new SimDisk());
       const space = await ByteStore.openLazy(db, "data");
       const image = new Uint8Array(1 << 20);
+      // Which bytes are stored: the space ends after the last one, whatever its value.
+      const stored = new Uint8Array(image.length);
+      const wrote = (offset: number, bytes: Uint8Array) => {
+        image.set(bytes, offset);
+        stored.fill(1, offset, offset + bytes.length);
+      };
+      const cleared = (offset: number, end: number) => {
+        image.fill(0, offset, end);
+        stored.fill(0, offset, end);
+      };
       const run = (body: Parameters<typeof db.transaction>[3]) =>
         db.transaction([space.name, space.indexName], "readwrite", "relaxed", body).then(
           () => space.commit(),
@@ -210,6 +229,7 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
         );
       for (let step = 0; step < 80; step++) {
         const op = random();
+        let compare = step % 16 === 15;
         if (op < 0.35) {
           // Single write (including gaps < end, straddlers, and tail extensions).
           const offset = Math.floor(random() * 120) * 4096 + (random() < 0.25 ? 500 : 0);
@@ -218,8 +238,8 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
           await run((tx) => {
             space.write(tx, offset, bytes.slice(), () => undefined);
           });
-          image.set(bytes, offset);
-        } else if (op < 0.7) {
+          wrote(offset, bytes);
+        } else if (op < 0.6) {
           // Pairwise-disjoint batch mixing >= end, empty gaps < end, and shared-record straddlers.
           const slots = new Set<number>();
           const count = 2 + Math.floor(random() * 8);
@@ -238,14 +258,48 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
           await run((tx) => {
             space.writeDisjoint(tx, batch, () => undefined);
           });
-          for (const item of batch) image.set(item.bytes, item.offset);
-        } else if (op < 0.9) {
+          for (const item of batch) wrote(item.offset, item.bytes);
+        } else if (op < 0.75) {
           const offset = Math.floor(random() * 120) * 4096;
           const size = 1 + Math.floor(random() * 40_000);
           await run((tx) => {
             space.clear(tx, offset, offset + size, () => undefined);
           });
-          image.fill(0, offset, Math.min(image.length, offset + size));
+          cleared(offset, offset + size);
+        } else if (op < 0.92) {
+          // Pairwise-disjoint clears in any order: into records, across them, past the end.
+          const slots = new Set<number>();
+          const ranges: Array<{ offset: number; length: number }> = [];
+          for (let k = 2 + Math.floor(random() * 6); k > 0; k--) {
+            const slot = random() < 0.2 ? space.end >>> 14 : Math.floor(random() * 64);
+            if (slots.has(slot)) continue;
+            slots.add(slot);
+            const from = Math.floor(random() * 12_000);
+            const length = 1 + Math.floor(random() * (16_384 - from));
+            ranges.push({ offset: slot * 16_384 + from, length });
+          }
+          let records: IndexRecord[] = [];
+          await db.transaction([space.indexName], "readonly", "relaxed", (tx) => {
+            tx.store(space.indexName).getAll({ lower: 0 }, (found) => {
+              records = found as IndexRecord[];
+            });
+          });
+          for (const { offset, length } of ranges) {
+            const end = offset + length;
+            const met = records.filter((at) => at.offset < end && at.offset + at.length > offset);
+            if (met.length === 0) lazyReach.reach("a cleared range holds nothing");
+            else if (met.every((at) => at.offset < offset))
+              lazyReach.reach("a record reaches into a cleared range where none starts");
+            if (met.some((at) => at.offset + at.length > end))
+              lazyReach.reach("a record reaches past a cleared range");
+          }
+          const beforeEnd = space.end;
+          await run((tx) => {
+            space.clearDisjoint(tx, ranges, () => undefined);
+          });
+          for (const { offset, length } of ranges) cleared(offset, offset + length);
+          if (space.end < beforeEnd) lazyReach.reach("the stored end moves back");
+          compare = true;
         } else {
           // Aborted transaction rolls back lazyEnd and leaves persisted image unchanged.
           const beforeEnd = space.end;
@@ -265,7 +319,7 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
           ).rejects.toThrow("abort-lazy");
           expect(space.end).toBe(beforeEnd);
         }
-        if (step % 16 === 15) {
+        if (compare) {
           const target = new Uint8Array(space.end);
           await db.transaction([space.name, space.indexName], "readonly", "relaxed", (tx) => {
             space.read(tx, 0, target, () => undefined);
@@ -276,6 +330,7 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
             `step ${String(step)}`,
           ).toBe(-1);
         }
+        expect(space.end, `step ${String(step)}: end`).toBe(stored.lastIndexOf(1) + 1);
       }
       // Explicitly verify two disjoint writes straddling the SAME existing record do not race.
       await run((tx) => {
@@ -303,6 +358,10 @@ describe("IndexedDB byte space (records + in-memory index)", () => {
       expect(reloaded.end).toBe(space.end);
     },
   );
+
+  it("the lazy histories reached clears into, past and between records", () => {
+    lazyReach.assertReached();
+  });
 
   it("lazy empty-gap writes use one cursor and zero deletes; writeDisjoint probes concurrently", async () => {
     const db = simIndexedDb(new SimDisk());
