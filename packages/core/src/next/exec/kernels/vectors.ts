@@ -34,7 +34,11 @@ import type {
 
 export interface Compiled {
   readonly type: PhysicalType;
+  /** True for leaf nodes (`ColumnNode`, `ConstantNode`) whose `evaluate` can never throw a SQL error. */
+  readonly infallible?: true;
   evaluate(batch: Batch, rows: Selection | null): Vector;
+  /** Optional fused selection fast path: writes true (non-null) row indexes directly into `out`. */
+  selectTrue?(batch: Batch, rows: Selection | null, out: Selection): Selection | null;
 }
 
 /** Rows 0 … 2047, the selection used when every row is active (read-only). */

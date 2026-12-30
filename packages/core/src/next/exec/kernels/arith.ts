@@ -169,6 +169,10 @@ abstract class BinaryNode implements Compiled {
   ) {
     this.#nullResult = nullConstant(type);
   }
+  protected nullResult(length: number): Vector {
+    (this.#nullResult as { length: number }).length = length;
+    return this.#nullResult;
+  }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const l = this.left.evaluate(batch, rows);
     const r = this.right.evaluate(batch, rows);
@@ -501,6 +505,21 @@ class FloatNode extends BinaryNode {
     this.#a = new FixedOperand(arena, left.type);
     this.#b = new FixedOperand(arena, right.type);
   }
+  get opCode(): number {
+    return this.#op;
+  }
+  get isReal(): boolean {
+    return this.#real;
+  }
+  protected get outVector(): FlatVector {
+    return this.#out;
+  }
+  evaluateOperands(length: number, l: Vector, r: Vector, rows: Selection | null): Vector {
+    if (constantIsNull(l) || constantIsNull(r)) {
+      return this.nullResult(length);
+    }
+    return this.compute(length, l, r, rowsIn(rows), countIn(rows, length));
+  }
   compute(length: number, l: Vector, r: Vector, rows: Uint16Array, count: number): Vector {
     const lf = this.#a.read(l, rows, count);
     const as = this.#a.stride;
@@ -522,10 +541,36 @@ class FloatNode extends BinaryNode {
       /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
       if (as === 1 && bs === 1) {
         if (op === MUL) {
-          for (let i = 0; i < count; i++) {
-            const v = (a[i] as number) * (b[i] as number);
-            out[i] = v;
-            if (v === 0 || v - v !== 0) ok = false;
+          let i = 0;
+          const end4 = count & ~3;
+          for (; i < end4; i += 4) {
+            const v0 = (a[i] as number) * (b[i] as number);
+            const v1 = (a[i + 1] as number) * (b[i + 1] as number);
+            const v2 = (a[i + 2] as number) * (b[i + 2] as number);
+            const v3 = (a[i + 3] as number) * (b[i + 3] as number);
+            out[i] = v0;
+            out[i + 1] = v1;
+            out[i + 2] = v2;
+            out[i + 3] = v3;
+            if (!(v0 && v1 && v2 && v3) || v0 - v0 + (v1 - v1) + (v2 - v2) + (v3 - v3) !== 0) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (; i < count; i++) {
+              const v = (a[i] as number) * (b[i] as number);
+              out[i] = v;
+              if (v === 0 || v - v !== 0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (!ok) {
+            for (let j = i; j < count; j++) {
+              out[j] = (a[j] as number) * (b[j] as number);
+            }
           }
         } else if (op === ADD) {
           for (let i = 0; i < count; i++) {
@@ -1763,6 +1808,7 @@ class NegateNode implements Compiled {
 
 /** A constant operand (negation's −1). */
 class ConstantNode implements Compiled {
+  readonly infallible = true as const;
   readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
   constructor(
     readonly type: PhysicalType,
@@ -1782,6 +1828,197 @@ export function compileNegate(type: PhysicalType, input: Compiled, arena: Output
   return new NegateNode(type, input, arena);
 }
 
+/**
+ * Fused float64 multiplication over `(a * b) * (c ± d)`, eliminating two intermediate
+ * `Float64Array` passes while preserving exact left-to-right IEEE-754 rounding and falling back
+ * to the unfused `FloatNode`s whenever any row hits zero, infinity, NaN, NULL, or selection.
+ * Only selected when `c` and `d` are infallible leaf nodes (`ColumnNode` / `ConstantNode`), so
+ * evaluating `c` and `d` before `a * b` can never mask a SQL error raised by `a * b`.
+ */
+class FusedFloatMulAddSubNode extends FloatNode {
+  readonly #leftMul: FloatNode;
+  readonly #rightAddSub: FloatNode;
+  readonly #sub: boolean;
+  constructor(type: PhysicalType, left: FloatNode, right: FloatNode, arena: OutputArena) {
+    super("mul", type, left, right, arena);
+    this.#leftMul = left;
+    this.#rightAddSub = right;
+    this.#sub = right.opCode === SUB;
+  }
+  override evaluate(batch: Batch, rows: Selection | null): Vector {
+    const v0 = this.#leftMul.left.evaluate(batch, rows);
+    const v1 = this.#leftMul.right.evaluate(batch, rows);
+    const v2 = this.#rightAddSub.left.evaluate(batch, rows);
+    const v3 = this.#rightAddSub.right.evaluate(batch, rows);
+    const length = batch.length;
+    if (
+      rows === null &&
+      v0.form === "flat" &&
+      v0.validity === null &&
+      v0.data.layout === "f64" &&
+      v1.form === "flat" &&
+      v1.validity === null &&
+      v1.data.layout === "f64" &&
+      v3.form === "flat" &&
+      v3.validity === null &&
+      v3.data.layout === "f64"
+    ) {
+      const a = v0.data.values;
+      const b = v1.data.values;
+      const d = v3.data.values;
+      const outVec = this.outVector;
+      const out = (outVec.data as { values: Float64Array }).values;
+      const isSub = this.#sub;
+      /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+      if (v2.form === "constant" && !constantIsNull(v2) && v2.value.data.layout === "f64") {
+        const p = v2.value.data.values[0] as number;
+        let ok = true;
+        let i = 0;
+        const end4 = length & ~3;
+        if (isSub) {
+          for (; i < end4; i += 4) {
+            const r0 = (a[i] as number) * (b[i] as number) * (p - (d[i] as number));
+            const r1 = (a[i + 1] as number) * (b[i + 1] as number) * (p - (d[i + 1] as number));
+            const r2 = (a[i + 2] as number) * (b[i + 2] as number) * (p - (d[i + 2] as number));
+            const r3 = (a[i + 3] as number) * (b[i + 3] as number) * (p - (d[i + 3] as number));
+            out[i] = r0;
+            out[i + 1] = r1;
+            out[i + 2] = r2;
+            out[i + 3] = r3;
+            if (!(r0 && r1 && r2 && r3) || r0 - r0 + (r1 - r1) + (r2 - r2) + (r3 - r3) !== 0) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (; i < length; i++) {
+              const r = (a[i] as number) * (b[i] as number) * (p - (d[i] as number));
+              out[i] = r;
+              if (r === 0 || r - r !== 0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        } else {
+          for (; i < end4; i += 4) {
+            const r0 = (a[i] as number) * (b[i] as number) * (p + (d[i] as number));
+            const r1 = (a[i + 1] as number) * (b[i + 1] as number) * (p + (d[i + 1] as number));
+            const r2 = (a[i + 2] as number) * (b[i + 2] as number) * (p + (d[i + 2] as number));
+            const r3 = (a[i + 3] as number) * (b[i + 3] as number) * (p + (d[i + 3] as number));
+            out[i] = r0;
+            out[i + 1] = r1;
+            out[i + 2] = r2;
+            out[i + 3] = r3;
+            if (!(r0 && r1 && r2 && r3) || r0 - r0 + (r1 - r1) + (r2 - r2) + (r3 - r3) !== 0) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (; i < length; i++) {
+              const r = (a[i] as number) * (b[i] as number) * (p + (d[i] as number));
+              out[i] = r;
+              if (r === 0 || r - r !== 0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+        if (ok) {
+          outVec.length = length;
+          outVec.validity = null;
+          return outVec;
+        }
+      } else if (v2.form === "flat" && v2.validity === null && v2.data.layout === "f64") {
+        const c = v2.data.values;
+        let ok = true;
+        let i = 0;
+        const end4 = length & ~3;
+        if (isSub) {
+          for (; i < end4; i += 4) {
+            const r0 = (a[i] as number) * (b[i] as number) * ((c[i] as number) - (d[i] as number));
+            const r1 =
+              (a[i + 1] as number) *
+              (b[i + 1] as number) *
+              ((c[i + 1] as number) - (d[i + 1] as number));
+            const r2 =
+              (a[i + 2] as number) *
+              (b[i + 2] as number) *
+              ((c[i + 2] as number) - (d[i + 2] as number));
+            const r3 =
+              (a[i + 3] as number) *
+              (b[i + 3] as number) *
+              ((c[i + 3] as number) - (d[i + 3] as number));
+            out[i] = r0;
+            out[i + 1] = r1;
+            out[i + 2] = r2;
+            out[i + 3] = r3;
+            if (!(r0 && r1 && r2 && r3) || r0 - r0 + (r1 - r1) + (r2 - r2) + (r3 - r3) !== 0) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (; i < length; i++) {
+              const r = (a[i] as number) * (b[i] as number) * ((c[i] as number) - (d[i] as number));
+              out[i] = r;
+              if (r === 0 || r - r !== 0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        } else {
+          for (; i < end4; i += 4) {
+            const r0 = (a[i] as number) * (b[i] as number) * ((c[i] as number) + (d[i] as number));
+            const r1 =
+              (a[i + 1] as number) *
+              (b[i + 1] as number) *
+              ((c[i + 1] as number) + (d[i + 1] as number));
+            const r2 =
+              (a[i + 2] as number) *
+              (b[i + 2] as number) *
+              ((c[i + 2] as number) + (d[i + 2] as number));
+            const r3 =
+              (a[i + 3] as number) *
+              (b[i + 3] as number) *
+              ((c[i + 3] as number) + (d[i + 3] as number));
+            out[i] = r0;
+            out[i + 1] = r1;
+            out[i + 2] = r2;
+            out[i + 3] = r3;
+            if (!(r0 && r1 && r2 && r3) || r0 - r0 + (r1 - r1) + (r2 - r2) + (r3 - r3) !== 0) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (; i < length; i++) {
+              const r = (a[i] as number) * (b[i] as number) * ((c[i] as number) + (d[i] as number));
+              out[i] = r;
+              if (r === 0 || r - r !== 0) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+        if (ok) {
+          outVec.length = length;
+          outVec.validity = null;
+          return outVec;
+        }
+      }
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    }
+    const lVec = this.#leftMul.evaluateOperands(length, v0, v1, rows);
+    const rVec = this.#rightAddSub.evaluateOperands(length, v2, v3, rows);
+    return this.evaluateOperands(length, lVec, rVec, rows);
+  }
+}
+
 /** Compiles `left op right` for operands already cast to `type` (lowering inserts the casts), or,
  * for a double precision result, a real operand (float48pl, float84pl: read as its exact double). */
 export function compileArithmetic(
@@ -1797,6 +2034,24 @@ export function compileArithmetic(
     case "int64":
       return new Int64Node(op, type, left, right, arena);
     case "float64":
+      if (
+        op === "mul" &&
+        left instanceof FloatNode &&
+        right instanceof FloatNode &&
+        !left.isReal &&
+        !right.isReal &&
+        left.opCode === MUL &&
+        (right.opCode === SUB || right.opCode === ADD) &&
+        left.left.type.kind === "float64" &&
+        left.right.type.kind === "float64" &&
+        right.left.type.kind === "float64" &&
+        right.right.type.kind === "float64" &&
+        right.left.infallible === true &&
+        right.right.infallible === true
+      ) {
+        return new FusedFloatMulAddSubNode(type, left, right, arena);
+      }
+      return new FloatNode(op, type, left, right, arena);
     case "float32":
       return new FloatNode(op, type, left, right, arena);
     case "decimal":

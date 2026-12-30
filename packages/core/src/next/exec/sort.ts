@@ -754,6 +754,14 @@ class TextFirstGate implements TopNScanGate {
   }
 }
 
+const SORTER_FIXED_SCRATCH_BYTES = BATCH_ROWS * 8; // keptRows (4 KiB) + groupKept (4 KiB) + partLengths (8 KiB) = 16 KiB
+const SORTER_SCRATCH_POOL: ArrayBuffer[] = [];
+const MAX_SORTER_SCRATCH_POOL = 8;
+
+function acquireSorterScratch(): ArrayBuffer {
+  return SORTER_SCRATCH_POOL.pop() ?? new ArrayBuffer(SORTER_FIXED_SCRATCH_BYTES * 2);
+}
+
 class Sorter {
   #checkpointWork: Promise<void> | null = null;
   #checkpointClose: Promise<void> | null = null;
@@ -793,15 +801,47 @@ class Sorter {
   mode: "keys" | "ranks" | "compare";
   readonly charge: Charge;
   readonly pool: Pool;
-  readonly files: SpillFiles;
+  #files: SpillFiles | null = null;
+  /** Held from the start: a sort that runs short of memory writes pages with it. */
   readonly pages: PageWriter;
-  readonly io: SpillIo;
+  #io: SpillIo | null = null;
+  get files(): SpillFiles {
+    return (this.#files ??= new SpillFiles(
+      this.context.spill,
+      this.context.queryId,
+      loanGuardedSpillCharge(this.context.grant, this.charge),
+    ));
+  }
+  get io(): SpillIo {
+    if (this.#io === null) {
+      const io = new SpillIo(this.pool, this.files, this.pages, this.context, () => {
+        this.checkAborted();
+      });
+      io.onFlush = (staging) => {
+        const columns = staging.vectors();
+        this.#observePageKeys(columns, staging.rows);
+        if (this.mode !== "keys" && this.decodes && !this.context.semanticStep) {
+          const bytes = operandBytes(this.spec.types, this.spec.keys, columns, 0, staging.rows);
+          this.#pageOperands = Math.max(this.#pageOperands, bytes);
+        }
+        if (staging.rows === 1 && PageWriter.encodedBytes(columns, 1) > 64 * 1024)
+          this.#observeWide(columns, 0);
+      };
+      io.onPage = (run, columns, rows, _header, encodedBytes, wideDecodeBytes) => {
+        this.#observeSpilledPage(run, columns, rows, encodedBytes, wideDecodeBytes);
+      };
+      this.#io = io;
+    }
+    return this.#io;
+  }
   store: ColumnStore;
   readonly encoder: SortKeyEncoder | null;
   readonly partEncoder: SortKeyEncoder | null;
   readonly runs: SpilledRun[] = [];
   readonly profile: SortProfile;
   #reserved = 0;
+  readonly #scratchBuf: ArrayBuffer;
+  #scratchReleased = false;
   /** Operator-owned scratch: it lives across `#makeRoom`'s awaits. */
   readonly keptRows: Uint16Array;
   readonly partLengths: Int32Array;
@@ -908,37 +948,14 @@ class Sorter {
       throw new RangeError("A sort's minimum must be admitted");
     }
     // All sorter scratch is constructed only after its owning reservation succeeds.
-    this.keptRows = new Uint16Array(BATCH_ROWS);
-    this.partLengths = new Int32Array(BATCH_ROWS);
+    this.#scratchBuf = acquireSorterScratch();
+    this.partLengths = new Int32Array(this.#scratchBuf, 0, BATCH_ROWS);
+    this.keptRows = new Uint16Array(this.#scratchBuf, BATCH_ROWS * 4, BATCH_ROWS);
     this.#identity = BATCH_IDENTITY;
-    this.groupKept = new Uint16Array(BATCH_ROWS);
-    // Bounded unpartitioned top-N sorts rarely reach radix sorting; construct RadixScratch on
-    // first radix use while keeping its bytes admitted in SORTER_SCRATCH_BYTES.
-    if (spec.partition > 0 || spec.keep === null || spec.keep <= 0 || spec.keep > BATCH_ROWS) {
-      this.#radix = new RadixScratch();
-    }
-    this.files = new SpillFiles(
-      context.spill,
-      context.queryId,
-      loanGuardedSpillCharge(context.grant, this.charge),
-    );
+    this.groupKept = new Uint16Array(this.#scratchBuf, BATCH_ROWS * 6, BATCH_ROWS);
     this.pages = new PageWriter(this.pool, 16 * 1024);
-    this.io = new SpillIo(this.pool, this.files, this.pages, context, () => {
-      this.checkAborted();
-    });
-    this.io.onFlush = (staging) => {
-      const columns = staging.vectors();
-      this.#observePageKeys(columns, staging.rows);
-      if (this.mode !== "keys" && this.decodes && !context.semanticStep) {
-        const bytes = operandBytes(spec.types, spec.keys, columns, 0, staging.rows);
-        this.#pageOperands = Math.max(this.#pageOperands, bytes);
-      }
-      if (staging.rows === 1 && PageWriter.encodedBytes(columns, 1) > 64 * 1024)
-        this.#observeWide(columns, 0);
-    };
-    this.io.onPage = (run, columns, rows, _header, encodedBytes, wideDecodeBytes) => {
-      this.#observeSpilledPage(run, columns, rows, encodedBytes, wideDecodeBytes);
-    };
+    // RadixScratch is constructed lazily via `get radix()` on first radix sort while its bytes
+    // remain admitted in SORTER_SCRATCH_BYTES.
     this.direct =
       this.mode === "keys" && spec.partition === 0 && directWidth(spec.types, spec.keys) !== null;
     this.#omitSpillKey = this.#keyStorage && !this.direct && spec.partition === 0;
@@ -3703,11 +3720,17 @@ class Sorter {
     this.profile.peakHeldBytes = this.charge.peak;
     this.profile.loans += this.pool.loans;
     this.pool.close();
+    if (!this.#scratchReleased) {
+      this.#scratchReleased = true;
+      if (SORTER_SCRATCH_POOL.length < MAX_SORTER_SCRATCH_POOL) {
+        SORTER_SCRATCH_POOL.push(this.#scratchBuf);
+      }
+    }
     this.#rowStep?.release();
     this.#rowStep?.loan.repay();
     this.#rowStep = null;
-    this.profile.spilledBytes = this.files.written;
-    this.files.closeAll().catch(() => undefined);
+    this.profile.spilledBytes = this.#files?.written ?? 0;
+    this.#files?.closeAll().catch(() => undefined);
     this.context.grant.close();
   }
 
@@ -3715,9 +3738,9 @@ class Sorter {
   get closed(): Promise<void> {
     return (
       this.#checkpointClose?.then(async () => {
-        await this.files.closed;
+        await this.#files?.closed;
       }) ??
-      this.files.closed ??
+      this.#files?.closed ??
       Promise.resolve()
     );
   }

@@ -541,6 +541,24 @@ export class BuildTextDict {
     );
   }
 
+  /** Reusable code buffer (`BATCH_ROWS` entries) for fused single-pass direct probes. */
+  get outCodes(): Int32Array {
+    return this.#outCodes;
+  }
+
+  /** Wraps `outCodes` as a non-null `DictionaryVector` of `length` rows (requires `!hasNulls`). */
+  dictVector(length: number): DictionaryVector {
+    return {
+      form: "dictionary",
+      type: this.#type,
+      length,
+      validity: null,
+      codes: this.#outCodes,
+      dictionary: this.vector,
+      dictionaryId: this.id,
+    };
+  }
+
   /** Gathers `count` build rows from `pairBuild[0 .. count)` into a `DictionaryVector`. */
   gatherPairs(pairBuild: Int32Array, count: number): DictionaryVector {
     const rowToCode = this.rowToCode;

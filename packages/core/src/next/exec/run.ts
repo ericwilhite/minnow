@@ -310,6 +310,7 @@ export class QueryRuntime {
       if (!scope) return release();
       if (this.#scope !== scope) throw new Error("Producer scopes overlapped");
       this.#scope = scope.parent;
+      if (scope.aborters.length === 0 && scope.jobs.length === 0) return release();
       const errors: unknown[] = [];
       const aborters = scope.aborters.splice(0);
       for (const abort of aborters) {

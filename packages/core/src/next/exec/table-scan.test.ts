@@ -2303,4 +2303,87 @@ describe("scan loans under the real governor", () => {
       expect(governor.usedBytes).toBe(0);
     }
   });
+
+  it("aborted scan suspended on resolveInitPlan neither recycles nor corrupts another scan's scratch buffer", async () => {
+    const space = new MemoryExtentSpace();
+    const rows = rowsOf(mulberry32(41), 120, false);
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: rows.length,
+      segments: [await groupSegment(0, rows, new Set(), false, space)],
+    };
+    const { governor, grant, loans } = await grantOf();
+    const paramExpr: ScalarExpr = { op: "param", slot: 0, type: I32 };
+    // Compound filter puts `C(0) > 50` in the dense pushdown and `C(0) > param` in `#selectResidual`,
+    // so scanA suspends inside `#selectResidual` right before writing `#survivors`/`#pending`.
+    const filter = and([cmp(">", C(0), lit(numbers(I32, [50]))), cmp(">", C(0), paramExpr)]);
+    if (filter === null) throw new Error("expected filter");
+
+    let resolveInit!: () => void;
+    const initReady = new Promise<void>((resolve) => {
+      resolveInit = resolve;
+    });
+    const pendingParams = {
+      slots: [numbers(I32, [0])],
+      pendingInitSlots: new Set([0]),
+    };
+    const arenaA = new OutputArena(grant, 2048);
+    const scanA = scanOf(table, space, filter, {
+      budget: grant,
+      loans,
+      targetBytes: 65_536,
+      context: {
+        arena: arenaA,
+        input: DEFS.map((d) => d.type),
+        params: pendingParams,
+        resolveInitPlan: async () => {
+          await initReady;
+          pendingParams.pendingInitSlots.delete(0);
+          const slot0 = pendingParams.slots[0];
+          if (slot0 !== undefined) (slot0.data as { values: Int32Array }).values[0] = 50;
+        },
+      },
+    });
+
+    const pendingNext = scanA.next();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    scanA.abort();
+
+    // Open a second scan right after abort while scanA's initPlan promise is still unresolved,
+    // and pull one bounded batch so scanB holds live `#pending` state in its scratch buffer.
+    const scanB = scanOf(table, space, cmp(">", C(0), lit(numbers(I32, [50]))), {
+      budget: grant,
+      loans,
+      targetBytes: 65_536,
+      rowsNeeded: () => 7,
+    });
+    const firstB = await scanB.next();
+    expect(firstB).not.toBeNull();
+    // Resolve scanA's initPlan and ensure scanA unwinds cleanly without touching scanB's scratch.
+    resolveInit();
+    expect(await pendingNext).toBeNull();
+    scanA.close();
+    arenaA.close();
+
+    const gotB: unknown[][] = [];
+    if (firstB !== null) {
+      const batch = firstB.batch;
+      const picked =
+        batch.selection === null
+          ? Array.from({ length: batch.length }, (_, k) => k)
+          : Array.from(batch.selection.rows.subarray(0, batch.selection.count));
+      for (const r of picked)
+        gotB.push(batch.columns.map((column) => normalize(valueAt(column, r))));
+      firstB.transfer?.release();
+    }
+    gotB.push(...(await collect(scanB)));
+    scanB.close();
+    const expectedB = rows.filter((r) => r.i !== null && r.i > 50).map((r) => r.i);
+    expect(gotB.map((r) => r[0])).toEqual(expectedB);
+    expect([grant.allocated, grant.loaned]).toEqual([0, 0]);
+    grant.close();
+    expect(governor.usedBytes).toBe(0);
+  });
 });

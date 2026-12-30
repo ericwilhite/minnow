@@ -80,7 +80,7 @@ export class Predicate {
 }
 
 /** Holds an input transfer until downstream readiness, then releases it. */
-class TransferHold {
+export class TransferHold {
   #held: Transfer | null = null;
   after(result: PushResult, transfer: Transfer | undefined): PushResult {
     if (transfer === undefined) return result;
@@ -591,17 +591,6 @@ export class ProjectOperator implements Operator {
     if (this.#sequenceAttempt !== null) this.#sequenceAttempt.value += 1;
     if (this.#columnsOnly === null) this.#context.arena.assertBatch(batch.length);
     let evalStart = 0;
-    const canResumeFrom = (from: number, to: number): boolean => {
-      if (this.#sequenceAttempt !== null || this.progress?.host !== undefined) return false;
-      for (let k = from; k < to; k++) {
-        const col = this.#columns[k];
-        if (col === undefined) return false;
-        if (col.form !== "constant" && (col.form !== "flat" || col.data.layout === "varlen")) {
-          return false;
-        }
-      }
-      return true;
-    };
     const host = this.#host;
     try {
       if (host !== null && host.nodeCount > 0) {
@@ -646,6 +635,17 @@ export class ProjectOperator implements Operator {
         (error instanceof DeferredInitPlanError && this.#context.resolveInitPlan !== undefined) ||
         error instanceof PendingSequenceError
       ) {
+        const canResumeFrom = (from: number, to: number): boolean => {
+          if (this.#sequenceAttempt !== null || this.progress?.host !== undefined) return false;
+          for (let k = from; k < to; k++) {
+            const col = this.#columns[k];
+            if (col === undefined) return false;
+            if (col.form !== "constant" && (col.form !== "flat" || col.data.layout === "varlen")) {
+              return false;
+            }
+          }
+          return true;
+        };
         const updateStart = (err: DeferredInitPlanError | PendingSequenceError) => {
           if (err instanceof DeferredInitPlanError && canResumeFrom(evalStart, this.#evalIndex)) {
             evalStart = this.#evalIndex;
