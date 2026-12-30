@@ -212,6 +212,7 @@ export class PageCache implements EvictableCacheLike {
   readonly #probation = new List();
   readonly #protected = new List();
   #slab = new Uint8Array(0);
+  #slabActivated = false;
   #memory: CacheMemory | null = null;
   #slabBusy: Promise<void> = Promise.resolve();
   #pinnedBytes = 0;
@@ -254,21 +255,15 @@ export class PageCache implements EvictableCacheLike {
       memory.unregister?.();
       throw new RangeError("The memory cap cannot hold the extent space's 2 MiB of fixed slabs");
     }
-    try {
-      if (!deferReadSlab) this.#slab = new Uint8Array(MAX_SLAB);
-    } catch (error) {
-      memory.release(FIXED_CACHE_BYTES);
-      memory.unregister?.();
-      throw error;
-    }
+    this.#slabActivated = !deferReadSlab;
     this.#memory = memory;
   }
 
   /** Root loading temporarily uses the paid slab allowance for one native slot response. */
   activateReadSlab(): void {
-    if (this.#memory === null || this.#closed || this.#slab.length !== 0)
+    if (this.#memory === null || this.#closed || this.#slabActivated)
       throw new TypeError("Read slab cannot activate");
-    this.#slab = new Uint8Array(MAX_SLAB);
+    this.#slabActivated = true;
   }
 
   /** Borrow the already charged read slab for raw list cursors. Acquire before taking the
@@ -284,6 +279,8 @@ export class PageCache implements EvictableCacheLike {
     await previous;
     try {
       this.#live();
+      if (!this.#slabActivated) throw new TypeError("Read slab is not active");
+      if (this.#slab.length === 0) this.#slab = new Uint8Array(MAX_SLAB);
       return await work(this.#slab);
     } finally {
       done();
@@ -950,6 +947,7 @@ export class PageCache implements EvictableCacheLike {
     if (this.#closed) return;
     this.#closed = true;
     this.#slab = new Uint8Array(0);
+    this.#slabActivated = false;
     for (const entry of [...this.#byAddress.values()]) this.#drop(entry);
     this.#trimPool(Number.POSITIVE_INFINITY);
     this.#memory?.release(FIXED_CACHE_BYTES);

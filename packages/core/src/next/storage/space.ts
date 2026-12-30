@@ -46,7 +46,7 @@ import {
   type WrittenExtent,
 } from "./extents.js";
 import type { ExtentList } from "./extent-list.js";
-import { BoundedFreeSpaceMap } from "./bounded-free-space.js";
+import { BoundedFreeSpaceMap, runArenaBytes } from "./bounded-free-space.js";
 import { PageCache } from "./page-cache.js";
 import { RootPins, type RootPin } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
@@ -359,16 +359,32 @@ export const openExtentSpace: OpenExtentSpace = async (source, options) => {
         let attemptReconstruction: ReconstructedState;
         if (attemptCurrentLease !== null && attemptPreviousLease !== null) {
           attemptLists = [attemptCurrentLease, attemptPreviousLease];
-          attemptReconstruction = await reconstructNativeState(
-            attemptJournal,
-            cache,
-            attemptCurrentLease.list,
-            attemptPreviousLease.list,
-            dataLength,
-            options.budget,
-            options,
-            recordOrphans,
-          );
+          if (
+            activeCurrent === null &&
+            activePrevious === null &&
+            dataLength === 0 &&
+            attemptCurrentLease.list.length === 0 &&
+            attemptPreviousLease.list.length === 0
+          ) {
+            options.signal?.throwIfAborted();
+            attemptReconstruction = {
+              map: BoundedFreeSpaceMap.create(DATA_ALIGN, runArenaBytes(0), options.budget),
+              previousOnlyBytes: 0,
+              trackedOrphans: 0,
+              untrackedOrphans: 0,
+            };
+          } else {
+            attemptReconstruction = await reconstructNativeState(
+              attemptJournal,
+              cache,
+              attemptCurrentLease.list,
+              attemptPreviousLease.list,
+              dataLength,
+              options.budget,
+              options,
+              recordOrphans,
+            );
+          }
         } else {
           attemptCurrentLease?.release();
           attemptCurrentLease = null;
@@ -588,7 +604,11 @@ class Space implements ExtentSpace {
   #closing = false;
   #closePromise: Promise<void> | null = null;
   readonly writeLock = new Mutex();
-  writeSlab = new Uint8Array(MAX_SLAB);
+  #writeSlab = new Uint8Array(0);
+  get writeSlab(): Uint8Array {
+    if (this.#writeSlab.length === 0 && !this.#closed) this.#writeSlab = new Uint8Array(MAX_SLAB);
+    return this.#writeSlab;
+  }
   /** The builder whose bytes the write slab holds, from its aligned logical `start`. */
   staged: { builder: Builder; start: number; length: number } | null = null;
   readonly #background = new Set<Promise<void>>();
@@ -2208,7 +2228,7 @@ class Space implements ExtentSpace {
     await this.#cache.settled();
     this.#closed = true;
     this.staged = null;
-    this.writeSlab = new Uint8Array(0);
+    this.#writeSlab = new Uint8Array(0);
     this.#rootFrame?.release();
     this.#previousFrame?.release();
     this.#rootFrame = null;

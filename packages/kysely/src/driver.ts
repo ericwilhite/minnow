@@ -166,7 +166,9 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-const rollbackSentinel = new Error("minnow kysely rollback");
+/** Ends a transaction that rolls back. A class, not a shared instance: an error made while an app's
+ * bundle loads makes V8 parse the whole bundle again (about 50 ms for 4 MB). */
+class RollbackSignal extends Error {}
 
 /**
  * A transaction a connection began: `ended` once `finish` (or `release`) ended it, which may be
@@ -274,17 +276,17 @@ class MinnowAcquiredConnection implements DatabaseConnection {
           await tx.execute(`SET TRANSACTION ISOLATION LEVEL ${settings.isolationLevel}`);
         }
         // Released or finished while BEGIN ran: roll back without ever becoming the executor.
-        if (transaction.ended) throw rollbackSentinel;
+        if (transaction.ended) throw new RollbackSignal("minnow kysely rollback");
         this.#executor = tx;
         ready.resolve(undefined);
-        if ((await end.promise) === "rollback") throw rollbackSentinel;
+        if ((await end.promise) === "rollback") throw new RollbackSignal("minnow kysely rollback");
       },
       { readOnly: settings.accessMode === "read only" },
     );
     const settled = task.then(
       () => undefined,
       (error: unknown) => {
-        if (error !== rollbackSentinel) throw error;
+        if (!(error instanceof RollbackSignal)) throw error;
       },
     );
     void settled.catch(() => undefined);

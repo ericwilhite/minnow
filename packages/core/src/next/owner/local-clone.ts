@@ -38,6 +38,7 @@
  * buffer given a plain-object or `Date` prototype, with own keys or without, is still a buffer
  * (`isAnyBuffer`): never copied as an object or a date.
  */
+import { sharedError } from "../errors.js";
 import {
   arrayBufferState,
   hostBrandChecksAvailable,
@@ -171,7 +172,7 @@ function isAnyBuffer(value: object): boolean {
 }
 
 /** Thrown inside the walk to fall back to `structuredClone`; never escapes. One instance. */
-const BAIL = new Error("localClone: left to structuredClone");
+const bail = sharedError(() => new Error("localClone: left to structuredClone"));
 
 /** A buffer, or a view of one, that moves: made over the moved memory once the walk succeeded. */
 class Moving {
@@ -220,7 +221,7 @@ class Walk {
 
   value(value: unknown, target: Target, key: string | number): unknown {
     if (typeof value !== "object" || value === null) {
-      if (typeof value === "function" || typeof value === "symbol") throw BAIL;
+      if (typeof value === "function" || typeof value === "symbol") throw bail();
       return value;
     }
     const seen = this.#seen.get(value);
@@ -238,7 +239,7 @@ class Walk {
       // is refused when shared and left to structuredClone otherwise, before any key is read.
       if (isAnyBuffer(value)) {
         if (isSharedArrayBufferBrand(value)) throw sharedMemoryRefusal();
-        throw BAIL;
+        throw bail();
       }
       if (proto !== Date.prototype) return this.#object(value as Record<string, unknown>);
       let time: number;
@@ -246,7 +247,7 @@ class Walk {
         time = intrinsicGetTime.call(value);
       } catch {
         // Not a date (an object given Date.prototype): structuredClone copies it as it does.
-        throw BAIL;
+        throw bail();
       }
       const copy = new Date(time);
       this.#seen.set(value, copy);
@@ -254,7 +255,7 @@ class Walk {
     }
     if (isSharedArrayBufferBrand(value)) throw sharedMemoryRefusal();
     if (proto === ArrayBuffer.prototype) return this.#buffer(value as ArrayBuffer, target, key);
-    throw BAIL;
+    throw bail();
   }
 
   #array(source: unknown[]): unknown[] {
@@ -269,7 +270,7 @@ class Walk {
         else copy[i] = item;
         continue;
       }
-      if (item === undefined && !(i in source)) throw BAIL;
+      if (item === undefined && !(i in source)) throw bail();
       put(copy, i, this.value(item, copy, i));
     }
     return copy;
@@ -316,7 +317,7 @@ class Walk {
   }
 
   #buffer(source: ArrayBuffer, target: Target, key: string | number): unknown {
-    if (!plainBuffer(source)) throw BAIL;
+    if (!plainBuffer(source)) throw bail();
     if (this.#moving.has(source))
       return this.#move(source, new Moving(source, null, 0, 0), target, key);
     const copy = this.#copied(source);
@@ -328,14 +329,14 @@ class Walk {
     // The view's real buffer and geometry, from its internal slots: own `buffer`, `byteOffset`
     // or `length` properties on the instance say nothing about the memory it views.
     const buffer = viewedBuffer(source);
-    if (buffer === undefined) throw BAIL;
+    if (buffer === undefined) throw bail();
     if (!isArrayBufferBrand(buffer)) throw sharedMemoryRefusal();
     // DataView and Float16Array have no entry: structuredClone takes them.
     const ctor = VIEWS.get(typedArrayName(source));
-    if (ctor === undefined || !plainBuffer(buffer)) throw BAIL;
+    if (ctor === undefined || !plainBuffer(buffer)) throw bail();
     const geometry = typedArrayGeometry(source);
     const bufferBytes = arrayBufferState(buffer)?.byteLength;
-    if (geometry === undefined || bufferBytes === undefined) throw BAIL;
+    if (geometry === undefined || bufferBytes === undefined) throw bail();
     let copy: View;
     if (this.#moving.has(buffer)) {
       const moving = new Moving(buffer, ctor, geometry.byteOffset, geometry.length);
@@ -389,7 +390,7 @@ export function localClone<T>(value: T, transfer?: readonly Transferable[]): T {
   try {
     copy = walk.value(value, root, 0);
   } catch (error) {
-    if (error === BAIL) return fallback(value, transfer);
+    if (error === bail()) return fallback(value, transfer);
     throw error;
   }
   if (moving.size === 0) return copy as T;

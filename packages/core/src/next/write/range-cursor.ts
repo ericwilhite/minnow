@@ -1,4 +1,5 @@
 /** Lazy, charged (key,rowId) merge under one captured snapshot bound. */
+import { sharedError } from "../errors.js";
 import { ownedController, ownedSignal } from "../signals.js";
 import {
   IndexCorruptionError,
@@ -34,7 +35,7 @@ import type { ViewIndex } from "./view.js";
 import type { PhysicalKind } from "../types.js";
 
 const EMPTY = new Uint8Array(0);
-const CLOSED = new Error("Index cursor closed");
+const cursorClosed = sharedError(() => new Error("Index cursor closed"));
 /** Equality-key payload bytes of the fixed-width kinds; every other kind varies per value. */
 const FIXED_PAYLOAD: Partial<Record<PhysicalKind, number>> = {
   bool: 1,
@@ -459,7 +460,7 @@ export class StreamingRangeCursor implements IndexCursor {
       } finally {
         this.close();
       }
-      if (this.#abort.signal.aborted && error === CLOSED) return 0;
+      if (this.#abort.signal.aborted && error === cursorClosed()) return 0;
       throw error;
     };
     return resume();
@@ -779,7 +780,7 @@ export class StreamingRangeCursor implements IndexCursor {
   close(): void {
     if (!this.#closed) {
       this.#closed = true;
-      this.#abort.abort(CLOSED);
+      this.#abort.abort(cursorClosed());
     }
     if (!this.#busy) this.#dispose();
   }

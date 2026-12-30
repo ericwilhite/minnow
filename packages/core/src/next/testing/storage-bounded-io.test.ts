@@ -162,8 +162,9 @@ it("admits the fixed slab before allocating it and serializes borrowed views wit
   try {
     expect(allocations).toBe(0);
     cache.attach(memory);
-    expect(allocations).toBe(1);
+    expect(allocations).toBe(0);
     borrowing = cache.withReadSlab(async (slab) => {
+      expect(allocations).toBe(1);
       const first = slab.subarray(0, 4096),
         second = slab.subarray(65552, 65552 + 4096);
       await cache.readRaw(0, first);

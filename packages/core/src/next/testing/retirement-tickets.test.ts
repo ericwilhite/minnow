@@ -75,25 +75,36 @@ for (const seed of seedsFor("retirement-tickets", [1581, 1582, 1583, 1584]))
     const newAdmissions = vi.spyOn(governor, "admit").mockImplementation(() => {
       throw new Error("Unexpected publication admission wait");
     });
-    let frames = 0;
+    let buffers = 0;
     const originalArray = Uint8Array;
+    const originalBuffer = ArrayBuffer;
     vi.stubGlobal(
       "Uint8Array",
       new Proxy(originalArray, {
         construct(target, args, constructor) {
           if (args[0] === METADATA_PAGE_BYTES) {
-            frames++;
-            expect(frames).toBeLessThanOrEqual(2);
+            throw new Error("Unpooled metadata frame allocation");
           }
           return Reflect.construct(target, args, constructor) as Uint8Array;
         },
       }),
     );
+    vi.stubGlobal(
+      "ArrayBuffer",
+      new Proxy(originalBuffer, {
+        construct(target, args, constructor) {
+          if (args[0] === METADATA_PAGE_BYTES) {
+            buffers++;
+            expect(buffers).toBeLessThanOrEqual(2);
+          }
+          return Reflect.construct(target, args, constructor) as ArrayBuffer;
+        },
+      }),
+    );
     const originalRun = workspace.run.bind(workspace);
     const phases = vi.spyOn(workspace, "run").mockImplementation(async (phase, work) => {
-      frames = 0;
       return originalRun(phase, async () => {
-        expect(frames).toBe(2);
+        expect(buffers).toBe(2);
         return work();
       });
     });

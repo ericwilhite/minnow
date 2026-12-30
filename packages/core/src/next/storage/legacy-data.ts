@@ -187,13 +187,27 @@ export async function scanOpfsEntries(
   // Bounded: only the native names seen (at most `nativeFiles.length`) and the first unknown
   // entry are kept, however many entries the directory holds. The walk still visits every entry,
   // because a 0.x marker anywhere outranks the unknown entry.
-  const native = new Set<string>();
+  // The browser's own listing also gives each entry's kind, which spares a lookup per file.
+  // `instanceof` alone also accepts a proxy or a handle whose keys() was replaced: those, and
+  // adapters that list only names, keep their own keys().
+  const entries: AsyncIterable<readonly [string, { readonly kind: string }] | string> =
+    typeof FileSystemDirectoryHandle === "function" &&
+    directory instanceof FileSystemDirectoryHandle &&
+    directory.keys === FileSystemDirectoryHandle.prototype.keys &&
+    typeof FileSystemDirectoryHandle.prototype.entries === "function"
+      ? FileSystemDirectoryHandle.prototype.entries.call(directory)
+      : directory.keys();
+  const needKindCheck = new Set<string>();
+  const nonFileNative = new Set<string>();
   let unknown: string | undefined;
-  for await (const name of directory.keys()) {
+  for await (const entry of entries) {
+    const name = typeof entry === "string" ? entry : entry[0];
     if (LEGACY_OPFS_ENTRIES.includes(name) || name.startsWith("upgrade-"))
       throw new LegacyDataError("opfs", location);
-    if (nativeFiles.includes(name)) native.add(name);
-    else unknown ??= name;
+    if (nativeFiles.includes(name)) {
+      if (typeof entry === "string") needKindCheck.add(name);
+      else if (entry[1].kind !== "file") nonFileNative.add(name);
+    } else unknown ??= name;
   }
   // A partial old tree can lose every marker. Only native files are admitted; unknown
   // contents are not evidence of a fresh database. Do not label arbitrary junk as 0.x.
@@ -201,10 +215,18 @@ export async function scanOpfsEntries(
     return new StoreCorruptionError(
       `Unrecognized OPFS entry "${unknown}" at "${location}"; use a new database name or explicitly remove the old data`,
     );
+  if (nonFileNative.size > 0) {
+    for (const name of nativeFiles)
+      if (nonFileNative.has(name))
+        return new StoreCorruptionError(
+          `OPFS entry "${name}" at "${location}" is a directory, not a native file`,
+        );
+  }
   // The name alone is insufficient: a directory called "data" would otherwise fail only after
   // earlier native files had already been created. These lookups never create a file and run
   // together (each is a platform round trip); the first failure in `nativeFiles` order wins.
-  const names = nativeFiles.filter((name) => native.has(name));
+  const names = nativeFiles.filter((name) => needKindCheck.has(name));
+  if (names.length === 0) return null;
   const kinds = await Promise.allSettled(
     names.map((name) => directory.getFileHandle(name, { create: false })),
   );

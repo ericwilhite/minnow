@@ -1,4 +1,5 @@
 /** One query's admissions, resources and the executed/delivered lifecycle. */
+import { sharedError } from "../errors.js";
 import { followAbort, ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
@@ -209,7 +210,7 @@ interface ResourcePhase {
   readonly jobs: Array<() => MaybePromise<void>>;
   readonly aborters: Array<(reason: unknown) => void>;
 }
-const HANDOFF = new Error("Producer retired at aggregation phase handoff");
+const handoffReason = sharedError(() => new Error("Producer retired at aggregation phase handoff"));
 
 /** Shared never-aborted signal for synchronous requests that do not allocate a per-request AbortController. */
 export const NEVER_ABORTED_SIGNAL: AbortSignal = ownedController().signal;
@@ -281,7 +282,7 @@ export class QueryRuntime {
     this.#phaseCapable = true;
   }
   isHandoff(reason: unknown): boolean {
-    return reason === HANDOFF;
+    return reason === handoffReason();
   }
   get handingOff(): boolean {
     return this.#handoff;
@@ -318,7 +319,7 @@ export class QueryRuntime {
         }
         if (failed || this.#handoff || this.#aborted)
           try {
-            abort(this.#aborted ? this.#reason : failed ? reason : HANDOFF);
+            abort(this.#aborted ? this.#reason : failed ? reason : handoffReason());
           } catch (error) {
             errors.push(error);
           }

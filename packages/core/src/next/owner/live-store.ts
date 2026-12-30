@@ -37,6 +37,7 @@ import {
   LIVE_ERROR_SCRATCH_BYTES,
   LIVE_REFUSAL_GRACE_MS,
 } from "../live/constants.js";
+import { sharedError } from "../errors.js";
 import { ClientClosedError, DatabaseReplacedError, errorClasses, fromWireError } from "./errors.js";
 /** What one live query keeps before it has a result: itself, its state and its subscription. */
 const STORE_BYTES = 6144;
@@ -44,10 +45,11 @@ const isByteCount = (bytes: number): boolean => Number.isSafeInteger(bytes) && b
 const CLOSED_SNAPSHOT = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 // Shared pre-built abort reason so aborting from inside `LiveStore.#stop()` / `#loading()` never
 // captures a V8 stack frame whose receiver strongly retains the `LiveStore` via `#gcToken.abort`.
-const LIVE_ABORT_REASON =
+const liveAbortReason = sharedError(() =>
   typeof DOMException === "function"
     ? new DOMException("Live store stopped", "AbortError")
-    : new Error("Live store stopped");
+    : new Error("Live store stopped"),
+);
 
 interface LiveStoreGcToken {
   closed: boolean;
@@ -63,7 +65,7 @@ const liveStoreGc =
     ? new FinalizationRegistry<LiveStoreGcToken>((token) => {
         if (token.closed) return;
         token.closed = true;
-        token.abort?.abort(LIVE_ABORT_REASON);
+        token.abort?.abort(liveAbortReason());
         token.abort = null;
         token.keys.release();
         token.keys = ToldKeys.none;
@@ -418,7 +420,7 @@ export class LiveStore<R extends object = Row> {
     const controller = this.#abort;
     this.#abort = null;
     this.#gcToken.abort = null;
-    controller?.abort(LIVE_ABORT_REASON);
+    controller?.abort(liveAbortReason());
     this.#handle?.close();
     this.#handle = null;
     this.#unheld = false;
@@ -438,7 +440,7 @@ export class LiveStore<R extends object = Row> {
     const previous = this.#abort;
     this.#abort = ownedController();
     this.#gcToken.abort = this.#abort;
-    previous?.abort(LIVE_ABORT_REASON);
+    previous?.abort(liveAbortReason());
     if (this.#unheld) return;
     this.#onTime();
     // A query that is shown and only runs again keeps its rows and stays ready.

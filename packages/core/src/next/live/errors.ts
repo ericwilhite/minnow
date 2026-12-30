@@ -1,11 +1,14 @@
 /** Bounded live diagnostics use WireError's shape without materializing a lazy error stack.
  * Size cloneable data before allocation; prepaid scratch funds the bounded walk and fallback.
  */
+import { sharedError } from "../errors.js";
 import type { WireError } from "../owner/errors.js";
 import { bigintBytes, OBJECT_OVERHEAD_BYTES, stringBytes } from "../memory-values.js";
 import { LIVE_ERROR_MAX_BYTES } from "./constants.js";
 
-const REFUSE = new RangeError("Live error diagnostic exceeds its bounded shape");
+const refusal = sharedError(
+  () => new RangeError("Live error diagnostic exceeds its bounded shape"),
+);
 const MAX_NODES = 32;
 const MAX_FIELDS = 64;
 // The owner WireError/worker-protocol contract cuts causes after eight links.
@@ -22,15 +25,15 @@ interface Walk {
   fields: number;
 }
 function node(walk: Walk): void {
-  if (++walk.nodes > MAX_NODES) throw REFUSE;
+  if (++walk.nodes > MAX_NODES) throw refusal();
 }
 function field(walk: Walk): void {
-  if (++walk.fields > MAX_FIELDS) throw REFUSE;
+  if (++walk.fields > MAX_FIELDS) throw refusal();
 }
 function own(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   if (descriptor === undefined) return undefined;
-  if (!("value" in descriptor)) throw REFUSE;
+  if (!("value" in descriptor)) throw refusal();
   return descriptor.value as unknown;
 }
 function text(value: object, key: string, defaultValue: string): string {
@@ -38,7 +41,7 @@ function text(value: object, key: string, defaultValue: string): string {
   for (let depth = 0; depth < 4 && current !== null; depth++) {
     const descriptor = Object.getOwnPropertyDescriptor(current, key);
     if (descriptor !== undefined) {
-      if (!("value" in descriptor) || typeof descriptor.value !== "string") throw REFUSE;
+      if (!("value" in descriptor) || typeof descriptor.value !== "string") throw refusal();
       return descriptor.value;
     }
     current = Object.getPrototypeOf(current) as object | null;
@@ -51,7 +54,7 @@ function platform(error: unknown): error is DOMException {
 function platformText(error: DOMException, key: "name" | "message"): string {
   const descriptor = Object.getOwnPropertyDescriptor(DOMException.prototype, key);
   const value: unknown = descriptor?.get?.call(error);
-  if (typeof value !== "string") throw REFUSE;
+  if (typeof value !== "string") throw refusal();
   return value;
 }
 function nonErrorMessage(error: unknown): string {
@@ -70,10 +73,10 @@ function excluded(key: string): boolean {
   return key === "name" || key === "message" || key === "stack" || key === "cause";
 }
 function dataBytes(value: unknown, walk: Walk, depth: number): number {
-  if (depth > MAX_CAUSES) throw REFUSE;
+  if (depth > MAX_CAUSES) throw refusal();
   if (typeof value === "string") return stringBytes(value);
   if (typeof value === "bigint") {
-    if (value <= -MAX_BIGINT || value >= MAX_BIGINT) throw REFUSE;
+    if (value <= -MAX_BIGINT || value >= MAX_BIGINT) throw refusal();
     return bigintBytes(value);
   }
   if (
@@ -83,13 +86,13 @@ function dataBytes(value: unknown, walk: Walk, depth: number): number {
     typeof value === "boolean"
   )
     return 16;
-  if (typeof value !== "object") throw REFUSE;
+  if (typeof value !== "object") throw refusal();
   if (walk.seen.has(value)) return 0;
   node(walk);
   walk.seen.add(value);
   if (value instanceof ArrayBuffer) return OBJECT_OVERHEAD_BYTES + value.byteLength;
   if (ArrayBuffer.isView(value)) {
-    if (!(value.buffer instanceof ArrayBuffer)) throw REFUSE;
+    if (!(value.buffer instanceof ArrayBuffer)) throw refusal();
     return OBJECT_OVERHEAD_BYTES + dataBytes(value.buffer, walk, depth + 1);
   }
   if (value instanceof Date) return OBJECT_OVERHEAD_BYTES;
@@ -111,11 +114,11 @@ function dataBytes(value: unknown, walk: Walk, depth: number): number {
     return bytes;
   }
   if (Array.isArray(value)) {
-    if (value.length > MAX_FIELDS) throw REFUSE;
+    if (value.length > MAX_FIELDS) throw refusal();
     bytes += 8 * value.length;
   } else {
     const prototype: unknown = Object.getPrototypeOf(value);
-    if (prototype !== null && prototype !== Object.prototype) throw REFUSE;
+    if (prototype !== null && prototype !== Object.prototype) throw refusal();
   }
   for (const key in value)
     if (Object.hasOwn(value, key)) {
@@ -143,7 +146,7 @@ function measure(error: unknown, walk: Walk, depth = 0): number {
     }
   const cause = own(error, "cause");
   if (cause !== undefined && depth < MAX_CAUSES) bytes += measure(cause, walk, depth + 1);
-  if (bytes > LIVE_ERROR_MAX_BYTES) throw REFUSE;
+  if (bytes > LIVE_ERROR_MAX_BYTES) throw refusal();
   return bytes;
 }
 function encode(error: unknown, depth = 0): WireError {

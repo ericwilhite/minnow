@@ -4,6 +4,7 @@
  * ancestors (Sort, Aggregate, Limit, ModifySpool, ResultSink). Once no remaining arm can cut,
  * saved chunks stream out in arm order and remaining arms pass straight through.
  */
+import { sharedError } from "../errors.js";
 import type { Grant } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
@@ -21,7 +22,7 @@ import { Slice } from "./slices.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 
-const STOPPED = new Error("UNION ALL stopped");
+const unionStopped = sharedError(() => new Error("UNION ALL stopped"));
 
 /** Minimum pool for buffering/replaying UNION ALL arms across a producer-phase cut. */
 export function unionAllMinimumBytes(types: readonly PhysicalType[]): number {
@@ -232,14 +233,14 @@ export class UnionAllOperator {
             await chunk.read(
               this.#io,
               async (columns, length) => {
-                if (this.context.stopped?.()) throw STOPPED;
+                if (this.context.stopped?.()) throw unionStopped();
                 if (this.downstream.push({ columns, length, selection: null }) === "blocked")
                   await this.downstream.ready();
               },
               chunk.maxPageBytes ? 4 * chunk.maxPageBytes + 64 * 1024 : 0,
             );
           } catch (error) {
-            if (error === STOPPED) stopped = true;
+            if (error === unionStopped()) stopped = true;
             else throw error;
           }
         }

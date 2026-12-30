@@ -4,6 +4,25 @@
  */
 import { markMinnowError, MinnowError } from "../minnow-error.js";
 
+/**
+ * An error made on first use and shared from then on: a sentinel compared by identity, or a
+ * shared abort reason. Use it instead of an error in a module constant. A browser worker resolves
+ * an error's source positions when it is made, and for a frame of the module's own body V8 parses
+ * the whole script again: about 60 ms of every page load for the bundled engine
+ * (owner/module-evaluation.test.ts).
+ */
+export function sharedError<T extends Error>(make: () => T): () => T {
+  let made: T | undefined;
+  return () => {
+    if (made === undefined) {
+      made = make();
+      // Do not retain the first caller's stack for the worker's lifetime.
+      Reflect.set(made, "stack", "");
+    }
+    return made;
+  };
+}
+
 /** Raised when a persisted durable format header or feature flag is unsupported. */
 export class DurableFormatError extends MinnowError {
   readonly code: string = "MINNOW_FORMAT_UNSUPPORTED";

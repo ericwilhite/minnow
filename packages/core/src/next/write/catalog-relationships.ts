@@ -20,16 +20,29 @@ function ids(values: readonly number[]): void {
   );
 }
 export function validateRelationalCatalog(data: CatalogStreamData): void {
-  const tables = new Map(data.tables.map((table) => [table.id, table]));
-  const types = new Map(data.types.map((type) => [type.id, type]));
-  const views = new Map(data.views.map((view) => [view.id, view]));
-  const sequences = new Map(data.sequences.map((sequence) => [sequence.id, sequence]));
-  const columnMaps = new Map(
-    data.tables.map((table) => [
-      table.id,
-      new Map(table.columns.map((column) => [column.id, column])),
-    ]),
-  );
+  const tables =
+    data.sequences.length > 0 || data.views.length > 0
+      ? new Map(data.tables.map((table) => [table.id, table]))
+      : null;
+  const types = data.types.length > 0 ? new Map(data.types.map((type) => [type.id, type])) : null;
+  const views = data.views.length > 0 ? new Map(data.views.map((view) => [view.id, view])) : null;
+  const sequences =
+    data.sequences.length > 0
+      ? new Map(data.sequences.map((sequence) => [sequence.id, sequence]))
+      : null;
+  const columnMaps = new Map<
+    number,
+    Map<number, (typeof data.tables)[number]["columns"][number]>
+  >();
+  const getColumns = (table: (typeof data.tables)[number]) => {
+    let map = columnMaps.get(table.id);
+    if (map === undefined) {
+      map = new Map();
+      for (const column of table.columns) map.set(column.id, column);
+      columnMaps.set(table.id, map);
+    }
+    return map;
+  };
   const expression = (
     deps: ExpressionDependencies,
     columns: Pick<ReadonlySet<number>, "has">,
@@ -41,8 +54,8 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
     ids(deps.typeIds ?? []);
     check(
       deps.columnIds.every((id) => columns.has(id)) &&
-        deps.sequenceIds.every((id) => sequences.has(id)) &&
-        (deps.typeIds ?? []).every((id) => types.has(id)),
+        deps.sequenceIds.every((id) => sequences?.has(id) === true) &&
+        (deps.typeIds ?? []).every((id) => types?.has(id) === true),
       "Dangling expression dependency",
     );
   };
@@ -51,8 +64,6 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
       table.managed === undefined || typeof table.managed === "boolean",
       "Invalid table ownership flag",
     );
-    const columns = columnMaps.get(table.id);
-    check(columns !== undefined, "Missing table columns");
     for (const column of table.columns) {
       if (column.backfillNegativeZero !== undefined) {
         const missing = column.missing;
@@ -98,7 +109,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
         }
       }
       if (column.identitySequence !== null) {
-        const sequence = sequences.get(column.identitySequence);
+        const sequence = sequences?.get(column.identitySequence);
         check(
           sequence?.ownedBy?.tableId === table.id && sequence.ownedBy.columnId === column.id,
           "Identity sequence has another owner",
@@ -137,7 +148,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
         );
       }
       if (column.typeId !== undefined) {
-        const type = types.get(column.typeId),
+        const type = types?.get(column.typeId),
           physical = column.type;
         check(
           type !== undefined &&
@@ -168,7 +179,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
           column.defaultSql !== null || column.identitySequence !== null,
           "Dependencies without a default",
         );
-        expression(column.defaultDependencies, columns);
+        expression(column.defaultDependencies, getColumns(table));
         check(column.defaultDependencies.columnIds.length === 0, "A default reads a column");
         if (column.identitySequence !== null)
           check(
@@ -179,6 +190,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
       }
       if (column.generatedDependencies !== undefined) {
         check(column.generatedSql !== null, "Dependencies without a generated expression");
+        const columns = getColumns(table);
         expression(column.generatedDependencies, columns);
         check(
           !column.generatedDependencies.columnIds.includes(column.id) &&
@@ -192,7 +204,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
     }
     for (const condition of table.checks)
       if (condition.dependencies !== undefined) {
-        expression(condition.dependencies, columns);
+        expression(condition.dependencies, getColumns(table));
         check(
           condition.dependencies.columnIds.length === condition.columnIds.length &&
             condition.columnIds.every((id) => condition.dependencies?.columnIds.includes(id)),
@@ -203,7 +215,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
   for (const sequence of data.sequences)
     if (sequence.ownedBy !== null) {
       const column = tables
-        .get(sequence.ownedBy.tableId)
+        ?.get(sequence.ownedBy.tableId)
         ?.columns.find((column) => column.id === sequence.ownedBy?.columnId);
       check(column?.identitySequence === sequence.id, "Owned sequence disagrees with its column");
     }
@@ -240,7 +252,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
         "Invalid view output prefix",
       );
       if (source.kind === "table") {
-        const table = tables.get(source.objectId);
+        const table = tables?.get(source.objectId);
         check(table !== undefined && source.outputCount === 0, "Invalid view table source");
         const unique = new Set(source.columnIds);
         check(
@@ -267,7 +279,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
           "View source misses dependency",
         );
       } else {
-        const output = views.get(source.objectId)?.outputs;
+        const output = views?.get(source.objectId)?.outputs;
         check(
           output !== undefined &&
             source.columnIds.length === 0 &&
@@ -301,7 +313,8 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
       );
       ids(dep.columnIds);
       if (dep.kind === "table") {
-        const table = columnMaps.get(dep.objectId);
+        const tableDef = tables?.get(dep.objectId);
+        const table = tableDef === undefined ? undefined : getColumns(tableDef);
         check(
           table !== undefined && dep.columnIds.every((id) => table.has(id)),
           "Dangling view table dependency",
@@ -310,10 +323,10 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
         check(dep.columnIds.length === 0, "Column dependencies on a non-table");
         check(
           dep.kind === "view"
-            ? views.has(dep.objectId)
+            ? views?.has(dep.objectId) === true
             : dep.kind === "sequence"
-              ? sequences.has(dep.objectId)
-              : types.has(dep.objectId),
+              ? sequences?.has(dep.objectId) === true
+              : types?.has(dep.objectId) === true,
           "Dangling view object dependency",
         );
       }
@@ -338,7 +351,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
       }
       if (dep.kind !== "view" || complete.has(dep.objectId)) continue;
       check(!active.has(dep.objectId), "Cyclic view dependency");
-      const next = views.get(dep.objectId);
+      const next = views?.get(dep.objectId);
       check(next !== undefined, "Dangling view");
       stack.push({ view: next, next: 0 });
       active.add(next.id);

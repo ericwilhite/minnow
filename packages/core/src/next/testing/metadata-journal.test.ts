@@ -23,6 +23,7 @@ for (const seed of seedsFor("metadata-journal", [1531, 1532, 1533, 1534]))
       pages = new Pages(),
       budget = countingBudget(METADATA_WORKSPACE_BYTES);
     const original = Uint8Array;
+    const originalBuffer = ArrayBuffer;
     let frames = 0,
       limit = 0,
       requests = 0,
@@ -39,10 +40,21 @@ for (const seed of seedsFor("metadata-journal", [1531, 1532, 1533, 1534]))
       new Proxy(original, {
         construct(target, args, constructor) {
           if (args[0] === METADATA_PAGE_BYTES) {
+            throw new Error("Unpooled metadata frame allocation");
+          }
+          return Reflect.construct(target, args, constructor) as Uint8Array;
+        },
+      }),
+    );
+    vi.stubGlobal(
+      "ArrayBuffer",
+      new Proxy(originalBuffer, {
+        construct(target, args, constructor) {
+          if (args[0] === METADATA_PAGE_BYTES) {
             expect(budget.used).toBe(METADATA_WORKSPACE_BYTES);
             if (++frames > limit) throw new Error("Uninventoried metadata frame");
           }
-          return Reflect.construct(target, args, constructor) as Uint8Array;
+          return Reflect.construct(target, args, constructor) as ArrayBuffer;
         },
       }),
     );
@@ -88,7 +100,6 @@ for (const seed of seedsFor("metadata-journal", [1531, 1532, 1533, 1534]))
         reach.reach("constant time chain reuse");
       });
       expect(frames).toBe(3);
-      frames = 0;
       limit = 4;
       await workspace.run("merge", async () => {
         let head = 0,
