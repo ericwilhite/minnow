@@ -8,7 +8,8 @@ import type { ExtentReader, ByteBudget } from "../storage/extents.js";
 import { blobAddress } from "../storage/extents.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import type { RunRef } from "../format/manifest.js";
-import { encodeRun, runRef, RunReader } from "./runs.js";
+import { runRef, RunReader } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import { mergeSortedRuns, DEFAULT_MERGE_POLICY } from "./merge.js";
 
 for (const seed of seedsFor("next-snapshot-sorted-merge", [0xb28d, 0xb28e]))

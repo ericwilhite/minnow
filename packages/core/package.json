@@ -1,6 +1,6 @@
 {
   "name": "@minnowdb/core",
-  "version": "1.0.0-beta.3",
+  "version": "1.0.0",
   "description": "A columnar SQL database for the browser: PostgreSQL-style SQL over durable IndexedDB or OPFS data, with no server or WebAssembly module.",
   "license": "MIT",
   "author": "Eric Wilhite",
@@ -91,16 +91,12 @@
       "default": "./dist/next/owner/entries/worker/memory.js"
     },
     "./schema": {
-      "types": "./dist/engine/schema.d.ts",
-      "default": "./dist/engine/schema.js"
-    },
-    "./schema-wire": {
-      "types": "./dist/engine/schema-wire.d.ts",
-      "default": "./dist/engine/schema-wire.js"
+      "types": "./dist/next/owner/entries/schema.d.ts",
+      "default": "./dist/next/owner/entries/schema.js"
     },
     "./json": {
-      "types": "./dist/block-format/json-parse.d.ts",
-      "default": "./dist/block-format/json-parse.js"
+      "types": "./dist/next/owner/entries/json.d.ts",
+      "default": "./dist/next/owner/entries/json.js"
     },
     "./query": {
       "types": "./dist/next/owner/entries/query.d.ts",
@@ -123,34 +119,19 @@
     "!dist/**/*.map",
     "!dist/**/*-fixtures.*",
     "!dist/next/testing/**",
+    "!dist/next/lower/memory-catalog.*",
     "!dist/next/spill/chaos-workload.*",
+    "!dist/next/storage/conformance.*",
+    "!dist/next/storage/idb-scenarios.*",
+    "!dist/next/storage/kit.*",
+    "!dist/next/page/memory-extents.*",
     "!dist/next/storage/sim-idb.*",
+    "!dist/next/write/directory-compat-api.*",
+    "!dist/next/write/directory-frozen.*",
     "!dist/next/**/*.json",
-    "!dist/storage/opfs/**",
-    "!dist/storage/toolkit/**",
-    "!dist/storage/indexeddb.*",
-    "!dist/storage/memory.*",
-    "!dist/storage/fixture-shape.*",
-    "!dist/worker-protocol/**",
-    "!dist/transactions/**",
-    "!dist/engine/database.*",
-    "!dist/engine/client.*",
-    "!dist/engine/worker.*",
-    "!dist/engine/worker-host.*",
-    "!dist/engine/worker-server.*",
-    "!dist/engine/live.*",
-    "!dist/engine/typed-live.*",
-    "!dist/engine/storage-test-helpers.*",
-    "!dist/engine/line-comments-0x.fixture.*",
     "!dist/testing/**",
-    "!dist/engine/client-audit-harness.*",
-    "!dist/storage/indexeddb-audit-helpers.*",
-    "!dist/storage/opfs/power-loss-model.*",
-    "!dist/storage/opfs/leader-test-helpers.*",
     "!dist/*.tsbuildinfo",
     "sql-feature-matrix.json",
-    "postgres-feature-profile.json",
-    "!dist/block-format/property-campaign.*",
-    "!dist/block-format/frozen-vectors.*"
+    "postgres-feature-profile.json"
   ]
 }

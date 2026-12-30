@@ -4,6 +4,7 @@
 import { dateIsoString, dateMilliseconds } from "../../date-value.js";
 import type { ColumnDefault } from "../../storage/types.js";
 import type { DURABLE_CODECS } from "../durable-format.js";
+import type { SqlTypeDescriptor } from "../types.js";
 export type CatalogDefaultSource = (typeof DURABLE_CODECS.catalogDefaultSource)[number];
 export function defaultSourceOf(
   value: ColumnDefault | undefined,
@@ -14,6 +15,28 @@ export function defaultSourceOf(
   if (typeof value.value === "boolean") return "boolean";
   if (typeof value.value === "number") return "number";
   return "string";
+}
+/** Whether a column declared so stores a literal of `source` as the value itself. */
+export function defaultSourceFits(
+  source: Exclude<CatalogDefaultSource, "expression">,
+  declared: SqlTypeDescriptor,
+): boolean {
+  return source === "number"
+    ? declared.type === "number" || declared.sqlDomain?.kind === "numeric"
+    : declared.type === source;
+}
+/**
+ * The source of a DEFAULT written in SQL. A literal of another class (`integer DEFAULT '1'`,
+ * `text DEFAULT 5`) is no value of the column until it is converted: an expression.
+ */
+export function sqlDefaultSourceOf(
+  value: ColumnDefault | undefined,
+  declared: SqlTypeDescriptor,
+): CatalogDefaultSource | undefined {
+  const source = defaultSourceOf(value);
+  return source === undefined || source === "expression" || defaultSourceFits(source, declared)
+    ? source
+    : "expression";
 }
 export function defaultLiteralSql(value: boolean | number | string | Date): string {
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";

@@ -1,11 +1,11 @@
-/** Public 1.0 snapshot barrel: streaming snapshot client, summary reader, and snapshot errors. */
-export { SnapshotClient, SNAPSHOT_TRANSFER_BYTES, readSnapshotSummary } from "../snapshot-api.js";
+/** Snapshot summary reader, snapshot option and progress types, and snapshot error classes. */
+export { readSnapshotSummary } from "../snapshot-api.js";
 export type {
   SnapshotApi,
   SnapshotExportOptions,
+  SnapshotExportProgress,
   SnapshotImportOptions,
-  SnapshotOp,
-  SnapshotRpc,
+  SnapshotImportProgress,
   SnapshotSummary,
 } from "../snapshot-api.js";
 export {
@@ -15,9 +15,11 @@ export {
   SnapshotHandleError,
   SnapshotScopeError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../../snapshot-errors.js";
 export {
   DatabaseReplacedError,
   ImportNotPublishedError,
+  ImportPublishedError,
   ImportOutcomeUnknownError,
 } from "../errors.js";

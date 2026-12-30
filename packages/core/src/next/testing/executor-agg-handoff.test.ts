@@ -3,12 +3,12 @@
  * by the execution and mutable parameters come from its admitted copy. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { RestoredAggregateOperator } from "../exec/agg/restored.js";
 import { QueryRuntime } from "../exec/run.js";
 import { HashWorkspace } from "../exec/agg/hash-workspace.js";
 import { AGG_HANDOFF_SQL_REACH, createReach } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
 import { FileScratch } from "../storage/file-store.js";
@@ -183,10 +183,16 @@ async function consume(
   return canonical(oracleRows({ columns: prepared.columns.slice(0, -1), batches }));
 }
 
-it.each(seedsFor("next-aggregation-sql-handoff", [0xb4cb, 0xb4cc]))(
+const aggHandoffSeeds = seedsFor("next-aggregation-sql-handoff", [0xb4cb, 0xb4cc]);
+const aggHandoffReach = createReach("SQL aggregate phase handoff", AGG_HANDOFF_SQL_REACH);
+afterAll(() => {
+  aggHandoffReach.assertReached();
+});
+
+it.each(aggHandoffSeeds)(
   "completes concurrent scalar/grouped restore phases and cancels with no retained credit (seed %i)",
   async (seed) => {
-    const reach = createReach("SQL aggregate phase handoff", AGG_HANDOFF_SQL_REACH);
+    const reach = aggHandoffReach;
     const campaign = new AbortController();
     campaigns.add(campaign);
     const core = await new StorageCore(8192).open(),
@@ -628,27 +634,20 @@ it.each(seedsFor("next-aggregation-sql-handoff", [0xb4cb, 0xb4cc]))(
             reach.reach("zero");
           },
         ),
-        {
-          seed,
-          // fast-check counts examples inside numRuns. Preserve the original six
-          // random histories alongside eight original and three added examples.
-          numRuns: 17,
-          examples: [
-            [2, 6120, "skew", "none", false, true, false],
-            [2, 6120, "skew", "none", false, true, true],
-            [2, 0, "skew", "none", false, false, true],
-            [2, 0, "scalar", "none", false, false, false],
-            [2, 512, "scalar", "none", false, false, false],
-            [2, 2048, "skew", "none", true, false, false],
-            [2, 512, "many", "none", false, false, false],
-            [3, 32, "scalar", "wait", true, false, false],
-            [2, 1024, "skew", "restore", false, false, false],
-            [2, 0, "scalar", "none", false, true, false],
-            [3, 512, "many", "none", true, true, false],
-          ],
-        },
+        seededExamples(seed, aggHandoffSeeds, 6, [
+          [2, 6120, "skew", "none", false, true, false],
+          [2, 6120, "skew", "none", false, true, true],
+          [2, 0, "skew", "none", false, false, true],
+          [2, 0, "scalar", "none", false, false, false],
+          [2, 512, "scalar", "none", false, false, false],
+          [2, 2048, "skew", "none", true, false, false],
+          [2, 512, "many", "none", false, false, false],
+          [3, 32, "scalar", "wait", true, false, false],
+          [2, 1024, "skew", "restore", false, false, false],
+          [2, 0, "scalar", "none", false, true, false],
+          [3, 512, "many", "none", true, true, false],
+        ]),
       );
-      reach.assertReached();
     } finally {
       campaign.abort(new Error("Handoff campaign complete"));
       campaigns.delete(campaign);
@@ -661,7 +660,8 @@ it.each(seedsFor("next-aggregation-sql-handoff", [0xb4cb, 0xb4cc]))(
 
 // Simulate a failed/abandoned history without waiting for a real test timeout. The
 // next seed must see pristine methods even when the body's own finally never ran.
-for (const seed of seedsFor("next-aggregation-abandoned-observers", [0xb4f7, 0xb4f8]))
+const abandonedObserverSeeds = seedsFor("next-aggregation-abandoned-observers", [0xb4f7, 0xb4f8]);
+for (const seed of abandonedObserverSeeds)
   it(`cleans abandoned history observers before the next seed (${String(seed)})`, () => {
     // eslint-disable-next-line @typescript-eslint/unbound-method -- identity assertion, never invoked unbound.
     expect(QueryRuntime.prototype.suspendProducer).toBe(suspendProducer);
@@ -677,14 +677,10 @@ for (const seed of seedsFor("next-aggregation-abandoned-observers", [0xb4f7, 0xb
           vi.spyOn(RestoredAggregateOperator.prototype, "finish").mockResolvedValue(undefined);
         vi.spyOn(HashWorkspace.prototype, "prepare").mockReturnValue(false);
       }),
-      {
-        seed,
-        numRuns: 8,
-        examples: [
-          [true, false],
-          [false, true],
-          [true, true],
-        ],
-      },
+      seededExamples(seed, abandonedObserverSeeds, 5, [
+        [true, false],
+        [false, true],
+        [true, true],
+      ]),
     );
   });

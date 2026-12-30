@@ -1,9 +1,9 @@
 /**
  * A rollback never fails for memory: undoing a memtable freeze (or a table the transaction
  * created) republishes the writer's state, whose new pin it charged at rollback time; with the
- * metadata grant full and nothing free, `MetadataBudget.allocate` threw `MetadataPressure` out
- * of the rollback, leaving its undo half applied (found by a merge probe in #56's review).
- * The transaction now reserves that pin when it records the undo (`reserveRollback`), and the
+ * metadata grant full and nothing free, `MetadataBudget.allocate` would throw `MetadataPressure` out
+ * of the rollback, leaving its undo half applied.
+ * The transaction reserves that pin when it records the undo (`reserveRollback`), and the
  * rollback republishes on the reserve (`#withRollbackReserve`).
  *
  * Law: PostgreSQL ROLLBACK and ROLLBACK TO SAVEPOINT always complete and restore the state
@@ -81,8 +81,8 @@ for (const pinned of [false, true])
             "a freeze to undo",
           ).toBe(true);
           if (mode !== "statement") await statement.end();
-          // A live snapshot keeps the state each republication replaces, so that pin stays
-          // (Astra, re-check of #56): every undo needs its own.
+          // A live snapshot keeps the state each republication replaces, so that pin stays:
+          // every undo needs its own.
           const snapshot = pinned ? path.pin() : null;
           release = fill(path);
           const rollback = () => {

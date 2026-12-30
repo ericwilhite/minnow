@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, UTF8_SITES_REACH } from "../../testing/reach.js";
 import { encodeUtf8Into, Utf8CapacityError } from "../utf8.js";
-import { VarlenBuilder, decodeUtf8, varlenEqual } from "../vector/varlen.js";
+import { VarlenBuilder, compareBytes, decodeUtf8 } from "../vector/varlen.js";
 import { ByteWriter, ByteReader, encodeJson, decodeJson } from "../write/bytes.js";
 import { ByteWindow } from "../write/window.js";
 import { SMALL_COMMIT_BYTES } from "../write/commit-buffers.js";
@@ -174,14 +174,17 @@ async function exercise(site: Site, h: History, text: string): Promise<void> {
         expect(builder.appendString(text)).toBe("ok");
         sameBytes(builder.data().bytes, expected);
         expect(decodeUtf8(builder.data(), 0), "varlen reader").toBe(normal);
+        const built = builder.data();
         expect(
-          varlenEqual(
-            builder.data(),
+          compareBytes(
+            built.bytes,
+            built.offsets[0] ?? 0,
+            built.offsets[1] ?? 0,
+            expected,
             0,
-            { layout: "varlen", bytes: expected, offsets: Int32Array.of(0, expected.length) },
-            0,
+            expected.length,
           ),
-        ).toBe(true);
+        ).toBe(0);
         expect(budget.calls).toBe(1);
       } finally {
         builder.close();

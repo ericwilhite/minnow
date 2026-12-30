@@ -11,8 +11,12 @@ import {
   validateJsonSync,
 } from "./json-scan.js";
 import { JsonOutput } from "./json-output.js";
+import { IS_NULL, jsonRowWriter, NO_ROOM, READ_BYTES, type JsonRowWriter } from "./json-parts.js";
 import { canonicalJsonb } from "./jsonb-canonical.js";
+import { fillVarlenOffsetGap } from "./text.js";
 import {
+  ExpressionMemoryError,
+  ascendingSelection,
   countIn,
   flatOf,
   rowsIn,
@@ -38,6 +42,8 @@ const CONSTRUCTORS = new Set([
 
 export interface JsonMemory {
   take(bytes: number): SlicedJob<void>;
+  /** Takes the bytes if there is room for them now; a refusal changes nothing. Absent: never. */
+  tryTake?(bytes: number): boolean;
   free(bytes: number): void;
 }
 /** A native byte-valued row serializer using the same admitted, cancellable runner. */
@@ -47,35 +53,79 @@ export type ByteRowWriter = (
   output: JsonOutput,
   memory: JsonMemory,
 ) => SlicedJob<boolean>;
+/** The one-pass writer of a `ByteRowWriter`'s rows, or null when only that has one. */
+type ByteBatchWriter = (
+  vectors: readonly Vector[],
+  rows: Uint16Array,
+  count: number,
+) => JsonRowWriter | null;
+export interface SlicedEvalNode {
+  run(batch: Batch, rows: Selection | null): SlicedJob<Vector>;
+  reset(): void;
+  discard(job: SlicedJob<Vector>): void;
+}
 export interface JsonHost {
   readonly slice: Slice;
-  memory(node: JsonNode): JsonMemory;
-  inputsConsumed?(node: JsonNode): void;
-  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector;
+  /**
+   * Non-zero evaluation epoch while an expression may suspend and replay on the same batch.
+   * Volatile scalar kernels (`random`, `gen_random_uuid`) memoize per `(epoch, selection)` so
+   * replaying after a suspension never re-invokes them for the same rows.
+   */
+  readonly volatileEpoch?: number;
+  memory(node: SlicedEvalNode): JsonMemory;
+  inputsConsumed?(node: SlicedEvalNode): void;
+  /** True while `RowExpressionHost` is replaying a suspended expression in the same epoch. */
+  readonly replaying?: boolean;
+  evaluate(node: SlicedEvalNode, batch: Batch, rows: Selection | null): Vector;
 }
 const hosts = new WeakMap<OutputArena, JsonHost>();
 export function installJsonHost(arena: OutputArena, host: JsonHost): void {
   hosts.set(arena, host);
 }
+export function jsonHostOf(arena: OutputArena): JsonHost | undefined {
+  return hosts.get(arena);
+}
 
 const FAST_JSON_BYTES = 4096;
 const EMPTY_BYTES = new Uint8Array(0);
+const EVERY_WORD = -2;
+/** Rows, and output/input bytes, a batch writer runs between deadline checks. */
+const CHECK_ROWS = 256;
+const WIDE_CHECK_ROWS = 64;
+const CHECK_BYTES = 32768;
+const WIDE_READ_CHECK_BYTES = 32768;
+/** Offsets are int32. */
+const MAX_OUTPUT = 0x7fff_ffff;
+/** A kept constant beside its bytes: two objects and its offsets. */
+const CONSTANT_BYTES = 256;
+const heldBytes = (constant: FlatVector): number =>
+  CONSTANT_BYTES + (constant.data.layout === "varlen" ? constant.data.bytes.length : 0);
 
 export class JsonNode implements Compiled {
   readonly #output: FlatVector;
   readonly #data: { layout: "varlen"; bytes: Uint8Array; offsets: Int32Array };
   readonly #validity: Uint32Array;
-  readonly #active: Uint8Array;
   readonly #memory: JsonMemory;
   readonly #raw: Array<Uint8Array | undefined>;
   readonly #scratch: Uint8Array | null;
   readonly #valStack: Uint8Array | null;
   readonly #span: Int32Array | null;
+  /** The word of `#validity` that may hold a bit: none (-1), one, or any (`EVERY_WORD`). */
   #dirtyWord = -1;
   #fastChecks = 0;
+  #fastReadBytes = 0;
   #rawBytes = 0;
+  /** Whether any `#raw` slot may be set since the last reset. */
+  #rawUsed = false;
   #bytes = 0;
   #writing = false;
+  /** A cast of a constant, `'{"a": 1}'::jsonb`, is parsed once: its input, and its result. */
+  #constantInput: FlatVector | null = null;
+  #constantResult: FlatVector | null = null;
+  /** Pre-evaluated `args[0]` passed from `evaluate()` into `run()` so non-constant casts avoid evaluating `args[0]` twice. */
+  #preEvalFirst: Vector | null = null;
+  #preEvalBatch: Batch | null = null;
+  readonly #arena: OutputArena | null;
   constructor(
     readonly type: PhysicalType,
     readonly fn: string,
@@ -83,19 +133,20 @@ export class JsonNode implements Compiled {
     readonly host: JsonHost,
     arena: OutputArena,
     readonly rowWriter?: ByteRowWriter,
+    readonly batchWriter?: ByteBatchWriter,
   ) {
     // Charge kernel wrappers, frame metadata and bounded cursor temporaries before allocation.
     const rawCapacity =
       type.kind === "json" && type.binary && CONSTRUCTORS.has(fn) ? arena.capacity : 0;
     arena.take(1024 + args.length * 32 + arena.capacity + 8 * rawCapacity + 4096);
     this.#raw = new Array<Uint8Array | undefined>(rawCapacity);
-    this.#active = new Uint8Array(arena.capacity);
     const isGet = fn === "json_get" || fn === "json_get_text";
     this.#scratch = isGet ? new Uint8Array(FAST_JSON_BYTES) : null;
     this.#valStack = isGet ? new Uint8Array(64) : null;
     this.#span = isGet ? new Int32Array(2) : null;
     const out = arena.flat(type);
     if (out.vector.data.layout !== "varlen") throw new TypeError("Expected variable JSON output");
+    this.#arena = fn === "validate_json" || fn === "validate_jsonb" ? arena : null;
     this.#data = { ...out.vector.data };
     this.#output = { ...out.vector, data: this.#data };
     this.#validity = out.validity;
@@ -118,10 +169,7 @@ export class JsonNode implements Compiled {
     const key = keyArg.evaluate(batch, rows);
     const row = rows !== null ? (rows.rows[0] ?? 0) : 0;
     if (!isValidSlot(first, row) || !isValidSlot(key, row)) {
-      if (this.#dirtyWord >= 0) {
-        this.#validity[this.#dirtyWord] = 0;
-        this.#dirtyWord = -1;
-      }
+      this.#clearRow();
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
       this.#data.offsets[row] = 0;
@@ -138,7 +186,9 @@ export class JsonNode implements Compiled {
     const docStart = firstFlat.data.offsets[firstSlot] ?? 0;
     const docEnd = firstFlat.data.offsets[firstSlot + 1] ?? 0;
     const docLen = docEnd - docStart;
-    if (docLen > FAST_JSON_BYTES) return null;
+    if (docLen > READ_BYTES) return null;
+    if (docLen >= CHECK_BYTES && this.host.slice.due()) return null;
+    this.#fastReadBytes += docLen;
     const isBinary = first.type.kind === "json" && first.type.binary;
     // Never skip validation on raw json/text inputs; stored/cast jsonb values are already canonical.
     if (!isBinary) {
@@ -171,11 +221,8 @@ export class JsonNode implements Compiled {
       span,
     );
     if (status < 0) return null;
-    if (this.#dirtyWord >= 0) {
-      this.#validity[this.#dirtyWord] = 0;
-      this.#dirtyWord = -1;
-    }
     if (status === 0) {
+      this.#clearRow();
       this.#data.bytes = EMPTY_BYTES;
       this.#data.offsets[0] = 0;
       this.#data.offsets[row] = 0;
@@ -191,6 +238,7 @@ export class JsonNode implements Compiled {
     let writtenLen: number;
     if (this.fn === "json_get_text") {
       if (firstByte === 110 && sEnd - sStart === 4) {
+        this.#clearRow();
         this.#data.bytes = EMPTY_BYTES;
         this.#data.offsets[0] = 0;
         this.#data.offsets[row] = 0;
@@ -206,6 +254,7 @@ export class JsonNode implements Compiled {
         writtenLen = decoded;
       } else {
         writtenLen = sEnd - sStart;
+        if (writtenLen > scratch.length) return null;
         if (writtenLen <= 32) {
           for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
         } else {
@@ -214,12 +263,14 @@ export class JsonNode implements Compiled {
       }
     } else {
       writtenLen = sEnd - sStart;
+      if (writtenLen > scratch.length) return null;
       if (writtenLen <= 32) {
         for (let i = 0; i < writtenLen; i++) scratch[i] = docBytes[sStart + i] ?? 0;
       } else {
         scratch.set(docBytes.subarray(sStart, sEnd), 0);
       }
     }
+    this.#clearRow();
     const word = row >>> 5;
     this.#validity[word] = 1 << (row & 31);
     this.#dirtyWord = word;
@@ -233,21 +284,77 @@ export class JsonNode implements Compiled {
     return this.#output;
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    if (this.#scratch !== null && ((this.#fastChecks++ & 63) !== 0 || !this.host.slice.due())) {
-      const fast = this.#evaluateGetSync(batch, rows);
-      if (fast !== null) return fast;
+    if (!this.host.replaying && this.#scratch !== null) {
+      const checkDue = (this.#fastChecks++ & 63) === 0 || this.#fastReadBytes >= CHECK_BYTES;
+      if (checkDue) this.#fastReadBytes = 0;
+      if (!checkDue || !this.host.slice.due()) {
+        const fast = this.#evaluateGetSync(batch, rows);
+        if (fast !== null) return fast;
+      }
+    }
+    if (this.#arena !== null) {
+      const input = this.args[0]?.evaluate(batch, rows);
+      if (input?.form === "constant") return this.#castConstant(input.value, batch, rows);
+      if (input !== undefined && !this.host.replaying) {
+        this.#preEvalFirst = input;
+        this.#preEvalBatch = batch;
+        try {
+          return this.host.evaluate(this, batch, rows);
+        } finally {
+          this.#preEvalFirst = null;
+          this.#preEvalBatch = null;
+        }
+      }
     }
     return this.host.evaluate(this, batch, rows);
   }
-  reset(): void {
-    if (this.#dirtyWord >= 0) {
-      this.#validity[this.#dirtyWord] = 0;
-      this.#dirtyWord = -1;
+  /** Clears the validity the last evaluation left: one word, or every word after `run`. */
+  #clearRow(): void {
+    if (this.#dirtyWord === EVERY_WORD) this.#validity.fill(0);
+    else if (this.#dirtyWord >= 0) this.#validity[this.#dirtyWord] = 0;
+    this.#dirtyWord = -1;
+  }
+  #castConstant(input: FlatVector, batch: Batch, rows: Selection | null): Vector {
+    if (this.#constantInput !== input) {
+      const result = this.host.evaluate(this, batch, rows);
+      if (countIn(rows, batch.length) === 0 || !this.#keep(input, result, rowsIn(rows)[0] ?? 0))
+        return result;
     }
+    const value = this.#constantResult;
+    if (value === null) throw new TypeError("Missing constant JSON");
+    return { form: "constant", type: this.type, length: batch.length, value };
+  }
+  /** Copies the constant's result while it is small and the arena has room; else it is made again. */
+  #keep(input: FlatVector, result: Vector, row: number): boolean {
+    if (!isValidSlot(result, row)) return false;
+    const bytes = valueBytes(result, row);
+    if (bytes.length > FAST_JSON_BYTES) return false;
+    const held = this.#constantResult === null ? 0 : heldBytes(this.#constantResult);
+    try {
+      this.#arena?.take(bytes.length + CONSTANT_BYTES);
+    } catch (error) {
+      if (error instanceof ExpressionMemoryError) return false;
+      throw error;
+    }
+    if (held > 0) this.#arena?.give(held);
+    this.#constantInput = input;
+    this.#constantResult = {
+      form: "flat",
+      type: this.type,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: bytes.slice(), offsets: Int32Array.of(0, bytes.length) },
+    };
+    return true;
+  }
+  reset(): void {
     if (this.#bytes + this.#rawBytes > 0) this.#memory.free(this.#bytes + this.#rawBytes);
     this.#bytes = 0;
     this.#rawBytes = 0;
-    this.#raw.fill(undefined);
+    if (this.#rawUsed) {
+      this.#raw.fill(undefined);
+      this.#rawUsed = false;
+    }
     this.#data.bytes = EMPTY_BYTES;
   }
   *#validated(bytes: Uint8Array): SlicedJob<JsonScan> {
@@ -390,6 +497,7 @@ export class JsonNode implements Compiled {
         this.#rawBytes += counter.position;
         const bytes = new Uint8Array(counter.position);
         this.#raw[row] = bytes;
+        this.#rawUsed = true;
         yield* this.#construct(vectors, row, new JsonOutput(bytes, this.host.slice));
       }
       const bytes = this.#raw[row];
@@ -432,11 +540,16 @@ export class JsonNode implements Compiled {
       const isBinary = first.type.kind === "json" && first.type.binary;
       // Fast synchronous extraction inside multi-row/resumed run() for small/medium values.
       if (
-        docLen <= FAST_JSON_BYTES &&
+        docLen <= READ_BYTES &&
         this.#scratch !== null &&
         this.#span !== null &&
         this.#valStack !== null
       ) {
+        this.#fastReadBytes += docLen;
+        if (this.#fastReadBytes >= CHECK_BYTES) {
+          this.#fastReadBytes = 0;
+          if (this.host.slice.due()) yield;
+        }
         let canFast = true;
         if (!isBinary && !this.#writing) {
           canFast = validateJsonSync(docBytes, docStart, docEnd, true, this.#valStack);
@@ -550,27 +663,153 @@ export class JsonNode implements Compiled {
     }
     throw new TypeError("Unknown JSON kernel " + this.fn);
   }
+  #tryTake(bytes: number): boolean {
+    return this.#memory.tryTake?.(bytes) === true;
+  }
+  /**
+   * The whole batch in one pass, by the column writers of `json-parts.ts` and `text-parts.ts`: false when there is
+   * none for these arguments, or no room for a buffer that holds more than the exact result (the
+   * caller then measures it first). A row the writers decline goes through `#row`.
+   */
+  *#writeRows(
+    vectors: readonly Vector[],
+    batch: Batch,
+    indexes: Uint16Array,
+    count: number,
+  ): SlicedJob<boolean> {
+    const writer = this.rowWriter
+      ? (this.batchWriter?.(vectors, indexes, count) ?? null)
+      : jsonRowWriter(this.fn, this.type, vectors, indexes, count);
+    if (writer === null || writer.bound > MAX_OUTPUT || !this.#tryTake(writer.bound)) return false;
+    this.#bytes = writer.bound;
+    let bytes = new Uint8Array(this.#bytes);
+    /** Room for `least` more bytes past `at`; false when it is refused. */
+    const grow = (at: number, least: number): boolean => {
+      const next = Math.max(2 * bytes.length, at + least);
+      if (next > MAX_OUTPUT || !this.#tryTake(next)) return false;
+      const grown = new Uint8Array(next);
+      grown.set(bytes.subarray(0, at));
+      bytes = grown;
+      this.#memory.free(this.#bytes);
+      this.#bytes = next;
+      return true;
+    };
+    const refused = (): false => {
+      this.reset();
+      return false;
+    };
+    const { offsets } = this.#data;
+    // Small documents (<= 256 B average) read <= 16 KiB per CHECK_ROWS (64-row) check, so skip
+    // per-row input-byte accounting unless an input carries wide values.
+    let wideInputs: Array<{
+      readonly vec: Vector;
+      readonly offsets: Int32Array;
+      readonly isFlat: boolean;
+    }> | null = null;
+    for (const vec of vectors) {
+      const flat = flatOf(vec);
+      if (flat.data.layout !== "varlen") continue;
+      const total = flat.data.offsets[flat.length] ?? 0;
+      if (vec.form === "flat" ? total > count * 256 : total > WIDE_READ_CHECK_BYTES) {
+        wideInputs ??= [];
+        wideInputs.push({ vec, offsets: flat.data.offsets, isFlat: vec.form === "flat" });
+      }
+    }
+    let at = 0,
+      filled = 0,
+      checked = 0,
+      readBytes = 0,
+      checkedRead = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, at);
+      if (wideInputs !== null) {
+        for (const entry of wideInputs) {
+          if (entry.isFlat) {
+            readBytes += (entry.offsets[row + 1] ?? 0) - (entry.offsets[row] ?? 0);
+          } else if (isValidSlot(entry.vec, row)) {
+            const slot = slotIndex(entry.vec, row);
+            readBytes += (entry.offsets[slot + 1] ?? 0) - (entry.offsets[slot] ?? 0);
+          }
+        }
+      }
+      let next = writer.write(row, bytes, at);
+      while (next === NO_ROOM) {
+        if (!grow(at, 1024)) return refused();
+        next = writer.write(row, bytes, at);
+      }
+      if (next === IS_NULL) next = at;
+      else {
+        if (next < 0) {
+          const counter = new JsonOutput(null, this.host.slice);
+          this.#writing = false;
+          if (yield* this.#row(vectors, row, counter)) {
+            if (bytes.length - at < counter.position && !grow(at, counter.position))
+              return refused();
+            this.#writing = true;
+            const output = new JsonOutput(bytes, this.host.slice);
+            output.position = at;
+            yield* this.#row(vectors, row, output);
+            next = output.position;
+          }
+        }
+        if (next >= 0)
+          this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+        else next = at;
+      }
+      const checkMask = wideInputs !== null ? WIDE_CHECK_ROWS - 1 : CHECK_ROWS - 1;
+      if (
+        (k & checkMask) === checkMask ||
+        next - checked > CHECK_BYTES ||
+        (wideInputs !== null && readBytes - checkedRead >= WIDE_READ_CHECK_BYTES)
+      ) {
+        checked = next;
+        checkedRead = readBytes;
+        if (this.host.slice.due()) yield;
+      }
+      at = next;
+      offsets[row + 1] = at;
+      filled = row + 1;
+    }
+    fillVarlenOffsetGap(offsets, filled, batch.length, at);
+    this.#data.bytes = bytes;
+    this.#output.length = batch.length;
+    this.#output.validity = this.#validity;
+    return true;
+  }
   *run(batch: Batch, rows: Selection | null): SlicedJob<Vector> {
+    const preFirst = this.#preEvalBatch === batch ? this.#preEvalFirst : null;
+    this.#preEvalFirst = null;
+    this.#preEvalBatch = null;
     this.reset();
     this.#writing = false;
     // Child JSON kernels suspend before this node owns any variable bytes.
-    const vectors = this.args.map((arg) => arg.evaluate(batch, rows));
-    this.#active.fill(0);
-    const indexes = rowsIn(rows),
-      count = countIn(rows, batch.length);
-    for (let k = 0; k < count; k++) this.#active[indexes[k] ?? 0] = 1;
+    const vectors = this.args.map((arg, idx) =>
+      idx === 0 && preFirst !== null ? preFirst : arg.evaluate(batch, rows),
+    );
+    // Only the selected rows (ascending, unique) cost work: the owner evaluates one row of a
+    // batch at a time, so a pass over the whole batch per call would be quadratic in its length.
+    const ascending = ascendingSelection(rows);
+    const indexes = rowsIn(ascending),
+      count = countIn(ascending, batch.length);
     this.#validity.fill(0);
+    this.#dirtyWord = EVERY_WORD;
+    if (yield* this.#writeRows(vectors, batch, indexes, count)) return this.#output;
+    this.#validity.fill(0);
+    // A row the writers declined leaves this set; measuring must validate and capture again.
+    this.#writing = false;
     const counter = new JsonOutput(null, this.host.slice);
-    for (let row = 0; row < batch.length; row++)
-      if (this.#active[row] !== 0) {
-        if (yield* this.#row(vectors, row, counter))
-          this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
-      }
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      if (yield* this.#row(vectors, row, counter))
+        this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
+    }
     // Binary constructors have captured their arguments once into a raw row. Their
     // children can now retire before final canonical output, avoiding a third full copy.
     if (this.type.kind === "json" && this.type.binary && this.#rawBytes > 0)
       this.host.inputsConsumed?.(this);
-    if (counter.position > 0x7fff_ffff)
+    if (counter.position > MAX_OUTPUT)
       throw new ExecutionError("JSON result is too large", "MINNOW_JSON_SIZE", "54000");
     yield* this.#memory.take(counter.position);
     this.#bytes = counter.position;
@@ -579,11 +818,18 @@ export class JsonNode implements Compiled {
       writer = new JsonOutput(bytes, this.host.slice);
     const output = this.#data;
     output.bytes = bytes;
-    output.offsets[0] = 0;
-    for (let row = 0; row < batch.length; row++) {
-      if (this.#active[row] !== 0) yield* this.#row(vectors, row, writer);
-      output.offsets[row + 1] = writer.position;
+    const offsets = output.offsets;
+    // Unselected rows read as empty: each gap takes the position its next selected row starts at.
+    let filled = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = indexes[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, writer.position);
+      yield* this.#row(vectors, row, writer);
+      offsets[row + 1] = writer.position;
+      filled = row + 1;
     }
+    fillVarlenOffsetGap(offsets, filled, batch.length, writer.position);
     this.#output.length = batch.length;
     this.#output.validity = this.#validity;
     return this.#output;
@@ -596,6 +842,7 @@ export function compileJson(
   args: readonly Compiled[],
   arena: OutputArena,
   rowWriter?: ByteRowWriter,
+  batchWriter?: ByteBatchWriter,
 ): Compiled {
   if (CONSTRUCTORS.has(fn) && args.some((arg) => !JSON_VALUE_KINDS.has(arg.type.kind)))
     throw new UnsupportedPlanError("JSON construction value type", { construct: "function" });
@@ -604,7 +851,7 @@ export function compileJson(
     throw new UnsupportedPlanError("variable expression outside a resumable projection/filter", {
       construct: "function",
     });
-  return new JsonNode(type, fn, args, host, arena, rowWriter);
+  return new JsonNode(type, fn, args, host, arena, rowWriter, batchWriter);
 }
 
 function valueBytes(vector: Vector, row: number): Uint8Array {

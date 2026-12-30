@@ -1,4 +1,4 @@
-/** The Gate A bridge must exercise the production executor, carry exact values through actual
+/** The export bridge must exercise the production executor, carry exact values through actual
  * transfers and credits, and return every execution charge. Input storage must survive transfer.
  */
 import fc from "fast-check";
@@ -23,7 +23,7 @@ import type { PhysicalPlan, ScalarExpr } from "../../../packages/core/src/next/i
 import { numbers } from "../../../packages/core/src/next/exec/kernels/test-support.js";
 import { Governor } from "../../../packages/core/src/next/memory/governor.js";
 import { ReturnPool } from "../../../packages/core/src/next/exec/return-pool.js";
-import { recyclingFrame } from "../../../packages/core/src/next/owner/recycling-frame.js";
+import { recyclingFrame } from "../../../packages/core/src/next/testing/recycling-frame.js";
 import { StreamDictionaries } from "../../../packages/core/src/next/owner/frame.js";
 import { MemoryExtentSpace } from "../../../packages/core/src/next/page/memory-extents.js";
 import {
@@ -40,7 +40,7 @@ import type { FlatVector } from "../../../packages/core/src/next/vector/vector.j
 import type { FramePayload } from "../../../packages/core/src/next/exec/result.js";
 import { prepareExecutorExport } from "./executor-export.js";
 
-// The R8 proof must fail by byte/buffer ownership, without a poison rehash detecting damage.
+// The ownership proof must fail by byte/buffer ownership, without a poison rehash detecting damage.
 vi.mock("../../../packages/core/src/next/storage/verify-cached.js", async (original) => ({
   ...(await original<typeof import("../../../packages/core/src/next/storage/verify-cached.js")>()),
   VERIFY_CACHED_BYTES: false,

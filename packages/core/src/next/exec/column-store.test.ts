@@ -242,6 +242,95 @@ describe("column store", () => {
     expect(ledger.held).toBe(0);
   });
 
+  for (const seed of SEEDS)
+    it(`fits the rows per chunk to their width and drops read chunks (seed ${String(seed)})`, () => {
+      const random = mulberry32(seed);
+      const pad = (width: number, i: number) =>
+        String(i).padStart(6, "0") + "y".repeat(Math.max(0, width - 6));
+      for (const [width, chunkRows] of [
+        [8, 2048],
+        [250, 2048],
+        [300, 1024],
+        [1600, 256],
+        [5000, 64],
+        [40_000, 64],
+      ] as const) {
+        storeReach.beginHistory();
+        const ledger = new Ledger();
+        const store = new ColumnStore([INT, TEXT], ledger, { fitWidth: true });
+        // By a whole batch, by a one-row need, or by a row of another store.
+        const rows = width > 4000 ? 150 : chunkRows * 2 + 1 + Math.floor(random() * 40);
+        const numbers = Array.from({ length: rows }, (_, i) => i);
+        const texts = numbers.map((i) => pad(width, i));
+        const vectors = [vectorOf(INT, numbers), vectorOf(TEXT, texts)];
+        const how = Math.floor(random() * 3);
+        if (how === 1) store.appendNeed(vectors, 0);
+        if (how === 2) {
+          const source = new ColumnStore([INT, TEXT], new Ledger());
+          source.append(vectors, null, 0, 1);
+          store.appendFromNeed(source, [0, 1], 0);
+        }
+        expect(store.append(vectors, null, 0, rows)).toBe(rows);
+        expect([width, store.chunkRows]).toEqual([width, chunkRows]);
+        expect(store.chunkMask).toBe(chunkRows - 1);
+        expect(1 << store.chunkShift).toBe(chunkRows);
+        storeReach.reach(
+          chunkRows === 2048
+            ? "narrow rows keep full chunks"
+            : chunkRows === 64
+              ? "very wide rows take the smallest chunk"
+              : "wide rows take fewer rows per chunk",
+        );
+        expect(store.chunkCount).toBe(Math.ceil(rows / chunkRows));
+        expect(ledger.held).toBe(store.retainedBytes);
+        // Front to back: each chunk gives its bytes back as soon as its rows were read.
+        const read: Value[] = [];
+        const chunks = store.chunkCount;
+        for (let k = 0; k < chunks; k++) {
+          for (const c of [0, 1]) {
+            const chunk = store.chunk(c, k);
+            for (let i = 0; i < chunk.length; i++) if (c === 1) read.push(valueAt(chunk, i));
+          }
+          const before = ledger.held;
+          const payload = Math.min(rows - k * chunkRows, chunkRows) * width;
+          store.dropChunk(k);
+          expect(before - ledger.held).toBeGreaterThanOrEqual(payload);
+          expect(ledger.held).toBe(store.retainedBytes);
+          storeReach.reach("chunk dropped behind the reader");
+        }
+        expect(read).toEqual(texts);
+        expect(ledger.held).toBeLessThan(4096);
+        store.close();
+        expect(ledger.held).toBe(0);
+      }
+    });
+
+  for (const seed of SEEDS)
+    it(`takes exact values again after a reset of any chunk count (seed ${String(seed)})`, () => {
+      const random = mulberry32(seed);
+      const ledger = new Ledger();
+      const store = new ColumnStore([INT, TEXT, ANYNUM], ledger, { chunkRows: 16 });
+      for (let round = 0; round < 40; round++) {
+        storeReach.beginHistory();
+        const rows = Math.floor(random() * 100);
+        const values: Value[][] = [
+          Array.from({ length: rows }, (_, i) => (random() < 0.1 ? null : i)),
+          Array.from({ length: rows }, (_, i) => (random() < 0.1 ? null : "v".repeat(i % 40))),
+          Array.from({ length: rows }, (_, i) => (round % 7 === 3 ? 10n ** 30n : 1n) * BigInt(i)),
+        ];
+        const vectors = [INT, TEXT, ANYNUM].map((type, c) => vectorOf(type, values[c] ?? []));
+        expect(store.append(vectors, null, 0, rows)).toBe(rows);
+        for (const c of [0, 1, 2]) expect(storeValues(store, c)).toEqual(values[c]);
+        expect(ledger.held).toBe(store.retainedBytes);
+        if (store.chunkCount > 1) storeReach.reach("reset with several chunks");
+        store.reset(random() < 0.5);
+        expect([store.rows, store.chunkCount]).toEqual([0, Math.min(1, store.chunkCount)]);
+        expect(ledger.held).toBe(store.retainedBytes);
+      }
+      store.close();
+      expect(ledger.held).toBe(0);
+    });
+
   it("null constants are null for every row", () => {
     const vector = nullConstant(TEXT, 5);
     expect([0, 1, 4].map((i) => valueAt(vector, i))).toEqual([null, null, null]);

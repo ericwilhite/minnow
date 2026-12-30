@@ -1,6 +1,6 @@
 /**
  * PGlite on IndexedDB (`idb://`), in a dedicated worker, so the page can terminate it when a
- * deadline passes. A comparison arm: PostgreSQL itself, so it runs the rebuild's SQL unchanged
+ * deadline passes. A comparison arm: PostgreSQL itself, so it runs Minnow's SQL unchanged
  * and must return the PostgreSQL reference's exact result types.
  *
  * Every value except booleans and floats stays PostgreSQL's own text: dates and timestamps must

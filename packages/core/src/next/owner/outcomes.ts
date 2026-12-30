@@ -1,11 +1,12 @@
 /**
  * What the request ledger (format/ledger.ts) keeps for each request the owner has answered, so a
- * duplicate or a retry gets the right thing (rulings R9, R12, R16.1, R16.2).
+ * duplicate or a retry gets the right thing.
  *
  * | Request                                                     | Ledger                                   | Retry gets          |
  * | ----------------------------------------------------------- | ---------------------------------------- | ------------------- |
  * | Reached the write path's `commit()` and committed           | `committed`, recorded by the write path  | the commit (counts) |
  * | Would have committed, failed before `commit()`              | `failed`, recorded by the owner          | the same error      |
+ * | The same, ended with its connection (`lost`)                | `settle`: it failed at nothing of its own | a fresh run         |
  * | Inside a transaction: changes it, or fails                  | `statement`, session-scoped, by owner    | the same outcome    |
  * | Anything else: reads, standalone queries (`nextval` too), queries in a transaction, ROLLBACK, prepare, subscribe | `settle`: nothing recorded | a fresh run |
  * | Failed at or after `commit()` (the write path failed)       | `settle`; the owner reopens the write path, and its replayed ledger answers the retry | the commit, or a fresh run |
@@ -29,8 +30,8 @@ import type { PlannedStatement } from "./engine.js";
 import type { Request, TransactionState } from "./protocol.js";
 
 /**
- * A session as the ledger keys `statement` outcomes: the contracts' `SessionRef` (format/ledger.ts,
- * ruling R16.1): the engine session id, unique within the client, and the connection's generation.
+ * A session as the ledger keys `statement` outcomes: `SessionRef` (format/ledger.ts): the engine
+ * session id, unique within the client, and the connection's generation.
  */
 export type LedgerSession = SessionRef;
 
@@ -53,7 +54,10 @@ export interface OwnerLedger {
    * `none` (a request refused during a replacement or cancelled before it ran is answered so).
    */
   peek(
-    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    request: Pick<
+      RequestIdentity,
+      "clientId" | "sequence" | "sentAtMs" | "resolvedThrough" | "unresolved"
+    >,
     nowMs: number,
   ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" };
   /** The outcome it holds for a request, read without admitting anything. */
@@ -70,6 +74,12 @@ export interface OwnerLedger {
     /** Callback IDs never recur; the end marker is reclaimable after this terminal ACK. */
     terminalSequence?: number,
   ): void;
+  /**
+   * Forgets what no accepted retry can need any more: outcomes past the window, end markers past
+   * two, and clients idle for a window that hold neither. Each page load is a new client, so the
+   * owner prunes on every hello, or the ledger (and the root's checkpoint of it) grows forever.
+   */
+  prune(nowMs: number): void;
 }
 
 export interface AnsweredRequest {
@@ -90,6 +100,8 @@ export interface AnsweredRequest {
   /** The request would commit if it succeeded: an autocommit write or DDL, or a COMMIT of a read-write transaction. */
   readonly commits: boolean;
   readonly failed: boolean;
+  /** The owner stopped it because its connection ended, before `commit()`: nothing took effect. */
+  readonly lost?: boolean;
 }
 
 export type LedgerAction =
@@ -106,9 +118,11 @@ export type LedgerAction =
 export function ledgerAction(request: AnsweredRequest): LedgerAction {
   if (request.commits) {
     if (!request.failed) return "writePath";
-    // Failing after the boundary means the write path failed (B3 `WritePathFailedError`): the
+    // Failing after the boundary means the write path failed (`WritePathFailedError`): the
     // outcome is unknown until the owner reopens it, whose replayed ledger answers the retry.
-    return request.reachedCommit ? "settle" : "failed";
+    // One that ended with its connection failed at nothing of its own: the client sends it again
+    // for its result, not to learn that it was stopped.
+    return request.reachedCommit || request.lost === true ? "settle" : "failed";
   }
   if (request.kind === "rollback" || request.control === "rollback") return "settle";
   if (request.kind === "commit" || request.control === "commit") return "settle";
@@ -131,8 +145,8 @@ export interface ArrivingRequest {
 }
 
 /**
- * The ledger scope of a request (ruling R18.2): `transaction` for a statement inside a transaction
- * the client opened (or opening one: `begin`, SQL `BEGIN`), `standalone` for everything else —
+ * The ledger scope of a request: `transaction` for a statement inside a transaction the client
+ * opened (or opening one: `begin`, SQL `BEGIN`), `standalone` for everything else —
  * autocommit writes and DDL, COMMIT and ROLLBACK, queries outside a transaction, prepares,
  * subscriptions, admin calls. A resent request that is not resendable belonged to a session's
  * state; unless it ends a transaction (whose COMMIT may have committed and must find its outcome)
@@ -147,18 +161,24 @@ export function ledgerScope(request: ArrivingRequest): "transaction" | "standalo
   if (ends) return "standalone";
   if (request.kind === "begin" || request.control === "begin") return "transaction";
   if (request.retry && !request.resendable) return "transaction";
-  if (request.kind === "prepare" || request.kind === "subscribe" || request.kind === "admin")
+  if (
+    request.kind === "prepare" ||
+    request.kind === "subscribe" ||
+    request.kind === "keyChangesOpen" ||
+    request.kind === "admin"
+  )
     return "standalone";
   return request.before === "idle" ? "standalone" : "transaction";
 }
 
-/** The ledger identity the owner derives for a request (ruling R18.2). */
+/** The ledger identity the owner derives for a request. */
 export function ledgerIdentity(
   clientId: string,
   header: {
     readonly seq: number;
     readonly sentAtMs: number;
     readonly resolvedThrough: number;
+    readonly unresolved?: readonly number[];
     readonly generation: number;
   },
   session: number,
@@ -172,5 +192,6 @@ export function ledgerIdentity(
     sequence: header.seq,
     sentAtMs: header.sentAtMs,
     resolvedThrough: header.resolvedThrough,
+    ...(header.unresolved === undefined ? {} : { unresolved: header.unresolved }),
   };
 }

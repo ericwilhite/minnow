@@ -2,9 +2,9 @@
  * A transaction's commit body leaves out what its TRUNCATE discarded, in both encoders: the small
  * one (transaction.ts `effects`) and the streaming one a large transaction uses (stream-body.ts),
  * including the streaming encoder's sizing and delete-order passes. One rule decides it for both
- * (`TransactionImpl.discardedByTruncate`). #88 review: the streaming body replayed rows the
- * transaction had truncated (a reopen brought them back), and a body over staged rows failed its
- * invariant.
+ * (`TransactionImpl.discardedByTruncate`). The streaming body must not replay rows the
+ * transaction truncated (which would bring them back on reopen) or break its invariant on staged
+ * rows.
  *
  * Law: PostgreSQL 18 TRUNCATE (a transaction's rows written before its TRUNCATE of the table are
  * gone when it commits); access/write-path.ts durability (a reopen replays exactly what committed).

@@ -123,7 +123,7 @@ for (const seed of seedsFor("next-root-packing", [0xb301, 0xb302]))
           reach.reach("canonical bytes and zero charges");
         },
       ),
-      // Includes the reviewer's three-column, one-extent fixture in the generated campaign.
+      // Includes the three-column, one-extent fixture in the generated campaign.
       { seed, numRuns: 60, examples: [[7, 3, "all", true]] },
     );
     reach.assertReached();

@@ -3,10 +3,10 @@ import {
   physicalTypeOf,
   samePhysicalType,
   layoutOf,
-  ENUM_LABEL_LIMIT,
   type PhysicalType,
   type SqlTypeDescriptor,
 } from "../types.js";
+import { ENUM_LABEL_LIMIT } from "../catalog-grammar.js";
 import type { FlatVector } from "../vector/vector.js";
 import { DURABLE_CODECS, requireTag } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage/contract.js";

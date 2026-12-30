@@ -1,5 +1,5 @@
 /**
- * A replayed step's coarse bound (write/step-charge.ts `coarseLiveBound`, #70 round 16) is at least
+ * A replayed step's coarse bound (write/step-charge.ts `coarseLiveBound`) is at least
  * what the step's precise bound (`liveStepBound`) and its exact charge (`stepCharge` +
  * `replayEntryBytes`) price, and at least what its rows allocate in the live memtable's chunks.
  *
@@ -19,8 +19,7 @@
  * bits, live chunks and key deltas filled to any point, and values up to past 64 KiB. What a step
  * allocates is measured on the real memtable append and the real key entries (`KeyBatch`, each
  * index's `KeyDelta.add`, as write/engine.ts `#putEntries` stores them), and must be within the
- * precise bound too: a step the coarse bound declines takes the precise one (#70 round 16 review,
- * P1 and P2). A step that crosses into a new chunk is not priced by either bound; its exact
+ * precise bound too: a step the coarse bound declines takes the precise one. A step that crosses into a new chunk is not priced by either bound; its exact
  * charge (`stepCharge` + `replayEntryBytes`) must cover what it allocates.
  */
 import fc from "fast-check";
@@ -578,7 +577,7 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
         }
         reach.reach("coarse priced");
         if (indexes.length - invalid.size > 1) reach.reach("several indexes");
-        // The engine decides "no valid index" from every index, not the first (#70 round 17 gate).
+        // The engine decides "no valid index" from every index, not only the first.
         const first = indexes[0];
         if (first !== undefined && invalid.has(first.id) && invalid.size < indexes.length)
           reach.reach("first index invalid, a later one valid");
@@ -630,7 +629,7 @@ it("reaches the step shapes it checks", () => {
 });
 
 /**
- * A step that fills the live memtable's last chunk and opens the next (#70 round 17 gate, P2):
+ * A step that fills the live memtable's last chunk and opens the next:
  * `Memtable.append` splits it there, so the old chunk's arenas take only the rows that fit them and
  * reach their peak first, then hold their final size while the new chunk's arenas grow. Its exact
  * charge prices that order: the old arenas' growth to their peak, or their final growth beside the
@@ -648,8 +647,8 @@ it("reaches the step shapes it checks", () => {
 const crossingReach = createReach("replay crossing arenas", REPLAY_CROSSING_ARENA_REACH);
 const crossings = fc.record({
   // INT columns beside the text one: a few, or enough that the new chunk's fixed arrays (8 KiB
-  // each) pass the law's 64 KiB (#70 round 18 gate: summed beside the old arenas' peak, 8 MiB
-  // over at 1,020 columns).
+  // each) pass the law's 64 KiB (summing them beside the old arenas' peak overcharges by 8 MiB
+  // at 1,020 columns).
   ints: fc.oneof(fc.integer({ min: 0, max: 2 }), fc.integer({ min: 8, max: 64 })),
   filled: fc.integer({ min: 1, max: 2047 }),
   filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
@@ -743,7 +742,7 @@ it("reaches the crossing shapes it checks", () => {
 });
 
 /**
- * Several text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED, #123 r2 Opus gate P2-1):
+ * Several text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED):
  * `Memtable.append` fills a step's rows one column after another (each column's chunk, then the
  * next), and a resize frees the replaced arena once it is copied (`ColumnChunk`). So when one
  * column's arena peaks, the columns before it are at their final sizes and the ones after it have
@@ -926,8 +925,8 @@ it("reaches the live text column shapes it checks", () => {
  * its arenas' peak, or at every chunk at its final size beside the key deltas' growths and the
  * largest replaced half of any one of them, whichever is larger. Its exact charge used to sum each
  * at its own peak: two indexes over one text column of 4 KiB values, each key arena's replaced
- * 8 MiB half beside the other's and the text arena's, charged up to 1.08 MB past even the replay
- * campaign's 1.25 times its use plus `slackBound` (#70 round 18 gate, P3-2).
+ * 8 MiB half beside the other's and the text arena's, would overcharge by up to 1.08 MB past
+ * 1.25 times its use plus `slackBound`.
  *
  * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists, so what the
  * step allocates at its peak, measured on the real `Memtable.append` and `KeyDelta.add`, is within
@@ -1048,10 +1047,10 @@ const repeatedKeySteps = fc.oneof(
     }),
 );
 
-// #124 review P1-1: a composite key's columns each NULL on rows of their own, and last a tuple whose
+// A composite key's columns each NULL on rows of their own, and last a tuple whose
 // text is past the batch target beside a NULL INT, after the step's held keys. Replay stores no
-// entry for a tuple with a NULL, so it must not encode one: a 2 MiB text grew the key batch past
-// the catalog key limit that prices it. Every index takes the INT column, so the wide text is only
+// entry for a tuple with a NULL, so it must not encode one (encoding a 2 MiB text would grow the
+// key batch past the catalog key limit that prices it). Every index takes the INT column, so the wide text is only
 // ever in a tuple with a NULL (alone it is past the key limit, and replay skips the index).
 const nullTupleSteps = fc
   .record({
@@ -1341,7 +1340,7 @@ it("reaches the key shapes it checks", () => {
  * INT column, each delta holding 32,768 keys, the most a memtable filled by its own rows can hold
  * and still take a step (a fifth index puts it past `MEMTABLE_BYTES`; 65,536 rows is its row
  * limit). A row-empty memtable whose deltas an index backfill filled takes a step at any size, so
- * replay reaches more: six such deltas in testing/replay-stored-keys.test.ts (#124 review P3-3),
+ * replay reaches more: six such deltas in testing/replay-stored-keys.test.ts,
  * which rejects counting the key new with the generic slack. One new key
  * would double every delta's key arrays and slots while its arena (5 bytes a key) has room. The
  * step repeats a stored key: it adds an entry to each delta and grows no key array.
@@ -1422,7 +1421,7 @@ it("a replay step repeating a stored key at full key arrays is charged no key gr
 });
 
 /**
- * The long row at the chunk boundary (#70 round 18 gate, P3-1): 2,000 rows of 10 bytes in the
+ * The long row at the chunk boundary: 2,000 rows of 10 bytes in the
  * live memtable, then a step with one 1 MiB row. Row 47 fills the chunk: the step ends there (it
  * lands in the live chunk) or two rows more open the next chunk. Row 48 is the next chunk's first.
  * The old chunk's arena is priced for the rows that fit it (`arenaGrowth`'s `room`), and a new
@@ -1478,8 +1477,8 @@ it.each([
     const used = counter.peakFrom(start);
     expect(used, "the arena grows for the long row").toBeGreaterThanOrEqual(2 ** 21);
     expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
-    // And no more than 64 KiB past it: one row too many priced into the old chunk charges the
-    // long row's arena twice (#70 round 19 gate: 4,174,876 B for 2,105,604 B used).
+    // And no more than 64 KiB past it: pricing one row too many into the old chunk charges the
+    // long row's arena twice (4,174,876 B vs 2,105,604 B used).
     expect(exact, "its exact charge within 64 KiB of its peak").toBeLessThanOrEqual(
       used + 64 * 1024,
     );
@@ -1509,8 +1508,8 @@ function encodedKey(columns: readonly Vector[], row: number): Uint8Array {
 }
 
 /**
- * Replay's entries skip a NULL tuple without encoding it and keep every other row's position
- * (#124 review P1-1). Rows: a key, (NULL, 1), a key, (x, NULL), (NULL, NULL), a key; row ids from
+ * Replay's entries skip a NULL tuple without encoding it and keep every other row's position.
+ * Rows: a key, (NULL, 1), a key, (x, NULL), (NULL, NULL), a key; row ids from
  * a list, so a row shifted by a skipped run lands on the wrong id.
  */
 it("puts a step's keys past its NULL tuples at their own row ids", () => {
@@ -1547,7 +1546,7 @@ it("puts a step's keys past its NULL tuples at their own row ids", () => {
 });
 
 /**
- * A decimal key's priced width is its encoded width (#124 review P2-2; keys/key-encoding.ts
+ * A decimal key's priced width is its encoded width (keys/key-encoding.ts
  * `KeyWriter.decimal`): every representation, sign, scale, trailing zeros and specials.
  */
 for (const seed of seedsFor("next-decimal-key-bytes", [0x7c41]))
@@ -1628,7 +1627,7 @@ for (const seed of seedsFor("next-decimal-key-bytes", [0x7c41]))
   });
 
 /**
- * The lookup batch allocates only what was admitted for it (#124 review P2-1): a key longer than
+ * The lookup batch allocates only what was admitted for it: a key longer than
  * the batch was sized for (past the catalog limit, which a valid index never holds) is refused
  * and counts as new; nothing is charged past `LookupBytes.size`, and every byte comes back.
  */
@@ -1681,7 +1680,7 @@ it("refuses a key longer than its lookup batch within the bytes admitted for it"
 });
 
 /**
- * A step's put reuses what its pricing found (#124 r2 ruling, P2-3): rows whose keys pricing found
+ * A step's put reuses what its pricing found: rows whose keys pricing found
  * held are added to those keys without being encoded, hashed or compared again, and the delta ends
  * exactly as when every key is encoded (the same keys, entries and row ids by key). A put of other
  * key vectors than were priced takes nothing and finds its own keys.
@@ -1765,8 +1764,8 @@ it("adds the held keys its pricing found without finding them again", () => {
 });
 
 /**
- * Pricing stops looking keys up once no find can change the step's charge (#124 r2 gate P2-1: an
- * ordinary narrow-key log looked up 53,248 keys on reopen and found none). `appendBytes` is
+ * Pricing stops looking keys up once no find can change the step's charge (otherwise an
+ * ordinary narrow-key log looks up 53,248 keys on reopen and finds none). `appendBytes` is
  * monotone in keys and key bytes, so when the charge with every key not yet looked up found equals
  * the charge with none found, the rest stay counted new and the charge is still exact.
  */
@@ -1822,7 +1821,7 @@ it("stops looking keys up once no find can change the charge", () => {
 });
 
 /**
- * The record a step's put reuses is bounded and charged (#124 r2 gate P2-1): `KeyLookup` builds
+ * The record a step's put reuses is bounded and charged: `KeyLookup` builds
  * its two arrays of `LOOKUP_HITS` rows from its charge, before any hit, and allocates nothing
  * more. Held rows past them are not recorded; the put encodes and finds those as before, and the
  * delta ends the same.

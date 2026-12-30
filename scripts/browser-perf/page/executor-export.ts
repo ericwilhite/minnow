@@ -1,6 +1,6 @@
 /** Historical executor-only control: production Executor -> ResultSink/ResultChannel -> unchanged owner transfer
  * policy -> real MessagePort credits. Only plan/snapshot/catalog descriptors are bench fixtures;
- * SQL lowering, B3 catalog/root reads and client row-object construction are excluded. Preparation
+ * SQL lowering, catalog/root reads and client row-object construction are excluded. Preparation
  * happens before profiling. Execution admission, scanning, framing, posting and credit drain count.
  * Default mode measures current production defaults. The explicit returnPool experiment supplies
  * dedicated output reuse and always transfers buffers, including tiny frames, so release can detach

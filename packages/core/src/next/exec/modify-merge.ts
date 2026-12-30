@@ -2,18 +2,13 @@
  * source LEFT JOIN target rows, enforcing repeat-target 21000, constraints, generated columns,
  * FKs, triggers, memory admission, and AbortSignal. */
 import type { TableDef } from "../access/catalog.js";
-import type { Statement } from "../access/modify.js";
+import type { Statement, TableWriter } from "../access/modify.js";
 import type { Grant } from "../memory/governor.js";
-import { retryGuard } from "../memory/retry-guard.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch, Vector } from "../vector/vector.js";
+import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { releaseIdle } from "./admission.js";
 import { ColumnStore } from "./column-store.js";
-import {
-  compileExpr,
-  DeferredInitPlanError,
-  PendingSequenceError,
-  type CompileContext,
-} from "./kernels/compile.js";
+import { compileExpr, countSequenceCalls, type CompileContext } from "./kernels/compile.js";
 import {
   ExpressionMemoryError,
   flatOf,
@@ -23,34 +18,20 @@ import {
 } from "./kernels/vectors.js";
 import type { ModifyRel } from "./modify-returning.js";
 import type { Operator, Transfer } from "./pipeline.js";
-import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
+import { ensurePoolRoom, evalPoolWithRetry, type RowExpressionHost } from "./row-expr-host.js";
+import { rowHooksFor, type RowTriggerHooks } from "./row-hooks.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
 import type { Pool } from "./spill-pool.js";
 import type { StatementRules } from "./statement-rules.js";
 
-export interface MergeTriggerHooks {
-  before(
-    event: "insert" | "update" | "delete",
-    oldRow: readonly Vector[] | null,
-    newRow: readonly Vector[] | null,
-  ): Promise<void>;
-  after(
-    event: "insert" | "update" | "delete",
-    oldRow: readonly Vector[] | null,
-    newRow: readonly Vector[] | null,
-  ): Promise<void>;
-  flushAfter(): Promise<void>;
-  close(): void;
-}
+const selectionOf = (rows: readonly number[]): Selection => ({
+  rows: Uint16Array.from(rows),
+  count: rows.length,
+});
 
-const mergeHooks = new WeakMap<Statement, MergeTriggerHooks>();
-
-export function registerMergeHooks(statement: Statement, hooks: MergeTriggerHooks): void {
-  mergeHooks.set(statement, hooks);
-}
-
-export function mergeHooksFor(statement: Statement): MergeTriggerHooks | undefined {
-  return mergeHooks.get(statement);
+function need<T>(value: T | null | undefined): T {
+  if (value == null) throw new TypeError("Missing MERGE state");
+  return value;
 }
 
 interface CompiledMergeAction {
@@ -131,7 +112,9 @@ export class MergeWriter implements Operator {
   readonly #rowHost: RowExpressionHost | undefined;
   readonly #columnIds: readonly number[];
   readonly #columnPositions = new Map<number, number>();
-  readonly #hooks: MergeTriggerHooks | undefined;
+  readonly #hooks: RowTriggerHooks | undefined;
+  /** Whether a batch's rows may be written together (`#writeTogether`). */
+  readonly #together: boolean;
   #pending: Promise<void> = Promise.resolve();
 
   constructor(
@@ -159,11 +142,23 @@ export class MergeWriter implements Operator {
       requireTrackedTargets: true,
     });
     this.#rowHost = rowHost;
-    this.#hooks = mergeHooksFor(statement);
+    this.#hooks = rowHooksFor(statement);
     this.#kernels = new MergeExpressions(rel, {
       ...context,
       sequenceAttempt: this.#sequenceAttempt,
     });
+    const expressions = rel.merge.actions.flatMap((entry) => [
+      ...(entry.condition === null ? [] : [entry.condition]),
+      ...(entry.action.kind === "update" || entry.action.kind === "insert"
+        ? entry.action.values
+        : []),
+    ]);
+    this.#together =
+      this.#hooks === undefined &&
+      rel.deferGenerated !== true &&
+      countSequenceCalls(expressions) === 0 &&
+      !statement.catalog.fts.some((index) => index.tableId === table.id) &&
+      !table.columns.some((column) => column.allowedValues !== undefined);
     for (const [index, action] of this.#kernels.actions.entries()) {
       if (action.kind === "update") {
         this.#updates.set(
@@ -195,34 +190,25 @@ export class MergeWriter implements Operator {
 
   async #evalCondition(kernel: Compiled, batch: Batch): Promise<boolean> {
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("merge condition");
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    return evalPoolWithRetry(
+      {
+        label: "merge condition",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+        resolveInitPlan: this.context.resolveInitPlan,
+      },
+      async () => {
         const result = this.#rowHost
           ? await this.#rowHost.evalAsync(() => kernel.evaluate(batch, null))
           : kernel.evaluate(batch, null);
         const data = flatOf(result).data;
         if (data.layout !== "bool") throw new TypeError("MERGE WHEN condition must be boolean");
         return isValidSlot(result, 0) && data.values[slotIndex(result, 0)] === 1;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
-          await this.context.resolveInitPlan(error.slot);
-          continue;
-        }
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
-      }
-    }
+      },
+    );
   }
 
   async #evalValues(
@@ -234,34 +220,24 @@ export class MergeWriter implements Operator {
     const values: Vector[] = [...row, ...action.values.map(() => this.#locator.vector)];
     const evalBatch: Batch = { length: 1, selection: null, columns: values };
     this.#sequenceAttempt.value += 1;
-    const guard = retryGuard("merge values");
-    let need = 0;
-    for (;;) {
-      this.signal.throwIfAborted();
-      try {
+    await evalPoolWithRetry(
+      {
+        label: "merge values",
+        signal: this.signal,
+        arena: this.context.arena,
+        pool: this.pool,
+        grant: this.grant,
+        host: this.#rowHost,
+        resolveInitPlan: this.context.resolveInitPlan,
+      },
+      async () => {
         for (const [j, kernel] of action.values.entries()) {
           values[baseWidth + j] = this.#rowHost
             ? await this.#rowHost.evalAsync(() => kernel.evaluate(evalBatch, null))
             : kernel.evaluate(evalBatch, null);
         }
-        break;
-      } catch (error) {
-        this.context.arena.retireVarlen();
-        if (error instanceof DeferredInitPlanError && this.context.resolveInitPlan !== undefined) {
-          await this.context.resolveInitPlan(error.slot);
-          continue;
-        }
-        if (error instanceof PendingSequenceError) {
-          await error.wait;
-          continue;
-        }
-        if (!(error instanceof ExpressionMemoryError)) throw error;
-        const denied = Math.max(error.bytes, this.#rowHost?.consumeDenied() ?? 0);
-        need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
-        guard.round(need);
-        await ensurePoolRoom(this.pool, this.grant, need, this.signal);
-      }
-    }
+      },
+    );
     let computed = values.slice(baseWidth, baseWidth + action.values.length);
     const store = this.#assignedStores.get(actionIndex);
     if (
@@ -277,6 +253,7 @@ export class MergeWriter implements Operator {
         this.grant,
         2 * store.appendNeed(computed, 0) + 65536,
         this.signal,
+        this.#rowHost?.onRefuse,
       );
       if (store.append(computed, null, 0, 1) !== 1)
         throw new ExpressionMemoryError(store.appendNeed(computed, 0));
@@ -288,17 +265,166 @@ export class MergeWriter implements Operator {
 
   #releaseIdle(): void {
     this.pool.trimStep();
-    const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
-    if (idle > 0) this.grant.release(idle);
+    releaseIdle(this.grant);
+  }
+
+  /**
+   * A batch's rows written together: each clause takes its rows of those no clause before it took,
+   * every value of every clause is computed and checked, and only then is each clause's batch
+   * written. Answers false, with nothing written, where the rows must go one at a time: one of
+   * them is refused (the first in row order must be the one reported, whatever its clause), an
+   * expression lacks memory or waits for a subquery. Rows with a trigger, a full-text index, a
+   * generated column or a sequence always go one at a time (`#together`).
+   *
+   * What is left to fail in the writes fails as it does row by row: a target matched twice is
+   * refused as its second row is written, and unique and foreign keys are checked at the
+   * statement's end.
+   */
+  async #writeTogether(batch: Batch): Promise<boolean> {
+    this.context.arena.assertBatch(batch.length);
+    const spec = this.rel.merge;
+    const locators = batch.columns[spec?.sourceColumns ?? -1];
+    if (spec === undefined || locators?.form !== "flat" || locators.data.layout !== "f64")
+      return false;
+    const { actions } = this.#kernels;
+    const writes: Array<{
+      readonly action: number;
+      readonly rows: Selection;
+      readonly columns: readonly Vector[];
+    }> = [];
+    try {
+      const count = batch.selection?.count ?? batch.length;
+      const sides: Record<"matched" | "notMatched", number[]> = { matched: [], notMatched: [] };
+      for (let k = 0; k < count; k++) {
+        const row = batch.selection?.rows[k] ?? k;
+        sides[isValidSlot(locators, row) ? "matched" : "notMatched"].push(row);
+      }
+      for (const [index, action] of actions.entries()) {
+        const left = sides[action.when];
+        if (left.length === 0) continue;
+        let taken = left;
+        if (action.condition !== null) {
+          taken = [];
+          const holds = action.condition.evaluate(batch, selectionOf(left));
+          const { data } = flatOf(holds);
+          if (data.layout !== "bool") return false;
+          const rest: number[] = [];
+          for (const row of left)
+            (isValidSlot(holds, row) && data.values[slotIndex(holds, row)] === 1
+              ? taken
+              : rest
+            ).push(row);
+          sides[action.when] = rest;
+        } else sides[action.when] = [];
+        if (taken.length === 0 || action.kind === "nothing") continue;
+        const rows = selectionOf(taken);
+        if (action.kind === "delete") {
+          writes.push({ action: index, rows, columns: [locators] });
+          continue;
+        }
+        const values: Vector[] = [...batch.columns, ...action.values.map(() => locators)];
+        const input: Batch = { length: batch.length, selection: rows, columns: values };
+        for (const [j, kernel] of action.values.entries())
+          values[batch.columns.length + j] = kernel.evaluate(input, rows);
+        const computed = values.slice(batch.columns.length);
+        let next = computed;
+        if (action.kind === "update") {
+          const first = spec.sourceColumns + 1;
+          next = batch.columns.slice(first, first + this.table.columns.length);
+          for (const [j, columnId] of action.assigned.entries()) {
+            const at = this.#columnPositions.get(columnId);
+            const value = computed[j];
+            if (at === undefined || value === undefined) return false;
+            next[at] = value;
+          }
+        }
+        const proposed: Batch = { length: batch.length, selection: rows, columns: next };
+        const writer = action.kind === "insert" ? this.#insert : need(this.#updates.get(index));
+        next = [...(await this.#followed(writer, proposed, action, batch)).columns];
+        for (const [c, column] of this.table.columns.entries()) {
+          const value = next[c];
+          if (value === undefined) return false;
+          if (!column.nullable && taken.some((row) => !isValidSlot(value, row))) return false;
+        }
+        if (this.scope)
+          await this.scope.prepare(
+            this.table.id,
+            { length: batch.length, selection: rows, columns: next },
+            false,
+            this.pool,
+            this.grant,
+            this.signal,
+          );
+        writes.push({
+          action: index,
+          rows,
+          columns: action.kind === "insert" ? next : [locators, ...computed],
+        });
+      }
+    } catch {
+      // Whatever it is, the rows say it again one at a time, in their order.
+      this.signal.throwIfAborted();
+      return false;
+    }
+    writes.sort((a, b) => (a.rows.rows[0] ?? 0) - (b.rows.rows[0] ?? 0));
+    for (const { action, rows, columns } of writes) {
+      const { kind } = need(actions[action]);
+      this.#releaseIdle();
+      const input: Batch = { length: batch.length, selection: rows, columns };
+      const write = (): Promise<number> =>
+        Promise.resolve(
+          kind === "delete"
+            ? this.#delete.delete(input, null)
+            : kind === "update"
+              ? need(this.#updates.get(action)).update(input, null)
+              : this.#insert.insert(input, null),
+        );
+      const written =
+        this.scope && kind !== "delete"
+          ? await this.scope.withPrevalidated(this.table.id, write)
+          : await write();
+      this.counts[kind === "delete" ? "deleted" : kind === "update" ? "updated" : "inserted"] +=
+        written;
+    }
+    return true;
+  }
+
+  /** The rows an action proposes for `input`, as they will be stored (`TableWriter.followed`). */
+  async #followed(
+    writer: TableWriter,
+    proposed: Batch,
+    action: { readonly kind: string; readonly assigned: readonly number[] },
+    input: Batch,
+  ): Promise<Batch> {
+    if (writer.followed === undefined) return proposed;
+    if (action.kind !== "update") return writer.followed(proposed);
+    const first = (this.rel.merge?.sourceColumns ?? 0) + 1;
+    const old = input.columns.slice(first, first + this.table.columns.length);
+    return writer.followed(proposed, { update: { old, assigned: action.assigned } });
   }
 
   async #write(batch: Batch): Promise<void> {
+    if (this.#together && (batch.selection?.count ?? batch.length) > 1) {
+      try {
+        if (await this.#writeTogether(batch)) return;
+      } finally {
+        this.context.arena.retireVarlen();
+        this.scope?.retire(this.table.id);
+      }
+    }
+    await this.#writeEach(batch);
+  }
+
+  /** One row at a time: a clause's triggers fire between rows, and the first refusal in row order
+   * is the one reported. */
+  async #writeEach(batch: Batch): Promise<void> {
     const spec = this.rel.merge;
     if (!spec) throw new TypeError("Missing MERGE specification");
     const n = this.table.columns.length;
     const total = batch.selection?.count ?? batch.length;
     for (let k = 0; k < total; k++) {
       this.signal.throwIfAborted();
+      this.#hooks?.row();
       const rowIndex = batch.selection?.rows[k] ?? k;
       const row: Vector[] = batch.columns.map((column) => sortRowView(column, rowIndex));
       const locatorCol = row[spec.sourceColumns];
@@ -336,7 +462,7 @@ export class MergeWriter implements Operator {
               if (deleted > 0) {
                 this.statement.noteFtsMutation(this.table.id, "delete");
                 this.counts.deleted += deleted;
-                if (this.#hooks) await this.#hooks.after("delete", oldRow, null);
+                await this.#hooks?.after("delete", oldRow, null);
               }
               break;
             }
@@ -351,6 +477,11 @@ export class MergeWriter implements Operator {
                 throw new TypeError("Missing MERGE update assignment");
               next[at] = value;
             }
+            const updateWriter = this.#updates.get(actionIndex);
+            if (!updateWriter) throw new TypeError("Missing MERGE update writer");
+            const proposed: Batch = { length: 1, selection: null, columns: next };
+            const followed = await this.#followed(updateWriter, proposed, action, evalBatch);
+            next = [...followed.columns];
             if (this.scope) {
               next = [
                 ...(await this.scope.prepare(
@@ -364,22 +495,22 @@ export class MergeWriter implements Operator {
               ];
             } else if (this.rel.deferGenerated)
               throw new TypeError("Generated MERGE update needs bound row rules");
-            const writes = action.assigned.map((columnId) => {
+            const writes = action.assigned.map((columnId, j) => {
               const at = this.#columnPositions.get(columnId);
-              const value = at === undefined ? undefined : next[at];
+              const written = at === undefined ? undefined : next[at];
+              // The writer follows the assigned references itself.
+              const value = followed === proposed ? written : computed[j];
               if (!value) throw new TypeError("Missing completed MERGE update column");
               return value;
             });
             if (this.#hooks) await this.#hooks.before("update", oldRow, next);
             this.#releaseIdle();
-            const updateWriter = this.#updates.get(actionIndex);
-            if (!updateWriter) throw new TypeError("Missing MERGE update writer");
             const doUpdate = () =>
               Promise.resolve(
                 updateWriter.update(
                   { length: 1, selection: null, columns: [locatorVector, ...writes] },
                   null,
-                  { locator, columnIds: this.#columnIds, values: oldRow },
+                  { locators: [locator], columnIds: this.#columnIds, values: oldRow },
                 ),
               );
             const updated = this.scope
@@ -388,13 +519,17 @@ export class MergeWriter implements Operator {
             if (updated > 0) {
               this.statement.noteFtsMutation(this.table.id, "update");
               this.counts.updated += updated;
-              if (this.#hooks) await this.#hooks.after("update", oldRow, next);
+              await this.#hooks?.after("update", oldRow, next);
             }
             break;
           }
 
           // NOT MATCHED -> INSERT branch
-          let proposed = await this.#evalValues(actionIndex, action, row);
+          const computed = await this.#evalValues(actionIndex, action, row);
+          const given: Batch = { length: 1, selection: null, columns: computed };
+          let proposed = [
+            ...(await this.#followed(this.#insert, given, action, evalBatch)).columns,
+          ];
           if (this.scope) {
             proposed = [
               ...(await this.scope.prepare(
@@ -419,7 +554,7 @@ export class MergeWriter implements Operator {
           if (inserted > 0) {
             this.statement.noteFtsMutation(this.table.id, "upsert");
             this.counts.inserted += inserted;
-            if (this.#hooks) await this.#hooks.after("insert", null, proposed);
+            await this.#hooks?.after("insert", null, proposed);
           }
           break;
         }

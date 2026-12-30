@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConfirmLayer, ConfirmRequest } from "./confirm.js";
 import { createConsole, rowCap } from "./console.js";
 import { el } from "./dom.js";
+import { classifyStatement } from "./statements.js";
 
 function result(count: number): QueryResult {
   return {
@@ -31,6 +32,7 @@ function harness(
     write?: boolean;
     rows?: (sql: string) => QueryResult | Promise<QueryResult>;
     confirm?: boolean;
+    ask?: (request: ConfirmRequest) => Promise<boolean>;
     extra?: Record<string, unknown>;
   } = {},
 ): Harness {
@@ -46,7 +48,7 @@ function harness(
     node: el("div"),
     ask: async (request) => {
       asked.push(request);
-      return options.confirm ?? true;
+      return options.ask === undefined ? (options.confirm ?? true) : options.ask(request);
     },
     dismiss: () => undefined,
   };
@@ -171,6 +173,35 @@ describe("scripts", () => {
     expect(h.query).not.toHaveBeenCalled();
     expect(h.notice()).toBeDefined();
     expect(h.editor.selectionStart).toBeGreaterThanOrEqual(10);
+  });
+});
+
+describe("statements the parser entry cannot describe", () => {
+  const native = { extra: { describeCatalog: async () => ({}) } };
+
+  it.each([
+    "DROP TYPE mood",
+    "DROP SEQUENCE order_number",
+    "ALTER TABLE people ALTER COLUMN score SET NOT NULL",
+    "-- widen it\nALTER TABLE people ALTER COLUMN score DROP DEFAULT",
+    "CREATE SEQUENCE invoice_number START WITH 1000",
+  ])("rereads the catalog after %s", async (sql) => {
+    // Without a name for the change, the console goes by the verb.
+    expect(() => classifyStatement(sql)).toThrow();
+    const h = harness(native);
+    await h.view.runQuery(sql);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.onCatalogChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the catalog alone after a write", async () => {
+    const sql =
+      "MERGE INTO people USING changes ON people.id = changes.id WHEN MATCHED THEN DO NOTHING";
+    expect(() => classifyStatement(sql)).toThrow();
+    const h = harness(native);
+    await h.view.runQuery(sql);
+    expect(h.execute).toHaveBeenCalledTimes(1);
+    expect(h.onCatalogChange).not.toHaveBeenCalled();
   });
 });
 
@@ -340,5 +371,100 @@ describe("copy and download", () => {
     expect(queryCursor).toHaveBeenCalledWith("SELECT * FROM t");
     expect(created[0]).toBe("id\n0\n1\n0\n1\n");
     expect(h.status()).toBe("saved 4 rows");
+  });
+});
+
+describe("live query limits, downloads, and destroy lifecycle", () => {
+  it("follows a SELECT with its own LIMIT as written, never with a second LIMIT", async () => {
+    const subscribe = vi.fn(async () => ({ close: vi.fn() }));
+    const h = harness({ extra: { liveQueries: () => ({ subscribe, close: vi.fn() }) } });
+    const live = [...h.view.node.querySelectorAll("button")].find((b) => b.textContent === "Live");
+    live?.click();
+    await h.view.runQuery("SELECT * FROM t LIMIT 5");
+    await settled();
+    expect(subscribe).toHaveBeenCalledWith("SELECT * FROM t LIMIT 5", expect.anything());
+    h.view.destroy();
+  });
+
+  it("downloads batches whose first field holds a quoted newline intact, header once", async () => {
+    const batch = (ids: string[]): QueryResult => ({
+      columns: ["note"],
+      columnDomains: [null],
+      rows: ids.map((note) => ({ note })),
+    });
+    // The second batch's first field contains a newline: cutting its "header" at the first
+    // newline used to drop half of that field.
+    const batches = [batch(["a"]), batch(["line one\nline two", "b"])];
+    const queryCursor = vi.fn(async function* () {
+      for (const next of batches) yield next;
+    });
+    let blob: Blob | undefined;
+    URL.createObjectURL = vi.fn((made: Blob) => {
+      blob = made;
+      return "blob:x";
+    });
+    URL.revokeObjectURL = vi.fn();
+    const h = harness({
+      rows: (sql) => result(sql.includes("LIMIT") ? rowCap + 1 : 0),
+      extra: { queryCursor },
+    });
+    await h.view.runQuery("SELECT * FROM t");
+    const download = [...h.view.node.querySelectorAll("button")].find(
+      (b) => b.textContent === "Download CSV",
+    );
+    download?.click();
+    download?.click(); // re-entrant: one read only
+    await settled();
+    expect(queryCursor).toHaveBeenCalledTimes(1);
+    expect(await blob?.text()).toBe('note\na\n"line one\nline two"\nb\n');
+    expect(h.status()).toBe("saved 3 rows");
+  });
+
+  it("stops reading and saves nothing when the panel closes during a download", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let returned = false;
+    const queryCursor = vi.fn(async function* () {
+      try {
+        yield result(1);
+        await gate;
+        yield result(1);
+        yield result(1);
+      } finally {
+        returned = true;
+      }
+    });
+    const createObjectURL = vi.fn(() => "blob:x");
+    URL.createObjectURL = createObjectURL;
+    const h = harness({
+      rows: (sql) => result(sql.includes("LIMIT") ? rowCap + 1 : 0),
+      extra: { queryCursor },
+    });
+    await h.view.runQuery("SELECT * FROM t");
+    [...h.view.node.querySelectorAll("button")]
+      .find((b) => b.textContent === "Download CSV")
+      ?.click();
+    await settled();
+    h.view.destroy();
+    release();
+    await settled();
+    expect(returned).toBe(true);
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("runs nothing when the panel closes while a confirmation is open", async () => {
+    let answer!: (ok: boolean) => void;
+    const held = new Promise<boolean>((resolve) => {
+      answer = resolve;
+    });
+    const h = harness({ ask: () => held });
+    const running = h.view.runQuery("DELETE FROM t");
+    await until(() => h.asked.length === 1);
+    h.view.destroy();
+    answer(true);
+    await running;
+    expect(h.execute).not.toHaveBeenCalled();
   });
 });

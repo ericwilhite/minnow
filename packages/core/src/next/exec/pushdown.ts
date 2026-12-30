@@ -8,7 +8,7 @@
  * decoded values; that path does not prune by statistics.
  *
  * ## What is pushed down
- * A conjunct comparing one scan column with non-null constants, the shapes B2 compiles:
+ * A conjunct comparing one scan column with non-null constants, the shapes page pushdown compiles:
  * `col <op> literal` (either side), `col IN (literals)` and `col IS [NOT] NULL`, over types whose
  * constants have a stored form (integers, dates, times, timestamps, floats, NUMERIC, bool, text,
  * bytes, uuid) and, for text, under the C (byte-order) collation. Everything else is the
@@ -36,7 +36,7 @@ import { compileExpr, selectTrue, type CompileContext } from "./kernels/compile.
 import { int128At } from "../vector/int128.js";
 import type { Compiled } from "./kernels/vectors.js";
 import { isPromise } from "./pipeline.js";
-import type { ChunkPages, ColumnChunkRef } from "./scan.js";
+import type { ChunkPages } from "./scan.js";
 import { decodeInto, ColumnTarget } from "./column-target.js";
 
 /** `xs[i]`, which must exist. */
@@ -46,13 +46,13 @@ function at<T>(xs: readonly T[], i: number): T {
   return x;
 }
 
-// ── B2's predicate shapes (page/predicate.ts) ─────────────────────────────────────────────────
+// ── Page predicate shapes (page/predicate.ts) ────────────────────────────────────────────────
 
 export type { ColumnPredicate, DecimalConstant, PredicateConstant } from "../page/predicate.js";
 
 // ── Extraction ──────────────────────────────────────────────────────────────────────────────
 
-/** A conjunct pushed to one scan column: B2's form and the IR form (for the fallback). */
+/** A conjunct pushed to one scan column: the encoded-page form and the IR form (for the fallback). */
 export interface PushedPredicate {
   /** Scan output column it tests. */
   readonly column: number;
@@ -368,6 +368,9 @@ export function hasResidualFilter(
   }
 }
 
+/** Pushed predicates of one scan. Each holds buffers of its own; the rest run as one condition. */
+const MAX_PUSHED = 32;
+
 /** Splits a scan filter's conjuncts into pushed predicates and the residual. */
 export function splitFilter(
   filter: ScalarExpr | null,
@@ -379,7 +382,7 @@ export function splitFilter(
   const pushed: PushedPredicate[] = [];
   const rest: ScalarExpr[] = [];
   for (const conjunct of all) {
-    const p = pushable(conjunct, types, params);
+    const p = pushed.length === MAX_PUSHED ? null : pushable(conjunct, types, params);
     if (p === null) rest.push(conjunct);
     else pushed.push(p);
   }
@@ -400,7 +403,7 @@ function flatten(expr: ScalarExpr): ScalarExpr[] {
 
 /** One pushed predicate over one column chunk. */
 export interface PushedColumn {
-  /** Evaluated on encoded pages (B2), or on decoded values (the fallback). */
+  /** Evaluated on encoded pages, or on decoded values (the fallback). */
   readonly encoded: boolean;
   /** True when evaluating this predicate over an out-of-line varlen row needs `loadValues`. */
   readonly needsLargeValues?: boolean;
@@ -434,14 +437,13 @@ export function loadProfiled(
 }
 
 /**
- * The pushed predicate over a chunk: B2's encoded-page evaluation (`ChunkPages.compilePredicate`
+ * The pushed predicate over a chunk: encoded-page evaluation (`ChunkPages.compilePredicate`
  * and the calls after it, `chunkMayMatch` for the group), or, when it does not push the predicate
  * down for this chunk (it returns null: interval, json, arrays, mixed-scale decimals, enum order)
  * or `encoded` is false (tests), the decoded fallback.
  */
 export function pushedColumn(
   pages: ChunkPages,
-  _chunk: ColumnChunkRef,
   pushed: PushedPredicate,
   fallback: CompiledFallback,
   encoded = true,
@@ -485,7 +487,7 @@ function needsLargeValues(compiled: CompiledPredicate): boolean {
   return !notEqual;
 }
 
-/** B2's pushdown on encoded pages. */
+/** Pushdown on encoded pages. */
 class EncodedColumn implements PushedColumn {
   readonly encoded = true;
   readonly needsLargeValues: boolean;
@@ -545,15 +547,19 @@ class EncodedColumn implements PushedColumn {
 /** A pushed predicate compiled once with the executor's kernels (over column 0). */
 export class CompiledFallback {
   readonly predicate: Compiled;
-  readonly target: ColumnTarget;
   readonly selection = { rows: new Uint16Array(0), count: 0 };
   readonly #out: { rows: Uint16Array; count: number };
-  constructor(pushed: PushedPredicate, type: PhysicalType, context: CompileContext) {
+  constructor(
+    pushed: PushedPredicate,
+    type: PhysicalType,
+    context: CompileContext,
+    /** Where the column is decoded. A decode is read before the next, so predicates share it. */
+    readonly target: ColumnTarget,
+  ) {
     this.predicate = compileExpr(pushed.expr, { ...context, input: [type] });
     const capacity = context.arena.capacity;
     context.arena.take(2 * capacity);
     this.#out = { rows: new Uint16Array(capacity), count: 0 };
-    this.target = new ColumnTarget(type, capacity, context.arena);
   }
   /** Slots of `vector` (a batch of `length` rows) where the predicate is true. */
   evaluate(vector: Vector, length: number): { rows: Uint16Array; count: number } {

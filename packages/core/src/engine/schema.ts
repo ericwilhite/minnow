@@ -1,12 +1,9 @@
 import { copyDate, dateMilliseconds } from "../date-value.js";
-import { quoteSqlIdentifier } from "./sql-quote.js";
 import {
   validateEnumValues,
   validateSqlDomain,
   type ColumnDefault,
   type SqlDomain,
-  type TableColumnRecord,
-  type TableRecord,
 } from "../storage/types.js";
 import {
   normalizeNativeValue,
@@ -15,13 +12,8 @@ import {
   validateLegacyColumnValue,
   validateSchemaName,
   validateTableMetadata,
-  wireColumnFromState,
 } from "./schema-table-core.js";
-import type { ComparisonOperator } from "../plan/model.js";
-import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
-import type { DatabaseRow, DeleteBatchInput, UpdateBatchInput, UpsertOptions } from "./database.js";
-import type { QueryParameter, QueryValue } from "./query.js";
 import {
   coerceMigrationBackfill,
   planNativeSchema,
@@ -39,8 +31,8 @@ import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.j
  *
  * Nothing here parses SQL, so declaring tables on the main thread does not ship the compiler. The
  * engine checks the CHECK, DEFAULT, and generated expressions a declaration carries when
- * `migrate()` runs (see `schema-expressions.ts`), and the catalog it publishes lists the columns
- * each stored expression reads, which is what planning consults.
+ * `migrate()` runs, and the catalog it publishes lists the columns each stored expression reads,
+ * which is what planning consults.
  */
 
 export type SchemaColumnType = "boolean" | "number" | "string" | "datetime";
@@ -82,7 +74,7 @@ export interface TableIndex<TColumnName extends string = string> {
 }
 
 /** Normalized column specification inside a planned secondary-index migration step. */
-export interface NormalizedTableIndexColumn {
+interface NormalizedTableIndexColumn {
   readonly name: string;
   readonly direction: "asc" | "desc";
   readonly nulls?: "first" | "last";
@@ -109,7 +101,7 @@ export interface TableForeignKey<TColumnName extends string = string> {
  * The constraint name `migrate()` gives a declared relation. It matches the name the SQL parser
  * derives for an unnamed inline REFERENCES, so a table built either way has the same catalog.
  */
-export function foreignKeyName(tableName: string, columnName: string): string {
+function foreignKeyName(tableName: string, columnName: string): string {
   return `${tableName}_${columnName}_fkey`;
 }
 
@@ -140,6 +132,7 @@ export interface ColumnBuilder<
   TInput extends SchemaValue = TValue,
   TDomain extends SqlDomain["kind"] | undefined = undefined,
   TGenerated extends boolean = false,
+  TInteger extends boolean = boolean,
 > {
   readonly kind: "column";
   readonly type: SchemaColumnType;
@@ -154,16 +147,20 @@ export interface ColumnBuilder<
     readonly domain: TDomain;
     readonly generated: TGenerated;
   };
-  /** True for exact SQL integer columns; ordinary number columns use Float64 semantics. */
-  readonly integer: boolean;
-  /** Exact 1.0 SQL column width/type when narrowed beyond the 0.x base family. */
+  /**
+   * True for exact SQL integer columns; ordinary number columns use Float64 semantics. The type is
+   * the literal `true` for a SMALLINT, INTEGER or BIGINT column, so an adapter can tell the two
+   * apart: AVG over an integer is NUMERIC.
+   */
+  readonly integer: TInteger;
+  /** The SQL type's exact name, when `type` alone does not give it. */
   readonly declaredTypeName?: SchemaDeclaredType;
   /** Logical SQL semantics layered over the stable string storage encoding. */
   readonly sqlDomain?: SqlDomain;
   /** Present on `column.timestamp()`: a datetime whose SQL text carries no time zone. */
   readonly withoutTimeZone?: true;
   readonly defaultSpec?: ColumnDefault;
-  /** Literal default for 1.0 native value types (`bigint`, `bytea`) that 0.x `ColumnDefault` cannot hold. */
+  /** A literal default of a type `ColumnDefault` cannot hold (`bigint`, `bytea`). */
   readonly nativeDefaultValue?: bigint | Uint8Array;
   readonly generatedSpec?: { readonly kind: "stored"; readonly sql: string };
   /** Present on `column.enum()` builders: the closed set of values writes must draw from. */
@@ -176,15 +173,24 @@ export interface ColumnBuilder<
   readonly renamedFromName?: string;
   readonly reference?: ColumnReferenceSpec;
   /** Marks the column nullable; inserts may omit it and reads may return null. */
-  nullable(): ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  nullable(): ColumnBuilder<
+    TValue,
+    true,
+    TUnique,
+    THasDefault,
+    TInput,
+    TDomain,
+    TGenerated,
+    TInteger
+  >;
   /** Marks the table's unique key; exactly one non-nullable column may carry it. */
   unique(
-    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>,
-  ): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated>;
+    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
+  ): ColumnBuilder<TValue, TNullable, true, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /** Declares this column as the rename target of an existing catalog column. */
   renamedFrom(
     name: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /**
    * What rows written before this column existed read as, instead of NULL. Giving one is what
    * makes adding a non-nullable column possible: no stored byte is rewritten, and reads
@@ -195,9 +201,9 @@ export interface ColumnBuilder<
    * disagreeing. It cannot derive from other columns; that would need a value per row.
    */
   backfill(
-    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<TValue, false, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
     value: TInput | (() => TInput),
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a FOREIGN KEY onto another table's unique key. `migrate()` creates it as a real
    * constraint, so a write naming a parent row that does not exist is rejected — the same
@@ -206,23 +212,32 @@ export interface ColumnBuilder<
    * `onDelete` defaults to `"restrict"`. `"set null"` requires a nullable column.
    */
   references(
-    this: ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<
+      TValue,
+      TNullable,
+      TUnique,
+      THasDefault,
+      TInput,
+      TDomain,
+      TGenerated,
+      TInteger
+    >,
     table: string,
     column: string,
     options?:
       | { onDelete?: Exclude<ReferentialAction, "set null">; enforced?: true }
       | { enforced: false; onDelete?: never },
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   references(
-    this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated>,
+    this: ColumnBuilder<TValue, true, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>,
     table: string,
     column: string,
     options: { onDelete: "set null"; enforced?: true },
-  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, THasDefault, TInput, TDomain, TGenerated, TInteger>;
   /** Declares a literal SQL default. Omission or SQL `DEFAULT` invokes it; NULL does not. */
   default(
     value: TInput,
-  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a variable-free SQL default expression, such as `CURRENT_TIMESTAMP`,
    * `gen_random_uuid()`, or `nextval('orders_id_seq')`. The engine parses and type-checks it
@@ -230,14 +245,14 @@ export interface ColumnBuilder<
    */
   defaultSql(
     sql: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>;
   /**
    * Declares a stored expression over sibling columns. Callers never insert or update it. The
    * engine checks the expression when `migrate()` runs, before the catalog changes.
    */
   generatedSql(
     sql: string,
-  ): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true>;
+  ): ColumnBuilder<TValue, TNullable, TUnique, false, TInput, TDomain, true, TInteger>;
   /**
    * Generates monotonically increasing integers for omitted or SQL `DEFAULT` slots from a persistent
    * per-table counter that is atomic across tabs. Explicit values are allowed and bump the
@@ -245,16 +260,23 @@ export interface ColumnBuilder<
    */
   autoIncrement: TValue extends number | bigint
     ? (
-        this: ColumnBuilder<TValue, false, true, THasDefault, TInput, TDomain, TGenerated>,
-      ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated>
+        this: ColumnBuilder<
+          TValue,
+          false,
+          true,
+          THasDefault,
+          TInput,
+          TDomain,
+          TGenerated,
+          TInteger
+        >,
+      ) => ColumnBuilder<TValue, TNullable, TUnique, true, TInput, TDomain, TGenerated, TInteger>
     : never;
 }
 
-export type SqlDomainKind = SqlDomain["kind"];
-
 type LegacySchemaValue = boolean | number | string | Date;
 type NativeSchemaValue = bigint | Uint8Array;
-export type SchemaValue = LegacySchemaValue | NativeSchemaValue;
+export type SchemaValue = LegacySchemaValue | NativeSchemaValue | ReadonlyArray<SchemaValue | null>;
 
 /**
  * Metadata shared by every concrete ColumnBuilder. Schema collections need an existential
@@ -330,6 +352,7 @@ function createColumn<
   TInput extends SchemaValue = TValue,
   TDomain extends SqlDomain["kind"] | undefined = undefined,
   TGenerated extends boolean = false,
+  TInteger extends boolean = boolean,
 >(
   type: TType,
   state: {
@@ -348,7 +371,7 @@ function createColumn<
     backfillValue?: LegacySchemaValue | (() => LegacySchemaValue);
     nativeBackfillValue?: bigint | Uint8Array | (() => bigint | number | Uint8Array);
   } = {},
-): ColumnBuilder<TValue, false, false, false, TInput, TDomain, TGenerated> {
+): ColumnBuilder<TValue, false, false, false, TInput, TDomain, TGenerated, TInteger> {
   const base = {
     kind: "column" as const,
     type,
@@ -357,7 +380,7 @@ function createColumn<
     hasDefault: (state.defaultSpec !== undefined ||
       state.nativeDefaultValue !== undefined) as false,
     isGenerated: (state.generatedSpec !== undefined) as TGenerated,
-    integer: state.integer ?? false,
+    integer: (state.integer ?? false) as TInteger,
     ...(state.declaredTypeName === undefined ? {} : { declaredTypeName: state.declaredTypeName }),
     ...(state.sqlDomain === undefined ? {} : { sqlDomain: state.sqlDomain }),
     ...(state.withoutTimeZone === true ? { withoutTimeZone: true as const } : {}),
@@ -382,18 +405,36 @@ function createColumn<
   return {
     ...base,
     nullable: () =>
-      createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         isNullable: true,
-      }) as unknown as ColumnBuilder<TValue, true, false, false, TInput, TDomain, TGenerated>,
+      }) as unknown as ColumnBuilder<
+        TValue,
+        true,
+        false,
+        false,
+        TInput,
+        TDomain,
+        TGenerated,
+        TInteger
+      >,
     unique: () =>
-      createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         isUnique: true,
-      }) as unknown as ColumnBuilder<TValue, false, true, false, TInput, TDomain, TGenerated>,
+      }) as unknown as ColumnBuilder<
+        TValue,
+        false,
+        true,
+        false,
+        TInput,
+        TDomain,
+        TGenerated,
+        TInteger
+      >,
     renamedFrom: (name: string) => {
       validateSchemaName(name, "Rename source");
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         renamedFromName: name,
       });
@@ -405,12 +446,12 @@ function createColumn<
           typeof value === "function"
             ? (value as () => bigint | number | Uint8Array)
             : normalizeNativeValue(d, value, `${d.toUpperCase()} backfill`);
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
           ...state,
           nativeBackfillValue: next,
         });
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         backfillValue: value as LegacySchemaValue | (() => LegacySchemaValue),
       });
@@ -425,7 +466,7 @@ function createColumn<
       if (options.enforced === false && options.onDelete !== undefined) {
         throw new TypeError("An informational FOREIGN KEY cannot declare ON DELETE behavior");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         reference: {
           table,
@@ -438,13 +479,13 @@ function createColumn<
     default: ((value: unknown) => {
       const d = state.declaredTypeName;
       if (d === "bigint" || d === "bytea") {
-        return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+        return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
           ...state,
           defaultSpec: undefined,
           nativeDefaultValue: normalizeNativeValue(d, value, `${d.toUpperCase()} default literal`),
         });
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: defaultSpecFromArg(type, value, state.sqlDomain, d),
@@ -456,14 +497,15 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["default"],
     defaultSql: ((sql: string) => {
       const expression = sql.trim();
       if (expression.length === 0 || expression !== sql) {
         throw new TypeError("Default SQL must be a trimmed non-empty expression");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: { kind: "expression", sql: expression },
@@ -475,7 +517,8 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["defaultSql"],
     generatedSql: (sql: string) => {
       const expression = sql.trim();
@@ -485,7 +528,7 @@ function createColumn<
       if (state.defaultSpec !== undefined || state.nativeDefaultValue !== undefined) {
         throw new TypeError("A generated column cannot also have a default");
       }
-      return createColumn<TType, TValue, TInput, TDomain, true>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, true, TInteger>(type, {
         ...state,
         generatedSpec: { kind: "stored", sql: expression },
       });
@@ -497,7 +540,7 @@ function createColumn<
       if (state.declaredTypeName === "real") {
         throw new TypeError("Auto-increment cannot be used on a REAL column");
       }
-      return createColumn<TType, TValue, TInput, TDomain, TGenerated>(type, {
+      return createColumn<TType, TValue, TInput, TDomain, TGenerated, TInteger>(type, {
         ...state,
         nativeDefaultValue: undefined,
         defaultSpec: { kind: "autoincrement" },
@@ -509,34 +552,72 @@ function createColumn<
       false,
       TInput,
       TDomain,
-      TGenerated
+      TGenerated,
+      TInteger
     >["autoIncrement"],
   };
 }
 
-/** Rebuilds a fluent column from structured-clone-safe metadata. */
-export function columnFromState(
-  state: Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
-    Partial<
-      Pick<
-        AnyColumn,
-        | "integer"
-        | "declaredTypeName"
-        | "sqlDomain"
-        | "withoutTimeZone"
-        | "renamedFromName"
-        | "reference"
-        | "defaultSpec"
-        | "nativeDefaultValue"
-        | "generatedSpec"
-        | "enumValues"
-        | "backfillValue"
-        | "nativeBackfillValue"
-      >
-    >,
-): AnyColumn {
-  const data = wireColumnFromState(state);
-  return createColumn(data.type, data);
+/** Maps a declared SQL array element type name to its 1.0 JavaScript element type. */
+export type ArrayElementValue<TElement extends string> =
+  Lowercase<TElement> extends
+    | "text"
+    | "varchar"
+    | "char"
+    | "character varying"
+    | "uuid"
+    | "numeric"
+    | "decimal"
+    | "json"
+    | "jsonb"
+    | "date"
+    | "time"
+    | "interval"
+    | "timestamp"
+    | "timestamptz"
+    | "timestamp with time zone"
+    | "timestamp without time zone"
+    ? string
+    : Lowercase<TElement> extends
+          | "int"
+          | "int2"
+          | "int4"
+          | "smallint"
+          | "integer"
+          | "real"
+          | "float4"
+          | "double precision"
+          | "float8"
+      ? number
+      : Lowercase<TElement> extends "bigint" | "int8"
+        ? bigint
+        : Lowercase<TElement> extends "boolean" | "bool"
+          ? boolean
+          : Lowercase<TElement> extends "bytea"
+            ? Uint8Array
+            : SchemaValue;
+
+/**
+ * Rejects a `column.array()` value with more dimensions than its type: `column.array("integer")`
+ * selects as `Array<number | null>`, so a nested array (`[[1, 2], [3, 4]]`, which SQL stores as a
+ * two-dimensional array) would break that type. An element type that is itself an array
+ * (`"integer[]"`) infers any schema value and is left to SQL. Non-array values pass through.
+ */
+export function validateArrayColumnValue(
+  definition: AnyColumn,
+  value: unknown,
+  context: string,
+): void {
+  const domain = definition.sqlDomain;
+  if (domain?.kind !== "array" || !Array.isArray(value) || domain.element.endsWith("]")) return;
+  for (const item of value as readonly unknown[]) {
+    if (Array.isArray(item)) {
+      throw new TypeError(
+        `${context} is a multidimensional array, but column.array("${domain.element}") ` +
+          `values are one-dimensional`,
+      );
+    }
+  }
 }
 
 export const column = {
@@ -548,18 +629,19 @@ export const column = {
   real: () => createColumn<"number", number, number>("number", { declaredTypeName: "real" }),
   /** 16-bit signed SQL `SMALLINT` / `INT2` (-32768..32767). */
   smallint: () =>
-    createColumn<"number", number, number>("number", {
+    createColumn<"number", number, number, undefined, false, true>("number", {
       integer: true,
       declaredTypeName: "smallint",
     }),
-  /** Exact 32-bit SQL `INTEGER` / `INT4` (0.x safe-integer semantics). */
-  integer: () => createColumn("number", { integer: true }),
+  /** Exact 32-bit SQL `INTEGER` / `INT4`. */
+  integer: () =>
+    createColumn<"number", number, number, undefined, false, true>("number", { integer: true }),
   /**
    * 64-bit signed SQL `BIGINT` / `INT8`. Selects return JS `bigint`; inputs accept `bigint` or
    * safe-integer `number`.
    */
   bigint: () =>
-    createColumn<"number", bigint, bigint | number>("number", {
+    createColumn<"number", bigint, bigint | number, undefined, false, true>("number", {
       integer: true,
       declaredTypeName: "bigint",
     }),
@@ -611,9 +693,14 @@ export const column = {
     createColumn<"string", string, string, "interval">("string", {
       sqlDomain: { kind: "interval" },
     }),
-  /** JSON array text at the JavaScript boundary, with the SQL element type retained in metadata. */
-  array: (element: string) =>
-    createColumn<"string", string, string, "array">("string", {
+  /** Native JavaScript array at the 1.0 boundary, with the SQL element type retained in metadata. */
+  array: <const TElement extends string>(element: TElement) =>
+    createColumn<
+      "string",
+      Array<ArrayElementValue<TElement> | null>,
+      ReadonlyArray<ArrayElementValue<TElement> | null>,
+      "array"
+    >("string", {
       sqlDomain: validateSqlDomain({ kind: "array", element }, "array column"),
     }),
   /** A named SQL enum domain, distinct from the lightweight `column.enum()` restriction. */
@@ -757,6 +844,7 @@ export function table(
             continue;
           }
           try {
+            validateArrayColumnValue(definition, columnValue, `${name}.${columnName}`);
             validateDeclaredColumnValue(definition, columnValue, `${name}.${columnName}`, "Value");
           } catch (error) {
             const message =
@@ -1073,22 +1161,7 @@ export type InferUpdateChanges<TTable extends AnyTable> = {
 /** The bound every schema type parameter carries. */
 export type AnySchema = SchemaDefinition<readonly AnyTable[]>;
 
-/**
- * The schema type parameter's default: no declaration, so the batch API addresses tables by
- * plain string. It is `any` rather than `AnySchema` so that a database declared against a schema
- * remains assignable to the undeclared class — `MinnowDatabase<typeof mine>` is a
- * `MinnowDatabase` — which no ordinary type argument can express once table names are checked.
- * Every type below resolves to its erased branch for it, so nothing else about it is `any`.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type UntypedSchema = any;
-
 type SchemaTable<TSchema extends AnySchema> = TSchema["tables"][number];
-
-/** True when the schema carries no literal table names — the untyped default. */
-type ErasedSchema<TSchema extends AnySchema> = string extends SchemaTable<TSchema>["name"]
-  ? true
-  : false;
 
 /** The declared table names; `string` for an untyped database. */
 export type TableName<TSchema extends AnySchema> = SchemaTable<TSchema>["name"];
@@ -1098,135 +1171,6 @@ export type TableOf<TSchema extends AnySchema, TName extends TableName<TSchema>>
   SchemaTable<TSchema>,
   { readonly name: TName }
 >;
-
-/** A declared table's column names; `string` for an untyped database. */
-export type BatchColumnName<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? string : keyof TableOf<TSchema, TName>["columns"] & string;
-
-type BatchColumnValue<TColumn extends AnyColumn> = Extract<ColumnValue<TColumn>, BatchValue>;
-type BatchColumnInputValue<TColumn extends AnyColumn> = Extract<
-  ColumnInputValue<TColumn>,
-  BatchValue
->;
-
-type LegacyBatchInsertRow<TTable extends AnyTable> = {
-  [K in RequiredInsertKeys<TTable>]: BatchColumnInputValue<TTable["columns"][K]>;
-} & {
-  [K in OptionalInsertKeys<TTable>]?: BatchColumnInputValue<TTable["columns"][K]>;
-};
-
-type LegacyBatchReadRow<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"]]: BatchColumnValue<TTable["columns"][K]>;
-};
-
-type LegacyBatchUpdateChanges<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"] as K extends GeneratedKeys<TTable> ? never : K]?:
-    BatchColumnInputValue<TTable["columns"][K]> | undefined;
-};
-
-/** The columnar form of `InferInsertRow`: one vector per column, optional where the row is. */
-export interface ColumnarInsertBatch<TTable extends AnyTable> {
-  readonly columns: {
-    readonly [K in RequiredInsertKeys<TTable>]: ReadonlyArray<
-      BatchColumnInputValue<TTable["columns"][K]>
-    >;
-  } & {
-    readonly [K in OptionalInsertKeys<TTable>]?: ReadonlyArray<
-      BatchColumnInputValue<TTable["columns"][K]>
-    >;
-  };
-  /** Per row, whether the column was omitted (takes its default) rather than set to NULL. */
-  readonly omitted?: Partial<Readonly<Record<OptionalInsertKeys<TTable>, readonly boolean[]>>>;
-  readonly rowCount?: number;
-}
-
-/** What `insertBatch` and `upsertBatch` accept for one table: typed rows, or a typed columnar batch. */
-export type BatchInsertInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? InsertBatchInput
-    : | ReadonlyArray<LegacyBatchInsertRow<TableOf<TSchema, TName>>>
-      | ColumnarInsertBatch<TableOf<TSchema, TName>>;
-
-/** One row for `insert`, `upsert`, or a buffered writer's `add`. */
-export type BatchInsertRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? BatchRow : LegacyBatchInsertRow<TableOf<TSchema, TName>>;
-
-/** What `readTable` returns per row. */
-export type BatchReadRow<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true ? DatabaseRow : LegacyBatchReadRow<TableOf<TSchema, TName>>;
-
-/**
- * The key a batch write addresses a row by: the `.unique()` column or a one-column table-level
- * primary key. A composite primary key is addressed through its hidden locator, which the batch
- * API does not expose, so those tables get `never` here and are written through SQL instead.
- */
-type BatchKey<TTable extends AnyTable> = TTable["primaryKey"] extends readonly [
-  unknown,
-  unknown,
-  ...unknown[],
-]
-  ? never
-  : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
-    ? NonNullable<BatchColumnValue<TTable["columns"][TOnly]>>
-    : NonNullable<Extract<ScalarUniqueKeyValue<TTable>, BatchValue>>;
-
-/** One key value for `update` and `delete`. */
-export type BatchKeyValue<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? Exclude<BatchValue, null>
-    : BatchKey<TableOf<TSchema, TName>>;
-
-/** The changes object `update` takes: every non-generated column, each optional. */
-export type BatchUpdateChanges<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? Readonly<Record<string, BatchValue>>
-    : LegacyBatchUpdateChanges<TableOf<TSchema, TName>>;
-
-/** What `updateBatch` takes: typed keys and one vector per changed column. */
-export type BatchUpdateInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? UpdateBatchInput
-    : {
-        readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>>;
-        readonly changes: {
-          readonly [K in keyof LegacyBatchUpdateChanges<TableOf<TSchema, TName>>]?: ReadonlyArray<
-            Exclude<LegacyBatchUpdateChanges<TableOf<TSchema, TName>>[K], undefined>
-          >;
-        };
-      };
-
-/** What `deleteBatch` takes. */
-export type BatchDeleteInput<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? DeleteBatchInput
-    : { readonly keys: ReadonlyArray<BatchKey<TableOf<TSchema, TName>>> };
-
-/** A `conflictWhere` guard whose `value` follows the column it names. */
-export type BatchConflictWhere<TTable extends AnyTable> = {
-  [K in keyof TTable["columns"] & string]: {
-    readonly column: K;
-    readonly operator: ComparisonOperator;
-    readonly value: BatchColumnInputValue<TTable["columns"][K]>;
-  };
-}[keyof TTable["columns"] & string];
-
-/** `upsertBatch`/`upsert` options, with the guard typed against the table. */
-export type BatchUpsertOptions<TSchema extends AnySchema, TName extends TableName<TSchema>> =
-  ErasedSchema<TSchema> extends true
-    ? UpsertOptions
-    : { readonly conflictWhere?: BatchConflictWhere<TableOf<TSchema, TName>> };
-
-/** `readTable` options; naming `columns` narrows the returned rows to those columns. */
-export interface BatchReadOptions<
-  TSchema extends AnySchema,
-  TName extends TableName<TSchema>,
-  TColumns extends ReadonlyArray<BatchColumnName<TSchema, TName>> = ReadonlyArray<
-    BatchColumnName<TSchema, TName>
-  >,
-> {
-  readonly version?: number;
-  readonly columns?: TColumns;
-}
 
 // --- Migration planning -------------------------------------------------------------------------
 
@@ -1394,50 +1338,57 @@ export function isDestructiveStep(
   return step.kind === "drop-column" || step.kind === "drop-table" || step.kind === "drop-index";
 }
 
+/** A column that a key, an index, a CHECK or a generated column still uses cannot go or be renamed. */
+export class ColumnInUseError extends TypeError {}
+
 /**
  * A column can stop being projected without rewriting anything, but not while something else in
  * the catalog still points at it. Each of these would leave a constraint or key referring to a
  * column no longer there, so the drop is refused rather than silently invalidating them.
  */
-export function assertColumnDroppable(record: CatalogTable, column: CatalogColumn): void {
+function assertColumnDroppable(record: CatalogTable, column: CatalogColumn): void {
   const where = `${record.name}.${column.name}`;
   if (
     record.uniqueKeyColumnId === column.id ||
     (record.primaryKeyColumnIds ?? []).includes(column.id)
   ) {
-    throw new TypeError(
+    throw new ColumnInUseError(
       `The unique key cannot be dropped: ${where}. Unique-key changes need the table recreated.`,
     );
   }
   for (const key of record.foreignKeys) {
     if (key.columns.includes(column.name)) {
-      throw new TypeError(`FOREIGN KEY ${key.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`FOREIGN KEY ${key.name} still uses this column: ${where}`);
     }
   }
   for (const index of record.indexes ?? []) {
     if (index.columns.some(({ name }) => name === column.name)) {
-      throw new TypeError(`Index ${index.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`Index ${index.name} still uses this column: ${where}`);
     }
   }
   for (const check of record.checks) {
     // A check whose columns the catalog cannot list is not a licence to drop what it names.
     if (check.columns === undefined) {
-      throw new TypeError(`CHECK ${check.name} cannot be re-read, so ${where} is not droppable`);
+      throw new ColumnInUseError(
+        `CHECK ${check.name} cannot be re-read, so ${where} is not droppable`,
+      );
     }
     if (check.columns.includes(column.name)) {
-      throw new TypeError(`CHECK ${check.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(`CHECK ${check.name} still uses this column: ${where}`);
     }
   }
   for (const dependent of record.columns) {
     const generated = dependent.generatedValue;
     if (generated === undefined) continue;
     if (generated.columns === undefined) {
-      throw new TypeError(
+      throw new ColumnInUseError(
         `Generated column ${dependent.name} cannot be re-read, so ${where} is not droppable`,
       );
     }
     if (generated.columns.includes(column.name)) {
-      throw new TypeError(`Generated column ${dependent.name} still uses this column: ${where}`);
+      throw new ColumnInUseError(
+        `Generated column ${dependent.name} still uses this column: ${where}`,
+      );
     }
   }
 }
@@ -1453,28 +1404,30 @@ function assertColumnRenamable(
       const usesChild = owner.name === record.name && key.columns.includes(column.name);
       const usesParent = key.parentTable === record.name && key.parentColumns.includes(column.name);
       if (usesChild || usesParent) {
-        throw new TypeError(`FOREIGN KEY ${key.name} prevents renaming ${where}`);
+        throw new ColumnInUseError(`FOREIGN KEY ${key.name} prevents renaming ${where}`);
       }
     }
   }
   for (const check of record.checks) {
     if (check.columns === undefined) {
-      throw new TypeError(`CHECK ${check.name} cannot be re-read, so ${where} cannot be renamed`);
+      throw new ColumnInUseError(
+        `CHECK ${check.name} cannot be re-read, so ${where} cannot be renamed`,
+      );
     }
     if (check.columns.includes(column.name)) {
-      throw new TypeError(`CHECK ${check.name} prevents renaming ${where}`);
+      throw new ColumnInUseError(`CHECK ${check.name} prevents renaming ${where}`);
     }
   }
   for (const dependent of record.columns) {
     const generated = dependent.generatedValue;
     if (generated === undefined) continue;
     if (generated.columns === undefined) {
-      throw new TypeError(
+      throw new ColumnInUseError(
         `Generated column ${dependent.name} cannot be re-read, so ${where} cannot be renamed`,
       );
     }
     if (generated.columns.includes(column.name)) {
-      throw new TypeError(`Generated column ${dependent.name} prevents renaming ${where}`);
+      throw new ColumnInUseError(`Generated column ${dependent.name} prevents renaming ${where}`);
     }
   }
 }
@@ -1496,16 +1449,6 @@ function resolveBackfill(
     validateLegacyColumnValue(definition, value, "added column", "Backfill");
   }
   return value;
-}
-
-function storedBackfill(
-  definition: AnyColumn,
-  value: boolean | number | string | Date,
-): boolean | number | string | Date {
-  if (definition.sqlDomain === undefined) return value;
-  const normalized = normalizeSqlDomainValue(definition.sqlDomain, value);
-  if (normalized === null) throw new TypeError("A backfill cannot be NULL");
-  return normalized;
 }
 
 function backfillsEqual(left: unknown, right: unknown): boolean {
@@ -1541,10 +1484,10 @@ function planConstraintChanges(
   }): string =>
     `${key.columns.join(",")} -> ${key.parentTable}.` +
     `${key.parentColumns.join(",")} ON DELETE ${key.onDelete}` +
-    // Legacy DSL declarations omit ON UPDATE and keep row-identity follow. A native
-    // explicit action must not silently look identical to that managed declaration.
+    // A declaration without ON UPDATE follows its parent's rekey. An explicit action must not
+    // look the same as that.
     (key.onUpdate === undefined || key.onUpdate === "follow" ? "" : ` ON UPDATE ${key.onUpdate}`);
-  // The legacy schema DSL calls its blocking default RESTRICT. Preserve an existing
+  // The schema DSL calls its blocking default RESTRICT. Preserve an existing
   // SQL NO ACTION constraint rather than rewriting it just to change that alias.
   const comparableKey = (key: Parameters<typeof describeKey>[0]): string =>
     describeKey(key.onDelete === "no action" ? { ...key, onDelete: "restrict" } : key);
@@ -1821,8 +1764,9 @@ export function planMigration(
       nativeHooks?.checkDeclaredType(existing, columnDefinition, tableDefinition.name, columnName);
       if (
         (existing.integer === true) !== columnDefinition.integer ||
-        JSON.stringify(existing.sqlDomain ?? null) !==
-          JSON.stringify(columnDefinition.sqlDomain ?? null)
+        (JSON.stringify(existing.sqlDomain ?? null) !==
+          JSON.stringify(columnDefinition.sqlDomain ?? null) &&
+          nativeHooks?.sameArrayType(existing.sqlDomain, columnDefinition.sqlDomain) !== true)
       ) {
         throw new TypeError(`Column domains cannot change: ${tableDefinition.name}.${columnName}`);
       }
@@ -1837,13 +1781,29 @@ export function planMigration(
       }
       const existingBackfill = existing.nativeBackfill ?? existing.backfill;
       const definedBackfill =
-        columnDefinition.nativeBackfillValue ?? columnDefinition.backfillValue;
+        columnDefinition.nativeBackfillValue ??
+        columnDefinition.backfillValue ??
+        (!existing.backfillFromSql &&
+        existing.nullable &&
+        columnDefinition.isNullable &&
+        existingBackfill !== undefined
+          ? (columnDefinition.nativeDefaultValue ??
+            (columnDefinition.defaultSpec?.kind === "literal"
+              ? columnDefinition.defaultSpec.value
+              : undefined))
+          : undefined);
       if (existingBackfill === undefined && definedBackfill !== undefined) {
         throw new TypeError(
           `Backfills cannot be added after a column exists: ${tableDefinition.name}.${columnName}`,
         );
       }
-      if (existingBackfill !== undefined && definedBackfill === undefined) {
+      // A value that SQL's ADD COLUMN gave existing rows is not a backfill that a schema declared:
+      // a schema that names none removes nothing, whatever the column's default is by now.
+      if (
+        existingBackfill !== undefined &&
+        definedBackfill === undefined &&
+        !existing.backfillFromSql
+      ) {
         throw new TypeError(`Backfills cannot be removed: ${tableDefinition.name}.${columnName}`);
       }
       if (
@@ -2045,7 +2005,7 @@ export function planMigration(
   };
 }
 
-// --- Typed table handles ------------------------------------------------------------------------
+// --- Key value types --------------------------------------------------------------------------
 
 type ScalarUniqueKeyValue<TTable extends AnyTable> = {
   [K in keyof TTable["columns"]]: TTable["columns"][K]["isUnique"] extends true
@@ -2063,290 +2023,6 @@ export type PrimaryKeyValue<TTable extends AnyTable> = TTable["primaryKey"] exte
   : TTable["primaryKey"] extends readonly [infer TOnly extends keyof TTable["columns"]]
     ? ColumnValue<TTable["columns"][TOnly]>
     : DeclaredPrimaryKeyValue<TTable>;
-
-type ColumnArrays<TShape> = { [K in keyof TShape]: ReadonlyArray<TShape[K]> };
-
-interface TypedTableDatabase {
-  execute(sql: string, params?: readonly QueryParameter[]): Promise<unknown>;
-  query(
-    sql: string,
-    options?: { params?: readonly QueryParameter[] },
-  ): Promise<{ rows: Array<Record<string, unknown>> }>;
-}
-
-/**
- * A thin, fully typed SQL handle: inserts require every non-nullable column, updates exclude the
- * unique key, and reads return the complete inferred row shape. Every operation is rendered as
- * parameterized SQL and goes through the parser/planner/executor; this helper has no private
- * batch or table-read semantics that can drift from SQL.
- */
-export function typedTable<TTable extends AnyTable>(
-  database: TypedTableDatabase,
-  definition: TTable,
-): {
-  definition: TTable;
-  insert(rows: ReadonlyArray<InferInsertRow<TTable>>): Promise<unknown>;
-  upsert(rows: ReadonlyArray<InferInsertRow<TTable>>): Promise<unknown>;
-  update(input: {
-    keys: ReadonlyArray<PrimaryKeyValue<TTable>>;
-    changes: Partial<ColumnArrays<InferUpdateChanges<TTable>>>;
-  }): Promise<unknown>;
-  delete(input: { keys: ReadonlyArray<PrimaryKeyValue<TTable>> }): Promise<unknown>;
-  rows(): Promise<Array<InferRow<TTable>>>;
-} {
-  const columnNames = Object.keys(definition.columns);
-  const quote = quoteSqlIdentifier;
-  const scalarUniqueKey = Object.entries(definition.columns).find(
-    ([, columnDefinition]) => columnDefinition.isUnique,
-  )?.[0];
-  const keyColumns =
-    definition.primaryKey.length > 0
-      ? [...definition.primaryKey]
-      : scalarUniqueKey === undefined
-        ? []
-        : [scalarUniqueKey];
-  const normalizedRows = (
-    rows: ReadonlyArray<Record<string, unknown>>,
-  ): { names: string[]; rows: ReadonlyArray<Record<string, unknown>> } => {
-    if (rows.length === 0) throw new TypeError("A batch needs at least one row");
-    // Keep extra runtime keys in the SQL column list. TypeScript normally excludes them, but a
-    // cast or JavaScript caller must still get the engine's "column does not exist" error rather
-    // than having data silently discarded by this facade.
-    const names = new Set(columnNames);
-    for (const row of rows) for (const name of Object.keys(row)) names.add(name);
-    const ordered = [...names];
-    return { names: ordered, rows };
-  };
-  const insert = (
-    rows: ReadonlyArray<Record<string, unknown>>,
-    replace: boolean,
-  ): Promise<unknown> => {
-    const normalized = normalizedRows(rows);
-    const params: QueryValue[] = [];
-    const values = normalized.rows
-      .map((row) => {
-        const placeholders = normalized.names.map((name) => {
-          const value = row[name];
-          if (!Object.hasOwn(row, name) || value === undefined) return "DEFAULT";
-          params.push(value as QueryValue);
-          return `$${String(params.length)}`;
-        });
-        return `(${placeholders.join(", ")})`;
-      })
-      .join(", ");
-    let sql = `INSERT INTO ${quote(definition.name)} (${normalized.names.map(quote).join(", ")}) VALUES ${values}`;
-    if (replace) {
-      if (keyColumns.length === 0) {
-        throw new TypeError(`Upsert requires a unique key: ${definition.name}`);
-      }
-      sql += ` ON CONFLICT (${keyColumns.map(quote).join(", ")}) DO REPLACE`;
-    }
-    return database.execute(sql, params);
-  };
-  const requireUniqueKey = (operation: string): readonly string[] => {
-    if (keyColumns.length === 0) {
-      throw new TypeError(`${operation} requires a table with a unique key: ${definition.name}`);
-    }
-    return keyColumns;
-  };
-  const keyParts = (key: unknown): unknown[] => {
-    if (keyColumns.length === 1) return [key];
-    if (typeof key !== "object" || key === null) {
-      throw new TypeError(`Composite key for ${definition.name} must be an object`);
-    }
-    return keyColumns.map((name) => (key as Record<string, unknown>)[name]);
-  };
-  const keyToken = (value: unknown): string => {
-    const parts = keyParts(value);
-    return JSON.stringify(
-      parts.map((part) =>
-        part instanceof Date ? ["date", dateMilliseconds(part)] : [typeof part, String(part)],
-      ),
-    );
-  };
-  const assertKeys = (keys: readonly unknown[], operation: "update" | "delete"): void => {
-    if (keys.length === 0) throw new TypeError(`A ${operation} batch needs at least one key`);
-    const seen = new Set<string>();
-    for (const key of keys) {
-      if (keyParts(key).some((part) => part === undefined || part === null)) {
-        throw new TypeError(`Missing ${operation} key value for ${definition.name}`);
-      }
-      const token = keyToken(key);
-      if (seen.has(token))
-        throw new TypeError(`Duplicate key in ${operation} batch: ${String(key)}`);
-      seen.add(token);
-    }
-  };
-  return {
-    definition,
-    insert: (rows) => insert(rows, false),
-    upsert: (rows) => insert(rows, true),
-    update: (input) => {
-      const keys = requireUniqueKey("UPDATE");
-      assertKeys(input.keys, "update");
-      const assignments: string[] = [];
-      const params: QueryValue[] = [];
-      for (const [name, rawValues] of Object.entries(input.changes)) {
-        if (!(name in definition.columns)) {
-          // Render it anyway so SQL owns the public validation error.
-        }
-        const values = rawValues as readonly unknown[];
-        if (values.length !== input.keys.length) {
-          throw new TypeError(
-            `Update column ${name} has ${String(values.length)} values for ${String(input.keys.length)} keys`,
-          );
-        }
-        const branches: string[] = [];
-        values.forEach((value, index) => {
-          if (value === undefined) return;
-          const keyValue = input.keys[index];
-          if (keyValue === undefined) {
-            throw new TypeError(`Missing update key at position ${String(index)}`);
-          }
-          const conditions = keyParts(keyValue).map((part, keyIndex) => {
-            params.push(part as QueryValue);
-            return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-          });
-          params.push(value as QueryValue);
-          branches.push(`WHEN ${conditions.join(" AND ")} THEN $${String(params.length)}`);
-        });
-        if (branches.length > 0) {
-          assignments.push(`${quote(name)} = CASE ${branches.join(" ")} ELSE ${quote(name)} END`);
-        }
-      }
-      if (assignments.length === 0)
-        throw new TypeError("An update batch needs at least one change");
-      const predicates = input.keys.map((keyValue) => {
-        const conditions = keyParts(keyValue).map((part, keyIndex) => {
-          params.push(part as QueryValue);
-          return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-        });
-        return `(${conditions.join(" AND ")})`;
-      });
-      return database.execute(
-        `UPDATE ${quote(definition.name)} SET ${assignments.join(", ")} WHERE ${predicates.join(" OR ")}`,
-        params,
-      );
-    },
-    delete: (input) => {
-      const keys = requireUniqueKey("DELETE");
-      assertKeys(input.keys, "delete");
-      const params: QueryValue[] = [];
-      const predicates = input.keys.map((keyValue) => {
-        const conditions = keyParts(keyValue).map((part, keyIndex) => {
-          params.push(part as QueryValue);
-          return `${quote(keys[keyIndex] ?? "")} = $${String(params.length)}`;
-        });
-        return `(${conditions.join(" AND ")})`;
-      });
-      return database.execute(
-        `DELETE FROM ${quote(definition.name)} WHERE ${predicates.join(" OR ")}`,
-        params,
-      );
-    },
-    rows: async () =>
-      (
-        await database.query(
-          `SELECT ${columnNames.map(quote).join(", ")} FROM ${quote(definition.name)}`,
-        )
-      ).rows as Array<InferRow<TTable>>,
-  };
-}
-
-/** Applies one table's alteration steps onto its current column records. */
-export function applyColumnSteps(
-  record: TableRecord,
-  steps: readonly MigrationStep[],
-  createId: () => string,
-): TableColumnRecord[] {
-  const columns = structuredClone(record.columns);
-  for (const step of steps) {
-    if (step.kind === "rename-column") {
-      const target = columns.find(({ name }) => name === step.from);
-      if (target !== undefined) target.name = step.to;
-      continue;
-    }
-    if (step.kind === "add-column") {
-      if (!columns.some(({ name }) => name === step.columnName)) {
-        columns.push({
-          id: createId(),
-          name: step.columnName,
-          type: step.definition.type,
-          ...(step.definition.integer ? { integer: true } : {}),
-          ...(step.definition.sqlDomain === undefined
-            ? {}
-            : { sqlDomain: structuredClone(step.definition.sqlDomain) }),
-          ...(step.definition.withoutTimeZone === true ? { withoutTimeZone: true } : {}),
-          // A backfill is what lets the column be non-nullable: every row has a value, either
-          // written or substituted at read time.
-          nullable: step.backfill === undefined ? true : step.definition.isNullable,
-          ...(step.backfill === undefined
-            ? {}
-            : {
-                backfill: storedBackfill(step.definition, step.backfill),
-              }),
-          ...(step.definition.defaultSpec === undefined
-            ? {}
-            : { defaultValue: step.definition.defaultSpec }),
-          ...(step.definition.enumValues === undefined
-            ? {}
-            : { enumValues: [...step.definition.enumValues] }),
-        });
-      }
-      continue;
-    }
-    if (step.kind === "widen-enum") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.enumValues === null) delete target.enumValues;
-        else target.enumValues = [...step.enumValues];
-      }
-      continue;
-    }
-    if (step.kind === "widen-nullable") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) target.nullable = true;
-      continue;
-    }
-    if (step.kind === "drop-column") {
-      // The column record goes; the stored blocks stay until compaction rewrites the segments
-      // that hold them, which is what keeps the drop a metadata step.
-      const index = columns.findIndex(({ name }) => name === step.columnName);
-      if (index !== -1) columns.splice(index, 1);
-      continue;
-    }
-    if (step.kind === "tighten-nullable") {
-      // The proof happens before this runs; see MinnowDatabase#columnHoldsNull.
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) target.nullable = false;
-      continue;
-    }
-    if (step.kind === "set-auto-increment") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.enabled) target.defaultValue = { kind: "autoincrement" };
-        else delete target.defaultValue;
-      }
-      continue;
-    }
-    if (step.kind === "alter-default") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.defaultValue === null) delete target.defaultValue;
-        else target.defaultValue = step.defaultValue;
-      }
-      continue;
-    }
-    if (step.kind === "alter-generated") {
-      const target = columns.find(({ name }) => name === step.columnName);
-      if (target !== undefined) {
-        if (step.generatedValue === null) delete target.generatedValue;
-        else target.generatedValue = step.generatedValue;
-      }
-    }
-  }
-  return columns;
-}
 
 function columnDefaultsEqual(
   left: ColumnDefault | undefined,

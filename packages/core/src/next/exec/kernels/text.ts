@@ -18,15 +18,23 @@ import type {
   Vector,
   VectorData,
 } from "../../vector/vector.js";
+import { likeEscape } from "../../../like-escape.js";
 import { encodeUtf8Into } from "../../utf8.js";
 import { sqlScalarText } from "../sql-array-text.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
 import { slotOrder } from "./compare.js";
 import { intervalSlotOrder } from "./interval-compare.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./structural-order.js";
+import { DECLINED, IS_NULL, TextColumn, type JsonRowWriter } from "./json-parts.js";
+import { md5Into } from "./md5.js";
+import { indexOfBytes, TEXT_WRITERS, textWriter } from "./text-bytes.js";
+import { JOINED_TEXT, joinedTextWriter } from "./text-parts.js";
 import {
+  ascendingSelection,
   copyFixedSlot,
   countIn,
+  ExpressionMemoryError,
   flatOf,
   isValidSlot,
   rowsIn,
@@ -50,6 +58,41 @@ function minimallyQuoteSqlIdentifier(identifier: string): string {
   return /^[a-z_][a-z0-9_]*$/.test(identifier) && !QUOTED_IDENT_KEYWORDS.has(identifier)
     ? identifier
     : `"${identifier.replaceAll('"', '""')}"`;
+}
+
+/** Fills unselected varlen offset slots `(filled, upto]` with `at` so offsets stay monotone. */
+export function fillVarlenOffsetGap(
+  offsets: Int32Array,
+  filled: number,
+  upto: number,
+  at: number,
+): void {
+  if (upto > filled) offsets.fill(at, filled + 1, upto + 1);
+}
+
+/**
+ * Writes monotone varlen `offsets` over ascending selected rows, gap-filling unselected slots
+ * with empty ranges so every slot `[row, row + 1)` stays valid without touching unselected rows.
+ * `writeRow(row, at)` writes row `row` starting at byte offset `at` and returns the new offset.
+ */
+export function writeSelectedVarlenOffsets(
+  offsets: Int32Array,
+  length: number,
+  rows: ArrayLike<number>,
+  count: number,
+  writeRow: (row: number, at: number) => number,
+): void {
+  let at = 0;
+  let filled = 0;
+  offsets[0] = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] ?? 0;
+    if (row > filled) offsets.fill(at, filled + 1, row + 1);
+    at = writeRow(row, at);
+    offsets[row + 1] = at;
+    filled = row + 1;
+  }
+  if (length > filled) offsets.fill(at, filled + 1, length + 1);
 }
 
 const EMPTY = new Uint8Array(0);
@@ -96,12 +139,10 @@ export function utf8ByteLength(value: string): number {
 }
 
 /** Counts UTF-8 Unicode code points directly from UTF-8 bytes (no string allocation). */
-function utf8CodePointCount(bytes: Uint8Array): number {
-  let count = 0;
-  for (const byte of bytes) {
-    // Every byte that is NOT a continuation byte (10xxxxxx) starts a code point.
-    if ((byte & 0xc0) !== 0x80) count++;
-  }
+function utf8CodePointCount(bytes: Uint8Array, start = 0, end = bytes.length): number {
+  let count = end - start;
+  // Every byte that is NOT a continuation byte (10xxxxxx) starts a code point.
+  for (let k = start; k < end; k++) if (((bytes[k] ?? 0) & 0xc0) === 0x80) count--;
   return count;
 }
 
@@ -180,7 +221,6 @@ export class VarlenTextOut {
   readonly #arena: OutputArena;
   readonly #offsets: Int32Array;
   readonly #validity: Uint32Array;
-  readonly #active: Uint8Array;
   readonly #values: Array<string | Uint8Array | null>;
   readonly #out: FlatVector;
   readonly #data: { layout: "varlen"; bytes: Uint8Array; offsets: Int32Array };
@@ -195,7 +235,6 @@ export class VarlenTextOut {
     this.#validity = arena.validity();
     arena.take(4 * (capacity + 1) + capacity);
     this.#offsets = new Int32Array(capacity + 1);
-    this.#active = new Uint8Array(capacity);
     this.#values = new Array<string | Uint8Array | null>(capacity).fill(null);
     this.#data = { layout: "varlen", bytes: this.#bytes, offsets: this.#offsets };
     this.#out = {
@@ -210,8 +249,78 @@ export class VarlenTextOut {
       this.#bytes = EMPTY;
       this.#data.bytes = EMPTY;
       this.#values.fill(null);
-      if (size > 0) arena.give(size);
+      if (size > 0) arena.giveVarlen(size);
     });
+  }
+
+  /** Room for `size` bytes, keeping `kept` of them; false when it is refused. */
+  #grow(size: number, kept: number): boolean {
+    if (size > MAX_TEXT_OUTPUT_BYTES) return false;
+    if (!this.#arena.exactVarlenGrowth) size = Math.max(size, 2 * this.#bytes.length);
+    try {
+      this.#arena.takeVarlen(size);
+    } catch (error) {
+      if (error instanceof ExpressionMemoryError) return false;
+      throw error;
+    }
+    const grown = new Uint8Array(size);
+    if (kept > 0) grown.set(this.#bytes.subarray(0, kept));
+    if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
+    this.#bytes = grown;
+    this.#data.bytes = grown;
+    return true;
+  }
+  /**
+   * The rows by a one-pass writer, or null to `build` them: there is no room at once for its
+   * bound, which can be more than the exact result, or it declined a row and no `rest` is given.
+   * `rest` computes one declined row.
+   */
+  write(
+    length: number,
+    selection: Selection | null,
+    writer: JsonRowWriter,
+    rest?: (row: number) => string | Uint8Array | null,
+  ): FlatVector | null {
+    const { bound } = writer;
+    if (this.#bytes.length < bound && !this.#grow(bound, 0)) return null;
+    const ascending = ascendingSelection(selection),
+      rows = rowsIn(ascending),
+      count = countIn(ascending, length),
+      offsets = this.#offsets,
+      validity = this.#validity;
+    validity.fill(0);
+    let at = 0,
+      filled = 0,
+      /** What the declined rows took: no part of the bound was meant for them. */
+      extra = 0;
+    offsets[0] = 0;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      fillVarlenOffsetGap(offsets, filled, row, at);
+      let next = writer.write(row, this.#bytes, at);
+      if (next === DECLINED && rest !== undefined) {
+        const value = rest(row);
+        if (value === null) next = IS_NULL;
+        else {
+          const size = typeof value === "string" ? utf8ByteLength(value) : value.length;
+          extra += size;
+          if (this.#bytes.length < bound + extra && !this.#grow(bound + extra, at)) return null;
+          if (typeof value === "string") encodeUtf8Into(value, this.#bytes.subarray(at), size);
+          else this.#bytes.set(value, at);
+          next = at + size;
+        }
+      }
+      if (next >= 0) {
+        at = next;
+        validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      } else if (next !== IS_NULL) return null;
+      offsets[row + 1] = at;
+      filled = row + 1;
+    }
+    fillVarlenOffsetGap(offsets, filled, length, at);
+    this.#out.length = length;
+    this.#out.validity = validity;
+    return this.#out;
   }
 
   /** Evaluates `compute(row)` for every active row and assembles monotone UTF-8 output. */
@@ -221,116 +330,57 @@ export class VarlenTextOut {
     fn: string,
     compute: (row: number) => string | Uint8Array | null,
   ): FlatVector {
-    this.#active.fill(0, 0, length);
-    const rows = rowsIn(selection);
-    const count = countIn(selection, length);
-    for (let k = 0; k < count; k++) this.#active[rows[k] ?? 0] = 1;
+    // Only selected rows cost work: an evaluation of one row of a wide batch (a JSON host
+    // replays expressions row by row) must not pay for the whole batch.
+    const ascending = ascendingSelection(selection);
+    const rows = rowsIn(ascending);
+    const count = countIn(ascending, length);
+    const values = this.#values;
     this.#validity.fill(0);
     let total = 0;
-    for (let row = 0; row < length; row++) {
-      if (this.#active[row] === 0) {
-        this.#values[row] = null;
-        continue;
-      }
-      const val = compute(row);
-      this.#values[row] = val;
-      if (val !== null) {
-        const len = typeof val === "string" ? utf8ByteLength(val) : val.length;
-        total += len;
-        checkTextLimit(total, fn);
-        this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
-      }
-    }
-    if (this.#bytes.length < total) {
-      const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
-      this.#arena.take(size);
-      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
-      this.#bytes = new Uint8Array(size);
-      this.#data.bytes = this.#bytes;
-    }
-    const bytes = this.#bytes;
-    let at = 0;
-    this.#offsets[0] = 0;
-    for (let row = 0; row < length; row++) {
-      const val = this.#values[row];
-      if (val !== null && val !== undefined) {
-        if (typeof val === "string") {
-          if (val.length > 0) at += encodeUtf8Into(val, bytes.subarray(at));
-        } else if (val.length > 0) {
-          bytes.set(val, at);
-          at += val.length;
+    try {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] ?? 0;
+        const val = compute(row);
+        values[row] = val;
+        if (val !== null) {
+          const len = typeof val === "string" ? utf8ByteLength(val) : val.length;
+          total += len;
+          checkTextLimit(total, fn);
+          this.#validity[row >>> 5] = (this.#validity[row >>> 5] ?? 0) | (1 << (row & 31));
         }
-        this.#values[row] = null;
       }
-      this.#offsets[row + 1] = at;
+      if (this.#bytes.length < total) {
+        const size = this.#arena.exactVarlenGrowth
+          ? total
+          : Math.max(total, 2 * this.#bytes.length);
+        this.#arena.takeVarlen(size);
+        if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
+        this.#bytes = new Uint8Array(size);
+        this.#data.bytes = this.#bytes;
+      }
+      const bytes = this.#bytes;
+      writeSelectedVarlenOffsets(this.#offsets, length, rows, count, (row, at) => {
+        const val = values[row];
+        if (val !== null && val !== undefined) {
+          if (typeof val === "string") {
+            if (val.length > 0) at += encodeUtf8Into(val, bytes.subarray(at));
+          } else if (val.length > 0) {
+            bytes.set(val, at);
+            at += val.length;
+          }
+          values[row] = null;
+        }
+        return at;
+      });
+    } catch (error) {
+      values.fill(null);
+      throw error;
     }
     this.#out.length = length;
     this.#out.validity = this.#validity;
     return this.#out;
   }
-}
-
-// --- MD5 (RFC 1321 over raw UTF-8 / bytea bytes) -----------------------------------------
-
-const MD5_SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-const MD5_K = Uint32Array.from(
-  { length: 64 },
-  (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x1_0000_0000) >>> 0,
-);
-
-function md5Bytes(bytes: Uint8Array): string {
-  const words = new Uint32Array(((bytes.length + 8) >> 6) * 16 + 16);
-  for (let i = 0; i < bytes.length; i++) {
-    words[i >> 2] = (words[i >> 2] ?? 0) | ((bytes[i] ?? 0) << ((i & 3) * 8));
-  }
-  words[bytes.length >> 2] = (words[bytes.length >> 2] ?? 0) | (0x80 << ((bytes.length & 3) * 8));
-  const bitLen = bytes.length * 8;
-  words[words.length - 2] = bitLen >>> 0;
-  words[words.length - 1] = Math.floor(bitLen / 0x1_0000_0000);
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-  for (let chunk = 0; chunk < words.length; chunk += 16) {
-    let a = a0,
-      b = b0,
-      c = c0,
-      d = d0;
-    for (let r = 0; r < 64; r++) {
-      let f: number, g: number;
-      if (r < 16) {
-        f = (b & c) | (~b & d);
-        g = r;
-      } else if (r < 32) {
-        f = (d & b) | (~d & c);
-        g = (5 * r + 1) & 15;
-      } else if (r < 48) {
-        f = b ^ c ^ d;
-        g = (3 * r + 5) & 15;
-      } else {
-        f = c ^ (b | ~d);
-        g = (7 * r) & 15;
-      }
-      const shift = MD5_SHIFTS[(r >> 4) * 4 + (r & 3)] ?? 0;
-      const sum = (a + f + (MD5_K[r] ?? 0) + (words[chunk + g] ?? 0)) >>> 0;
-      a = d;
-      d = c;
-      c = b;
-      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) >>> 0;
-    }
-    a0 = (a0 + a) >>> 0;
-    b0 = (b0 + b) >>> 0;
-    c0 = (c0 + c) >>> 0;
-    d0 = (d0 + d) >>> 0;
-  }
-  let out = "";
-  for (const w of [a0, b0, c0, d0]) {
-    for (let shift = 0; shift < 32; shift += 8) {
-      const byte = (w >>> shift) & 0xff;
-      out += HEX.charAt(byte >>> 4) + HEX.charAt(byte & 15);
-    }
-  }
-  return out;
 }
 
 // --- Pure string operation helpers -------------------------------------------------------
@@ -463,8 +513,7 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
           "22023",
         );
       width = Number(renderAnySlot(wVec, row));
-      if (widthPosStr === undefined) next = wIdx + 1;
-      else next = Math.max(next, wIdx + 1);
+      next = wIdx + 1; // The next bare `%s` or `*` takes the argument after this one.
     } else if (widthSpec !== undefined) {
       width = Number(widthSpec);
     }
@@ -482,8 +531,7 @@ function formatPg(template: string, vectors: readonly Vector[], row: number): st
         "MINNOW_INVALID_PARAMETER",
         "22023",
       );
-    if (posStr === undefined) next = argIndex + 1;
-    else next = Math.max(next, argIndex + 1);
+    next = argIndex + 1;
     const valid = isValidSlot(vec, row);
     let rendered: string;
     if (kind === "s") {
@@ -556,8 +604,343 @@ function pgInitcap(value: string): string {
 
 // --- Compiled Text Kernels ---------------------------------------------------------------
 
+type TextCompute = (vecs: readonly Vector[], row: number) => string | Uint8Array | null;
+
+/** UTF-8 byte offset after `n` code points from `from` (at most `end`). */
+function codePointOffset(bytes: Uint8Array, from: number, end: number, n: number): number {
+  let at = from;
+  for (let k = 0; k < n && at < end; k++) {
+    const b = bytes[at] ?? 0;
+    at += b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+  }
+  return at < end ? at : end;
+}
+
+/** `substrPg` over UTF-8 bytes: a view of the input, never a decoded string. */
+function substrBytes(bytes: Uint8Array, start: number, count: number | undefined): Uint8Array {
+  if (count !== undefined && count < 0)
+    throw new ExecutionError(
+      "negative substring length not allowed",
+      "MINNOW_SUBSTRING_ERROR",
+      "22011",
+    );
+  const end = bytes.length;
+  const from = codePointOffset(bytes, 0, end, Math.max(1, start) - 1);
+  if (count === undefined) return start <= 1 ? bytes : bytes.subarray(from);
+  // Characters [max(1, start) - 1, start + count - 1), clamped to the text.
+  const last = start + count - 1;
+  const first = Math.max(1, start) - 1;
+  if (last <= first) return EMPTY;
+  return bytes.subarray(from, codePointOffset(bytes, from, end, last - first));
+}
+
+/** `left`/`right` over UTF-8 bytes (a view of the input). */
+function sideBytes(bytes: Uint8Array, n: number, left: boolean): Uint8Array {
+  const end = bytes.length;
+  if (left && n >= 0) return bytes.subarray(0, codePointOffset(bytes, 0, end, n));
+  const length = utf8CodePointCount(bytes);
+  if (left) return bytes.subarray(0, codePointOffset(bytes, 0, end, Math.max(0, length + n)));
+  const skip = n >= 0 ? Math.max(0, length - n) : Math.min(length, -n);
+  return bytes.subarray(codePointOffset(bytes, 0, end, skip));
+}
+
+/** PostgreSQL lower/upper of ASCII bytes (every ASCII character maps within ASCII), or null for
+ * a non-ASCII byte (`pgCase` then decides). Under collation "C" (`only`) such a byte has no case. */
+function asciiCase(bytes: Uint8Array, upper: boolean, only: true): Uint8Array;
+function asciiCase(bytes: Uint8Array, upper: boolean, only?: boolean): Uint8Array | null;
+function asciiCase(bytes: Uint8Array, upper: boolean, only = false): Uint8Array | null {
+  const from = upper ? 97 : 65,
+    shift = upper ? -32 : 32;
+  let changed = -1;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] ?? 0;
+    if (b >= 0x80 && !only) return null;
+    if (changed < 0 && b >= from && b <= from + 25) changed = i;
+  }
+  if (changed < 0) return bytes;
+  const out = bytes.slice();
+  for (let i = changed; i < out.length; i++) {
+    const b = out[i] ?? 0;
+    if (b >= from && b <= from + 25) out[i] = b + shift;
+  }
+  return out;
+}
+
+/** initcap under collation "C": words are runs of ASCII letters and digits. */
+function asciiInitcap(bytes: Uint8Array): Uint8Array {
+  const out = bytes.slice();
+  let inWord = false;
+  for (let i = 0; i < out.length; i++) {
+    const b = out[i] ?? 0;
+    const lower = b >= 97 && b <= 122,
+      upper = b >= 65 && b <= 90;
+    if (inWord ? upper : lower) out[i] = b ^ 32;
+    inWord = lower || upper || (b >= 48 && b <= 57);
+  }
+  return out;
+}
+
+/** The per-row function of `fn`, chosen once when the kernel compiles. */
+function textCompute(fn: string): TextCompute {
+  // Non-strict functions handle NULLs themselves:
+  if (fn === "concat" || fn === "concat_ws")
+    return (vecs, row) => {
+      const ws = fn === "concat_ws";
+      let sep = "";
+      let sepBytes = 0;
+      if (ws) {
+        const sepVec = vecs[0];
+        if (!sepVec || !isValidSlot(sepVec, row)) return null;
+        sep = readText(sepVec, row);
+        sepBytes = utf8ByteLength(sep);
+      }
+      let acc = "";
+      let bytes = 0;
+      let first = true;
+      for (let i = ws ? 1 : 0; i < vecs.length; i++) {
+        const v = vecs[i];
+        if (!v || !isValidSlot(v, row)) continue;
+        const part = renderAnySlot(v, row);
+        bytes += (first ? 0 : sepBytes) + utf8ByteLength(part);
+        checkTextLimit(bytes, fn);
+        acc += first ? part : sep + part;
+        first = false;
+      }
+      return acc;
+    };
+  if (fn === "format")
+    return (vecs, row) => {
+      const tplVec = vecs[0];
+      if (!tplVec || !isValidSlot(tplVec, row)) return null;
+      return formatPg(readText(tplVec, row), vecs.slice(1), row);
+    };
+  const body = strictTextCompute(fn);
+  // Strict functions: any NULL argument -> NULL.
+  return (vecs, row) => {
+    for (const v of vecs) if (!isValidSlot(v, row)) return null;
+    return body(vecs, row);
+  };
+}
+
+/** Text functions whose result depends only on their arguments' values (no NULL handling of
+ * their own): a dictionary first argument with constant others is computed once per entry. */
+const PER_VALUE = new Set([
+  "lower",
+  "upper",
+  "substr",
+  "btrim",
+  "ltrim",
+  "rtrim",
+  "replace",
+  "left",
+  "right",
+  "lpad",
+  "rpad",
+  "overlay",
+  "md5",
+  "reverse",
+  "repeat",
+  "initcap",
+  "lower_c",
+  "upper_c",
+  "initcap_c",
+  "split_part",
+  "translate",
+  "like_escape",
+  "quote_literal",
+  "quote_ident",
+]);
+
+function strictTextCompute(fn: string): TextCompute {
+  switch (fn) {
+    case "lower":
+    case "upper": {
+      const upper = fn === "upper";
+      return (vecs, row) => {
+        const a0 = vecs[0];
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        const bytes = readBytes(a0, row);
+        return asciiCase(bytes, upper) ?? pgCase(UTF8_DECODER.decode(bytes), upper);
+      };
+    }
+    case "lower_c":
+    case "upper_c":
+    case "initcap_c":
+      return (vecs, row) => {
+        const a0 = vecs[0];
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        const bytes = readBytes(a0, row);
+        return fn === "initcap_c" ? asciiInitcap(bytes) : asciiCase(bytes, fn === "upper_c", true);
+      };
+    case "substr":
+      return (vecs, row) => {
+        const [a0, a1, a2] = vecs;
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        if (!a1) throw new TypeError("substr missing start");
+        const start = readInt32(a1, row);
+        const count = a2 !== undefined ? readInt32(a2, row) : undefined;
+        return substrBytes(readBytes(a0, row), start, count);
+      };
+    case "left":
+    case "right": {
+      const left = fn === "left";
+      return (vecs, row) => {
+        const [a0, a1] = vecs;
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        if (!a1) throw new TypeError(`${fn} requires two arguments`);
+        return sideBytes(readBytes(a0, row), readInt32(a1, row), left);
+      };
+    }
+    default:
+      return (vecs, row) => {
+        const [a0, a1, a2, a3] = vecs;
+        if (!a0) throw new TypeError(`${fn} missing first argument`);
+        switch (fn) {
+          case "btrim":
+          case "ltrim":
+          case "rtrim": {
+            const chars = a1 !== undefined ? readText(a1, row) : " ";
+            const side = fn === "ltrim" ? "left" : fn === "rtrim" ? "right" : "both";
+            return trimPg(readText(a0, row), chars, side);
+          }
+          case "replace":
+            if (!a1 || !a2) throw new TypeError("replace requires three arguments");
+            return replacePg(readText(a0, row), readText(a1, row), readText(a2, row));
+          case "lpad":
+          case "rpad": {
+            if (!a1) throw new TypeError(`${fn} requires at least two arguments`);
+            const targetLen = readInt32(a1, row);
+            const fill = a2 !== undefined ? readText(a2, row) : " ";
+            return padPg(readText(a0, row), targetLen, fill, fn === "lpad", fn);
+          }
+          case "overlay": {
+            if (!a1 || !a2) throw new TypeError("overlay requires at least three arguments");
+            const src = readText(a0, row);
+            const placing = readText(a1, row);
+            const start = readInt32(a2, row);
+            const count = a3 !== undefined ? readInt32(a3, row) : codePointsOf(placing).length;
+            // PostgreSQL text_overlay: substr(src, 1, start - 1) || placing || substr(src, start + count)
+            const prefix = substrPg(src, 1, start - 1);
+            const suffix = substrPg(src, start + count);
+            const total = utf8ByteLength(prefix) + utf8ByteLength(placing) + utf8ByteLength(suffix);
+            checkTextLimit(total, fn);
+            return prefix + placing + suffix;
+          }
+          case "md5": {
+            const bytes = readBytes(a0, row),
+              digest = new Uint8Array(32);
+            md5Into(bytes, 0, bytes.length, digest, 0);
+            return digest;
+          }
+          case "reverse":
+            return codePointsOf(readText(a0, row)).reverse().join("");
+          case "repeat": {
+            if (!a1) throw new TypeError("repeat requires two arguments");
+            const src = readBytes(a0, row);
+            const n = readInt32(a1, row);
+            if (n <= 0 || src.length === 0) return "";
+            checkTextLimit(src.length * n, fn);
+            const out = new Uint8Array(src.length * n);
+            out.set(src);
+            // Each step doubles what is written; the last one is cut at the end.
+            for (let at = src.length; at < out.length; at *= 2) out.copyWithin(at, 0, at);
+            return out;
+          }
+          case "initcap":
+            return pgInitcap(readText(a0, row));
+          case "split_part": {
+            if (!a1 || !a2) throw new TypeError("split_part requires three arguments");
+            const src = readText(a0, row);
+            const delim = readText(a1, row);
+            const pos = readInt32(a2, row);
+            if (pos === 0)
+              throw new ExecutionError(
+                "field position must not be zero",
+                "MINNOW_INVALID_PARAMETER",
+                "22023",
+              );
+            if (delim.length === 0) return pos === 1 || pos === -1 ? src : "";
+            const parts = src.split(delim);
+            const idx = pos > 0 ? pos - 1 : parts.length + pos;
+            return parts[idx] ?? "";
+          }
+          case "translate": {
+            if (!a1 || !a2) throw new TypeError("translate requires three arguments");
+            const src = codePointsOf(readText(a0, row));
+            const from = codePointsOf(readText(a1, row));
+            const to = codePointsOf(readText(a2, row));
+            const map = new Map<string, string>();
+            for (let i = 0; i < from.length; i++) {
+              const ch = from[i] ?? "";
+              if (!map.has(ch)) map.set(ch, to[i] ?? "");
+            }
+            let out = "";
+            let outBytes = 0;
+            for (const ch of src) {
+              const mapped = map.get(ch) ?? ch;
+              outBytes += utf8ByteLength(mapped);
+              checkTextLimit(outBytes, fn);
+              out += mapped;
+            }
+            return out;
+          }
+          case "chr": {
+            const code = readInt32(a0, row);
+            if (code === 0)
+              throw new ExecutionError(
+                "null character not permitted",
+                "MINNOW_PROGRAM_LIMIT",
+                "54000",
+              );
+            if (code < 0)
+              throw new ExecutionError(
+                "character number must be positive",
+                "MINNOW_INVALID_PARAMETER",
+                "22023",
+              );
+            if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+              throw new ExecutionError(
+                "requested character too large for encoding",
+                "MINNOW_PROGRAM_LIMIT",
+                "54000",
+              );
+            return String.fromCodePoint(code);
+          }
+          case "to_hex": {
+            const [flat, slot] = slotOf(a0, row);
+            if (flat.data.layout === "int64") {
+              const v = int64At(flat.data.values, slot);
+              return BigInt.asUintN(64, v).toString(16);
+            }
+            const v = (flat.data as { values: Int32Array }).values[slot] ?? 0;
+            return (v >>> 0).toString(16);
+          }
+          case "like_escape": {
+            if (!a1) throw new TypeError("like_escape requires two arguments");
+            const pattern = likeEscape(readText(a0, row), readText(a1, row));
+            if (pattern === null)
+              throw new ExecutionError("invalid escape string", "MINNOW_INVALID_ESCAPE", "22025");
+            checkTextLimit(utf8ByteLength(pattern), fn);
+            return pattern;
+          }
+          case "quote_literal":
+            return quoteLiteralPg(readText(a0, row));
+          case "quote_ident":
+            return minimallyQuoteSqlIdentifier(readText(a0, row));
+          default:
+            throw new TypeError(`Unknown text output kernel ${fn}`);
+        }
+      };
+  }
+}
+
 class TextOutNode implements Compiled {
   readonly #out: VarlenTextOut;
+  readonly #compute: TextCompute;
+  readonly #perValue: boolean;
+  readonly #writes: boolean;
+  /** One batch's results by dictionary code (per-value functions only). */
+  readonly #memo = new Map<number, string | Uint8Array | null>();
   constructor(
     readonly fn: string,
     readonly type: PhysicalType,
@@ -565,188 +948,54 @@ class TextOutNode implements Compiled {
     arena: OutputArena,
   ) {
     this.#out = new VarlenTextOut(type, arena);
+    this.#compute = textCompute(fn);
+    this.#perValue = PER_VALUE.has(fn);
+    this.#writes = JOINED_TEXT.has(fn) || TEXT_WRITERS.has(fn);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const vecs = this.args.map((arg) => arg.evaluate(batch, rows));
-    const fn = this.fn;
-    return this.#out.build(batch.length, rows, fn, (row) => {
-      // Non-strict functions handle NULLs themselves:
-      if (fn === "concat" || fn === "concat_ws") {
-        const ws = fn === "concat_ws";
-        let sep = "";
-        let sepBytes = 0;
-        if (ws) {
-          const sepVec = vecs[0];
-          if (!sepVec || !isValidSlot(sepVec, row)) return null;
-          sep = readText(sepVec, row);
-          sepBytes = utf8ByteLength(sep);
-        }
-        let acc = "";
-        let bytes = 0;
-        let first = true;
-        for (let i = ws ? 1 : 0; i < vecs.length; i++) {
-          const v = vecs[i];
-          if (!v || !isValidSlot(v, row)) continue;
-          const part = renderAnySlot(v, row);
-          bytes += (first ? 0 : sepBytes) + utf8ByteLength(part);
-          checkTextLimit(bytes, fn);
-          acc += first ? part : sep + part;
-          first = false;
-        }
-        return acc;
-      }
-      if (fn === "format") {
-        const tplVec = vecs[0];
-        if (!tplVec || !isValidSlot(tplVec, row)) return null;
-        return formatPg(readText(tplVec, row), vecs.slice(1), row);
-      }
-      // Strict functions: any NULL argument -> NULL.
-      for (const v of vecs) if (!isValidSlot(v, row)) return null;
-      const [a0, a1, a2, a3] = vecs;
-      if (!a0) throw new TypeError(`${fn} missing first argument`);
-      switch (fn) {
-        case "lower":
-        case "upper":
-          return pgCase(readText(a0, row), fn === "upper");
-        case "substr": {
-          if (!a1) throw new TypeError("substr missing start");
-          const start = readInt32(a1, row);
-          const count = a2 !== undefined ? readInt32(a2, row) : undefined;
-          return substrPg(readText(a0, row), start, count);
-        }
-        case "btrim":
-        case "ltrim":
-        case "rtrim": {
-          const chars = a1 !== undefined ? readText(a1, row) : " ";
-          const side = fn === "ltrim" ? "left" : fn === "rtrim" ? "right" : "both";
-          return trimPg(readText(a0, row), chars, side);
-        }
-        case "replace":
-          if (!a1 || !a2) throw new TypeError("replace requires three arguments");
-          return replacePg(readText(a0, row), readText(a1, row), readText(a2, row));
-        case "left": {
-          if (!a1) throw new TypeError("left requires two arguments");
-          const src = codePointsOf(readText(a0, row));
-          const n = readInt32(a1, row);
-          return (n >= 0 ? src.slice(0, n) : src.slice(0, Math.max(0, src.length + n))).join("");
-        }
-        case "right": {
-          if (!a1) throw new TypeError("right requires two arguments");
-          const src = codePointsOf(readText(a0, row));
-          const n = readInt32(a1, row);
-          return (
-            n >= 0 ? src.slice(Math.max(0, src.length - n)) : src.slice(Math.min(src.length, -n))
-          ).join("");
-        }
-        case "lpad":
-        case "rpad": {
-          if (!a1) throw new TypeError(`${fn} requires at least two arguments`);
-          const targetLen = readInt32(a1, row);
-          const fill = a2 !== undefined ? readText(a2, row) : " ";
-          return padPg(readText(a0, row), targetLen, fill, fn === "lpad", fn);
-        }
-        case "overlay": {
-          if (!a1 || !a2) throw new TypeError("overlay requires at least three arguments");
-          const src = readText(a0, row);
-          const placing = readText(a1, row);
-          const start = readInt32(a2, row);
-          const count = a3 !== undefined ? readInt32(a3, row) : codePointsOf(placing).length;
-          // PostgreSQL text_overlay: substr(src, 1, start - 1) || placing || substr(src, start + count)
-          const prefix = substrPg(src, 1, start - 1);
-          const suffix = substrPg(src, start + count);
-          const total = utf8ByteLength(prefix) + utf8ByteLength(placing) + utf8ByteLength(suffix);
-          checkTextLimit(total, fn);
-          return prefix + placing + suffix;
-        }
-        case "md5":
-          return md5Bytes(readBytes(a0, row));
-        case "reverse":
-          return codePointsOf(readText(a0, row)).reverse().join("");
-        case "repeat": {
-          if (!a1) throw new TypeError("repeat requires two arguments");
-          const src = readText(a0, row);
-          const n = readInt32(a1, row);
-          if (n <= 0 || src.length === 0) return "";
-          checkTextLimit(utf8ByteLength(src) * n, fn);
-          return src.repeat(n);
-        }
-        case "initcap":
-          return pgInitcap(readText(a0, row));
-        case "split_part": {
-          if (!a1 || !a2) throw new TypeError("split_part requires three arguments");
-          const src = readText(a0, row);
-          const delim = readText(a1, row);
-          const pos = readInt32(a2, row);
-          if (pos === 0)
-            throw new ExecutionError(
-              "field position must not be zero",
-              "MINNOW_INVALID_PARAMETER",
-              "22023",
-            );
-          if (delim.length === 0) return pos === 1 || pos === -1 ? src : "";
-          const parts = src.split(delim);
-          const idx = pos > 0 ? pos - 1 : parts.length + pos;
-          return parts[idx] ?? "";
-        }
-        case "translate": {
-          if (!a1 || !a2) throw new TypeError("translate requires three arguments");
-          const src = codePointsOf(readText(a0, row));
-          const from = codePointsOf(readText(a1, row));
-          const to = codePointsOf(readText(a2, row));
-          const map = new Map<string, string>();
-          for (let i = 0; i < from.length; i++) {
-            const ch = from[i] ?? "";
-            if (!map.has(ch)) map.set(ch, to[i] ?? "");
+    const compute = this.#compute;
+    const first = vecs[0];
+    if (this.#writes) {
+      const ascending = ascendingSelection(rows),
+        active = rowsIn(ascending),
+        count = countIn(ascending, batch.length);
+      const writer = JOINED_TEXT.has(this.fn)
+        ? joinedTextWriter(this.fn, vecs, active, count)
+        : textWriter(this.fn, vecs, active, count);
+      const written =
+        writer === null
+          ? null
+          : this.#out.write(batch.length, ascending, writer, (row) => compute(vecs, row));
+      if (written !== null) return written;
+    }
+    if (
+      this.#perValue &&
+      first?.form === "dictionary" &&
+      vecs.every((v, i) => i === 0 || v.form === "constant")
+    ) {
+      // Rows of one entry share its answer (and its error, met at the first such row).
+      const memo = this.#memo;
+      memo.clear();
+      const codes = first.codes;
+      const dVal = first.dictionary.validity;
+      try {
+        return this.#out.build(batch.length, rows, this.fn, (row) => {
+          if (!isValidSlot(first, row)) return null;
+          const code = codes[row] ?? 0;
+          if (dVal !== null && ((dVal[code >>> 5] ?? 0) & (1 << (code & 31))) === 0) return null;
+          let result = memo.get(code);
+          if (result === undefined) {
+            result = compute(vecs, row);
+            memo.set(code, result);
           }
-          let out = "";
-          let outBytes = 0;
-          for (const ch of src) {
-            const mapped = map.get(ch) ?? ch;
-            outBytes += utf8ByteLength(mapped);
-            checkTextLimit(outBytes, fn);
-            out += mapped;
-          }
-          return out;
-        }
-        case "chr": {
-          const code = readInt32(a0, row);
-          if (code === 0)
-            throw new ExecutionError(
-              "null character not permitted",
-              "MINNOW_PROGRAM_LIMIT",
-              "54000",
-            );
-          if (code < 0)
-            throw new ExecutionError(
-              "character number must be positive",
-              "MINNOW_INVALID_PARAMETER",
-              "22023",
-            );
-          if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
-            throw new ExecutionError(
-              "requested character too large for encoding",
-              "MINNOW_PROGRAM_LIMIT",
-              "54000",
-            );
-          return String.fromCodePoint(code);
-        }
-        case "to_hex": {
-          const [flat, slot] = slotOf(a0, row);
-          if (flat.data.layout === "int64") {
-            const v = int64At(flat.data.values, slot);
-            return BigInt.asUintN(64, v).toString(16);
-          }
-          const v = (flat.data as { values: Int32Array }).values[slot] ?? 0;
-          return (v >>> 0).toString(16);
-        }
-        case "quote_literal":
-          return quoteLiteralPg(readText(a0, row));
-        case "quote_ident":
-          return minimallyQuoteSqlIdentifier(readText(a0, row));
-        default:
-          throw new TypeError(`Unknown text output kernel ${fn}`);
+          return result;
+        });
+      } finally {
+        memo.clear();
       }
-    });
+    }
+    return this.#out.build(batch.length, rows, this.fn, (row) => compute(vecs, row));
   }
 }
 
@@ -804,24 +1053,34 @@ class TextScalarNode implements Compiled {
     const out = (this.#out.data as { values: Int32Array }).values;
     const [a0, a1] = vecs;
     if (!a0) throw new TypeError(`${fn} missing argument`);
+    if (fn === "length" || fn === "octet_length") {
+      const text = new TextColumn(a0),
+        validity = this.#validity;
+      for (let k = 0; k < count; k++) {
+        const row = active[k] ?? 0;
+        if (!text.read(row)) continue;
+        out[row] =
+          fn === "length"
+            ? utf8CodePointCount(text.bytes, text.start, text.end)
+            : text.end - text.start;
+        validity[row >>> 5] = (validity[row >>> 5] ?? 0) | (1 << (row & 31));
+      }
+      this.#out.length = batch.length;
+      this.#out.validity = validity;
+      return this.#out;
+    }
     for (let k = 0; k < count; k++) {
       const row = active[k] ?? 0;
       if (!isValidSlot(a0, row) || (a1 !== undefined && !isValidSlot(a1, row))) continue;
       switch (fn) {
-        case "length":
-          out[row] = utf8CodePointCount(readBytes(a0, row));
-          break;
-        case "octet_length":
-          out[row] = readBytes(a0, row).length;
-          break;
         case "strpos": {
           if (!a1) throw new TypeError("strpos requires two arguments");
-          const hay = readText(a0, row);
-          const needle = readText(a1, row);
+          const hay = readBytes(a0, row);
+          const needle = readBytes(a1, row);
           if (needle.length === 0) out[row] = 1;
           else {
-            const idx = hay.indexOf(needle);
-            out[row] = idx === -1 ? 0 : codePointsOf(hay.slice(0, idx)).length + 1;
+            const at = indexOfBytes(hay, 0, hay.length, needle);
+            out[row] = at < 0 ? 0 : utf8CodePointCount(hay, 0, at) + 1;
           }
           break;
         }
@@ -856,6 +1115,7 @@ class ExtremumNode implements Compiled {
   readonly #safe: Float64Array | null = null;
   readonly #wide: bigint[] | null = null;
   readonly #specials: Uint8Array | null = null;
+  readonly #structural: StructuralOrder | null;
 
   constructor(
     readonly greatest: boolean,
@@ -865,6 +1125,7 @@ class ExtremumNode implements Compiled {
   ) {
     this.#arena = arena;
     this.#layout = layoutOf(type);
+    this.#structural = structuralOrder(type);
     const capacity = arena.capacity;
     this.#validity = arena.validity();
     arena.take(4 * capacity);
@@ -873,7 +1134,7 @@ class ExtremumNode implements Compiled {
       arena.onVarlenRetire(() => {
         const size = this.#bytes.length;
         this.#bytes = EMPTY;
-        if (size > 0) arena.give(size);
+        if (size > 0) arena.giveVarlen(size);
       });
       arena.take(4 * (capacity + 1));
       this.#offsets = new Int32Array(capacity + 1);
@@ -890,6 +1151,7 @@ class ExtremumNode implements Compiled {
 
   #compare(l: FlatVector, li: number, r: FlatVector, ri: number): number {
     if (this.type.kind === "interval") return intervalSlotOrder(l, li, r, ri);
+    if (this.#structural !== null) return this.#structural.order(slotSpan(l, li), slotSpan(r, ri));
     if (this.type.kind === "enum") {
       const decode = (f: FlatVector, i: number) => {
         const d = f.data as VarlenData;
@@ -949,8 +1211,8 @@ class ExtremumNode implements Compiled {
         const size = this.#arena.exactVarlenGrowth
           ? total
           : Math.max(total, 2 * this.#bytes.length);
-        this.#arena.take(size);
-        if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+        this.#arena.takeVarlen(size);
+        if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
         this.#bytes = new Uint8Array(size);
       }
       let at = 0;
@@ -1093,7 +1355,10 @@ export function compileExtremum(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
-  if (type.kind === "json" || type.kind === "array" || type.kind === "locator")
+  if (
+    type.kind === "locator" ||
+    ((type.kind === "json" || type.kind === "array") && structuralOrder(type) === null)
+  )
     throw new UnsupportedPlanError(`${fn} over ${type.kind}`, { construct: "function" });
   return new ExtremumNode(fn === "greatest", type, args, arena);
 }

@@ -11,7 +11,6 @@ import { int128At } from "../vector/int128.js";
 import type { FlatVector } from "../vector/vector.js";
 
 export const SNAPSHOT_BLOCK_ROWS = 256;
-export const SNAPSHOT_COLUMN_HEADER_BYTES = 16;
 export function snapshotValueWidth(type: PhysicalType): number {
   switch (layoutOf(type)) {
     case "bool":

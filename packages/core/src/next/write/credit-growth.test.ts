@@ -276,7 +276,7 @@ async function waitingOwner() {
 
 // Both cancelled after those checks and before the wait (`onQueuedGrowth` runs in between): the
 // joined signal is already aborted and answers with the first aborted in argument order, the
-// owner's, as the checks do, whichever was cancelled first (#95 review, P3-1).
+// owner's, as the checks do, whichever was cancelled first.
 it.each(["owner then statement", "statement then owner"] as const)(
   "a growth whose owner and statement are cancelled (%s) after its checks, before it waits, gives the owner's reason",
   async (order) => {
@@ -314,8 +314,7 @@ it.each(["owner then statement", "statement then owner"] as const)(
 );
 
 // Relief awaits and then tries again, and the next round may fit at once: each round checks both
-// cancellations again, so one cancelled during relief is never granted (#95 review, P3-2: checks
-// made once, before the loop, granted it).
+// cancellations again, so one cancelled during relief is never granted.
 it.each(["statement", "owner"] as const)(
   "a growth whose %s is cancelled during relief is refused, though it then fits at once",
   async (who) => {

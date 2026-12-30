@@ -1,5 +1,5 @@
 /**
- * DATE, TIMESTAMP and TIMESTAMPTZ representation and text (DECISIONS.md D1, C1, C4).
+ * DATE, TIMESTAMP and TIMESTAMPTZ representation and text.
  *
  * Stored values use PostgreSQL's epoch, 2000-01-01 00:00:00 UTC, so the whole PostgreSQL range
  * is exact in int32 days and int64 microseconds:
@@ -13,6 +13,7 @@
  * Years are astronomical in ISO text (0000 is 1 BC, −0001 is 2 BC) and PostgreSQL-style ("BC")
  * in DATE text. Calendar is proleptic Gregorian, as in PostgreSQL.
  */
+import { markMinnowError, type MinnowError } from "../minnow-error.js";
 import { dateMilliseconds } from "../date-value.js";
 import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, MICROS_PER_DAY } from "./types.js";
 
@@ -76,7 +77,7 @@ export function daysFromCivil(year: number, month: number, day: number): number 
 
 const pad = (value: number, width: number): string => String(value).padStart(width, "0");
 
-/** DATE text as PostgreSQL writes it: `2024-02-29`, `0044-03-15 BC`, `infinity`. */
+/** Days since 2000-01-01 as the DATE text PostgreSQL writes: `2024-02-29`, `0044-03-15 BC`, `infinity`. */
 export function formatDate(days: number): string {
   if (days === DATE_POS_INFINITY) return "infinity";
   if (days === DATE_NEG_INFINITY) return "-infinity";
@@ -86,14 +87,24 @@ export function formatDate(days: number): string {
 }
 
 /** Malformed datetime text, distinct from fields or values outside their valid range. */
-export class DatetimeSyntaxError extends RangeError {
+export class DatetimeSyntaxError extends RangeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
+  readonly code = "MINNOW_DATETIME_SYNTAX";
+  /** PostgreSQL's invalid_datetime_format. */
+  readonly sqlState = "22007";
+  override readonly name = "DatetimeSyntaxError";
   constructor(type: "date" | "timestamp" | "timestamp with time zone" | "interval", text: string) {
     // PostgreSQL quotes the UTF-8 it received. Unicode mode matches lone surrogates only.
     super(`invalid input syntax for type ${type}: "${text.replace(/\p{Surrogate}/gu, "\uFFFD")}"`);
   }
 }
 
-/** Parse canonical PostgreSQL DATE text, including BC and infinities; reject invalid dates. */
+/**
+ * DATE text (`2024-02-29`, `0044-03-15 BC`, `infinity`) as days since 2000-01-01. Throws
+ * `DatetimeSyntaxError` for other text, and `RangeError` for a date that does not exist.
+ */
 export function parseDate(value: string): number {
   if (/^\s*\+?infinity\s*$/iu.test(value)) return DATE_POS_INFINITY;
   if (/^\s*-infinity\s*$/iu.test(value)) return DATE_NEG_INFINITY;
@@ -127,9 +138,9 @@ function isoYear(year: number): string {
 }
 
 /**
- * TIMESTAMP[TZ] as the public value (D1): ISO 8601 with exactly six fraction digits,
- * `2024-01-02T03:04:05.123456Z` for TIMESTAMPTZ (an instant, shown in UTC) and the same without
- * `Z` for TIMESTAMP (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
+ * Microseconds since 2000-01-01T00:00:00Z as ISO 8601 with exactly six fraction digits,
+ * `2024-01-02T03:04:05.123456Z` for `TIMESTAMPTZ` (an instant, shown in UTC) and the same without
+ * `Z` for `TIMESTAMP` (a wall-clock time with no zone). Years outside 0000–9999 use ISO's expanded
  * form (`+012345`, `-000044`); years are astronomical. Infinities are `infinity` / `-infinity`.
  */
 export function formatTimestamp(micros: bigint, zoned: boolean): string {
@@ -165,23 +176,125 @@ export function formatSafeTimestamp(micros: number, zoned: boolean): string {
 
 const pad2 = (value: number): string => (value < 10 ? `0${String(value)}` : String(value));
 
+let cachedDays = Number.NaN;
+let cachedYear = 0;
+let cachedMonth = 0;
+let cachedDayOfMonth = 0;
+
 function timestampText(days: number, time: number, zoned: boolean): string {
-  const [year, month, day] = civilFromDays(days);
+  let year: number, month: number, day: number;
+  if (days === cachedDays) {
+    year = cachedYear;
+    month = cachedMonth;
+    day = cachedDayOfMonth;
+  } else {
+    [year, month, day] = civilFromDays(days);
+    cachedDays = days;
+    cachedYear = year;
+    cachedMonth = month;
+    cachedDayOfMonth = day;
+  }
   const fraction = time % 1_000_000;
-  const seconds = Math.floor(time / 1_000_000);
-  return (
-    `${isoYear(year)}-${pad2(month)}-${pad2(day)}T` +
-    `${pad2(Math.floor(seconds / 3600))}:${pad2(Math.floor(seconds / 60) % 60)}:` +
-    `${pad2(seconds % 60)}.${pad(fraction, 6)}${zoned ? "Z" : ""}`
-  );
+  const seconds = (time - fraction) / 1_000_000;
+  if (year >= 1 && year <= 9999) {
+    const y0 = (year / 1000) | 0;
+    const y1 = ((year / 100) | 0) % 10;
+    const y2 = ((year / 10) | 0) % 10;
+    const y3 = year % 10;
+    const hour = (seconds / 3600) | 0;
+    const rem = seconds - hour * 3600;
+    const minute = (rem / 60) | 0;
+    const second = rem - minute * 60;
+    const fHi = (fraction / 10000) | 0;
+    const fRem = fraction - fHi * 10000;
+    const fMid = (fRem / 100) | 0;
+    const fLo = fRem - fMid * 100;
+    // Flat one-byte string directly without temporary array or ConsString tree.
+    return zoned
+      ? String.fromCharCode(
+          48 + y0,
+          48 + y1,
+          48 + y2,
+          48 + y3,
+          45,
+          48 + ((month / 10) | 0),
+          48 + (month % 10),
+          45,
+          48 + ((day / 10) | 0),
+          48 + (day % 10),
+          84,
+          48 + ((hour / 10) | 0),
+          48 + (hour % 10),
+          58,
+          48 + ((minute / 10) | 0),
+          48 + (minute % 10),
+          58,
+          48 + ((second / 10) | 0),
+          48 + (second % 10),
+          46,
+          48 + ((fHi / 10) | 0),
+          48 + (fHi % 10),
+          48 + ((fMid / 10) | 0),
+          48 + (fMid % 10),
+          48 + ((fLo / 10) | 0),
+          48 + (fLo % 10),
+          90,
+        )
+      : String.fromCharCode(
+          48 + y0,
+          48 + y1,
+          48 + y2,
+          48 + y3,
+          45,
+          48 + ((month / 10) | 0),
+          48 + (month % 10),
+          45,
+          48 + ((day / 10) | 0),
+          48 + (day % 10),
+          84,
+          48 + ((hour / 10) | 0),
+          48 + (hour % 10),
+          58,
+          48 + ((minute / 10) | 0),
+          48 + (minute % 10),
+          58,
+          48 + ((second / 10) | 0),
+          48 + (second % 10),
+          46,
+          48 + ((fHi / 10) | 0),
+          48 + (fHi % 10),
+          48 + ((fMid / 10) | 0),
+          48 + (fMid % 10),
+          48 + ((fLo / 10) | 0),
+          48 + (fLo % 10),
+        );
+  }
+  // Joined at once: V8 keeps a longer template as a tree of its pieces, three times the size.
+  return [
+    isoYear(year),
+    "-",
+    pad2(month),
+    "-",
+    pad2(day),
+    "T",
+    pad2(Math.floor(seconds / 3600)),
+    ":",
+    pad2(Math.floor(seconds / 60) % 60),
+    ":",
+    pad2(seconds % 60),
+    ".",
+    pad(fraction, 6),
+    zoned ? "Z" : "",
+  ].join("");
 }
 
 const ISO =
   /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]00(?::?00)?)?$/u;
 
 /**
- * Parses the forms `formatTimestamp` writes, plus a space separator, 1–6 fraction digits, and
- * `+00` / `+00:00` for UTC. Returns null for anything else or an out-of-range value.
+ * Timestamp text as microseconds since 2000-01-01T00:00:00Z: the forms `formatTimestamp` writes,
+ * plus a space separator, 1–6 fraction digits, and `+00` / `+00:00` for UTC. Returns null for
+ * anything else or an out-of-range value.
  */
 export function parseTimestamp(text: string): bigint | null {
   if (text === "infinity") return TIMESTAMP_POS_INFINITY;
@@ -206,14 +319,17 @@ export function parseTimestamp(text: string): bigint | null {
   return micros >= TIMESTAMP_MIN && micros < TIMESTAMP_END ? micros : null;
 }
 
-/** A JS Date (ms since 1970) → stored µs. Exact to the millisecond. */
+/** A `Date` as microseconds since 2000-01-01T00:00:00Z. Throws `RangeError` for an invalid `Date`. */
 export function timestampFromDate(date: Date): bigint {
   const millis = dateMilliseconds(date);
   if (!Number.isFinite(millis)) throw new RangeError("Invalid Date");
   return BigInt(millis) * 1000n - PG_EPOCH_UNIX_MICROS;
 }
 
-/** Stored µs → ms since 1970 (truncated toward −∞), e.g. for `new Date(…)` in helpers. */
+/**
+ * Microseconds since 2000-01-01T00:00:00Z as milliseconds since 1970 (rounded down), for
+ * `new Date(…)`. The infinities have no `Date`: test for them first.
+ */
 export function unixMillisFromTimestamp(micros: bigint): number {
   const unix = micros + PG_EPOCH_UNIX_MICROS;
   const millis = unix / 1000n - (unix % 1000n < 0n ? 1n : 0n);

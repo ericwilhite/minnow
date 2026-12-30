@@ -15,6 +15,8 @@
  * - Generated live inserts through the engine: each step allocates, in the row account from its
  *   admission to its end (`stepStored`), within the need its hold keeps (`holdRowsWhileWaiting`).
  */
+import type { Undo } from "./transaction.js";
+import { deleteOrderWork } from "./referential-order.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { ColumnDef } from "../access/catalog.js";
@@ -39,7 +41,6 @@ import {
 import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
 import { WritePathImpl } from "./engine.js";
-import type { Grant } from "../memory/governor.js";
 import { ViewIndex } from "./view.js";
 import { KeyDelta } from "./key-hash.js";
 import { MarkTable } from "./mark-table.js";
@@ -94,8 +95,8 @@ import {
  * The reads a statement makes of stored rows and index pages, marked where they are entered: the
  * target rows' read (write/rows.ts `readRows`), an index's holders scanned (write/index-scan.ts
  * `scanIndexHolders`), and the view's index readers (`ViewIndex`: arbiter resolution, foreign-key
- * and unique checks). They grow the row account on demand, outside any step; their funding is R*
- * PR 4's (LIVE_WRITE_TARGET_READS_UNADMITTED). `watchSteps` counts what grows while one runs as
+ * and unique checks). They grow the row account on demand, outside any step
+ * (LIVE_WRITE_TARGET_READS_UNADMITTED). `watchSteps` counts what grows while one runs as
  * its own tally, and any other growth outside a step as a failure.
  */
 const reads = vi.hoisted(() => {
@@ -123,7 +124,12 @@ const reads = vi.hoisted(() => {
 });
 vi.mock("./rows.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("./rows.js")>();
-  return { ...real, readRows: reads.scope(real.readRows) };
+  // An UPDATE reads whole rows, a DELETE its keys' columns: the same read of the target rows.
+  return {
+    ...real,
+    readRows: reads.scope(real.readRows),
+    readRowColumns: reads.scope(real.readRowColumns),
+  };
 });
 vi.mock("./index-scan.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("./index-scan.js")>();
@@ -487,6 +493,7 @@ function watchSteps(memtables: () => number) {
   };
   const engine = WritePathImpl.prototype as unknown as {
     admit: (...args: unknown[]) => unknown;
+    admitAtOnce: (bytes: number, step: object) => boolean;
     stepStored: (step?: object) => void;
   };
   const writer = KeyWriter.prototype as unknown as { reset: (this: KeyWriter) => void };
@@ -497,7 +504,7 @@ function watchSteps(memtables: () => number) {
     set: (this: MarkTable, position: number, seq: number) => MarkTable;
   };
   // The undo log of the statement running (`undoOf`), and where the step began in it.
-  let undo: (() => ReadonlyArray<{ keys?: readonly Uint8Array[] }>) | null = null;
+  let undo: (() => readonly Undo[]) | null = null;
   let undoStart = 0;
   // A delete step's copies are charged as its admission's argument, before `admit` runs.
   let copiesPending = -1;
@@ -511,6 +518,7 @@ function watchSteps(memtables: () => number) {
     set: marks.set,
     hold: credits.holdRowsWhileWaiting,
     admit: engine.admit,
+    admitAtOnce: engine.admitAtOnce,
     stepStored: engine.stepStored,
     reset: writer.reset,
     reserve: offsets.reserveOffsets,
@@ -551,7 +559,7 @@ function watchSteps(memtables: () => number) {
     }
     return saved.hold.call(this, bytes);
   };
-  engine.admit = function (this: unknown, ...args: unknown[]) {
+  const begin = () => {
     current = {
       start: -1,
       peak: 0,
@@ -569,13 +577,24 @@ function watchSteps(memtables: () => number) {
     copiesPending = -1;
     undoStart = undo?.().length ?? 0;
     steps.push(current);
+  };
+  engine.admit = function (this: unknown, ...args: unknown[]) {
+    begin();
     return saved.admit.apply(this, args);
+  };
+  // A step that never waits (`#takeScratch`): held, and kept to its hold, as any other.
+  engine.admitAtOnce = function (this: unknown, bytes, step) {
+    begin();
+    if (saved.admitAtOnce.call(this, bytes, step)) return true;
+    current = null;
+    steps.pop();
+    return false;
   };
   engine.stepStored = function (this: unknown, step?: object) {
     if (current !== null) {
       current.opened = memtables() > current.memtables;
       for (const entry of undo?.().slice(undoStart) ?? [])
-        for (const key of entry.keys ?? []) current.copied += key.byteLength;
+        if (entry.kind === "deletes") for (const keys of entry.keys) current.copied += keys.bytes;
     }
     current = null;
     saved.stepStored.call(this, step);
@@ -614,6 +633,7 @@ function watchSteps(memtables: () => number) {
       marks.set = saved.set;
       credits.holdRowsWhileWaiting = saved.hold;
       engine.admit = saved.admit;
+      engine.admitAtOnce = saved.admitAtOnce;
       engine.stepStored = saved.stepStored;
       writer.reset = saved.reset;
       offsets.reserveOffsets = saved.reserve;
@@ -873,11 +893,14 @@ const changeStores = fc.record({
   referenced: fc.boolean(),
   /** Each row references one of 16 parent rows, ON DELETE CASCADE. */
   cascade: fc.boolean(),
+  /** With `cascade`: a second key of each row to the parent rows, NO ACTION and NULL. What the
+   * cascade deletes no longer refuses, so the actions run in PostgreSQL's order (`#inOrder`). */
+  ordered: fc.boolean(),
   /** An index made after the rows: tombstones then open a memtable of the new schema. */
   lateIndex: fc.boolean(),
   /** The rows flushed to durable groups before the changes. */
   flushed: fc.boolean(),
-  /** A change feed is open: updates and deletes capture their primary keys' re-keys. */
+  /** A change feed is open. */
   rekeys: fc.boolean(),
   changes: fc.array(change, { minLength: 1, maxLength: 4 }),
 });
@@ -925,6 +948,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
                 ...s.widths.map((_, c) => column(`v${String(c)}`, TEXT)),
                 column("n", INT),
                 ...(s.cascade ? [column("p", TEXT)] : []),
+                ...(s.cascade && s.ordered ? [column("q", TEXT)] : []),
               ],
               s.cascade
                 ? {
@@ -938,6 +962,19 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
                         onUpdate: "follow",
                         enforced: true,
                       },
+                      ...(s.ordered
+                        ? [
+                            {
+                              name: "t_kept",
+                              columns: [width + 3],
+                              parentTableId: parent,
+                              parentIndexId: path.catalog.table(parent)?.primaryKey ?? 0,
+                              onDelete: "noAction" as const,
+                              onUpdate: "follow" as const,
+                              enforced: true,
+                            },
+                          ]
+                        : []),
                     ],
                   }
                 : {},
@@ -998,6 +1035,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
               ...s.widths.map((w, c) => values(ids, c, w, "a")),
               ints(ids),
               ...(s.cascade ? [texts(ids.map((r) => `p${String(r % 16)}`))] : []),
+              ...(s.cascade && s.ordered ? [texts(ids.map(() => null))] : []),
             ),
             null,
           ),
@@ -1023,9 +1061,8 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
         .current()
         .internalTable(table).segments;
       let parentsNow: number[] = [];
-      watch.undoOf(
-        () => (tx as unknown as { undo: ReadonlyArray<{ keys?: readonly Uint8Array[] }> }).undo,
-      );
+      const chunks = deleteOrderWork.batchedWrites;
+      watch.undoOf(() => (tx as unknown as { undo: Undo[] }).undo);
       watch.arm();
       try {
         if (c.kind === "delete") {
@@ -1061,6 +1098,7 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
             ...s.widths.map(() => texts(proposed.map(() => null))),
             ints(proposed.map(() => 0)),
             ...(s.cascade ? [texts(proposed.map(() => null))] : []),
+            ...(s.cascade && s.ordered ? [texts(proposed.map(() => null))] : []),
           ];
           await st
             .table(table)
@@ -1110,9 +1148,6 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
           readTally.kind = `${c.kind}, ${String(located.length)} rows`;
         }
       }
-      const undo = (tx as unknown as { undo: Array<{ kind: string; liveRekey?: unknown }> }).undo;
-      if (undo.some((entry) => entry.liveRekey !== undefined && entry.liveRekey !== "reset"))
-        writerSteps.reach("a re-key capture taken");
       await (
         await tx.commit(null)
       ).durable;
@@ -1130,6 +1165,8 @@ async function changeHistory(s: ChangeStore): Promise<string[]> {
         writerSteps.reach("a delete encodes referenced keys");
       if (c.kind === "cascade" && parentsNow.length > 0 && located.length > 0)
         writerSteps.reach("a cascade delete");
+      if (deleteOrderWork.batchedWrites > chunks)
+        writerSteps.reach("a cascade in PostgreSQL's order, a chunk at a time");
       const mine = watch.steps.slice(first);
       if (c.kind.startsWith("update") && mine.length > 0 && located.length > 0)
         writerSteps.reach("an update's halves share a step");
@@ -1207,192 +1244,79 @@ for (const seed of seedsFor("next-live-key-writer-steps", [0x7c11, 0x7c12, 0x7c1
   }, 1_800_000);
 
 /**
- * Seed 0x7c11's counterexample, pinned: a one-row DELETE with a change feed open. Its re-key
- * capture took 13,366 B from the row account on demand inside the delete's step, 2,362 B past the
- * step's hold; the capture's capped need is now reserved beside the step (`#reserveRekeys`).
+ * A DELETE of more parents than are put in row order in place, whose two keys each refuse nothing:
+ * the lists that merge the two keys' checks are the statement's own working memory, and held too.
  */
-it("keeps a one-row DELETE's live re-key capture within its step's hold", async () => {
-  writerSteps.beginHistory();
-  expect(
-    await changeHistory({
-      keyWidth: 1,
-      widths: [1000],
-      rows: 1,
-      memtableRows: undefined,
-      referenced: false,
-      cascade: false,
-      lateIndex: false,
-      flushed: false,
-      rekeys: true,
-      changes: [{ kind: "delete", count: 1, width: 0 }],
-    }),
-  ).toEqual([]);
+it("holds what puts a large DELETE's checks of two referenced keys in row order", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+  const path = await h.open();
+  const watch = watchSteps(() => 0);
+  try {
+    let parent = 0;
+    await autocommit(path, async (st) => {
+      parent =
+        (
+          await st.changeCatalog({
+            kind: "createTable",
+            table: tableInput("p", [column("id", INT, false), column("u", INT)], {
+              unique: [{ name: "p_u", columns: [1] }],
+            }),
+          })
+        ).id ?? 0;
+    });
+    const indexes = need(path.catalog.table(parent)).indexes;
+    await autocommit(path, async (st) => {
+      await st.changeCatalog({
+        kind: "createTable",
+        table: tableInput("c", [column("a", INT), column("b", INT)], {
+          primaryKey: null,
+          foreignKeys: indexes.map((index, k) => ({
+            name: `c_${String(k)}`,
+            columns: [k],
+            parentTableId: parent,
+            parentIndexId: index.id,
+            onDelete: "noAction" as const,
+            onUpdate: "follow" as const,
+            enforced: true,
+          })),
+        }),
+      });
+    });
+    const ids = Array.from({ length: 5_000 }, (_, k) => k);
+    await autocommit(path, (st) => st.table(parent).insert(batch(ints(ids), ints(ids)), null));
+    const tx = await path.begin();
+    const st = tx.statement({ rules });
+    const located = (await locatedRowsOf(st.view, parent)).map((row) => row.locator);
+    const admitted = vi.spyOn(WritePathImpl.prototype, "admitAtOnce");
+    watch.arm();
+    for (let from = 0; from < located.length; from += 2048)
+      await st
+        .table(parent)
+        .delete(batch(locators(located.slice(from, from + 2048), parent)), null);
+    await st.end();
+    watch.outside.armed = false;
+    expect(
+      admitted.mock.calls.map(([bytes]) => bytes),
+      "one reference of each check",
+    ).toEqual([2 * 5_000 * 8]);
+    admitted.mockRestore();
+    expect(watch.outside.bytes, watch.outside.where).toBe(0);
+    for (const step of watch.steps.filter(({ start }) => start >= 0))
+      expect(step.peak).toBeLessThanOrEqual(step.floor);
+    await (
+      await tx.commit(null)
+    ).durable;
+    const view = path.pin();
+    try {
+      expect(await rowsOf(view, parent)).toEqual([]);
+    } finally {
+      view.release();
+    }
+  } finally {
+    watch.stop();
+    await h.close();
+  }
 }, 60_000);
-
-const reservations = fc.record({
-  kind: fc.constantFrom<"delete" | "update">("delete", "update"),
-  rows: fc.integer({ min: 1, max: 40 }),
-  keyWidth: fc.integer({ min: 1, max: 64 }),
-  /** Once the change's step is admitted, the row account keeps only that step's hold, the
-   * writer's idle accounts are spent, and another holder takes every free byte. */
-  squeeze: fc.boolean(),
-});
-
-/**
- * A live re-key capture is optional and never delays or fails a write: its capped need is reserved
- * beside its step when the memory is there at once (`EngineHooks.reserveBeside`, which never waits),
- * and the capture taken; otherwise the step runs alone and every row resets, as a refused capture
- * always has. The write is the same either way, and nothing waits for the capture.
- */
-for (const seed of seedsFor("next-live-rekey-reservation", [0x7c21, 0x7c22]))
-  it(`takes a live re-key capture beside its step, or resets its rows when the memory is not there (seed ${String(seed)})`, async () => {
-    await fc.assert(
-      fc.asyncProperty(reservations, async (s) => {
-        writerSteps.beginHistory();
-        const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
-        const path = await h.open();
-        const governor = h.governor;
-        const engine = WritePathImpl.prototype as unknown as {
-          admit: (...args: unknown[]) => unknown;
-          stepStored: (step?: object) => void;
-          reserveBeside: (bytes: number) => boolean;
-        };
-        const credits = WriteCredits.prototype as unknown as {
-          holdRowsWhileWaiting: (this: WriteCredits, bytes: number) => () => void;
-        };
-        const saved = {
-          admit: engine.admit,
-          stepStored: engine.stepStored,
-          reserveBeside: engine.reserveBeside,
-          hold: credits.holdRowsWhileWaiting,
-        };
-        // The newest step hold's floor on the row account (`WriteCredits.rowWaitFloor`).
-        let floor = 0;
-        let tookAll = false;
-        let other: Grant | null = null;
-        const undo: Array<() => void> = [];
-        const reserved: boolean[] = [];
-        const ease = () => {
-          other?.close();
-          other = null;
-          for (const step of undo.splice(0)) step();
-        };
-        try {
-          void path.changes;
-          let t = 0;
-          await autocommit(path, async (st) => {
-            t =
-              (
-                await st.changeCatalog({
-                  kind: "createTable",
-                  table: tableInput("t", [column("id", TEXT, false), column("n", INT)]),
-                })
-              ).id ?? 0;
-          });
-          const ids = Array.from({ length: s.rows }, (_, r) => r);
-          await autocommit(path, (st) =>
-            st
-              .table(t)
-              .insert(
-                batch(texts(ids.map((r) => `${String(r)}:`.padEnd(s.keyWidth, "k"))), ints(ids)),
-                null,
-              ),
-          );
-          const n = need(path.catalog.table(t)?.columns[1]).id;
-          const tx = await path.begin();
-          const st = tx.statement({ rules });
-          const located = (await locatedRowsOf(st.view, t, 1)).map((row) => row.locator);
-          let squeezed = false;
-          credits.holdRowsWhileWaiting = function (bytes) {
-            floor = this.rows.allocated + this.rows.loaned + bytes;
-            return saved.hold.call(this, bytes);
-          };
-          engine.admit = function (this: unknown, ...args: unknown[]) {
-            const admitted = saved.admit.apply(this, args);
-            const squeeze = () => {
-              if (!s.squeeze || squeezed) return;
-              squeezed = true;
-              const [rows, , commits, merge] = path.writerHoldings().grants;
-              const beyond = need(rows).held - floor;
-              if (beyond > 0) need(rows).release(beyond);
-              for (const grant of [commits, merge]) {
-                if (grant === undefined) continue;
-                const idle = grant.held - grant.allocated - grant.loaned;
-                if (idle > 0 && grant.allocate(idle)) undo.push(() => grant.free(idle));
-              }
-              other = governor.tryAdmit({
-                label: "another holder",
-                minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
-                spillable: false,
-              });
-              tookAll = other !== null;
-            };
-            if (admitted instanceof Promise) return admitted.then(squeeze);
-            squeeze();
-            return admitted;
-          };
-          engine.stepStored = function (this: unknown, step?: object) {
-            saved.stepStored.call(this, step);
-            ease();
-          };
-          engine.reserveBeside = function (this: unknown, bytes: number) {
-            const result = saved.reserveBeside.call(this, bytes);
-            reserved.push(result);
-            return result;
-          };
-          const waitsBefore = path.maintenance.rowWaits;
-          try {
-            if (s.kind === "delete") await st.table(t).delete(batch(locators(located, t)), null);
-            else
-              await st
-                .table(t, { assigned: [n] })
-                .update(batch(locators(located, t), ints(ids.map((r) => r + 1))), null);
-            await st.end();
-          } catch (error) {
-            st.rollback();
-            tx.rollback();
-            throw error;
-          }
-          const captures = (
-            tx as unknown as { undo: Array<{ kind: string; liveRekey?: unknown }> }
-          ).undo
-            .filter((entry) => entry.kind === "memDelete" || entry.kind === "groupDelete")
-            .map((entry) => entry.liveRekey);
-          await (
-            await tx.commit(null)
-          ).durable;
-          expect(path.maintenance.rowWaits - waitsBefore, "nothing waited").toBe(0);
-          expect(captures).toHaveLength(s.rows);
-          if (s.squeeze) {
-            expect(tookAll, "another holder took every free byte").toBe(true);
-            expect(reserved, "the reservation was refused at once").toEqual([false]);
-            expect(captures.every((capture) => capture === "reset")).toBe(true);
-            writerSteps.reach("a re-key reservation refused, the rows reset");
-          } else {
-            expect(reserved, "the reservation was taken").toEqual([true]);
-            expect(captures[0], "the first row's capture").not.toBe("reset");
-            writerSteps.reach("a re-key capture taken");
-          }
-          const view = path.pin();
-          try {
-            const now = (await rowsOf(view, t)).map((row) => Number(row[1])).sort((a, b) => a - b);
-            expect(now).toEqual(s.kind === "delete" ? [] : ids.map((r) => r + 1));
-          } finally {
-            view.release();
-          }
-          expect(path.failure).toBeNull();
-        } finally {
-          engine.admit = saved.admit;
-          engine.stepStored = saved.stepStored;
-          engine.reserveBeside = saved.reserveBeside;
-          credits.holdRowsWhileWaiting = saved.hold;
-          ease();
-          await h.close();
-        }
-      }),
-      { seed, numRuns: 12 },
-    );
-  }, 600_000);
 
 /**
  * The writer goes back to its first 4 KiB once a step's keys are used (write/transaction.ts
@@ -1674,64 +1598,14 @@ for (const route of ["an index's key", "a foreign key's child key"] as const)
     }
   }, 120_000);
 
-/**
- * A re-key (write/live-rekeys.ts `captureRekey`, while a change feed is open) encodes a deleted or
- * updated row's primary key into the same live key batch, without `#encode`: it too leaves the
- * writer at its first 4 KiB. A DELETE of a row whose text primary key is 12,000 characters grew it
- * to 16 KiB, which stayed allocated between statements (16,644 B for its resident 4,356).
- */
-it("keeps no grown key writer after a re-key", async () => {
-  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
-  try {
-    const path = await h.open();
-    void path.changes;
-    let table = 0;
-    await autocommit(path, async (st) => {
-      table =
-        (
-          await st.changeCatalog({
-            kind: "createTable",
-            table: tableInput("t", [column("k", TEXT, false), column("v", INT)]),
-          })
-        ).id ?? 0;
-    });
-    const key = "k".repeat(12_000);
-    await autocommit(path, (st) => st.table(table).insert(batch(texts([key]), ints([1])), null));
-    const view = path.pin();
-    const out = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
-    const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
-    try {
-      encodeKeyBatch(
-        "equality",
-        [{ vector: texts([key]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
-      await view.index(table, path.catalog.table(table)?.primaryKey ?? 0).probe(keys, out);
-    } finally {
-      keys.close();
-      view.release();
-    }
-    expect(out.count, "the row is found").toBe(1);
-    await autocommit(path, (st) =>
-      st.table(table).delete(batch(locators([out.locators[0] ?? 0], table)), null),
-    );
-    expect(path.keys.retainedBytes, "what the batch keeps between statements").toBe(
-      path.keys.residentBytes,
-    );
-  } finally {
-    await h.close();
-  }
-}, 60_000);
-
 it("reaches the live key batch states it checks", () => {
   reach.assertReached();
 });
 
 it("reaches the live delete, update and arbiter step states it checks", () => {
   writerSteps.assertReached();
-  // The marked reads' growth outside any step is measured, not judged (R* PR 4 funds it,
-  // LIVE_WRITE_TARGET_READS_UNADMITTED): still seen, so its measure has not gone dark.
+  // The marked reads' growth outside any step is measured, not judged
+  // (LIVE_WRITE_TARGET_READS_UNADMITTED): still seen, so its measure has not gone dark.
   process.stderr.write(
     `live write target reads: ${String(readTally.statements)} statements grew the row account outside a step, at most ${String(readTally.largest)} B (${readTally.kind})\n`,
   );
@@ -2055,9 +1929,14 @@ it("does not charge a split UPDATE's tombstones for a future oversized secondary
   }
 });
 
+/**
+ * The smallest cap (within 8 KiB) at which the UPDATE below completes. The writer's room for its
+ * sequence log (`SEQUENCE_LOG_BYTES`) is part of it, with the 1/16 of a cap that is the reserve.
+ */
+const ONLY_THE_WRITE_FITS = 21_948_032 + 18 * 1024;
 it("completes a wide UPDATE with a change feed open at a cap that only fits the write", async () => {
   const h = new Harness("strict", "memory", undefined, undefined, { merges: { mode: "off" } });
-  Object.defineProperty(h, "governor", { value: new Governor(21_948_032) });
+  Object.defineProperty(h, "governor", { value: new Governor(ONLY_THE_WRITE_FITS) });
   const path = await h.open();
   try {
     void path.changes;

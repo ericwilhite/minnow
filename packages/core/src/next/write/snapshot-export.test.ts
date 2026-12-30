@@ -464,7 +464,7 @@ for (const seed of seedsFor("next-snapshot-export-lifetime", [0xb25d, 0xb25e]))
     reach.assertReached();
   }, 60_000);
 
-// Pinned review history: cancellation must settle before the producer is unblocked.
+// Cancellation must settle before the producer is unblocked.
 it("cancels the pinned stalled-catalog history without awaiting producer cleanup", async () => {
   const h = new Harness("strict", "memory"),
     path = await h.open(),

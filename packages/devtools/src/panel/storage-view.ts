@@ -12,9 +12,8 @@ import type {
 } from "../target.js";
 
 /**
- * The diagnostics reports and repair operations a database can expose. Both 0.x (`storageStats`,
- * `maintenanceStatus`) and 1.0 (`memoryStats`, `storageStats`, `checkIntegrity`, `reindex`)
- * targets qualify; a target with none of these gets no Storage tab at all.
+ * The diagnostics reports and repair operations a database can expose. A target with
+ * none of these gets no Storage tab at all.
  */
 export interface StorageTarget extends DevtoolsTarget {
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
@@ -84,10 +83,7 @@ export function describeStat(key: string, value: unknown): string {
  * reports are rendered by their own keys rather than a fixed list, so a field the engine adds
  * shows up here without a change.
  */
-export function flattenStats(
-  report: Record<string, unknown>,
-  prefix = "",
-): Array<[string, string]> {
+function flattenStats(report: Record<string, unknown>, prefix = ""): Array<[string, string]> {
   return Object.entries(report).flatMap(([key, value]): Array<[string, string]> => {
     const name = `${prefix}${labelOf(key)}`;
     if (typeof value === "object" && value !== null && !Array.isArray(value)) {
@@ -513,12 +509,14 @@ export function createStorageView(
     const summaryRows: HTMLElement[] = [
       plateRow(
         "storage audit",
-        report.storageOk
-          ? el("span", { class: "diag-pill ok", text: "ok" })
-          : el("span", {
+        !report.storageOk
+          ? el("span", {
               class: "diag-pill danger",
               text: report.storageError ?? "failed",
-            }),
+            })
+          : report.storageChecked === false
+            ? el("span", { class: "diag-pill warn", text: "not run: storage is full" })
+            : el("span", { class: "diag-pill ok", text: "ok" }),
       ),
       plateRow("checked tables", formatCount(report.checkedTables)),
       plateRow("checked indexes", formatCount(report.checkedIndexes)),
@@ -545,10 +543,11 @@ export function createStorageView(
     const children: HTMLElement[] = [
       el("div", { class: "diag-card-head" }, [
         el("span", { class: "diag-card-title", text: "Integrity report" }),
-        el("span", {
-          class: `diag-pill ${report.ok ? "ok" : "danger"}`,
-          text: report.ok ? "PASS · Healthy" : "FAIL · Issues found",
-        }),
+        !report.ok
+          ? el("span", { class: "diag-pill danger", text: "FAIL · Issues found" })
+          : report.storageChecked === false
+            ? el("span", { class: "diag-pill warn", text: "PASS · Storage not audited" })
+            : el("span", { class: "diag-pill ok", text: "PASS · Healthy" }),
       ]),
       el("div", { class: "plate" }, summaryRows),
     ];

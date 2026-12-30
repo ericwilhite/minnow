@@ -1,5 +1,5 @@
 /**
- * Ruling R25: every publication's extent delta (access/write-path.ts `PublishDelta`) is exact.
+ * Every publication's extent delta (access/write-path.ts `PublishDelta`) is exact.
  * Replaying the deltas from an empty set gives, after each publication, exactly the extents a full
  * reachability walk of the published root finds - across flushes, folded deletions, merges,
  * index and table DDL, log recycles, idle publishes and reopens. Each delta adds only extents the
@@ -217,7 +217,7 @@ async function locate(statement: Statement, table: number, id: number): Promise<
   return out.locators[0] ?? 0;
 }
 
-describe("extent deltas (ruling R25)", () => {
+describe("extent deltas", () => {
   const SEEDS = seedsFor("next-write-extent-deltas", [701, 702, 703, 704]);
   for (const seed of SEEDS)
     it(`replaying the deltas gives each root's reachable extents (seed ${String(seed)})`, async () => {
@@ -230,7 +230,7 @@ describe("extent deltas (ruling R25)", () => {
       const hookInt = (n: number) => Math.floor(hookRandom() * n);
       // Some merge attempts fail after their prepare, at the encode step (a hook) or at metadata
       // admission (the next allocation refused): the attempt aborts, the merge retries, the path
-      // goes on (review B3-p2b-3 C2).
+      // goes on.
       let refuseNextAllocation = false;
       const harness = new Harness("strict", "sim", 6, undefined, {
         merges: { fanIn: 2 },
@@ -319,13 +319,20 @@ describe("extent deltas (ruling R25)", () => {
       };
       let path: WritePathImpl = await harness.open();
       const check = async (label: string) => {
-        await path.quiesce();
-        // Let an armed idle publish land, then compare with a full walk of the current root.
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        await path.quiesce();
-        expect(need(harness.space.root).length).toBeGreaterThan(0);
-        await harness.space.audit();
-        const walked = await walk(harness.space);
+        // The list and the walk are of one root only if nothing is published in between: an idle
+        // publish can arm the next one, so a walk that a publication crossed is done again.
+        let walked = new Map<number, number>();
+        for (let walks = 0, from = -1; from !== sequence || pending !== null; walks++) {
+          expect(walks, "the path comes to rest").toBeLessThan(20);
+          await path.quiesce();
+          // Let an armed idle publish land, then compare with a full walk of the current root.
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          await path.quiesce();
+          from = sequence;
+          expect(need(harness.space.root).length).toBeGreaterThan(0);
+          await harness.space.audit();
+          walked = await walk(harness.space);
+        }
         const extra = [...set].filter(([offset]) => !walked.has(offset));
         const missing = [...walked].filter(([offset]) => !set.has(offset));
         expect({ extra, missing }, `seed ${String(seed)} ${label}`).toEqual({
@@ -702,8 +709,8 @@ describe("extent deltas (ruling R25)", () => {
         // The path failed first: the commit is refused with that failure, and writes nothing.
         await expect(tx.commit(null)).rejects.toBe(path.failure);
       }
-      // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
-      // invariant failure (XX000), with the injected error as its cause.
+      // An unclassified failure (this plain Error) is the write path's invariant failure (XX000),
+      // with the injected error as its cause.
       expect(path.failure).toBeInstanceOf(WritePathInvariantError);
       expect(path.failure?.cause).toBe(failure);
       // Nothing commits after it.
@@ -783,8 +790,8 @@ async function oneTable(path: WritePathImpl): Promise<number> {
   return t;
 }
 
-describe("a sink whose commit or abort throws (review B3-p2b-4 D1)", () => {
-  it("a throwing commit after a durable merge: installed, never retried, the path fails (the reviewer's probe)", async () => {
+describe("a sink whose commit or abort throws", () => {
+  it("a throwing commit after a durable merge: installed, never retried, the path fails", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, {
       merges: { mode: "manual", fanIn: 2 },
     });
@@ -935,15 +942,15 @@ describe("a sink whose commit or abort throws (review B3-p2b-4 D1)", () => {
       });
 });
 
-describe("root-listed keeper pages (R8/R25)", () => {
-  it("a root-listed page is held under R8: not reused while a pin can reach it", async () => {
+describe("root-listed keeper pages", () => {
+  it("a root-listed page is held while a pin can reach it and not reused", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
     let page: { offset: number; length: number } | null = null;
     let retireNow = false;
     const retiredBy = new Set<number>();
     const added: Array<{ offset: number; length: number }> = [];
     harness.extentDeltas = {
-      // R25 now supplies the root field and real keeper pages. The observer sees their
+      // The extent-list keeper supplies the root field and real keeper pages. The observer sees their
       // retirement in released; an extra unlisted sink allocation is never root ownership.
       prepare: (_attempt, delta) => {
         for (const extent of delta.added) added.push(extent);
@@ -993,8 +1000,8 @@ describe("root-listed keeper pages (R8/R25)", () => {
     await harness.close();
   });
 
-  it("with no pin, a retired page waits for the next publish like a released extent: the previous root stays intact (R8)", async () => {
-    // R8 (storage/extents.ts): space retired by the publish of generation g is reused only once
+  it("with no pin, a retired page waits for the next publish like a released extent: the previous root stays intact", async () => {
+    // Space retired by the publish of generation g is reused only once (storage/extents.ts)
     // g + 1 is durable; until then the other root slot holds g − 1, the root a reopen may choose,
     // so whatever it reaches must stay readable. Every writer of generation g allocates before
     // g + 1 is durable: none may get the page, nor a `released` extent of the same publication.
@@ -1132,7 +1139,7 @@ it("an observer cannot retire an unlisted unpublished allocation", async () => {
       },
     );
     await path.quiesce().catch(() => undefined);
-    // Surfaced typed (#86 r2): the space's RangeError is the failure's cause.
+    // Surfaced typed: the space's RangeError is the failure's cause.
     expect(path.failure).toBeInstanceOf(WritePathInvariantError);
     expect(path.failure?.cause).toBeInstanceOf(RangeError);
     expect(path.failure?.message).toMatch(/retirement.*current\/new root difference/);

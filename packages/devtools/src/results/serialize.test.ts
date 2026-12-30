@@ -122,3 +122,16 @@ describe("1.0 value formatting", () => {
     expect(describeValue(nested)).toBe('[[1,9007199254740993],[null,"\\\\x0f"]]');
   });
 });
+
+describe("toCsv options", () => {
+  it("omits the header on request and matches the joined form otherwise", () => {
+    const rows = [
+      { a: 1, b: "x,y" },
+      { a: null, b: 'q"t' },
+    ];
+    expect(toCsv(["a", "b"], rows)).toBe('a,b\n1,"x,y"\n,"q""t"\n');
+    expect(toCsv(["a", "b"], rows, ",", { includeHeader: false })).toBe('1,"x,y"\n,"q""t"\n');
+    expect(toCsv([], [{}, {}])).toBe("\n\n\n");
+    expect(toCsv(["a"], [], "\t")).toBe("a\n");
+  });
+});

@@ -1,12 +1,11 @@
 /** CreateTableInput.backfill is durable metadata, distinct from the insert-time default.
- * Authority: storage/types.ts TableColumnRecord.backfill and the shipped public introspector.
+ * Authority: storage/types.ts TableColumnRecord.backfill and CreateTableInput (catalog-mutations.ts).
  */
 import fc from "fast-check";
 import { dateMilliseconds } from "../../date-value.js";
 import { catalogDate, dateOverrides } from "./catalog-date.test-support.js";
 import { expect, it } from "vitest";
-import { MinnowDatabase, type CreateTableInput } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
+import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_CREATE_BACKFILL_REACH, createReach } from "../../testing/reach.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -63,20 +62,22 @@ for (const seed of seedsFor("next-catalog-create-backfill", [0xb7e2, 0xb7e3]))
         async (kind, n, checkpoint, override) => {
           reach.beginHistory();
           const input = definition(kind, n, override),
-            core = await new StorageCore(4).open(),
-            old = new MinnowDatabase(new MemoryBlockStore());
+            core = await new StorageCore(4).open();
+          const rawBackfill = input.columns[1]?.backfill;
+          if (rawBackfill === undefined) throw new Error("missing generated input");
+          const expectedBackfill =
+            rawBackfill instanceof Date ? new Date(dateMilliseconds(rawBackfill)) : rawBackfill;
+          const expectedDefault = { kind: "literal" as const, value: expectedBackfill };
           try {
-            await old.createTable(input);
             await core.createTable(input);
-            const expected = (await old.introspect()).tables[0]?.columns[1];
             const catalogBytes = core.harness.path.catalog.encode();
             const check = () => {
               const actual = inspectCatalog(core.harness.path.catalog).tables[0]?.columns[1];
-              expect(actual?.backfill).toEqual(expected?.backfill);
-              if (expected?.backfill instanceof Date) {
+              expect(actual?.backfill).toEqual(expectedBackfill);
+              if (expectedBackfill instanceof Date) {
                 expect(actual?.backfill).toBeInstanceOf(Date);
                 expect(dateMilliseconds(actual?.backfill as Date)).toBe(
-                  dateMilliseconds(expected.backfill),
+                  dateMilliseconds(expectedBackfill),
                 );
               }
               if (kind === "integer") {
@@ -86,7 +87,7 @@ for (const seed of seedsFor("next-catalog-create-backfill", [0xb7e2, 0xb7e3]))
                   expect(Object.is(actual.defaultValue.value, -0)).toBe(Object.is(n, -0));
               }
               // Source identity and its Date/number value survive independently of SQL row storage.
-              expect(actual?.defaultValue).toEqual(expected?.defaultValue);
+              expect(actual?.defaultValue).toEqual(expectedDefault);
               expect(core.harness.path.catalog.encode()).toEqual(catalogBytes);
               expect(core.harness.path.catalog.tables[0]?.columns[1]?.missing).not.toBeNull();
               expect(core.harness.path.catalog.tables[0]?.columns[0]?.missing).toBeNull();
@@ -102,7 +103,6 @@ for (const seed of seedsFor("next-catalog-create-backfill", [0xb7e2, 0xb7e3]))
                 return { ...rest, generatedValue: { kind: "stored" as const, sql: "id" } };
               }),
             };
-            await expect(old.createTable(invalid)).rejects.toThrow("backfill");
             await expect(core.createTable(invalid)).rejects.toMatchObject({ sqlState: "42601" });
             expect(core.harness.path.catalog.encode()).toEqual(catalogBytes);
             reach.reach("generated backfill refused before mutation");
@@ -112,10 +112,7 @@ for (const seed of seedsFor("next-catalog-create-backfill", [0xb7e2, 0xb7e3]))
               reach.reach(
                 override === "throw" ? "throwing Date methods" : "overridden Date methods",
               );
-            const value = input.columns[1]?.backfill;
-            if (value === undefined) throw new Error("missing generated input");
-            await old.insertBatch("frozen", [{ id: 1, value }]);
-            await core.writeBatch("insertBatch", "frozen", [{ id: 1, value }]);
+            await core.writeBatch("insertBatch", "frozen", [{ id: 1, value: rawBackfill }]);
             if (checkpoint) {
               await core.harness.path.quiesce();
               await core.harness.path.recycleLog();
@@ -126,14 +123,15 @@ for (const seed of seedsFor("next-catalog-create-backfill", [0xb7e2, 0xb7e3]))
             const sql = "SELECT * FROM frozen ORDER BY id",
               result = await core.execute(sql);
             if (!("batches" in result)) throw new Error("missing reopened rows");
-            expect(oracleRows(result)).toEqual((await old.query(sql)).rows);
-            await core.writeBatch("insertBatch", "frozen", [{ id: 2, value }]);
+            const expectedRowValue =
+              kind === "integer" && Object.is(expectedBackfill, -0) ? 0 : expectedBackfill;
+            expect(oracleRows(result)).toEqual([{ id: 1, value: expectedRowValue }]);
+            await core.writeBatch("insertBatch", "frozen", [{ id: 2, value: rawBackfill }]);
             await core.reopen();
             check();
             reach.reach("continue writing");
           } finally {
             await core.close();
-            await old.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
           reach.reach("zero resources");

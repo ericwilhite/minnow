@@ -2,9 +2,7 @@
  * Interaction-plan simulator: a seeded, replayable workload over the whole SQL surface an
  * application uses, checked against a shadow model and a set of properties.
  *
- * `simulator.ts` is the storage-completion simulator: one table, keyed upserts and deletes, a
- * seeded completion order for every block-store call. This one sits above it, in the spirit of
- * Turso's simulator. A plan is a sequence of *interactions* -- DDL, inserts, predicate updates
+ * A plan is a sequence of *interactions* -- DDL, inserts, predicate updates
  * and deletes, selects, indexes, SQL transactions, concurrent rounds across several connections,
  * faults, reopens, maintenance -- generated from a seed and serialized as JSON, so a failing CI
  * seed replays exactly and can be checked in. Every interaction is executed through the real
@@ -49,13 +47,10 @@
  *     table's visible segments bounded, so automatic folds keep up
  *
  * The runner is driver-agnostic. `SimulationDriver` opens connections over one shared database;
- * the Node driver wraps `MinnowDatabase` over any block store, and the Playwright driver wraps
- * one real browser tab per connection over IndexedDB or OPFS, so the same plan runs in both.
+ * the Node driver wraps the 1.0 engine over any backend (`next-driver.ts`), and the Playwright
+ * driver wraps one real browser tab per connection over IndexedDB or OPFS, so the same plan runs
+ * in both.
  */
-
-import { MinnowDatabase, type MinnowDatabaseOptions } from "../engine/database.js";
-import type { BlockStore } from "../storage/index.js";
-import { FaultInjectingBlockStore, type FaultPoint } from "./index.js";
 
 // --- Plan ----------------------------------------------------------------------------------------
 
@@ -325,6 +320,11 @@ export type Interaction =
       readonly table: string;
       readonly mutation: KeyedMutation;
       readonly point: FaultPointName;
+      /**
+       * The fault hits other work: `connection` compacts the database, and the mutation is sent
+       * once the fault fired (`fault`) or once the owner stopped because of it (`stop`).
+       */
+      readonly during?: { readonly connection: number; readonly send: "fault" | "stop" };
     }
   | {
       /**
@@ -342,6 +342,7 @@ export type Interaction =
     }
   | { readonly kind: "reopen"; readonly connection: number }
   | { readonly kind: "maintenance"; readonly connection: number; readonly table: string }
+  | { readonly kind: "compact"; readonly connection: number; readonly table: string | null }
   | { readonly kind: "checkpoint" };
 
 export type SchemaChange =
@@ -406,8 +407,8 @@ export interface InteractionPlanOptions {
   readonly schemaChanges?: boolean;
   /**
    * With `schemaChanges`: whether `DROP COLUMN` takes the column's own indexes, `UNIQUE`
-   * constraint and foreign key with it, as PostgreSQL does (the 1.0 rebuild), instead of being
-   * refused (the 0.x engine). Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
+   * constraint and foreign key with it and `RENAME COLUMN` renames foreign-key columns, as
+   * PostgreSQL does. Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Adds full-text `MATCH` queries, over keyed tables and over append-only tables it indexes. */
@@ -417,6 +418,16 @@ export interface InteractionPlanOptions {
    * through automatic folds; every plan with this set holds at least one burst.
    */
   readonly burstCommits?: number;
+  /**
+   * Adds explicit whole-database and per-table compaction steps (`compact`), drawing from its own
+   * random stream so plans without it stay unchanged.
+   */
+  readonly compaction?: boolean;
+  /**
+   * Ends the plan with fault steps whose fault hits a compaction instead of the mutation
+   * (`during`). They draw from no random stream.
+   */
+  readonly faultsDuringCompaction?: boolean;
 }
 
 // --- Driver ----------------------------------------------------------------------------------------
@@ -441,6 +452,11 @@ export interface SimulatedConnection {
    * store's integrity where it can.
    */
   maintain?(table: string): Promise<void>;
+  /**
+   * Runs explicit compaction on the whole database (`table === null`) or a single table, then
+   * checks storage integrity where supported.
+   */
+  compact?(table: string | null): Promise<void>;
   /** The engine's plan text for a SELECT; used to count the reads a secondary index served. */
   explain?(sql: string): Promise<string>;
   /** Visible segments of one table now: what automatic folding keeps bounded. */
@@ -458,6 +474,10 @@ export interface SimulatedFaults {
   arm(point: Exclude<FaultPointName, "crash">, occurrence: number): void;
   disarm(): void;
   fired(): boolean;
+  /** Resolves when the armed fault fires; never, if it does not. */
+  whenFired(): Promise<void>;
+  /** Whether the owner told a client that it stops since the fault was armed. */
+  ownerStopped(): boolean;
 }
 
 export interface SimulationDriver {
@@ -469,15 +489,15 @@ export interface SimulationDriver {
   listedGap?(error: unknown): string | null;
   readonly faults?: SimulatedFaults;
   /**
-   * Whether a rekey leaves a forward from each key it retires (the 0.x engine: engine/rekeying,
-   * `keyForwardRetentionMs`). False is PostgreSQL's behaviour and the 1.0 rebuild's (decision
-   * D14): the old key names nothing at once and may be inserted again. Default true.
+   * Whether a rekey leaves a forward from each key it retires (docs: sql/changing-keys). False is
+   * PostgreSQL's behaviour, `keyForwardRetentionMs: 0`: the old key names nothing at once and may
+   * be inserted again. Default true.
    */
   readonly keyForwarding?: boolean;
   /**
    * Whether `DROP COLUMN` takes the column's own indexes, `UNIQUE` constraint and foreign key
-   * with it (PostgreSQL's rule and the 1.0 rebuild's) rather than being refused (the 0.x engine).
-   * Plans must be generated with the same `dropColumnTakesOwnObjects`. Default false.
+   * with it (PostgreSQL's rule and Minnow 1.0's). Plans must be generated with the same
+   * `dropColumnTakesOwnObjects`. Default false.
    */
   readonly dropColumnTakesOwnObjects?: boolean;
   /** Whether errors the driver reports carry `name`; a driver over a text channel may not. */
@@ -513,6 +533,13 @@ export const INTERACTION_REACH_STATES = [
   "fault-landed",
   /** An injected fault on a write that changed rows, after which the write had not landed. */
   "fault-discarded",
+  /**
+   * A fault that hit other work stopped the owner, a write that would change rows was refused as
+   * without effect, and the reopened database did not have it.
+   */
+  "fault-no-effect",
+  /** A fault or crash left a write that changed rows with an unknown outcome, and it was stored. */
+  "fault-unknown-landed",
   /** A reopen of a database holding rows. */
   "reopen-with-rows",
   /** A rekey that moved at least one row. */
@@ -521,6 +548,8 @@ export const INTERACTION_REACH_STATES = [
   "rekey-refused",
   /** A retired key read back on another connection. */
   "retired-key-read",
+  /** An upsert on another unique column that was refused for its retired key. */
+  "retired-key-proposed",
   /** An upsert refused on a unique value its conflict target does not cover. */
   "unique-refused",
   /** An accepted ADD or DROP COLUMN on a table holding rows. */
@@ -529,6 +558,10 @@ export const INTERACTION_REACH_STATES = [
   "index-lookup-rows",
   /** A read on a connection answered while that connection's own write still waited for the turn. */
   "read-bypassed-queued-write",
+  /** An explicit whole-database compaction that completed and matched the shadow model. */
+  "compact-database",
+  /** An explicit per-table compaction that completed and matched the shadow model. */
+  "compact-table",
 ] as const;
 
 export type InteractionReachState = (typeof INTERACTION_REACH_STATES)[number];
@@ -627,6 +660,9 @@ const TEXT_POOL = [
   "42",
 ] as const;
 
+/** How long a fault step waits for the owner to stop before it sends its write anyway (ms). */
+const OWNER_STOP_WAIT_MS = 10_000;
+
 const FAULT_POINTS: readonly FaultPointName[] = [
   "beforeBlockWrite",
   "afterBlockWrite",
@@ -695,6 +731,8 @@ export function generateInteractionPlan(
   if (burstCommits !== undefined) checkRange("burstCommits", burstCommits, 1, 100_000);
   const burstRandom =
     burstCommits === undefined ? undefined : createRandom((seed ^ 0x42525354) >>> 0);
+  const compactRandom =
+    options.compaction === true ? createRandom((seed ^ 0x434d5054) >>> 0) : undefined;
   const interactions: Interaction[] = [];
   // The generator keeps its own shadow of the schema so predicates name real columns and keyed
   // rounds target keys that can commute. Values are not tracked: the runner's model does that.
@@ -712,6 +750,8 @@ export function generateInteractionPlan(
   let logSerial = 0;
   let logRowSerial = 0;
   let bursts = 0;
+  let compactedDatabase = 0;
+  let compactedTable = 0;
   let tableSerial = 0;
   const connection = (): number => random.int(connections);
   const anyTable = (): PlanTable | undefined => {
@@ -988,7 +1028,7 @@ export function generateInteractionPlan(
     }
     if (roll < 0.75) {
       const column = stream.pick(table.columns);
-      const refused = column.references !== undefined;
+      const refused = options.dropColumnTakesOwnObjects !== true && column.references !== undefined;
       const dropped = (droppedColumns.get(table.name) ?? []).filter(
         (name) => !table.columns.some((candidate) => candidate.name === name),
       );
@@ -1377,6 +1417,16 @@ export function generateInteractionPlan(
     if (burstRandom !== undefined && live.size > 0 && burstRandom.chance(0.004)) {
       burst(burstRandom, burstRandom.pick([...live.values()]));
     }
+    if (compactRandom !== undefined && live.size > 0 && compactRandom.chance(0.04)) {
+      const wholeDatabase = compactRandom.chance(0.5);
+      interactions.push({
+        kind: "compact",
+        connection: compactRandom.int(connections),
+        table: wholeDatabase ? null : compactRandom.pick([...live.values()]).name,
+      });
+      if (wholeDatabase) compactedDatabase++;
+      else compactedTable++;
+    }
     if (step % 25 === 24) interactions.push({ kind: "checkpoint" });
   }
   // Random fault steps deliberately retain mutation diversity, including duplicates and
@@ -1386,6 +1436,14 @@ export function generateInteractionPlan(
   const faultTable = live.values().next().value;
   if (faultTable === undefined) throw new Error("Plan generation ended without a live table");
   if (burstRandom !== undefined && bursts === 0) burst(burstRandom, faultTable);
+  if (compactRandom !== undefined) {
+    if (compactedTable === 0) {
+      interactions.push({ kind: "compact", connection: 0, table: faultTable.name });
+    }
+    if (compactedDatabase === 0) {
+      interactions.push({ kind: "compact", connection: 0, table: null });
+    }
+  }
   // With two or more connections, one transaction holds the writer turn while another
   // connection's write queues behind it; the keys sit past every fault probe's.
   if (connections >= 2) {
@@ -1419,6 +1477,25 @@ export function generateInteractionPlan(
       },
       point,
     });
+  }
+  if (options.faultsDuringCompaction === true) {
+    let step = 0;
+    for (const point of new Set(faultPoints)) {
+      if (point === "crash") continue;
+      // A failed commit stops the owner; a failed compaction write only ends the compaction.
+      const stops = point === "beforeTransactionCommit" || point === "afterTransactionCommit";
+      for (const send of stops ? (["fault", "stop"] as const) : (["fault"] as const)) {
+        interactions.push({
+          kind: "fault",
+          connection: step % connections,
+          table: faultTable.name,
+          mutation: { kind: "insert", row: faultProbeRow(faultTable, keySpace + 128 + step) },
+          point,
+          during: { connection: (step + 1) % connections, send },
+        });
+        step++;
+      }
+    }
   }
   interactions.push({ kind: "checkpoint" });
   return { version: 1, seed, connections, interactions };
@@ -2102,6 +2179,20 @@ function validateInteraction(value: unknown, connections: number, index: number)
       ) {
         throw new TypeError(`${where} fault point is invalid`);
       }
+      if (value.during !== undefined) {
+        const { during } = value;
+        if (
+          value.point === "crash" ||
+          !isRecord(during) ||
+          typeof during.connection !== "number" ||
+          !Number.isSafeInteger(during.connection) ||
+          during.connection < 0 ||
+          during.connection >= connections ||
+          (during.send !== "fault" && during.send !== "stop")
+        ) {
+          throw new TypeError(`${where} fault during a compaction is invalid`);
+        }
+      }
       return;
     }
     case "reopen": {
@@ -2111,6 +2202,11 @@ function validateInteraction(value: unknown, connections: number, index: number)
     case "maintenance": {
       checkConnection("connection");
       checkTableName();
+      return;
+    }
+    case "compact": {
+      checkConnection("connection");
+      if (value.table !== null) checkTableName();
       return;
     }
     case "checkpoint":
@@ -2303,8 +2399,8 @@ interface ModelTable {
   readonly definition: PlanTable;
   readonly rows: Map<number, PlanRow>;
   /**
-   * Retired key to the key its row moved to, one step per rekey, never rewritten. A retired key
-   * names the row at the end of its chain, stays reserved, and outlives the row it led to.
+   * Retired key to the key its row has now, or had when it was deleted: a rekey moves the ends
+   * that are at the row. A retired key stays reserved, and outlives the row it led to.
    */
   readonly forwards: Map<number, number>;
 }
@@ -2369,17 +2465,9 @@ class ShadowModel {
     }
   }
 
-  /** The current key a key names: itself, or the end of the chain of forwards it starts. */
+  /** The current key a key names: itself, or the key that its row moved to. */
   resolve(name: string, key: number): number {
-    const forwards = this.table(name).forwards;
-    let current = key;
-    const visited = new Set<number>([key]);
-    for (;;) {
-      const next = forwards.get(current);
-      if (next === undefined || visited.has(next)) return current;
-      visited.add(next);
-      current = next;
-    }
+    return this.table(name).forwards.get(key) ?? key;
   }
 
   /** The table whose key a column of `name` holds, if it holds one. */
@@ -2550,8 +2638,8 @@ class ShadowModel {
   /**
    * `UPDATE t SET id = <key>[, assignments] WHERE predicate`. Every matched row moves at once:
    * the new keys must be distinct, free of rows the statement does not move, and not retired.
-   * References to a moved row follow it, all at once, and each key no row holds any more
-   * forwards to the key its row moved to.
+   * References to a moved row follow it, all at once, and so do the keys it had before. Each key
+   * no row holds any more forwards to the key its row moved to.
    */
   rekey(
     name: string,
@@ -2616,10 +2704,14 @@ class ShadowModel {
       this.#restoreRows(saved);
       return refused(refusal);
     }
+    for (const [old, end] of table.forwards) {
+      const to = renamed.get(end);
+      if (to !== undefined) table.forwards.set(old, to);
+    }
     const retired: Array<readonly [number, number]> = [];
     for (const [from, to] of renamed) {
       if (targets.has(from)) continue;
-      // Without forwarding (PostgreSQL, 1.0) the retired key names nothing and is free again.
+      // Without forwarding (PostgreSQL) the retired key names nothing and is free again.
       if (this.keyForwarding) table.forwards.set(from, to);
       retired.push([from, to]);
     }
@@ -2737,8 +2829,9 @@ class ShadowModel {
    * `INSERT ... ON CONFLICT (target) DO UPDATE | DO NOTHING`. A row holding the proposal's
    * non-null target values is updated under its own key, the proposal's key ignored; with no such
    * row the proposal inserts, and any other collision is an error. A targetless `DO NOTHING`
-   * skips a proposal that collides on the key or on any unique constraint. A retired proposal
-   * key names the key its row moved to, whether or not that row still exists.
+   * skips a proposal that collides on the key or on any unique constraint. A retired proposal key
+   * (docs: sql/changing-keys) collides too, also when its row was deleted: the key is no target
+   * here, so it is not followed.
    */
   upsertUnique(
     name: string,
@@ -2747,10 +2840,7 @@ class ShadowModel {
     assignments: readonly UpsertAssignment[] | null,
   ): { count: number; refusal: Refusal } {
     const table = this.table(name);
-    // Like every INSERT ... ON CONFLICT, the proposal's key is followed through its forwards
-    // first: a retired key proposes the row at the key it moved to.
-    const resolved: PlanRow = { ...row, id: this.resolve(name, idOf(row)) };
-    const proposal = this.#stored(name, completeRow(table.definition, resolved));
+    const proposal = this.#stored(name, completeRow(table.definition, row));
     const holderOf = (columns: readonly string[]): PlanRow | undefined =>
       [...table.rows.values()].find((stored) =>
         columns.every((column) => {
@@ -2759,14 +2849,13 @@ class ShadowModel {
         }),
       );
     const inserted = (): { count: number; refusal: Refusal } => {
-      const refusal = this.insert(name, [resolved]);
+      const refusal = this.insert(name, [row]);
       return { count: refusal === undefined ? 1 : 0, refusal };
     };
     if (target === null) {
-      const id = idOf(proposal);
       const collides =
-        table.rows.has(id) ||
-        table.forwards.has(id) ||
+        table.forwards.has(idOf(row)) ||
+        table.rows.has(idOf(row)) ||
         this.uniqueSets(name).some((columns) => holderOf(columns) !== undefined);
       return collides ? { count: 0, refusal: undefined } : inserted();
     }
@@ -2853,7 +2942,7 @@ class ShadowModel {
       );
       return false;
     }
-    if (column.references !== undefined) return true;
+    if (!this.dropColumnTakesOwnObjects && column.references !== undefined) return true;
     if (this.columns(name).includes(change.to)) {
       throw new Error(`Model already has column ${change.to} on ${name}`);
     }
@@ -3423,6 +3512,8 @@ class PlanRunner {
         return this.#reopen(interaction.connection);
       case "maintenance":
         return this.#maintenance(interaction);
+      case "compact":
+        return this.#compact(interaction);
       case "checkpoint":
         return this.#checkpoint();
       case "dropIndex":
@@ -4334,7 +4425,21 @@ class PlanRunner {
       }
       faults.arm(interaction.point, 1);
       try {
+        const compaction =
+          interaction.during === undefined
+            ? undefined
+            : await this.#compactIntoFault(interaction.during, faults);
         outcome = await this.#attempt(interaction.connection, sql);
+        const failure = await compaction?.outcome;
+        if (
+          failure?.error !== undefined &&
+          !isInjectedFault(failure.error, interaction.point) &&
+          !isRefusedByStoppedOwner(failure.error, faults)
+        )
+          this.#fail(
+            `compact failed with an unexpected error during a fault step: ${describeError(failure.error)}`,
+            failure.error,
+          );
       } finally {
         faults.disarm();
       }
@@ -4360,7 +4465,9 @@ class PlanRunner {
         ? true
         : interaction.point === "crash"
           ? isExpectedCrashOutcome(outcome.error)
-          : isInjectedFault(outcome.error, interaction.point);
+          : isInjectedFault(outcome.error, interaction.point) ||
+            (this.#driver.faults !== undefined &&
+              isRefusedByStoppedOwner(outcome.error, this.#driver.faults));
     if (!expectedError) {
       this.#fail(
         `fault ${interaction.point} surfaced an unexpected error: ${describeError(outcome.error)}`,
@@ -4387,6 +4494,21 @@ class PlanRunner {
     const observed = canonicalRows(actual, columns);
     if (beforeRows !== afterRows)
       this.#reach(observed === afterRows ? "fault-landed" : "fault-discarded");
+    if (
+      beforeRows !== afterRows &&
+      observed === afterRows &&
+      isRecord(outcome.error) &&
+      outcome.error.name === "OutcomeUnknownError"
+    )
+      this.#reach("fault-unknown-landed");
+    if (beforeRows !== afterRows && claimsNoEffect(outcome.error)) {
+      if (observed === afterRows)
+        this.#fail(
+          `fault-honesty: after ${interaction.point} the error says that nothing took effect, but the mutation is stored: ${describeError(outcome.error)}`,
+          outcome.error,
+        );
+      if (interaction.point !== "crash") this.#reach("fault-no-effect");
+    }
     if (observed === afterRows) this.#model = after;
     else if (observed === beforeRows) {
       if (outcome.error === undefined)
@@ -4399,6 +4521,30 @@ class PlanRunner {
         `fault-atomicity: after ${interaction.point} the table is neither before nor after the mutation\n  observed ${observed}\n  before   ${beforeRows}\n  after    ${afterRows}`,
       );
     }
+  }
+
+  /**
+   * Starts a compaction, which changes no rows, and returns when the armed fault has fired in it
+   * (`fault`), when the owner has stopped because of that (`stop`), or when it ended without.
+   */
+  async #compactIntoFault(
+    during: NonNullable<Extract<Interaction, { kind: "fault" }>["during"]>,
+    faults: SimulatedFaults,
+  ): Promise<{ readonly outcome: Promise<{ readonly error?: unknown }> } | undefined> {
+    const connection = this.#connection(during.connection);
+    if (connection.compact === undefined) return undefined;
+    this.#record(`[${String(during.connection)}] -- compact (database), into a fault`);
+    const outcome = connection.compact(null).then(
+      () => ({}),
+      (error: unknown) => ({ error }),
+    );
+    await Promise.race([faults.whenFired(), outcome]);
+    if (during.send === "stop" && faults.fired()) {
+      const deadline = Date.now() + OWNER_STOP_WAIT_MS;
+      while (!faults.ownerStopped() && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    return { outcome };
   }
 
   /**
@@ -4493,6 +4639,7 @@ class PlanRunner {
     const columns = this.#model.columns(interaction.table);
     const before = this.#model.sorted(interaction.table);
     const sql = renderUpsertUnique(interaction, columns);
+    const retired = this.#model.table(interaction.table).forwards.has(idOf(interaction.row));
     const { count, refusal } = this.#model.upsertUnique(
       interaction.table,
       interaction.row,
@@ -4503,6 +4650,7 @@ class PlanRunner {
     const rowsBefore = `\n  model rows before: ${canonicalRows(before, columns)}`;
     if (refusal !== undefined) {
       this.#reach("unique-refused");
+      if (retired) this.#reach("retired-key-proposed");
       this.#expectRefusal(refusal, outcome, "upsert-arbiter: a refused upsert", rowsBefore);
     } else {
       if (outcome.error !== undefined) {
@@ -4674,6 +4822,42 @@ class PlanRunner {
     );
   }
 
+  async #compact(interaction: Extract<Interaction, { kind: "compact" }>): Promise<void> {
+    const connection = this.#connection(interaction.connection);
+    if (connection.compact === undefined) return;
+    const table = interaction.table;
+    if (table === null) {
+      this.#record(`[${String(interaction.connection)}] -- compact (database)`);
+      await connection
+        .compact(null)
+        .catch((error: unknown) => this.#fail(`compact failed: ${describeError(error)}`, error));
+      this.#reach("compact-database");
+      for (const name of this.#model.tables.keys()) {
+        await this.#expectRows(
+          interaction.connection,
+          name,
+          this.#model.sorted(name),
+          "after compact",
+        );
+      }
+      return;
+    }
+    if (!this.#model.tables.has(table)) return;
+    this.#record(`[${String(interaction.connection)}] -- compact ${table}`);
+    await connection
+      .compact(table)
+      .catch((error: unknown) =>
+        this.#fail(`compact(${table}) failed: ${describeError(error)}`, error),
+      );
+    this.#reach("compact-table");
+    await this.#expectRows(
+      interaction.connection,
+      table,
+      this.#model.sorted(table),
+      "after compact",
+    );
+  }
+
   async #checkpoint(): Promise<void> {
     this.#checkpoints++;
     for (let connection = 0; connection < this.#plan.connections; connection++) {
@@ -4807,7 +4991,7 @@ function isTableAlreadyExists(error: unknown, table: string): boolean {
     (name, message, sqlState) =>
       (name === "Error" && message === `Table name already exists: ${table}`) ||
       (name === "TypeError" && message === `Table already exists: ${table}`) ||
-      // PostgreSQL's duplicate_table, as the rebuild engine reports it.
+      // PostgreSQL's duplicate_table, as the engine reports it.
       (sqlState === "42P07" && message === `relation "${table}" already exists`),
   );
 }
@@ -4825,7 +5009,7 @@ function isUnknownTable(error: unknown, table: string): boolean {
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  // PostgreSQL's unique_violation (23505), as the rebuild engine reports it.
+  // PostgreSQL's unique_violation (23505), as the engine reports it.
   return errorChainSome(
     error,
     (name, _message, sqlState) => name === "UniqueConstraintError" || sqlState === "23505",
@@ -4839,7 +5023,7 @@ function isMissingParent(error: unknown): boolean {
     (name, message, sqlState, problem) =>
       (name === "TypeError" && /^FOREIGN KEY \S+ has no \S+ row with /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referencing side ("is not present in table"):
-      // the rebuild engine types that side as problem "missingParent".
+      // the engine types that side as problem "missingParent".
       (sqlState === "23503" && problem === "missingParent"),
   );
 }
@@ -4852,7 +5036,7 @@ function isRestricted(error: unknown): boolean {
       (name === "TypeError" &&
         /^FOREIGN KEY \S+ still has \d+ \S+ row\(s\) referencing /u.test(message ?? "")) ||
       // PostgreSQL's foreign_key_violation on the referenced side ("is still referenced from
-      // table"), typed "referenced" by the rebuild engine, or restrict_violation (23001) for an
+      // table"), typed "referenced" by the engine, or restrict_violation (23001) for an
       // explicit RESTRICT.
       (sqlState === "23503" && problem === "referenced") ||
       sqlState === "23001",
@@ -4930,7 +5114,13 @@ function isConflict(error: unknown): boolean {
 }
 
 function isExpiredTransaction(error: unknown): boolean {
-  return errorChainSome(error, (name) => name === "TransactionExpiredError");
+  return errorChainSome(
+    error,
+    (name, _message, sqlState) =>
+      name === "TransactionExpiredError" ||
+      name === "TransactionIdleTimeoutError" ||
+      sqlState === "25P03",
+  );
 }
 
 /** A SQL transaction the engine refused for a documented reason; the plan step ends with it. */
@@ -4976,7 +5166,7 @@ function findErrorInChain(
     const name = typeof current.name === "string" ? current.name : undefined;
     const message = typeof current.message === "string" ? current.message : undefined;
     const sqlState = typeof current.sqlState === "string" ? current.sqlState : undefined;
-    // The rebuild engine's typed foreign-key side ("missingParent" | "referenced").
+    // The engine's typed foreign-key side ("missingParent" | "referenced").
     const problem = typeof current.problem === "string" ? current.problem : undefined;
     if (predicate(name, message, sqlState, problem)) return current;
     current = current.cause;
@@ -4985,12 +5175,40 @@ function findErrorInChain(
 }
 
 function isExpectedCrashOutcome(error: unknown): boolean {
-  return errorChainSome(error, (name) => name === "DatabaseWorkerOutcomeUnknownError");
+  return errorChainSome(
+    error,
+    (name) =>
+      name === "DatabaseWorkerOutcomeUnknownError" ||
+      name === "OutcomeUnknownError" ||
+      name === "OwnerUnreachableError" ||
+      name === "SessionLostError" ||
+      name === "OwnerUnresponsiveError",
+  );
 }
 
 function isInjectedFault(error: unknown, point: Exclude<FaultPointName, "crash">): boolean {
   const expected = `injected ${point} #1`;
   return errorChainSome(error, (name, message) => name === "Error" && message === expected);
+}
+
+/**
+ * A fault that hits other work stops the owner, which reads nothing more. A write that it never
+ * read is refused with `OwnerUnreachableError`, effect `none` (owner/errors.ts). No other effect,
+ * and no such error while the owner still runs, is an answer to a fault.
+ */
+function isRefusedByStoppedOwner(error: unknown, faults: SimulatedFaults): boolean {
+  return (
+    isRecord(error) &&
+    error.name === "OwnerUnreachableError" &&
+    claimsNoEffect(error) &&
+    faults.fired() &&
+    faults.ownerStopped()
+  );
+}
+
+/** Whether `error` itself, not a cause of it, says that the statement changed nothing. */
+function claimsNoEffect(error: unknown): boolean {
+  return isRecord(error) && error.effect === "none";
 }
 
 function errorInChainWithName(
@@ -5010,8 +5228,7 @@ class AcceptedStoreUnresponsive extends Error {
   }
 }
 
-// Stream-identical copy of `mulberry32` in ./seeds.ts; see simulator.ts for why the published
-// simulator cannot import the canonical copy.
+// Stream-identical copy of `mulberry32` in ./seeds.ts.
 function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -5021,168 +5238,4 @@ function mulberry32(seed: number): () => number {
     mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
     return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
   };
-}
-
-// --- In-process driver ----------------------------------------------------------------------------------
-
-export interface DatabaseDriverOptions {
-  /** Options for every `MinnowDatabase` the driver opens; `now` and `createId` stay the engine's. */
-  readonly databaseOptions?: MinnowDatabaseOptions;
-}
-
-/**
- * Where a connection's block store comes from: one shared instance, as several engines in one
- * process share it, or a factory that opens a separate instance over the same durable database
- * for every connection and every reopen -- the shape of separate tabs, each with its own
- * adapter caches, which is where a cross-tab cache that goes stale shows up.
- */
-export type DriverStoreSource = BlockStore | (() => Promise<BlockStore>);
-
-/**
- * A driver whose connections are `MinnowDatabase` instances over one database, with the storage
- * fault points armed through `FaultInjectingBlockStore`. Crash faults are skipped: there is no
- * process to kill.
- */
-export function createDatabaseDriver(
-  source: DriverStoreSource,
-  options: DatabaseDriverOptions = {},
-): SimulationDriver {
-  const controller = new InjectedFaultController();
-  const owned = new Set<BlockStore>();
-  const wrap = (store: BlockStore): BlockStore =>
-    new FaultInjectingBlockStore(store, (point) => {
-      controller.inject(point);
-    });
-  const shared = typeof source === "function" ? undefined : wrap(source);
-  const acquire = async (): Promise<BlockStore> => {
-    if (shared !== undefined) return shared;
-    const store = await (source as () => Promise<BlockStore>)();
-    owned.add(store);
-    return store;
-  };
-  const release = (store: BlockStore | undefined): void => {
-    if (store === undefined) return;
-    owned.delete(store);
-    store.close();
-  };
-  const databases = new Set<MinnowDatabase>();
-  const reports = new WeakMap<MinnowDatabase, { count: number }>();
-  const assertDiagnostics = (database: MinnowDatabase): void => {
-    const status = database.maintenanceStatus();
-    if (
-      status.backgroundFailureCount !== reports.get(database)?.count ||
-      status.backgroundErrors.length !== Math.min(32, status.backgroundFailureCount) ||
-      status.backgroundErrors.some(
-        (entry, index) =>
-          entry.sequence !==
-          status.backgroundFailureCount - status.backgroundErrors.length + index + 1,
-      )
-    ) {
-      throw new Error("Background diagnostic history and observer evidence diverged");
-    }
-  };
-  const open = async (): Promise<{ database: MinnowDatabase; store: BlockStore | undefined }> => {
-    const store = await acquire();
-    const evidence = { count: 0 };
-    const observer = options.databaseOptions?.onBackgroundError;
-    const database = new MinnowDatabase(shared === undefined ? wrap(store) : store, {
-      ...options.databaseOptions,
-      onBackgroundError: (error, context) => {
-        evidence.count += 1;
-        if (observer !== undefined) observer(error, context);
-        else console.error(`[minnowdb] background failure (${context}):`, error);
-      },
-    });
-    reports.set(database, evidence);
-    databases.add(database);
-    return { database, store: shared === undefined ? store : undefined };
-  };
-  return {
-    faults: controller,
-    open: async (): Promise<SimulatedConnection> => {
-      let { database, store } = await open();
-      return {
-        execute: async (sql, params) => {
-          const result = await database
-            .execute(sql, params)
-            .finally(() => assertDiagnostics(database));
-          return "rowCount" in result
-            ? { kind: result.kind, rowCount: result.rowCount }
-            : { kind: result.kind };
-        },
-        query: async (sql, params) => {
-          const result = await database
-            .query(
-              sql,
-              params === undefined ? { memoize: false } : { memoize: false, params: [...params] },
-            )
-            .finally(() => assertDiagnostics(database));
-          return { columns: result.columns, rows: result.rows };
-        },
-        reopen: async () => {
-          await database.close();
-          assertDiagnostics(database);
-          databases.delete(database);
-          release(store);
-          ({ database, store } = await open());
-        },
-        maintain: async (table) => {
-          await database.compactTable(table);
-          await database.collectGarbage();
-          // A fold and a collection must leave storage whole: every record owned, every live
-          // payload readable. The shared in-memory store has no checker.
-          const report = await store?.checkIntegrity?.({ mode: "full" });
-          if (report !== undefined && !report.ok) {
-            throw new Error(`integrity after maintenance: ${JSON.stringify(report.issues)}`);
-          }
-        },
-        explain: (sql) => database.explain(sql),
-        visibleSegments: async (table) => {
-          let count = 0;
-          let page = await database.listVisibleSegmentPage(table);
-          count += page.records.length;
-          while (page.nextCursor !== null) {
-            page = await database.listVisibleSegmentPage(table, { cursor: page.nextCursor });
-            count += page.records.length;
-          }
-          return count;
-        },
-      };
-    },
-    close: async () => {
-      await Promise.allSettled([...databases].map((database) => database.close()));
-      for (const store of owned) store.close();
-      owned.clear();
-    },
-  };
-}
-
-class InjectedFaultController implements SimulatedFaults {
-  #point: FaultPoint | undefined;
-  #occurrence = 0;
-  #seen = 0;
-  #fired = false;
-
-  arm(point: Exclude<FaultPointName, "crash">, occurrence: number): void {
-    this.#point = point;
-    this.#occurrence = occurrence;
-    this.#seen = 0;
-    this.#fired = false;
-  }
-
-  disarm(): void {
-    this.#point = undefined;
-  }
-
-  fired(): boolean {
-    return this.#fired;
-  }
-
-  inject(point: FaultPoint): void {
-    if (point !== this.#point || this.#fired) return;
-    this.#seen++;
-    if (this.#seen !== this.#occurrence) return;
-    this.#fired = true;
-    throw new Error(`injected ${point} #${String(this.#occurrence)}`);
-  }
 }

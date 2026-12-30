@@ -4,10 +4,9 @@
  *
  * The rule (vector.ts): `repr: "safe"` is allowed only when every valid slot holds an integer
  * in ±MAX_SAFE. Page statistics prove it for stored data (`provenSafe(min, max)`); a kernel proves
- * it for its output by checking (`safeAdd`, `safeMultiply`), or by a bound computed up front
+ * it for its output by checking each result, or by a bound computed up front
  * (`sumStaysSafe`), and otherwise switches to BigInt64Array. A safe slot never holds −0.
  */
-import { INT64_MAX, INT64_MIN } from "../types.js";
 import { isValid } from "./validity.js";
 import type { Int64Values, Validity } from "./vector.js";
 
@@ -27,23 +26,6 @@ export function sumStaysSafe(accumulator: number, maxMagnitude: number, count: n
   return Math.abs(accumulator) + maxMagnitude * count <= MAX_SAFE;
 }
 
-/** a + b for safe integers, or NaN when the exact result is not safe (caller widens). */
-export function safeAdd(a: number, b: number): number {
-  const sum = a + b;
-  return sum >= -MAX_SAFE && sum <= MAX_SAFE ? sum : Number.NaN;
-}
-
-/** a × b for safe integers, or NaN when the exact result is not safe (caller widens). */
-export function safeMultiply(a: number, b: number): number {
-  const product = a * b;
-  // `+ 0` turns −0 into 0: the safe representation never holds −0 (int64 has no signed zero).
-  return product >= -MAX_SAFE && product <= MAX_SAFE ? product + 0 : Number.NaN;
-}
-
-export function inInt64Range(value: bigint): boolean {
-  return value >= INT64_MIN && value <= INT64_MAX;
-}
-
 /** One slot as an exact bigint, whatever the representation. */
 export function int64At(values: Int64Values, index: number): bigint {
   return values.repr === "safe" ? BigInt(values.values[index] ?? 0) : (values.values[index] ?? 0n);
@@ -61,26 +43,4 @@ export function widenToInt64(
 ): void {
   for (let index = 0; index < length; index++)
     target[index] = isValid(validity, index) ? BigInt(source[index] ?? 0) : 0n;
-}
-
-/**
- * Narrows slots 0 … length into `target` if every valid slot is safe; returns false (with
- * `target` partially written) otherwise. Invalid slots become 0.
- */
-export function narrowToSafe(
-  source: BigInt64Array,
-  length: number,
-  validity: Validity | null,
-  target: Float64Array,
-): boolean {
-  for (let index = 0; index < length; index++) {
-    if (!isValid(validity, index)) {
-      target[index] = 0;
-      continue;
-    }
-    const value = source[index] ?? 0n;
-    if (value < -MAX_SAFE_BIG || value > MAX_SAFE_BIG) return false;
-    target[index] = Number(value);
-  }
-  return true;
 }

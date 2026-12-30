@@ -1,6 +1,6 @@
 /**
  * Streaming results: wire-ready columnar frames of bounded bytes, pulled by the owner under a
- * credit window, with no row-count cap (ruling R3: this is the one frame-accounting model).
+ * credit window, with no row-count cap (this is the single frame-accounting model).
  *
  * ## Frames and payloads
  * - A `ResultFrame` is a dense run of result rows. Its `payload` is plain data, safe for
@@ -15,7 +15,7 @@
  * - Columns keep their executor form (vector/vector.ts `VectorData`): exact int64 (`safe` f64 or
  *   BigInt64Array), decimal tiers, UTF-8 bytes, constants as one value. Types travel once, in the
  *   stream's `columns`. JS values and row objects are built by the client, on request.
- * - **The one wire definition** (ruling R16.5). The owner imports and re-exports these payload
+ * - **The one wire definition.** The owner imports and re-exports these payload
  *   types; nothing else defines result frames.
  * - **Dictionaries are per stream, deltas are per frame.** A dictionary column names a stream
  *   dictionary by id; its codes index that whole (cumulative) dictionary. A frame's
@@ -48,7 +48,7 @@
  * every sequence reservation used so far). Under strict durability the owner posts the frame only
  * after `writePath.durable(requiresLsn)`, which is null, so no await, when it is already durable.
  *
- * ## Completions and the RETURNING spool (rulings R2, R11, R16.8)
+ * ## Completions and the RETURNING spool
  * An execution has three completions: **executed** (`Execution.executed`: the plan ran; for DML
  * the statement ended), **committed** (the owner's `Execution.acknowledgeCommit()` after the
  * commit is acknowledged), **delivered** (`delivered`: every frame released, the result grant
@@ -71,8 +71,9 @@
  */
 import { frameTransferList, flats } from "./frame-buffers.js";
 export { frameTransferList, FrameBufferError } from "./frame-buffers.js";
+import { Fifo } from "../fifo.js";
 import type { OutputColumn } from "../ir/ir.js";
-import { bigintBytes, type Grant } from "../memory/governor.js";
+import { bigintBytes } from "../memory/governor.js";
 import { BATCH_TARGET_BYTES, type Validity, type VectorData } from "../vector/vector.js";
 import { QueryCancelledError } from "./errors.js";
 import type { PushResult } from "./pipeline.js";
@@ -129,8 +130,6 @@ export interface FramePayload {
 }
 
 export interface ResultFrame {
-  /** Internal retention: atomically adopt ordinary credit before release. Null leaves ownership unchanged. */
-  adopt?(take: (source: Grant, bytes: number) => boolean): number | null;
   readonly payload: FramePayload;
   /** The payload's ArrayBuffers, for `postMessage`'s transfer list. */
   readonly transfer: readonly ArrayBuffer[];
@@ -150,6 +149,13 @@ export interface ResultStream {
   poll(): ResultFrame | null | undefined;
   /** The consumer no longer wants results: cancels the execution. Idempotent. */
   cancel(reason?: unknown): void;
+  /**
+   * The consumer releases frames only as its caller reads them (a streaming cursor's client), not
+   * on its own: once the window is full, the producer waits for that caller, and the execution
+   * reports its memory as held for an outside caller (`MemoryGovernor.waitForCaller`). Optional;
+   * idempotent. A consumer that releases frames itself (a buffered query) never calls it.
+   */
+  pacedByCaller?(): void;
 }
 
 /** A payload without its sequence number (the channel numbers frames). */
@@ -157,7 +163,6 @@ export type UnnumberedPayload = Omit<FramePayload, "sequence">;
 
 /** What the result sink offers: a sealed payload and how to free its bytes. */
 export interface FrameOffer {
-  readonly adopt?: (take: (source: Grant, bytes: number) => boolean) => number | null;
   readonly payload: UnnumberedPayload;
   readonly requiresLsn: number;
   /** Frees the frame's bytes from the result grant (called once, on release). */
@@ -168,6 +173,14 @@ export interface ResultChannelOptions {
   readonly windowBytes?: number;
   /** Called once when the consumer cancels an open stream; the execution aborts its pipelines. */
   readonly onCancel?: (reason: unknown) => void;
+  /**
+   * Called with true when a stream paced by its caller (`pacedByCaller`) starts waiting for that
+   * caller (its producer waits in `ready()` or in `waitForRelease`, or it ended with frames not yet
+   * released), and with false when it stops (a release resumed the producer or returned the last
+   * frame, or a cancel).
+   * Never twice with the same value in a row.
+   */
+  readonly onParked?: (parked: boolean) => void;
 }
 
 type State =
@@ -190,7 +203,12 @@ export class ResultChannel implements ResultStream {
   /** Settles as "Credits and the result grant" says; the execution closes the grant on it. */
   readonly delivered: Promise<void>;
   readonly #onCancel: ((reason: unknown) => void) | undefined;
-  readonly #queue: ResultFrame[] = [];
+  readonly #onParked: ((parked: boolean) => void) | undefined;
+  #pacedByCaller = false;
+  #parked = false;
+  /** Producer waits for a frame release outside `ready()` (`waitForRelease`). */
+  #releaseWaits = 0;
+  readonly #queue = new Fifo<ResultFrame>();
   #state: State = { kind: "open" };
   #outstanding = 0;
   #sequence = 0;
@@ -205,6 +223,7 @@ export class ResultChannel implements ResultStream {
   ) {
     this.windowBytes = options.windowBytes ?? RESULT_WINDOW_BYTES;
     this.#onCancel = options.onCancel;
+    this.#onParked = options.onParked;
     let settle: Waiter<void> | null = null;
     this.delivered = new Promise<void>((resolve, reject) => {
       settle = { resolve, reject };
@@ -216,6 +235,51 @@ export class ResultChannel implements ResultStream {
   /** Unreleased frame bytes (queued or handed out). */
   get outstandingBytes(): number {
     return this.#outstanding;
+  }
+
+  /** Whether a frame was offered: a caller may have some of the result. */
+  get offered(): boolean {
+    return this.#sequence > 0;
+  }
+
+  /** Whether the stream waits for its caller (`ResultChannelOptions.onParked`). */
+  get parked(): boolean {
+    return this.#parked;
+  }
+
+  pacedByCaller(): void {
+    if (this.#pacedByCaller) return;
+    this.#pacedByCaller = true;
+    this.#syncParked();
+  }
+
+  /**
+   * The producer waits for `waiting`, which only the consumer's release of an offered frame
+   * settles (a sink at its admitted minimum waits for its frames' credit). For a stream paced by
+   * its caller, that wait is on the caller just as one in `ready()` is: the stream is parked
+   * until it settles.
+   */
+  waitForRelease<T>(waiting: Promise<T>): Promise<T> {
+    this.#releaseWaits++;
+    this.#syncParked();
+    return waiting.finally(() => {
+      this.#releaseWaits--;
+      this.#syncParked();
+    });
+  }
+
+  /** Reports a change of `parked` (`ResultChannelOptions.onParked`). */
+  #syncParked(): void {
+    const kind = this.#state.kind;
+    const parked =
+      this.#pacedByCaller &&
+      kind !== "cancelled" &&
+      (this.#producer !== null ||
+        this.#releaseWaits > 0 ||
+        (kind !== "open" && this.#outstanding > 0));
+    if (parked === this.#parked) return;
+    this.#parked = parked;
+    this.#onParked?.(parked);
   }
 
   /** The consumer is waiting and nothing is queued: seal a partial frame now. */
@@ -252,9 +316,11 @@ export class ResultChannel implements ResultStream {
     if (this.#state.kind === "cancelled") return Promise.reject(this.#state.error);
     if (this.#outstanding < this.windowBytes) return Promise.resolve();
     if (this.#producer !== null) throw new TypeError("ready() is already pending");
-    return new Promise<void>((resolve, reject) => {
+    const waiting = new Promise<void>((resolve, reject) => {
       this.#producer = { resolve, reject };
     });
+    this.#syncParked();
+    return waiting;
   }
 
   /** The last frame was offered. */
@@ -263,6 +329,7 @@ export class ResultChannel implements ResultStream {
     this.#state = { kind: "ended" };
     this.#settleConsumer();
     this.#maybeSettle();
+    this.#syncParked();
   }
 
   /** The execution failed: queued frames are still delivered, then `next()` rejects. */
@@ -274,13 +341,14 @@ export class ResultChannel implements ResultStream {
     };
     this.#settleConsumer();
     this.#maybeSettle();
+    this.#syncParked();
   }
 
   // ---- consumer side (the owner) ----
 
   next(): Promise<ResultFrame | null> {
     if (this.#consumer !== null) return Promise.reject(new TypeError("next() is already pending"));
-    const frame = this.#queue.shift();
+    const frame = this.#queue.take();
     if (frame !== undefined) return Promise.resolve(frame);
     switch (this.#state.kind) {
       case "ended":
@@ -297,7 +365,7 @@ export class ResultChannel implements ResultStream {
 
   poll(): ResultFrame | null | undefined {
     if (this.#consumer !== null) throw new TypeError("next() is pending");
-    const frame = this.#queue.shift();
+    const frame = this.#queue.take();
     if (frame !== undefined) return frame;
     switch (this.#state.kind) {
       case "ended":
@@ -315,7 +383,7 @@ export class ResultChannel implements ResultStream {
     const wasOpen = this.#state.kind === "open";
     const error = new QueryCancelledError(reason);
     this.#state = { kind: "cancelled", error };
-    for (const frame of this.#queue.splice(0)) frame.release();
+    for (const frame of this.#queue.takeAll()) frame.release();
     const consumer = this.#consumer;
     this.#consumer = null;
     consumer?.reject(error);
@@ -326,12 +394,12 @@ export class ResultChannel implements ResultStream {
       this.#settled = true;
       this.#settle.reject(error);
     }
+    this.#syncParked();
     if (wasOpen) this.#onCancel?.(reason);
   }
 
   #frame(offer: FrameOffer): ResultFrame {
     let released = false;
-    let adopted = false;
     const payload: FramePayload = { ...offer.payload, sequence: this.#sequence++ };
     const byteLength = frameByteLength(payload);
     return {
@@ -339,12 +407,6 @@ export class ResultChannel implements ResultStream {
       transfer: frameTransferList(payload),
       byteLength,
       requiresLsn: offer.requiresLsn,
-      adopt: (take) => {
-        if (released || adopted || offer.adopt === undefined) return null;
-        const bytes = offer.adopt(take);
-        if (bytes !== null) adopted = true;
-        return bytes;
-      },
       release: () => {
         if (released) return;
         released = true;
@@ -356,6 +418,7 @@ export class ResultChannel implements ResultStream {
           producer.resolve();
         }
         this.#maybeSettle();
+        this.#syncParked();
       },
     };
   }
@@ -369,7 +432,7 @@ export class ResultChannel implements ResultStream {
   }
 
   #maybeSettle(): void {
-    if (this.#settled || this.#queue.length > 0 || this.#outstanding > 0) return;
+    if (this.#settled || this.#queue.size > 0 || this.#outstanding > 0) return;
     if (this.#state.kind === "ended") {
       this.#settled = true;
       this.#settle.resolve();

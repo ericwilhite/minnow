@@ -41,7 +41,7 @@ function all(rel: Rel): Rel[] {
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 describe("checkPlan traverses init plans and checks slot wiring", () => {
-  it("rejects a malformed init-plan body (review B6-p2b finding 7)", () => {
+  it("rejects a malformed init-plan body", () => {
     const { plan, check } = setup();
     const malformed = plan("SELECT (SELECT 1) AS x");
     const [init] = malformed.initPlans;
@@ -126,6 +126,60 @@ describe("checkPlan traverses init plans and checks slot wiring", () => {
   });
 });
 
+describe("checkPlan checks attempts at a page", () => {
+  /** `SELECT id FROM a LIMIT 5`, which an attempt of the same shape comes before. */
+  const attempted = (plan: (sql: string) => PhysicalPlan) => {
+    const page = plan("SELECT id FROM a LIMIT 5") as Mutable<PhysicalPlan>,
+      slot = page.parameters.length;
+    const attempt = structuredClone(page.root);
+    for (const rel of all(attempt)) (rel as Mutable<Rel>).id += 100;
+    const limit = { kind: "const", value: 5 } as const;
+    page.parameters = [...page.parameters, { kind: "bool" }];
+    page.pageAttempts = [
+      { slot, plan: attempt, attempt: { limit, outer: attempt.id, outerLimit: limit } },
+    ];
+    const reader = {
+      op: "project" as const,
+      id: 99,
+      input: page.root,
+      exprs: page.root.output.map(({ type }, index) => ({ op: "column" as const, index, type })),
+      output: page.root.output,
+      attempt: slot,
+    };
+    page.root = reader;
+    return { page, slot, reader: reader as Mutable<typeof reader> };
+  };
+
+  it("accepts one page an attempt", () => {
+    const { plan, check } = setup();
+    expect(check(attempted(plan).page)).not.toThrow();
+  });
+
+  it("rejects an attempt that is missing, unread, of other columns or without its outer side", () => {
+    const { plan, check } = setup();
+    const missing = attempted(plan);
+    missing.reader.attempt++;
+    expect(check(missing.page)).toThrow("no page attempt for its slot");
+
+    const unread = attempted(plan);
+    delete (unread.reader as { attempt?: unknown }).attempt;
+    expect(check(unread.page)).toThrow("0 pages name it");
+
+    const [entry] = unread.page.pageAttempts ?? [];
+    if (entry === undefined) throw new Error("Expected an attempt");
+    const other = attempted(plan),
+      text = plan("SELECT id::text FROM a").root;
+    other.page.pageAttempts = [
+      { ...entry, plan: text, attempt: { ...entry.attempt, outer: text.id } },
+    ];
+    expect(check(other.page)).toThrow("project#99");
+
+    const outer = attempted(plan);
+    outer.page.pageAttempts = [{ ...entry, attempt: { ...entry.attempt, outer: 1234 } }];
+    expect(check(outer.page)).toThrow("names no operator of it");
+  });
+});
+
 describe("checkPlan checks window calls and work tables", () => {
   const windowOf = (plan: PhysicalPlan) => {
     const found = all(plan.root).find((rel) => rel.op === "window");
@@ -196,7 +250,53 @@ describe("checkPlan checks window calls and work tables", () => {
   });
 });
 
-describe("checkPlan: slot producers and every expression position (review B6-p2b-2 finding 6)", () => {
+describe("checkPlan: the CTEs of a plan", () => {
+  const twice = "WITH r AS (SELECT random() x) SELECT a.x FROM r a,r b";
+  const cteOf = (plan: PhysicalPlan) => {
+    const cte = plan.ctePlans?.[0];
+    if (cte === undefined) throw new Error("Expected a CTE");
+    return cte as Mutable<typeof cte>;
+  };
+  it("rejects a scan of a CTE the plan does not have", () => {
+    const { plan, check } = setup();
+    const missing = plan(twice) as Mutable<PhysicalPlan>;
+    missing.ctePlans = [];
+    expect(check(missing)).toThrow("slot 0: nothing fills it");
+    // Nor is the slot of a scalar subquery one.
+    const other = plan("WITH r AS (SELECT random() x) SELECT a.x,(SELECT 1) y FROM r a,r b"),
+      slot = other.initPlans[0]?.slot;
+    if (slot === undefined) throw new Error("Expected an init plan");
+    for (const rel of all(other.root))
+      if (rel.op === "cteScan") (rel as Mutable<typeof rel>).slot = slot;
+    expect(check(other)).toThrow("a CTE without a plan");
+  });
+
+  it("rejects a CTE that reads itself", () => {
+    const { plan, check } = setup();
+    const cyclic = plan(twice),
+      scan = all(cyclic.root).find((rel) => rel.op === "cteScan");
+    if (scan === undefined) throw new Error("Expected a scan of the CTE");
+    cteOf(cyclic).plan = scan;
+    expect(check(cyclic)).toThrow("reads itself");
+  });
+
+  it("rejects a CTE nothing reads, and one computed for two slots at once", () => {
+    const { plan, check } = setup();
+    const unread = plan(twice) as Mutable<PhysicalPlan>,
+      cte = cteOf(unread);
+    unread.root = structuredClone(cte.plan);
+    unread.columns = unread.columns.map((column) => ({
+      ...column,
+      nullable: cte.plan.output[0]?.nullable ?? true,
+    }));
+    expect(check(unread)).toThrow("nothing reads it");
+    const doubled = plan(twice) as Mutable<PhysicalPlan>;
+    doubled.ctePlans = [cteOf(doubled), cteOf(doubled)];
+    expect(check(doubled)).toThrow("slot filled twice");
+  });
+});
+
+describe("checkPlan: slot producers and every expression position", () => {
   it("rejects a declared slot nothing fills (the init plan removed)", () => {
     const { plan, check } = setup();
     const unfilled = plan("SELECT (SELECT 1) AS x");
@@ -320,8 +420,8 @@ describe("checkPlan: slot producers and every expression position (review B6-p2b
   });
 });
 
-describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES (review B6-p2b-3 finding 2)", () => {
-  /** The review's plan: SUM's argument a lowered text literal, its result and outputs text. */
+describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES", () => {
+  /** Plan with SUM over a lowered text literal, its result and outputs text. */
   function sumOfText(): { plan: PhysicalPlan; check: (plan: PhysicalPlan) => () => void } {
     const { plan, check } = setup();
     const text = plan("SELECT 'a' AS t");
@@ -385,7 +485,7 @@ describe("checkPlan checks every aggregate against ir/functions.ts AGGREGATES (r
 
   it("rejects a result type the overload does not give", () => {
     const { plan, check } = setup();
-    // sum(int8) is numeric with scale 0 (R17.2): unconstrained numeric is another type.
+    // sum(int8) is numeric with scale 0: unconstrained numeric is another type.
     const summed = plan("SELECT sum(CAST(id AS bigint)) AS s FROM a");
     const aggregate = all(summed.root).find((rel) => rel.op === "aggregate");
     if (aggregate?.op !== "aggregate") throw new Error("Expected an aggregate");

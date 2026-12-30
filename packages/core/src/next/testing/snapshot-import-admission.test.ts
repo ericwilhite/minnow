@@ -206,7 +206,7 @@ for (const seed of seedsFor("next-snapshot-retained-admission", [0xb2f9, 0xb2fa]
             result = error;
           });
           try {
-            await tick();
+            for (let turn = 0; turn < 50 && result === undefined; turn++) await tick();
             expect(
               result,
               "impossible step plus retained source/control must refuse",

@@ -20,6 +20,20 @@ describe("MemoryOpfs", () => {
     expect(new TextDecoder().decode(await readAll(reread))).toBe("hello");
   });
 
+  it("copies the bytes it is given: a file that grows leaves the others alone", async () => {
+    // Small Node Buffers share one pool, and their slice() is a view of it, not a copy.
+    const pool = new ArrayBuffer(64);
+    const [first, second] = [Buffer.from(pool, 0, 8).fill(1), Buffer.from(pool, 8, 8).fill(2)];
+    const shim = new MemoryOpfs();
+    shim.writeFileBytes("first", first);
+    shim.writeFileBytes("second", second);
+    const handle = await (await shim.root.getFileHandle("first")).createSyncAccessHandle();
+    handle.truncate(32);
+    handle.close();
+    expect(shim.readFileBytes("second")).toEqual(new Uint8Array(8).fill(2));
+    expect(second).toEqual(Buffer.alloc(8, 2));
+  });
+
   it("enforces the exclusive sync-access lock across handles", async () => {
     const shim = new MemoryOpfs();
     const file = await shim.root.getFileHandle("locked", { create: true });

@@ -1,4 +1,4 @@
-/** R4/pg_dump: sequence state is nontransactional, even when the row pin is durable-only. */
+/** pg_dump semantics: sequence state is nontransactional, even when the row pin is durable-only. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

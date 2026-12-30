@@ -19,8 +19,8 @@ import { encodeArrayValue } from "../vector/array-value.js";
 import { allocateFlat, type FlatVector } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
-import { NEXT_PARITY_GAPS } from "./next-parity-gaps.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+import { captureSqlState } from "./sql-assert.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
 function normalizeValue(value: unknown): unknown {
@@ -52,19 +52,6 @@ async function execBoth(
   const pgRows = normalizeRecords(pgRes.rows as Array<Record<string, unknown>>);
   expect(nextRows, sql).toEqual(pgRows);
   return { nextRows, pgRows };
-}
-
-async function sqlStateOf(run: () => Promise<unknown>): Promise<string | null> {
-  try {
-    await run();
-    return null;
-  } catch (error) {
-    if (typeof error === "object" && error !== null) {
-      if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
-      if ("code" in error && typeof error.code === "string") return error.code;
-    }
-    throw error;
-  }
 }
 
 let tightQueryId = 10_000;
@@ -187,7 +174,6 @@ function int32Vector(rows: readonly number[]) {
 
 describe("row-site-variable-expression parity", () => {
   it("matches PostgreSQL across VALUES, ON CONFLICT, RETURNING, CHECK, and GENERATED columns", async () => {
-    expect(NEXT_PARITY_GAPS).toEqual([]);
     const core = await new StorageCore(32).open();
     const pg = new PGlite();
     try {
@@ -268,25 +254,25 @@ describe("row-site-variable-expression parity", () => {
           (3, 'ok', '{"tag":"ok"}'::JSONB)`,
       );
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           core.execute("INSERT INTO c VALUES (4, 'z', '{\"tag\":\"good\"}'::JSONB)"),
         ),
       ).toBe(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           pg.query("INSERT INTO c VALUES (4, 'z', '{\"tag\":\"good\"}'::JSONB)"),
         ),
       );
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           core.execute("INSERT INTO c VALUES (5, 'ok', '{\"tag\":\"bad\"}'::JSONB)"),
         ),
       ).toBe(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           pg.query("INSERT INTO c VALUES (5, 'ok', '{\"tag\":\"bad\"}'::JSONB)"),
         ),
       );
-      expect(await sqlStateOf(() => core.execute("UPDATE c SET v = 'z' WHERE id = 1"))).toBe(
-        await sqlStateOf(() => pg.query("UPDATE c SET v = 'z' WHERE id = 1")),
+      expect(await captureSqlState(() => core.execute("UPDATE c SET v = 'z' WHERE id = 1"))).toBe(
+        await captureSqlState(() => pg.query("UPDATE c SET v = 'z' WHERE id = 1")),
       );
       await execBoth(core, pg, "UPDATE c SET v = 'y' WHERE id = 1");
       await execBoth(core, pg, "SELECT id, v, d::TEXT FROM c ORDER BY id");
@@ -420,7 +406,7 @@ describe("row-site-variable-expression parity", () => {
     expect(core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("handles large variable CHECK on INSERT, plain UPDATE, and UPSERT without double-validation or raw ExpressionMemoryError (B1)", async () => {
+  it("handles large variable CHECK on INSERT, plain UPDATE, and UPSERT without double-validation or raw ExpressionMemoryError", async () => {
     const owner = await publicOwner({ capBytes: 256 * 1024 * 1024 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -447,13 +433,26 @@ describe("row-site-variable-expression parity", () => {
         // Plain UPDATE without RETURNING exercises TableWriterImpl.#validate directly
         await db.execute("UPDATE c SET v = $1 WHERE id = 1", [fourMb]);
 
-        // UPSERT conflict-update: 1 proposed prepare + 1 SET assignment + 1 update prepare = 3 (not 5+)
-        evalSpy.mockClear();
-        await db.execute(
-          "INSERT INTO c VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
-          [halfMb],
-        );
-        expect(evalSpy.mock.calls.length).toBe(3);
+        // A conflict checks the proposed row and the updated one, each once. SET adds one for all
+        // the rows where it computes a value of unknown size, and none where it copies one.
+        await db.execute("CREATE TABLE many(id INT PRIMARY KEY, v TEXT CHECK (v || 'x' <> ''))");
+        await db.execute("INSERT INTO many SELECT g, 'old' FROM generate_series(1, 8) s(g)");
+        for (const [set, computed] of [
+          ["EXCLUDED.v", 0],
+          ["EXCLUDED.v || ''", 1],
+        ] as const) {
+          evalSpy.mockClear();
+          await db.execute(
+            `INSERT INTO c VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = ${set}`,
+            [halfMb],
+          );
+          expect(evalSpy.mock.calls.length, set).toBe(2 + computed);
+          evalSpy.mockClear();
+          await db.execute(
+            `INSERT INTO many SELECT g, 'new' FROM generate_series(1, 8) s(g) ON CONFLICT (id) DO UPDATE SET v = ${set}`,
+          );
+          expect(evalSpy.mock.calls.length, `${set}, 8 rows`).toBe(16 + computed);
+        }
       } finally {
         evalSpy.mockRestore();
       }
@@ -475,7 +474,7 @@ describe("row-site-variable-expression parity", () => {
       );
       await db.execute("INSERT INTO f VALUES (1, NULL, 'ok'), (2, 1, 'ok')");
       expect(
-        await sqlStateOf(() => db.execute("UPDATE f SET id = 10 WHERE id = 1 RETURNING id")),
+        await captureSqlState(() => db.execute("UPDATE f SET id = 10 WHERE id = 1 RETURNING id")),
       ).toBe("23514");
       expect((await db.query("SELECT id, parent FROM f ORDER BY id")).rows()).toEqual([
         { id: 1, parent: null },
@@ -506,7 +505,7 @@ describe("row-site-variable-expression parity", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("handles variable join keys, join residuals, and index keys under realistic and tight memory caps (B2)", async () => {
+  it("handles variable join keys, join residuals, and index keys under realistic and tight memory caps", async () => {
     const owner = await publicOwner({ capBytes: 64 * 1024 * 1024 });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     try {
@@ -657,7 +656,7 @@ describe("row-site-variable-expression parity", () => {
       expect(cap128.core.harness.governor.usedBytes).toBe(0);
 
       // Correlated EXISTS with 6 x 120 KB rows inserted across separate auto-commit statements
-      // (reproduces the exact R4 probe where sizing enters retryResidentSources + batchRows=1)
+      // (sizing enters retryResidentSources + batchRows=1)
       const cap128Auto = await publicOwner({ capBytes: 128 * 1024 * 1024 });
       const db128Auto = new MinnowDatabaseClient(cap128Auto.client, { ready: Promise.resolve() });
       try {
@@ -820,17 +819,21 @@ describe("trigger-indexed-domain-preflight parity", () => {
 
       // Unique violation on TEXT unique index rolls back trigger side effects atomically!
       expect(
-        await sqlStateOf(() => db.execute("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')")),
+        await captureSqlState(() =>
+          db.execute("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')"),
+        ),
       ).toBe("23505");
       expect(
-        await sqlStateOf(() => pg.query("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')")),
+        await captureSqlState(() =>
+          pg.query("INSERT INTO items VALUES ('k3', 't1', 1.00, 'calm')"),
+        ),
       ).toBe("23505");
 
       // Unique violation on 18-column composite unique index rolls back trigger side effects atomically!
-      expect(await sqlStateOf(() => db.execute(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
+      expect(await captureSqlState(() => db.execute(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
         "23505",
       );
-      expect(await sqlStateOf(() => pg.query(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
+      expect(await captureSqlState(() => pg.query(`INSERT INTO wide VALUES (3, ${vals1})`))).toBe(
         "23505",
       );
 
@@ -930,7 +933,7 @@ describe("trigger-indexed-domain-preflight parity", () => {
     expect(owner.core.harness.governor.usedBytes).toBe(0);
   });
 
-  it("enforces FK scan fallback on invalidated support indexes across RESTRICT, NO ACTION, CASCADE, and SET NULL (with and without triggers) matching PostgreSQL (B3)", async () => {
+  it("enforces FK scan fallback on invalidated support indexes across RESTRICT, NO ACTION, CASCADE, and SET NULL (with and without triggers) matching PostgreSQL", async () => {
     const actions = ["RESTRICT", "NO ACTION", "CASCADE", "SET NULL"] as const;
     const longKey = "k".repeat(15_000);
     const altKey = "m".repeat(15_000);
@@ -981,31 +984,23 @@ describe("trigger-indexed-domain-preflight parity", () => {
           expect(supportInvalid, `expected invalidated support index (${action})`).toBe(true);
 
           // Test UPDATE on parent PK
-          const nextUpdState = await sqlStateOf(() =>
+          const nextUpdState = await captureSqlState(() =>
             db.execute("UPDATE p SET code = $1 WHERE code = $2", [altKey, longKey]),
           );
-          const pgUpdState = await sqlStateOf(() =>
+          const pgUpdState = await captureSqlState(() =>
             pg.query("UPDATE p SET code = $1 WHERE code = $2", [altKey, longKey]),
           );
           expect(nextUpdState, `UPDATE ${action} trigger=${String(withTrigger)}`).toBe(pgUpdState);
 
           // Test DELETE on parent PK (using whichever key currently exists)
           const liveKey = nextUpdState === null ? altKey : longKey;
-          const nextDelState = await sqlStateOf(() =>
+          const nextDelState = await captureSqlState(() =>
             db.execute("DELETE FROM p WHERE code = $1", [liveKey]),
           );
-          const pgDelState = await sqlStateOf(() =>
+          const pgDelState = await captureSqlState(() =>
             pg.query("DELETE FROM p WHERE code = $1", [liveKey]),
           );
-          if (!withTrigger && action === "RESTRICT") {
-            // Non-trigger DELETE runs the legacy write path, which surfaces 23503 for RESTRICT
-            // (see write/fk-generated.test.ts); trigger DELETE and all UPDATE paths return exact 23001.
-            expect(["23503", "23001"], `DELETE ${action} trigger=false`).toContain(nextDelState);
-          } else {
-            expect(nextDelState, `DELETE ${action} trigger=${String(withTrigger)}`).toBe(
-              pgDelState,
-            );
-          }
+          expect(nextDelState, `DELETE ${action} trigger=${String(withTrigger)}`).toBe(pgDelState);
 
           for (const q of [
             "SELECT code FROM p ORDER BY code",
@@ -1140,7 +1135,7 @@ describe("trigger-indexed-domain-preflight parity", () => {
 
       // Duplicate BYTEA on unique index rolls back trigger log atomically
       expect(
-        await sqlStateOf(() =>
+        await captureSqlState(() =>
           db.execute("INSERT INTO blobs VALUES (2, $1, $2)", [small1, small2]),
         ),
       ).toBe("23505");

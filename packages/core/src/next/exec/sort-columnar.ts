@@ -11,7 +11,7 @@ import {
   type FlatVector,
   type DictionaryVector,
 } from "../vector/vector.js";
-import { ColumnStore, type ChunkTransfer } from "./column-store.js";
+import { ColumnStore, TIER_WIDE, type ChunkTransfer } from "./column-store.js";
 import {
   isPromise,
   YIELD_INTERVAL_MS,
@@ -69,7 +69,14 @@ const SMALL_SORT = 2_048;
 const COLUMNAR_WINDOW_MIN = 4_096;
 
 function payloadType(type: PhysicalType): boolean {
-  return numericWordCount(type) > 0 || type.kind === "text" || type.kind === "bytes";
+  return (
+    numericWordCount(type) > 0 ||
+    type.kind === "text" ||
+    type.kind === "bytes" ||
+    type.kind === "decimal" ||
+    type.kind === "uuid" ||
+    type.kind === "interval"
+  );
 }
 
 function copyTupleIds(
@@ -80,20 +87,6 @@ function copyTupleIds(
   dstOffset: number,
 ): void {
   for (let i = from; i < to; i++) ids[dstOffset + i] = tuples[i * 4 + 3] ?? 0;
-}
-export function columnarNumericSort(spec: SortSpec): boolean {
-  return (
-    (spec.limit === null || spec.offset + spec.limit >= COLUMNAR_WINDOW_MIN) &&
-    !spec.withTies &&
-    spec.keys.length > 0 &&
-    spec.keys.length <= 4 &&
-    spec.types.length <= 16 &&
-    spec.types.every(payloadType) &&
-    spec.keys.every((key) => {
-      const type = spec.types[key.column];
-      return type !== undefined && numericWordCount(type) > 0 && isByteCollation(key.collation);
-    })
-  );
 }
 
 /** Columnar sort eligibility: numeric and C-collation text/bytes keys over supported payloads. */
@@ -562,6 +555,9 @@ export class ColumnarSortOperator implements Operator {
       // Even immediately-ready replay is part of the shared worker task.
       const pause = this.#run(this.#pause());
       if (isPromise(pause)) await pause;
+      // The rows are in the external sort now: their memory is what its next run is built in.
+      // Kept to the end, it left the sort no room, and every arriving batch became a run.
+      this.#store.dropChunk(k);
     }
     this.#store.close();
     this.#dropDictionaries();
@@ -634,6 +630,9 @@ export class ColumnarSortOperator implements Operator {
     if (this.spec.offset >= n || this.spec.limit === 0) {
       this.#ids = new Int32Array(0);
       return true;
+    }
+    for (let c = 0; c < this.spec.types.length; c++) {
+      if (this.#store.tier(c) === TIER_WIDE) return false;
     }
     const allFixedKeys = this.spec.keys.every((key) => {
       const type = this.spec.types[key.column];

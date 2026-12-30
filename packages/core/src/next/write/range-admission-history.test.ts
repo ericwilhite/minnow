@@ -1,4 +1,4 @@
-/** Regression histories from the admission review: large keys and publication during traversal.
+/** Admission regression histories: large keys and publication during traversal.
  * Law: IndexRangePlan preserves its pinned input/order within the advertised minimum.
  * Legacy traversal is a differential check, not an independent SQL visibility authority.
  */

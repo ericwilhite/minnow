@@ -1,5 +1,4 @@
 import { expect } from "@playwright/test";
-import { isMaintenanceContention } from "../src/testing/maintenance-diagnostics.js";
 import type { Page } from "@playwright/test";
 import {
   generateInteractionPlan,
@@ -10,26 +9,18 @@ import {
   type SimulatedExecuteResult,
   type SimulatedQueryResult,
   type SimulationDriver,
-} from "../src/testing/index.js";
-import {
-  rehydrateError,
-  serializeError,
-  type SerializedError,
-} from "../src/worker-protocol/index.js";
+} from "../src/testing/interaction-simulator.js";
+import { fromWireError, toWireError, type WireError } from "../src/next/owner/errors.js";
+import { defaultErrorRegistry } from "../src/next/owner/error-registry.test-support.js";
 import { requireWorkerOpfs, test } from "./fixtures.js";
 
 /**
- * The interaction-plan simulator across real tabs.
+ * The interaction-plan simulator across real tabs over the 1.0 engine.
  *
- * The Node suite runs every seeded plan in one process over the memory, fake-IndexedDB and
- * OPFS-shim stores. This runs the same generator and the same shadow model with each plan
- * connection being a real page on the same origin, holding its own published worker over one
- * shared IndexedDB or OPFS database: concurrent rounds are genuinely concurrent across
- * processes, reopens are real worker restarts, and crash faults terminate a worker with a
- * statement in flight. What the plan checks -- statement atomicity, three-valued predicates,
- * LIMIT, TLP partitions, UNION ALL cardinality, transaction isolation across tabs, explicable
- * reads under concurrent writes, durability after a crash, cross-tab agreement -- is judged the
- * same way in both places; what differs is that here the browser is the one being judged.
+ * Each plan connection is a real page on the same origin holding a 1.0 `MinnowDatabaseClient`
+ * connected via the SharedWorker broker to one elected owner worker over a shared IndexedDB or
+ * OPFS database. Concurrent rounds run across real tabs, reopens reconnect clients, and crash
+ * faults terminate the active owner worker mid-flight to verify failover and durability.
  */
 type StoreKind = "indexeddb" | "opfs";
 
@@ -74,36 +65,28 @@ function withoutFaults(plan: InteractionPlan): InteractionPlan {
   };
 }
 
-interface TabFailure extends SerializedError {
+interface TabFailure extends WireError {
   failed: true;
 }
 
 interface TabError {
-  source: "window-error" | "unhandled-rejection" | "worker";
-  error: SerializedError;
-  kind?:
-    | "uncaught"
-    | "unhandled-rejection"
-    | "messageerror"
-    | "maintenance"
-    | "coordination"
-    | "transport";
-  context?: string;
+  source: "window-error" | "unhandled-rejection";
+  error: WireError;
 }
 
 type PageDiagnostic =
   | { readonly source: "console"; readonly message: string }
-  | { readonly source: "pageerror"; readonly error: SerializedError };
+  | { readonly source: "pageerror"; readonly error: WireError };
 
 interface DiagnosticCollectionFailure {
   readonly phase: "read-tab-errors" | "close-tab";
   readonly page: number;
-  readonly error: SerializedError;
+  readonly error: WireError;
 }
 
 function rethrow<T>(value: T | TabFailure): T {
   if (typeof value === "object" && value !== null && "failed" in value) {
-    throw rehydrateError(value, new Map());
+    throw fromWireError(value, defaultErrorRegistry);
   }
   return value;
 }
@@ -112,6 +95,7 @@ interface Tab {
   execute(sql: string, params?: PlanValue[]): Promise<SimulatedExecuteResult | TabFailure>;
   query(sql: string, params?: PlanValue[]): Promise<SimulatedQueryResult | TabFailure>;
   reopen(): Promise<TabFailure | undefined>;
+  terminateOwnerWorker(): boolean;
   crash(): Promise<void>;
   maintain(table: string): Promise<TabFailure | undefined>;
   close(): Promise<TabFailure | undefined>;
@@ -121,13 +105,16 @@ type TabWindow = typeof window & { simulatorTab: Tab };
 
 async function openTab(
   page: Page,
+  pages: readonly Page[],
   kind: StoreKind,
   name: string,
   collect: (errors: TabError[]) => void,
+  crashedPages: Set<Page>,
 ): Promise<SimulatedConnection> {
   const load = async (): Promise<void> => {
     await page.goto("/packages/core/browser/interaction/");
     await expect(page.locator("#ready")).toHaveText("Interaction simulator tab ready");
+    crashedPages.delete(page);
     await page
       .evaluate(
         async ({ kind, name }) => {
@@ -142,7 +129,6 @@ async function openTab(
   };
   await load();
   let crashed = false;
-  // Each callback runs inside the page, so it must reach the tab through `window` itself.
   return {
     execute: async (sql, params) =>
       rethrow(
@@ -158,16 +144,6 @@ async function openTab(
           { sql, params: params === undefined ? undefined : [...params] },
         ),
       ),
-    /**
-     * A crash is recovered by reloading the document. A new worker in the same document is
-     * enough on Chromium and Firefox, but WebKit can keep a transaction the terminated worker
-     * still had queued -- behind another of its own, or behind another tab's write that waited
-     * on it -- registered, and every transaction that overlaps it blocks, in every tab, new
-     * connections included. A reload does not always release it (closing the tab does), so the
-     * engine bounds the wait and reports `StorageUnresponsiveError`, from the reopen itself when
-     * the stuck transaction blocks the open's first read, and the plan runner stops there as an
-     * accepted transient.
-     */
     reopen: async () => {
       if (!crashed) {
         rethrow(await page.evaluate(() => (window as TabWindow).simulatorTab.reopen()));
@@ -179,6 +155,14 @@ async function openTab(
     },
     crash: async () => {
       crashed = true;
+      crashedPages.add(page);
+      // Terminate the active owner worker wherever it is currently hosted, then crash this tab.
+      for (const peer of pages) {
+        if (peer === page) continue;
+        await peer
+          .evaluate(() => (window as TabWindow).simulatorTab.terminateOwnerWorker())
+          .catch(() => false);
+      }
       await page.evaluate(() => (window as TabWindow).simulatorTab.crash());
     },
     maintain: async (table) =>
@@ -187,6 +171,20 @@ async function openTab(
       ),
   };
 }
+
+/**
+ * Firefox logs a load that a page's end cut short, Playwright's own worker script among them: a
+ * crash that lands while a worker starts reports that script, whatever the page did.
+ */
+const PLAYWRIGHT_WORKER_ERROR =
+  '[JavaScript Error: "NS_BINDING_ABORTED: " {file: "chrome://juggler/';
+
+/**
+ * So does WebKit: a new page that takes the place of a crashed one cuts short the scripts of a worker
+ * that the old one was starting.
+ */
+const WEBKIT_LOAD_CUT_SHORT =
+  /^(?:Cannot load \S+ due to access control checks\.|Importing a module script failed\.)$/;
 
 for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[]) {
   for (const campaign of ["complete", "crash"] as const) {
@@ -198,36 +196,52 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       const name = `interaction-${crypto.randomUUID()}`;
       const pages: Page[] = [];
       const pageDiagnostics: PageDiagnostic[] = [];
-      // A reload after a crash wipes the tab's own record, so take it before every reload.
+      // A reload wipes the errors a page recorded, so they are collected before each reload.
       const tabErrors: TabError[] = [];
+      /** Until their next page is ready. */
+      const crashedPages = new Set<Page>();
       const driver: SimulationDriver = {
+        dropColumnTakesOwnObjects: true,
         open: async () => {
           const page = await storageContext.newPage();
+          const isCutShort = (message: string): boolean =>
+            browserName === "webkit" &&
+            crashedPages.has(page) &&
+            WEBKIT_LOAD_CUT_SHORT.test(message);
           page.on("console", (message) => {
-            if (message.type() === "error") {
-              pageDiagnostics.push({ source: "console", message: message.text() });
-            }
+            const text = message.text();
+            if (message.type() !== "error" || isCutShort(text)) return;
+            if (!text.startsWith(PLAYWRIGHT_WORKER_ERROR))
+              pageDiagnostics.push({ source: "console", message: text });
           });
-          page.on("pageerror", (error) =>
-            pageDiagnostics.push({ source: "pageerror", error: serializeError(error) }),
-          );
+          page.on("pageerror", (error) => {
+            if (!isCutShort(error.message))
+              pageDiagnostics.push({ source: "pageerror", error: toWireError(error) });
+          });
           pages.push(page);
           if (store === "opfs" && pages.length === 1) {
             await page.goto("/packages/core/browser/interaction/");
             await requireWorkerOpfs(page);
           }
-          return openTab(page, store, name, (errors) => tabErrors.push(...errors));
+          return openTab(
+            page,
+            pages,
+            store,
+            name,
+            (errors) => tabErrors.push(...errors),
+            crashedPages,
+          );
         },
       };
-      // The complete campaign removes fault steps so every browser and store must judge the whole
-      // plan. Crash recovery remains a separate campaign, where a browser-level storage wedge can
-      // be classified without letting it substitute for ordinary SQL and concurrency coverage.
+      // Without faults a plan must run to its end with no lost commit race. Crashes are a campaign
+      // of their own, so they cannot stand in for that.
       const seed = campaignSeed(browserName, campaign);
       const generated = generateInteractionPlan(seed, {
         length: conformance ? 800 : 220,
         connections: conformance ? 4 : 3,
         tables: 2,
         keySpace: conformance ? 32 : 16,
+        dropColumnTakesOwnObjects: true,
         faultPoints: ["crash"],
       });
       const plan = campaign === "complete" ? withoutFaults(generated) : generated;
@@ -265,7 +279,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
             collectionFailures.push({
               phase: "read-tab-errors",
               page: pageIndex,
-              error: serializeError(error),
+              error: toWireError(error),
             });
           }
         }
@@ -281,7 +295,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
               conformance,
               seed,
               result,
-              runFailure: runFailure === undefined ? undefined : serializeError(runFailure.error),
+              runFailure: runFailure === undefined ? undefined : toWireError(runFailure.error),
               explicitCloseAttempted,
               pageDiagnostics,
               tabErrors,
@@ -306,7 +320,7 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
           collectionFailures.push({
             phase: "close-tab",
             page: pageIndex,
-            error: serializeError(outcome.reason),
+            error: toWireError(outcome.reason),
           });
         }
       }
@@ -314,47 +328,19 @@ for (const store of ["indexeddb", "opfs"] as const satisfies readonly StoreKind[
       await attachDiagnostics(true);
       expect(collectionFailures).toEqual([]);
       if (result === undefined) throw new Error("Interaction plan returned no result");
-      // A complete campaign has no fault steps. The crash campaign draws only faults this real-tab
-      // driver can inject, so it must not skip any either.
       expect(result.faultsSkipped).toBe(0);
       if (campaign === "complete") {
         expect(result.faultsInjected).toBe(0);
       } else {
         expect(result.faultsInjected).toBeGreaterThan(0);
       }
-      if (result.transientsAccepted > 0) {
-        // A browser that wedges a whole database is beyond the engine's reach; bounding the wait and
-        // naming it is the accepted outcome for WebKit's IndexedDB worker-crash behavior. It is not
-        // an accepted substitute for a complete plan or for any other browser/store combination.
-        expect(campaign).toBe("crash");
-        expect(browserName).toBe("webkit");
-        expect(store).toBe("indexeddb");
-        expect(result.stoppedBy).toMatch(/StorageUnresponsive/u);
-      } else {
-        expect(result.interactions).toBe(plan.interactions.length);
-        expect(result.acceptedWrites).toBeGreaterThan(10);
-        expect(result.checkpoints).toBeGreaterThan(0);
-      }
-      // Real tabs take turns as the database's writer through Web Locks, so a complete campaign
-      // never loses a commit race; only a crash can leave a defensive conflict behind.
+      expect(result.transientsAccepted).toBe(0);
+      expect(result.interactions).toBe(plan.interactions.length);
+      expect(result.acceptedWrites).toBeGreaterThan(10);
+      expect(result.checkpoints).toBeGreaterThan(0);
       if (campaign === "complete") expect(result.rejectedConflicts).toBe(0);
       expect(pageDiagnostics).toEqual([]);
-      // Every diagnostic is retained in the attachment. Concurrent cold accelerators can lose
-      // ownership without losing a user write; require typed identity/revision evidence for those
-      // reported refusals. Unknown, I/O, corruption and replay errors still fail this campaign.
-      // The one exception is the wedge accepted above: it stops every waiter on this database,
-      // so background maintenance that was waiting in another tab reports the same
-      // StorageUnresponsiveError. That report is the accepted transient, not a second defect.
-      const wedgeAccepted = result.transientsAccepted > 0;
-      const sameWedge = (error: TabError): boolean =>
-        wedgeAccepted &&
-        error.source === "worker" &&
-        error.kind === "maintenance" &&
-        error.error.name === "StorageUnresponsiveError" &&
-        error.error.props?.databaseName === name;
-      expect(
-        tabErrors.filter((error) => !isMaintenanceContention(error) && !sameWedge(error)),
-      ).toEqual([]);
+      expect(tabErrors).toEqual([]);
     });
   }
 }

@@ -1,5 +1,5 @@
 /**
- * Streaming evaluation of one window partition too large to hold (ruling on review B7-p2d):
+ * Streaming evaluation of one window partition too large to hold:
  * memory is bounded by the frame, not the partition.
  *
  * The partition's rows are a spilled run, in order. A first pass (only when a function needs
@@ -26,9 +26,11 @@
  * resident limit.
  */
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
-import { NumericOutOfRangeError } from "./errors.js";
-import { WindowFloat } from "./window-float.js";
-import { bigintBytes } from "../memory/governor.js";
+import { DeferredInitPlanError } from "./kernels/compile.js";
+import { noRoom } from "./errors.js";
+import { expressionDataError } from "./expression-errors.js";
+import { isFloat8Final, WindowFloat, type Float8Final } from "./window-float.js";
+import { bigintBytes, MemoryAdmissionError } from "../memory/governor.js";
 import type { DecimalResult } from "./kernels/decimal-div.js";
 import {
   DecimalFrame,
@@ -44,23 +46,38 @@ import { ColumnStore, nullConstant } from "./column-store.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import type { Slice, SlicedJob } from "./slices.js";
 import type { SpilledRun } from "./spill-pages.js";
+import {
+  compareTarget,
+  exactKeyMicros,
+  IntervalTarget,
+  keyMicros,
+  pastSafe,
+  targetOverflow,
+  temporalKey,
+  type TemporalKey,
+} from "./window-interval.js";
 import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
+  better,
+  SAFE_PREFIX,
   WINDOW_STEP_ROWS,
   floatRangeContains,
   membersOf,
+  negativeOffset,
+  readsEndFirst,
   WindowError,
   type Frame,
   type FrameBound,
 } from "./window-frames.js";
 
 /** nth_value's largest n a stream serves from its copy of the partition's first rows. */
-export const NTH_LIMIT = 4096;
+const NTH_LIMIT = 4096;
 
-export interface StreamFunction {
+interface StreamFunction {
   readonly offsetValue?: (batch: Batch) => Vector;
   readonly defaultValue?: (batch: Batch) => Vector;
+  readonly plainDefault?: true;
   readonly fn: string;
   readonly arg: number | null;
   readonly amount?: number | { readonly column: number } | null;
@@ -135,6 +152,16 @@ function needsCount(call: StreamFunction, ordered: boolean): boolean {
   return effective(call, ordered).end.kind === "unbounded-following";
 }
 
+/** One INTERVAL frame bound's targets by ring row (window-interval.ts). */
+interface RowTargets {
+  readonly next: IntervalTarget;
+  /** The first row that `next` overflowed at; `values` holds the target before it. */
+  overflowRow: number;
+  values: Float64Array;
+  /** Exact targets, live with `#keyBig`. */
+  big: bigint[] | null;
+}
+
 /** Per-call state over the ring. */
 interface CallState {
   readonly call: StreamFunction;
@@ -142,10 +169,12 @@ interface CallState {
   /** A one-row NULL of the call's type (made once, for the gathers of NULL results). */
   nullValue?: Vector;
   readonly frame: Frame;
+  /** Which bound's error comes first on one row. */
+  readonly endFirst: boolean;
   readonly exact: boolean;
-  /** SUM / AVG keep cumulative sums; COUNT only counts (review B7-p2d-1 #1). */
+  /** SUM / AVG keep cumulative sums; COUNT only counts. */
   readonly sums: boolean;
-  /** MIN / MAX keep extremes, exactly (bigints) once an int64 value passes 2^53 (#2). */
+  /** MIN / MAX keep extremes, exactly (bigints) once an int64 value passes 2^53. */
   readonly extremes: boolean;
   /** Exact argument values and running extremes by ring row, once a value passes 2^53. */
   vBig: bigint[] | null;
@@ -172,6 +201,8 @@ interface CallState {
   runCount: number;
   runExtreme: number;
   runSeen: boolean;
+  /** Each ring row's targets for an INTERVAL frame offset: the start's, then the end's. */
+  readonly targets: ReadonlyArray<RowTargets | null>;
   /** Pass A totals. */
   totalSum: number;
   totalBig: bigint | null;
@@ -192,6 +223,8 @@ export interface StreamHost {
   readonly slice: Slice;
   /** Stop only after a successfully delivered prefix. */
   readonly stopped?: () => boolean;
+  /** Runs a subquery that a default turned out to read. */
+  readonly resolveInitPlan?: (slot: number) => Promise<void>;
   /** Pushes `count` dense rows (payload columns then one column per function). */
   push(columns: Vector[], count: number): SlicedJob<void>;
   /** A numeric function's results as a vector of its type. */
@@ -202,12 +235,20 @@ export interface StreamHost {
     valid: Uint8Array,
     big: bigint[] | null,
     count: number,
+    /** Integer AVG: the divisor of each row's exact sum. */
+    divisors: Float64Array | null,
   ): FlatVector;
 }
 
 const SAFE = 9007199254740991;
-/** Charged bytes of one bigint ring slot (the array slot and a heap BigInt). */
-const BIGINT_BYTES = 48;
+
+/** A cumulative sum whose differences may pass 2^53 (or its value itself): it goes to bigints. */
+function unsafePrefix(sum: number): boolean {
+  return sum >= SAFE_PREFIX || sum <= -SAFE_PREFIX;
+}
+
+/** Charged bytes of one retained int64-derived bigint (up to 128 bits) and its array slot. */
+export const BIGINT_BYTES = 48;
 
 /** An int64 value past 2^53 (its double rounds: only its bigint is exact). */
 function wide(x: { value: number; big: bigint | null }): boolean {
@@ -243,8 +284,6 @@ export class PartitionStream {
   #n = -1;
   /** Peer groups in the partition (the counting pass), or −1 when not counted. */
   #totalGroups = -1;
-  /** The next row to output (diagnostics). */
-  #next = 0;
   #pages: WindowPage[] = [];
   /** Partition rows read (the next row the reader gives is `#read`). */
   #read = 0;
@@ -257,6 +296,7 @@ export class PartitionStream {
     values: Float64Array[];
     valid: Uint8Array[];
     bigs: Array<bigint[] | null>;
+    divisors: Array<Float64Array | null>;
   }> | null = null;
   #decimalResults: WindowOwner<Array<Array<DecimalResult | null> | undefined>> | null = null;
   #decimalFrames: Array<DecimalFrame | null> = [];
@@ -274,6 +314,10 @@ export class PartitionStream {
   #keyBig: bigint[] | null = null;
   /** Whether a call has a RANGE frame (its offsets compare the first key). */
   readonly #ranged: boolean;
+  /** The first key's kind when a frame has an INTERVAL offset: `#key` then holds microseconds. */
+  readonly #temporal: TemporalKey | null;
+  /** The first row whose date no timestamp can hold: an INTERVAL frame edge cannot pass it. */
+  #farRow = Number.POSITIVE_INFINITY;
   #defaultRow: WindowOwner<Uint16Array> | null = null;
   /** Bigint ring arrays live (each charged BIGINT_BYTES a ring slot). */
   #bigArrays = 0;
@@ -295,6 +339,11 @@ export class PartitionStream {
     this.#groups = this.#groupBase = retiredGroups;
     this.#ordered = spec.orderBy.length > 0;
     this.#ranged = spec.functions.some((call) => call.frame?.unit === "range");
+    this.#temporal = spec.functions.some(
+      (call) => call.frame?.start.interval !== undefined || call.frame?.end.interval !== undefined,
+    )
+      ? temporalKey(spec.types[spec.orderBy[0]?.column ?? 0])
+      : null;
     this.#orderColumns = spec.orderBy.map((key) => key.column);
     this.#prev = new ColumnStore(
       this.#orderColumns.map((c) => spec.types[c] ?? { kind: "int32", bits: 32 }),
@@ -318,13 +367,14 @@ export class PartitionStream {
         call.fn === "last_value" && call.arg !== null && frame.end.kind === "unbounded-following";
       const decimal = isDecimalWindow(call.fn, type?.kind) ? call.fn : null;
       const floating =
-        (call.fn === "sum" || call.fn === "avg") && !integral(type) && decimal === null;
+        (call.fn === "sum" || isFloat8Final(call.fn)) && !integral(type) && decimal === null;
       return {
         call,
         decimal,
         frame,
+        endFirst: readsEndFirst(spec.functions, frame),
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
-        sums: call.fn === "sum" || call.fn === "avg",
+        sums: call.fn === "sum" || isFloat8Final(call.fn),
         extremes: call.fn === "min" || call.fn === "max",
         vBig: null,
         extremeBig: null,
@@ -338,21 +388,37 @@ export class PartitionStream {
         big: null,
         runSum: floating && call.fn === "sum" ? -0 : 0,
         runFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         totalFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         scanFloat: floating
-          ? new WindowFloat(call.fn === "avg", call.fn === "sum" && type?.kind === "float32")
+          ? new WindowFloat(call.fn !== "sum", call.fn === "sum" && type?.kind === "float32")
           : null,
         runError: -1,
         totalError: -1,
-        squares: floating && call.fn === "avg" ? new Float64Array(0) : null,
+        squares: floating && call.fn !== "sum" ? new Float64Array(0) : null,
         runBig: null,
         runCount: 0,
         runExtreme: Number.NaN,
         runSeen: false,
+        targets: [frame.start, frame.end].map((bound, index) =>
+          bound.interval === undefined || this.#temporal === null
+            ? null
+            : {
+                next: new IntervalTarget(
+                  bound.interval,
+                  this.#temporal,
+                  bound.kind === "preceding",
+                  index === 1,
+                  spec.orderBy[0]?.direction === "desc",
+                ),
+                overflowRow: Number.POSITIVE_INFINITY,
+                values: new Float64Array(0),
+                big: null,
+              },
+        ),
         totalSum: floating && call.fn === "sum" ? -0 : 0,
         totalBig: null,
         totalCount: 0,
@@ -449,7 +515,11 @@ export class PartitionStream {
 
   *#readPage(run: SpilledRun, p: number, start: number): SlicedJob<WindowPage> {
     let loaded: WindowPage | null = null;
-    yield WindowPage.read(this.host.io, run, p, start, this.spec.types).then((page) => {
+    // An output row is a copy of one of the page's rows and a value for each gather, each in a
+    // buffer that at most doubles.
+    const copies = 1 + this.#gathers.filter((gather) => gather !== null).length;
+    const beside = copies * 2 * (run.pages[p]?.length ?? 0) + (64 << 10);
+    yield WindowPage.read(this.host.io, run, p, start, this.spec.types, beside).then((page) => {
       if (this.#closed) page.release();
       else {
         this.#pages.push(page);
@@ -516,7 +586,7 @@ export class PartitionStream {
                   state.exact &&
                   (state.totalBig !== null ||
                     x.big !== null ||
-                    Math.abs(state.totalSum + x.value) > SAFE)
+                    unsafePrefix(state.totalSum + x.value))
                 ) {
                   state.totalBig =
                     (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
@@ -547,7 +617,7 @@ export class PartitionStream {
                   .reclaimRoom(need, this.host.io.context.signal)
                   .then(() => undefined);
               if (state.last.append([vector], null, page.rows - 1, 1) !== 1)
-                throw new RangeError("A window last value does not fit the grant");
+                throw noRoom("window", need, "a partition's last value");
             }
           }
         }
@@ -606,11 +676,12 @@ export class PartitionStream {
     const capacity = Math.max(1024, this.#capacity * 2);
     const bytes = capacity * this.#perRow() + this.#bigArrays * BIGINT_BYTES;
     // The new arrays are charged in full while the old ones are still live (governor rule 4:
-    // the overlap), and the old charge goes once they are copied (review B7-p2d-1 #5).
-    if (!this.host.charge.allocate(bytes))
-      throw new RangeError(
-        `A window frame's rows do not fit the grant (rows ${String(this.#base)}…${String(this.#read)} kept from ${String(keep)}; next ${String(this.#next)} ready ${String(this.#next < this.#read && this.#ready(this.#next))} bounds ${this.#next < this.#read ? this.#calls.map((c) => JSON.stringify(this.#bounds(c, this.#next))).join(" ") : "-"}; ${this.#calls.map((c) => c.call.fn + (c.call.frame === null ? "" : " " + c.frame.unit + " " + c.frame.start.kind + ".." + c.frame.end.kind)).join(", ")})`,
-      );
+    // the overlap), and the old charge goes once they are copied.
+    if (!this.host.charge.allocate(bytes)) {
+      if (drop === 0) throw noRoom("window", bytes, "the rows of a frame");
+      this.#slide(drop);
+      return;
+    }
     const old = this.#ring;
     const arrays: Array<Float64Array | Uint8Array | bigint[]> = [];
     const ring = (this.#ring = new WindowOwner(arrays, this.host.charge, bytes));
@@ -631,6 +702,8 @@ export class PartitionStream {
       s.count = grow(s.count, (n) => new Float64Array(n));
       s.extreme = grow(s.extreme, (n) => new Float64Array(n));
       if (s.squares !== null) s.squares = grow(s.squares, (n) => new Float64Array(n));
+      for (const target of s.targets)
+        if (target !== null) target.values = grow(target.values, (n) => new Float64Array(n));
     }
     // Bigint backing arrays also grow at explicit capacities: no uncharged push/splice
     // spare capacity. Their replacements overlap the old arrays under the charge above.
@@ -646,6 +719,7 @@ export class PartitionStream {
       s.big = growBig(s.big);
       s.vBig = growBig(s.vBig);
       s.extremeBig = growBig(s.extremeBig);
+      for (const target of s.targets) if (target !== null) target.big = growBig(target.big);
     }
     this.#capacity = capacity;
     old?.release();
@@ -658,6 +732,7 @@ export class PartitionStream {
       9 +
       this.#calls.length * (8 + 1 + 8 + 8 + 8) +
       this.#calls.filter((s) => s.squares !== null).length * 8 +
+      this.#calls.reduce((sum, s) => sum + s.targets.filter((t) => t !== null).length, 0) * 8 +
       this.#bigArrays * BIGINT_BYTES
     );
   }
@@ -668,8 +743,7 @@ export class PartitionStream {
    */
   #newBigArray(): bigint[] {
     const bytes = (Math.max(this.#capacity, 1024) + 1) * BIGINT_BYTES;
-    if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window frame's exact (bigint) values do not fit the grant");
+    if (!this.host.charge.allocate(bytes)) throw noRoom("window", bytes, "a frame's exact values");
     const ring = this.#ring;
     const arrays = ring?.value;
     if (ring === null || arrays == null) throw new RangeError("Window ring was not allocated");
@@ -712,6 +786,11 @@ export class PartitionStream {
       moveBig(s.big);
       moveBig(s.vBig);
       moveBig(s.extremeBig);
+      for (const target of s.targets) {
+        if (target === null) continue;
+        move(target.values);
+        moveBig(target.big);
+      }
     }
     moveBig(this.#keyBig);
     this.#base += drop;
@@ -725,8 +804,7 @@ export class PartitionStream {
     let changed = this.#changed?.value;
     if (changed == null || rows > changed.length) {
       const size = Math.max(rows, 2 * (changed?.length ?? 0), 512);
-      if (!this.host.charge.allocate(size))
-        throw new RangeError("A window stream's peer flags could not be allocated");
+      if (!this.host.charge.allocate(size)) throw noRoom("window", size, "a page's peer flags");
       changed = new Uint8Array(size);
       this.#changed?.release();
       this.#changed = new WindowOwner(changed, this.host.charge, size);
@@ -781,14 +859,20 @@ export class PartitionStream {
         columns[this.#orderColumns[0] ?? 0] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
         r,
       );
+      if (this.#temporal !== null) {
+        key.value = keyMicros(this.#temporal, key.value, key.big);
+        if (key.ok && Number.isNaN(key.value)) this.#farRow = Math.min(this.#farRow, j);
+      }
       this.#key[at] = key.value;
       this.#keyOk[at] = key.ok ? 1 : 0;
-      // A RANGE key past 2^53 keeps its exact value (review B7-p2d-1 #3).
-      if (this.#keyBig === null && key.ok && wide(key)) {
+      if (this.#temporal !== null) this.#setTargets(at, key);
+      // A RANGE key past 2^53 keeps its exact value.
+      else if (this.#keyBig === null && key.ok && wide(key)) {
         this.#keyBig = this.#newBigArray();
         for (let k = 0; k < at; k++) this.#keyBig[k] = BigInt(this.#key[k] ?? 0);
       }
-      if (this.#keyBig !== null) this.#keyBig[at] = key.ok ? (key.big ?? BigInt(key.value)) : 0n;
+      if (this.#keyBig !== null)
+        this.#keyBig[at] = key.ok ? exactKeyMicros(key.value, key.big) : 0n;
     }
     for (const s of this.#calls) {
       const arg = s.call.arg;
@@ -813,7 +897,7 @@ export class PartitionStream {
             if (s.runError < 0 && s.runFloat.bad) s.runError = j;
           } else if (
             s.exact &&
-            (s.runBig !== null || x.big !== null || Math.abs(s.runSum + x.value) > SAFE)
+            (s.runBig !== null || x.big !== null || unsafePrefix(s.runSum + x.value))
           ) {
             if (s.big === null) {
               s.big = this.#newBigArray();
@@ -841,6 +925,35 @@ export class PartitionStream {
       if (s.extremeBig !== null) s.extremeBig[at] = s.runExtremeBig ?? 0n;
     }
     this.#read++;
+  }
+
+  /** A row's targets for each INTERVAL bound; exact arrays go live when one needs them. */
+  #setTargets(at: number, key: { ok: boolean; value: number; big: bigint | null }): void {
+    let exact = key.ok && pastSafe(key.value);
+    for (const s of this.#calls)
+      for (const target of s.targets) {
+        if (target === null) continue;
+        if (key.ok) {
+          target.next.next(key.value, key.big);
+          if (target.next.overflowed)
+            target.overflowRow = Math.min(target.overflowRow, this.#base + at);
+        }
+        target.values[at] = key.ok ? target.next.value : 0;
+        exact ||= key.ok && pastSafe(target.next.value);
+      }
+    const widen = (values: Float64Array): bigint[] => {
+      const big = this.#newBigArray();
+      for (let k = 0; k < at; k++) big[k] = exactKeyMicros(values[k] ?? 0, null);
+      return big;
+    };
+    if (exact) this.#keyBig ??= widen(this.#key);
+    if (this.#keyBig === null) return;
+    for (const s of this.#calls)
+      for (const target of s.targets) {
+        if (target === null) continue;
+        target.big ??= widen(target.values);
+        target.big[at] = key.ok ? target.next.big : 0n;
+      }
   }
 
   /** The first row of group g, or −1 when not known yet. */
@@ -887,11 +1000,11 @@ export class PartitionStream {
       }
       const offset = b.offset;
       if (offset === null) throw new WindowError("frame offset must not be null", "22004");
-      if (
-        (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) &&
-        (offset < 0 || Number.isNaN(offset))
-      )
-        throw new WindowError("frame offset must not be negative or NaN", "22013");
+      if (frame.unit !== "range" || this.#keyOk[i - this.#base] === 1) {
+        if (b.interval !== undefined && Number.isNaN(this.#key[i - this.#base]))
+          throw targetOverflow();
+        if (offset < 0 || Number.isNaN(offset)) throw negativeOffset();
+      }
       const sign = b.kind === "preceding" ? -1 : 1;
       if (frame.unit === "rows") {
         const at = i + sign * offset;
@@ -918,19 +1031,99 @@ export class PartitionStream {
         const st = this.#groupStart(target);
         return st < 0 ? null : st;
       }
-      return this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      const target = s.targets[end ? 1 : 0];
+      const edge =
+        target !== null && target !== undefined
+          ? this.#targetBound(i, target, end, this.#groupStart(g), this.#groupEnd(g))
+          : this.#rangeBound(i, sign * offset, end, this.#groupStart(g), this.#groupEnd(g));
+      // A search that ends at the ring's own edge found no row before it. `#keepFrom` drops rows
+      // that an edge can still reach only from the first peer group: the edge is before that.
+      if (this.#base > 0 && edge === (end ? this.#base - 1 : this.#base)) return end ? -1 : 0;
+      return edge;
     }
   }
 
   /**
    * Frame bounds of row i for a state: [s, e] (e may be n − 1 past the rows read when the
-   * count is known), or null when not known yet.
+   * count is known), or null when not known yet. PostgreSQL has settled the first bound, or
+   * raised its error, before it looks at the second.
    */
   #bounds(s: CallState, i: number): [number, number] | null {
-    const a = this.#bound(s, i, s.frame.start, false);
-    const b = this.#bound(s, i, s.frame.end, true);
-    if (a === null || b === null) return null;
-    return [a, b];
+    const { start, end } = s.frame;
+    const first = this.#bound(s, i, s.endFirst ? end : start, s.endFirst);
+    if (first === null) return null;
+    const second = this.#bound(s, i, s.endFirst ? start : end, !s.endFirst);
+    if (second === null) return null;
+    return s.endFirst ? [second, first] : [first, second];
+  }
+
+  /** `#rangeBound` for an INTERVAL offset: a search of the sorted keys for row i's own target. */
+  #targetBound(
+    i: number,
+    targets: RowTargets,
+    end: boolean,
+    ps: number,
+    pe: number,
+  ): number | null {
+    const at = i - this.#base;
+    if (this.#keyOk[at] !== 1) return end ? (pe < 0 ? null : pe) : ps;
+    const target = targets.values[at] ?? 0;
+    if (Number.isNaN(target)) throw targetOverflow();
+    const overflowed = i >= targets.overflowRow;
+    // The row's own key: its peers' edge, whatever peers have left the ring.
+    if (!overflowed && target === this.#key[at] && !pastSafe(target)) {
+      // PostgreSQL compares the row after the peers too.
+      if (end && pe + 1 === this.#farRow) throw targetOverflow();
+      return end ? (pe < 0 ? null : pe) : ps;
+    }
+    const targetBig = targets.big?.[at] ?? 0n;
+    const descending = this.spec.orderBy[0]?.direction === "desc";
+    const nullLow = this.spec.orderBy[0]?.nulls === "first";
+    // −1, 0, 1: row j's key (along the direction) against the target; NULLs below or above.
+    const cmp = (j: number): number => {
+      const k = j - this.#base;
+      if (this.#keyOk[k] !== 1) return nullLow ? -1 : 1;
+      return compareTarget(
+        this.#key[k] ?? 0,
+        this.#keyBig?.[k] ?? 0n,
+        target,
+        targetBig,
+        descending,
+      );
+    };
+    // The first ring row past the target (an end) or not before it (a start).
+    let low = this.#base;
+    let high = Math.min(this.#read, this.#farRow);
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      const order = cmp(middle);
+      if (end ? order <= 0 : order < 0) low = middle + 1;
+      else high = middle;
+    }
+    if (low >= this.#read && !this.#ended) return null;
+    // PostgreSQL compares row `low`, where the edge stops, with this row's own target.
+    if (low < this.#read && this.#keyOk[low - this.#base] === 1)
+      if (overflowed || low === this.#farRow) throw targetOverflow();
+    if (end) return low - 1;
+    return low >= this.#read ? this.#total() : low;
+  }
+
+  /** The first ring row of row j's peers. */
+  #peersFrom(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    // Most groups are one row.
+    if (at === 0 || this.#group[at - 1] !== group) return j;
+    return Math.max(this.#base, this.#groupStart(group));
+  }
+
+  /** The last ring row of row j's peers. */
+  #peersTo(j: number): number {
+    const at = j - this.#base;
+    const group = this.#group[at] ?? 0;
+    if (j + 1 >= this.#read || this.#group[at + 1] !== group) return j;
+    const end = this.#groupEnd(group);
+    return end < 0 ? this.#read - 1 : Math.min(end, this.#read - 1);
   }
 
   /** RANGE offset bound of row i (keys sorted along the direction; NULLs frame their peers). */
@@ -958,23 +1151,23 @@ export class PartitionStream {
             end,
           );
     // Find either side of i: offsets leave NaN/infinity peers unchanged, so the boundary
-    // need not lie on the side of i suggested by the offset's sign.
+    // need not lie on the side of i suggested by the offset's sign. Peers have one key.
     let j = i;
     if (end) {
-      while (j >= this.#base && !contains(j)) j--;
-      while (j + 1 < this.#read && contains(j + 1)) j++;
+      while (j >= this.#base && !contains(j)) j = this.#peersFrom(j) - 1;
+      while (j + 1 < this.#read && contains(j + 1)) j = this.#peersTo(j + 1);
       if (j + 1 >= this.#read && !this.#ended) return null;
       return j;
     }
-    while (j > this.#base && contains(j - 1)) j--;
-    while (j < this.#read && !contains(j)) j++;
+    while (j > this.#base && contains(j - 1)) j = this.#peersFrom(j - 1);
+    while (j < this.#read && !contains(j)) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
 
   /**
    * `#rangeBound` over exact int64 keys (a key passed 2^53): the same walks, in bigints, the
-   * offset applied exactly (review B7-p2d-1 #3). NULL keys are below or above every value.
+   * offset applied exactly. NULL keys are below or above every value.
    */
   #rangeBoundExact(i: number, delta: number, end: boolean): number | null {
     const keys = this.#keyBig;
@@ -990,25 +1183,24 @@ export class PartitionStream {
       const v = (keys[j - this.#base] ?? 0n) * dir;
       return v < target ? -1 : v > target ? 1 : 0;
     };
-    const okAt = (j: number) => j >= this.#base;
     if (end) {
       if (delta >= 0) {
         let j = i;
-        while (j + 1 < this.#read && okAt(j + 1) && cmp(j + 1) <= 0) j++;
+        while (j + 1 < this.#read && cmp(j + 1) <= 0) j = this.#peersTo(j + 1);
         if (j + 1 >= this.#read && !this.#ended) return null;
         return j;
       }
       let j = i;
-      while (j >= this.#base && (!okAt(j) || cmp(j) > 0)) j--;
-      return j < this.#base ? this.#base - 1 : j;
+      while (j >= this.#base && cmp(j) > 0) j = this.#peersFrom(j) - 1;
+      return j;
     }
     if (delta <= 0) {
       let j = i;
-      while (j - 1 >= this.#base && okAt(j - 1) && cmp(j - 1) >= 0) j--;
+      while (j > this.#base && cmp(j - 1) >= 0) j = this.#peersFrom(j - 1);
       return j;
     }
     let j = i;
-    while (j < this.#read && (!okAt(j) || cmp(j) < 0)) j++;
+    while (j < this.#read && cmp(j) < 0) j = this.#peersTo(j) + 1;
     if (j >= this.#read) return this.#ended ? this.#total() : null;
     return j;
   }
@@ -1019,7 +1211,9 @@ export class PartitionStream {
     if (exclude === "no-others" || exclude === "current-row")
       return membersOf(exclude, i, a, b, i, i, out);
     const g = this.#groupOf(i);
-    const end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    let end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    // The rows read since an open group began are its peers, and the frame has no later one.
+    if (end < 0) end = this.#read - 1;
     return membersOf(exclude, i, a, b, this.#groupStart(g), end, out);
   }
 
@@ -1050,16 +1244,16 @@ export class PartitionStream {
       }
       const bounds = this.#bounds(s, i);
       if (bounds === null) return false;
-      if (s.decimal !== null) {
-        if (
-          this.#ordered &&
-          (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
-          this.#groupEnd(this.#groupOf(i)) < 0
-        )
-          return false;
-        continue;
-      }
-      if (s.frame.exclude !== "no-others" && this.#groupEnd(this.#groupOf(i)) < 0) return false;
+      // Every row read since an open peer group began is in it: excluding the group needs its
+      // end only for a frame that goes on past the rows read.
+      if (
+        (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
+        (s.decimal === null || this.#ordered) &&
+        bounds[1] >= this.#read &&
+        this.#groupEnd(this.#groupOf(i)) < 0
+      )
+        return false;
+      if (s.decimal !== null) continue;
       // A value function needs its member row itself (read, or the partition's last row).
       if (VALUE.has(fn) && !this.#ended) {
         const target = this.#target(s, i, bounds);
@@ -1073,6 +1267,19 @@ export class PartitionStream {
     return true;
   }
 
+  /**
+   * The first row that a frame edge needs, now or for a later row, when its cumulative values
+   * are those of `row`. An edge not known yet (null) is past the rows read. An edge of whole peer
+   * groups that is before the partition needs no row now, and a later one needs none before the
+   * end of the first group.
+   */
+  #edgeRow(unit: Frame["unit"], row: number | null): number {
+    if (row === null) return this.#read;
+    if (row >= 0 || unit === "rows") return row;
+    const first = this.#groupEnd(0);
+    return first < 0 ? this.#read : first;
+  }
+
   /** The earliest row any call needs for row i (the ring keeps rows from there). */
   #keepFrom(i: number): number {
     // A row not read yet needs at least what the last row read needs (retention only moves on).
@@ -1084,7 +1291,7 @@ export class PartitionStream {
       const fn = s.call.fn;
       if (fn === "lag" || fn === "lead") {
         // The target row, whichever way it lies (a negative offset reverses the direction:
-        // lead(x, −k) looks back, review B7-p2d-1 #4).
+        // lead(x, −k) looks back).
         const k = typeof s.call.amount === "number" ? s.call.amount : 1;
         keep = Math.min(keep, fn === "lag" ? i - k : i + k);
         continue;
@@ -1101,12 +1308,14 @@ export class PartitionStream {
       // Indexed numeric input is not kept in the ring. ROWS bounds need only row addresses;
       // the current peer metadata remains live for EXCLUDE GROUP/TIES.
       if (s.decimal !== null && s.frame.unit === "rows") continue;
-      if (s.frame.exclude !== "no-others") keep = Math.min(keep, ps - 1);
+      const { exclude, unit } = s.frame;
       // An end behind the row (… PRECEDING): its row holds the cumulative values read for it.
-      if (s.frame.end.kind === "preceding") {
-        const end = this.#bound(s, i, s.frame.end, true);
-        keep = Math.min(keep, end ?? this.#base);
-      }
+      if (s.frame.end.kind === "preceding")
+        keep = Math.min(keep, this.#edgeRow(unit, this.#bound(s, i, s.frame.end, true)));
+      // Excluding or keeping one row, or a peer group, splits the frame at the row before it.
+      if (exclude === "current-row" || exclude === "ties") keep = Math.min(keep, i - 1);
+      if (exclude === "group" || exclude === "ties")
+        keep = Math.min(keep, this.#edgeRow("groups", ps - 1));
       if (s.frame.start.kind === "unbounded-preceding") continue;
       // A start ahead of the row needs nothing before it (but the row before, for differences).
       if (s.frame.start.kind === "following" && s.frame.unit === "rows") {
@@ -1114,25 +1323,34 @@ export class PartitionStream {
         continue;
       }
       // RANGE/GROUPS FOLLOWING can still start at an earlier peer (zero offsets, NaN
-      // or infinity). Retain its actual prefix boundary, not merely i - 1. An unknown
-      // start conservatively keeps everything read so far.
+      // or infinity). Retain its actual prefix boundary, not merely i - 1.
       const start = this.#bound(s, i, s.frame.start, false);
-      keep = Math.min(keep, start === null ? this.#base : start - 1);
+      keep = Math.min(keep, this.#edgeRow(unit, start === null ? null : start - 1));
     }
     return Math.max(this.#base, Math.min(Math.max(0, keep), this.#read));
   }
 
   *#main(run: SpilledRun): SlicedJob<void> {
     // Result doubles/validity and possible exact result arrays are separate from ring state.
-    const bytes = this.#calls.length * BATCH_ROWS * (9 + BIGINT_BYTES);
+    const averages = this.#calls.filter((s) => s.exact && s.call.fn === "avg").length;
+    const bytes = BATCH_ROWS * (this.#calls.length * (9 + BIGINT_BYTES) + averages * 8);
     if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window's result batch does not fit");
+      throw new MemoryAdmissionError(
+        "window results",
+        bytes,
+        0,
+        "need memory the query does not have",
+      );
     const values = this.#calls.map(() => new Float64Array(BATCH_ROWS));
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
     const bigs: Array<bigint[] | null> = this.#calls.map(() => null);
-    this.#result = new WindowOwner({ values, valid, bigs }, this.host.charge, bytes);
+    const divisors = this.#calls.map((s) =>
+      s.exact && s.call.fn === "avg" ? new Float64Array(BATCH_ROWS) : null,
+    );
+    this.#result = new WindowOwner({ values, valid, bigs, divisors }, this.host.charge, bytes);
     this.#result.ownAll(values);
     this.#result.ownAll(valid);
+    this.#result.ownAll(divisors.filter((held) => held !== null));
     // Use prepaid room at the admission floor, leaving half a MiB for spill pages and output.
     const decimalCharge = {
       allocate: (bytes: number) =>
@@ -1147,11 +1365,13 @@ export class PartitionStream {
             this.#decimalChunk(run, arg, row),
           );
     }));
-    const hasLazyDefault = this.#calls.some((s) => s.call.defaultValue !== undefined);
+    const hasVolatileDefault = this.#calls.some(
+      (s) => s.call.defaultValue !== undefined && s.call.plainDefault !== true,
+    );
     const usesDefault = (row: number): boolean =>
-      hasLazyDefault &&
+      hasVolatileDefault &&
       this.#calls.some((s) => {
-        if (s.call.defaultValue === undefined) return false;
+        if (s.call.defaultValue === undefined || s.call.plainDefault === true) return false;
         const offset = typeof s.call.amount === "number" ? s.call.amount : 1;
         const target = s.call.fn === "lag" ? row - offset : row + offset;
         return target < 0 || target >= this.#total();
@@ -1205,6 +1425,7 @@ export class PartitionStream {
             valid[f] ?? new Uint8Array(0),
             bigs[f] ?? null,
             outRows,
+            divisors[f] ?? null,
           ),
         );
       }
@@ -1229,7 +1450,6 @@ export class PartitionStream {
             break;
           }
           const page = yield* this.#readPage(run, p++, this.#read);
-          this.#next = next;
           const keep = this.#keepFrom(next);
           const { columns, rows } = page;
           const changed = this.#pageChanges(columns, rows);
@@ -1252,7 +1472,7 @@ export class PartitionStream {
                       .reclaimRoom(need, this.host.io.context.signal)
                       .then(() => undefined);
                   if (s.head.append([vector], null, r, 1) !== 1)
-                    throw new RangeError("A window head value does not fit the grant");
+                    throw noRoom("window", need, "a partition's first values");
                 }
               }
             }
@@ -1301,7 +1521,7 @@ export class PartitionStream {
               );
               const totalNeed = this.host.pool.used + need;
               if (borrowedRow === next && totalNeed <= borrowedNeed)
-                throw new RangeError("A window output row did not fit");
+                throw noRoom("window", need, "a row of results");
               singleRow = true;
               borrowedRow = next;
               borrowedNeed = totalNeed;
@@ -1346,7 +1566,24 @@ export class PartitionStream {
                   continue;
                 }
                 if (VALUE.has(s.call.fn)) {
-                  const need = this.#value(s, f, j, ranges);
+                  let need: number;
+                  try {
+                    need = this.#value(s, f, j, ranges);
+                  } catch (error) {
+                    if (
+                      !(error instanceof DeferredInitPlanError) ||
+                      this.host.resolveInitPlan === undefined
+                    )
+                      throw error;
+                    if (outRows === 0) {
+                      // Then the same function again.
+                      yield this.host.resolveInitPlan(error.slot);
+                      f--;
+                      continue;
+                    }
+                    // The subquery may raise an error: the rows before this one go down first.
+                    need = 0;
+                  }
                   if (need >= 0) {
                     gatherNeed = need;
                     refusedCall = f;
@@ -1362,12 +1599,13 @@ export class PartitionStream {
                   values[f] ?? new Float64Array(0),
                   valid[f] ?? new Uint8Array(0),
                   bigs,
+                  divisors[f] ?? null,
                   ranges,
                 );
                 if (computation !== undefined) yield* computation;
               }
             } catch (error) {
-              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              if (!expressionDataError(error)) throw error;
               yield* flush();
               if (this.host.stopped?.()) return;
               throw error;
@@ -1430,10 +1668,10 @@ export class PartitionStream {
                 );
                 const totalNeed = this.host.pool.used + need;
                 if (borrowedRow === j && totalNeed <= borrowedNeed)
-                  throw new RangeError(
-                    refusedDecimal
-                      ? "A numeric frame result does not fit"
-                      : "A window value row did not fit",
+                  throw noRoom(
+                    "window",
+                    need,
+                    refusedDecimal ? "a frame's numeric result" : "a row of results",
                   );
                 singleRow = true;
                 borrowedRow = j;
@@ -1508,6 +1746,7 @@ export class PartitionStream {
     values: Float64Array,
     valid: Uint8Array,
     bigs: Array<bigint[] | null>,
+    divisors: Float64Array | null,
     ranges: number[],
   ): void | SlicedJob<void> {
     const fn = s.call.fn;
@@ -1580,20 +1819,22 @@ export class PartitionStream {
       valid[at] = 0;
       return;
     }
-    if (fn === "sum" || fn === "avg") {
+    if (fn === "sum" || isFloat8Final(fn)) {
       if (s.exact) {
+        // AVG divides when the batch is emitted (window.ts); only its exact sum is made here.
+        if (divisors !== null) divisors[at] = count;
         const useBig = s.big !== null || s.totalBig !== null;
         if (useBig) {
           let sum = 0n;
           for (let r = 0; r < k; r++)
             sum += bigTo(ranges[2 * r + 1] ?? -1) - bigTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? Number(sum) / count : Number(sum);
-          if (fn === "sum") exactOut(bigs, f, at, values, valid)[at] = sum;
+          values[at] = Number(sum);
+          exactOut(bigs, f, at, values, valid)[at] = sum;
         } else {
           let sum = 0;
           for (let r = 0; r < k; r++)
             sum += sumTo(ranges[2 * r + 1] ?? -1) - sumTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? sum / count : sum;
+          values[at] = sum;
           const out = bigs[f];
           if (out !== null && out !== undefined) out[at] = BigInt(sum);
         }
@@ -1620,7 +1861,7 @@ export class PartitionStream {
         return this.#longFrame(s, f, at, values, valid, bigs, ranges, r, k, {
           kind: "sum",
           state,
-          count,
+          fn,
         });
       for (; r < k; r++) {
         const end = ranges[2 * r + 1] ?? -1;
@@ -1631,7 +1872,7 @@ export class PartitionStream {
           }
       }
       state.check();
-      values[at] = fn === "avg" ? state.sum / count : state.sum;
+      this.#finishFloat(state, fn, at, values, valid);
       return;
     }
     // MIN / MAX: a head-anchored prefix from the running extreme, the rest scanned.
@@ -1701,6 +1942,18 @@ export class PartitionStream {
     if (out !== null && out !== undefined) out[at] = seen ? BigInt(best) : 0n;
   }
 
+  #finishFloat(
+    state: WindowFloat,
+    fn: Float8Final | "sum",
+    at: number,
+    values: Float64Array,
+    valid: Uint8Array,
+  ): void {
+    const value = state.finish(fn);
+    values[at] = value ?? 0;
+    if (value === null) valid[at] = 0;
+  }
+
   /** Long moving-frame scans suspend inside a frame; short frames keep the synchronous path. */
   *#longFrame(
     s: CallState,
@@ -1713,7 +1966,7 @@ export class PartitionStream {
     from: number,
     k: number,
     state:
-      | { kind: "sum"; state: WindowFloat; count: number }
+      | { kind: "sum"; state: WindowFloat; fn: Float8Final | "sum" }
       | { kind: "float"; value: number; seen: boolean }
       | { kind: "big"; value: bigint | null },
   ): SlicedJob<void> {
@@ -1739,8 +1992,7 @@ export class PartitionStream {
         if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && this.host.slice.due()) yield;
       }
     }
-    if (state.kind === "sum")
-      values[at] = s.call.fn === "avg" ? state.state.sum / state.count : state.state.sum;
+    if (state.kind === "sum") this.#finishFloat(state.state, state.fn, at, values, valid);
     else if (state.kind === "big") {
       values[at] = state.value === null ? 0 : Number(state.value);
       valid[at] = state.value === null ? 0 : 1;
@@ -1815,8 +2067,7 @@ export class PartitionStream {
         const row = i - page.start;
         let selection = this.#defaultRow?.value;
         if (selection == null) {
-          if (!this.host.charge.allocate(2))
-            throw new RangeError("A window default selection did not fit");
+          if (!this.host.charge.allocate(2)) throw noRoom("window", 2, "a default value");
           selection = new Uint16Array(1);
           this.#defaultRow = new WindowOwner(selection, this.host.charge, 2);
         }
@@ -1940,12 +2191,6 @@ function exactOut(
     bigs[f] = out;
   }
   return out;
-}
-
-function better(v: number, best: number, max: boolean): boolean {
-  if (Number.isNaN(v)) return max && !Number.isNaN(best);
-  if (Number.isNaN(best)) return !max;
-  return max ? v > best : v < best;
 }
 
 /** Members that still require a scan (prefix ranges were already handled by cumulative state). */

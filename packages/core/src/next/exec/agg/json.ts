@@ -1,11 +1,16 @@
 import { ownedController, ownedSignal } from "../../signals.js";
+import { noRoom } from "../errors.js";
 import { SemanticStep } from "../semantic-step.js";
 import { SequenceTransition, isSequenceAggregate, sequenceSortTypes } from "./sequence.js";
 import { arrayElementTag } from "../../vector/array-value.js";
 import { JsonGroupRow } from "./json-group-row.js";
 import { JsonGroupKeys } from "./json-group-keys.js";
 import { JSON_VALUE_KINDS } from "../kernels/json-value.js";
-import { JsonOrdinaryTransition, ordinaryJsonCall } from "./json-ordinary.js";
+import {
+  JsonOrdinaryTransition,
+  ordinaryJsonCall,
+  ordinaryJsonSortTypes,
+} from "./json-ordinary.js";
 /** File-backed JSON transitions share the ordinary sort, spill and phase admission protocol. */
 import type { Rel, AggregateCall } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
@@ -28,7 +33,8 @@ import { PageWriter, SpillFiles } from "../spill-pages.js";
 import { ColumnStore } from "../column-store.js";
 import { SortOperator, sortMinimumBytes, type SortContext } from "../sort.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
-import { JsonRecords } from "../json-records.js";
+import { ROW_BATCH_BYTES } from "../row-batch.js";
+import { JsonRecords, type StreamedJsonField } from "../json-records.js";
 import type { JsonPhaseContext, JsonPhase } from "../json-phase.js";
 import { ParameterCheckpoint } from "../parameter-checkpoint.js";
 import { TapeDirectory } from "./hash-tape.js";
@@ -47,7 +53,12 @@ const INT8: PhysicalType = { kind: "int64" };
 // Two bounded record writers, shared page/directory scratch and grouping metadata.
 // Each transition separately funds its 64 KiB serializer plus bounded metadata;
 // input sort grants and growing values are charged outside this fixed workspace.
-const ownMinimum = (rel: AggregateRel) => (512 << 10) + rel.aggregates.length * (256 << 10);
+const ordinaryJsonSortMinimum = (call: AggregateCall): number => {
+  const types = ordinaryJsonSortTypes(call);
+  return types ? sortMinimumBytes(types) : 0;
+};
+const ownMinimum = (rel: AggregateRel) =>
+  (512 << 10) + ROW_BATCH_BYTES + rel.aggregates.length * (256 << 10);
 export const isJsonAggregate = (call: AggregateCall): boolean =>
   isSequenceAggregate(call) ||
   ["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"].includes(call.fn);
@@ -91,9 +102,12 @@ export function jsonAggregateMinimum(rel: AggregateRel, input: readonly Physical
       });
   }
   if (rel.groupingSets !== null)
-    throw new UnsupportedPlanError("mixed JSON aggregate transitions or grouping sets", {
-      construct: "aggregate",
-    });
+    throw new UnsupportedPlanError(
+      "array_agg, string_agg or a JSON aggregate in one pass over grouping sets",
+      {
+        construct: "aggregate",
+      },
+    );
   return (
     ownMinimum(rel) +
     (rel.groupBy.length ? sortMinimumBytes([...input, INT8]) : 0) +
@@ -101,7 +115,7 @@ export function jsonAggregateMinimum(rel: AggregateRel, input: readonly Physical
       (n, c) =>
         n +
         (!isJsonAggregate(c)
-          ? 0
+          ? ordinaryJsonSortMinimum(c)
           : c.fn.includes("object")
             ? jsonObjectMinimum(c)
             : c.distinct || c.orderBy.length
@@ -120,7 +134,7 @@ export const jsonAggregateLoans = (rel: AggregateRel): number =>
     (n, c) =>
       n +
       (!isJsonAggregate(c)
-        ? 0
+        ? Number(ordinaryJsonSortTypes(c) !== null)
         : c.fn.includes("object")
           ? (c.orderBy.length ? 1 : 0) + (c.fn === "jsonb_object_agg" || c.json?.unique ? 1 : 0)
           : c.distinct || c.orderBy.length
@@ -128,6 +142,43 @@ export const jsonAggregateLoans = (rel: AggregateRel): number =>
             : 0),
     0,
   );
+
+const sameOrder = (a: AggregateCall["orderBy"], b: AggregateCall["orderBy"]): boolean =>
+  a.length === b.length &&
+  a.every((key, i) => {
+    const other = b[i];
+    return (
+      other !== undefined &&
+      key.expr.op === "column" &&
+      other.expr.op === "column" &&
+      key.expr.index === other.expr.index &&
+      key.direction === other.direction &&
+      key.nulls === other.nulls &&
+      key.collation === other.collation
+    );
+  });
+/** Whether the call takes its rows in the order they come, with no sort of its own. */
+const takesInputOrder = (call: AggregateCall): boolean =>
+  isJsonAggregate(call)
+    ? !call.distinct && call.orderBy.length === 0
+    : // A float sum rounds by order, and the least of equal values is the first one.
+      !call.distinct &&
+      call.fn !== "count_star" &&
+      call.fn !== "count" &&
+      call.args.some(({ type }) =>
+        ["float32", "float64", "decimal", "interval"].includes(type.kind),
+      );
+/**
+ * The ORDER BY the sort by group can give its rows as well, so that the calls with that order need
+ * no sort of their own (as PostgreSQL presorts them): a sort per group and call costs more than the
+ * aggregation itself when groups are small. Empty when another call takes the rows as they come.
+ */
+function sharedOrder(rel: AggregateRel): AggregateCall["orderBy"] {
+  if (rel.groupBy.length === 0 || rel.aggregates.some(takesInputOrder)) return [];
+  return rel.aggregates.find(presortable)?.orderBy ?? [];
+}
+const presortable = (call: AggregateCall): boolean =>
+  isJsonAggregate(call) && !call.distinct && call.orderBy.length > 0;
 
 export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   readonly pool: Pool;
@@ -154,6 +205,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   readonly #transitions: JsonTransition[] = [];
   readonly #sort: SortOperator | null;
   readonly #abortParent: () => void;
+  batches = 0;
   #started = false;
   #sequence = 0n;
   #pending: Promise<void> | null = null;
@@ -199,6 +251,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
       shared.spill,
       rel.output.map((c) => c.type),
       shared.deliveryCopies,
+      true,
     );
     this.#suffix = new JsonRecords(this.io, shared.spill, context.input);
     this.#keyTypes = rel.groupBy.map((i) => {
@@ -244,11 +297,20 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     };
     this.memory = {
       take: (bytes) => this.#takeMemory(bytes),
+      tryTake: (bytes) => this.pool.allocate(bytes),
       free: (bytes) => this.pool.free(bytes),
     };
     let loanSlot = rel.groupBy.length ? 2 : 1;
-    for (const call of rel.aggregates) {
-      if (!isJsonAggregate(call)) this.#transitions.push(new JsonOrdinaryTransition(call, this));
+    const presorted = sharedOrder(rel);
+    for (const declared of rel.aggregates) {
+      const call =
+        presorted.length > 0 && presortable(declared) && sameOrder(declared.orderBy, presorted)
+          ? { ...declared, orderBy: [] }
+          : declared;
+      if (!isJsonAggregate(call))
+        this.#transitions.push(
+          new JsonOrdinaryTransition(call, this, ordinaryJsonSortTypes(call) ? loanSlot++ : 0),
+        );
       else if (isSequenceAggregate(call))
         this.#transitions.push(
           new SequenceTransition(call, this, call.distinct || call.orderBy.length ? loanSlot++ : 0),
@@ -292,6 +354,10 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
                 nulls: "last" as const,
                 collation: null,
               })),
+              ...presorted.map(({ expr, direction, nulls, collation }) => {
+                if (expr.op !== "column") throw new Error("Unprojected aggregate order");
+                return { column: expr.index, direction, nulls, collation };
+              }),
               { column: inputLength(context), direction: "asc", nulls: "last", collation: null },
             ],
             limit: null,
@@ -310,7 +376,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   *#takeMemory(bytes: number): SlicedJob<void> {
     if (!this.pool.allocate(bytes)) {
       yield this.pool.need(bytes, this.#ownGrant, this.#controller.signal);
-      if (!this.pool.allocate(bytes)) throw new Error("JSON serializer scratch not admitted");
+      if (!this.pool.allocate(bytes)) throw noRoom("aggregate", bytes, "a JSON value");
     }
   }
   forkSort(minimum: number, slot: number): Grant {
@@ -358,8 +424,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     if (this.pool.allocate(n)) this.pool.free(n);
     else await this.pool.need(n, this.#ownGrant, this.#controller.signal);
     this.check();
-    if (store.append(vectors, null, row, 1) !== 1)
-      throw new Error("JSON group capture was not admitted");
+    if (store.append(vectors, null, row, 1) !== 1) throw noRoom("aggregate", n, "a group's row");
   }
   checkValueLength(length: number, copies = 2): void {
     this.#maxValue = Math.max(this.#maxValue, length);
@@ -426,18 +491,24 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
       });
     const ordinal = batch.columns[inputLength(this.context)];
     if (!ordinal) throw new Error("Missing JSON ordinal");
+    this.batches++;
+    /** The current group's first row in this batch; -1 while its key is only in `#keys`. */
+    let first = -1;
     for (let at = 0; at < n;) {
-      await this.pace();
+      if (this.slice.due()) await this.pace();
+      else this.check();
       const row = ids?.[at] ?? at;
+      // Within a batch a group ends where the key changes, so only its first row can continue one.
       if (
         this.#started &&
-        !(this.#semanticKeys || this.#keys.fileBacked
-          ? await this.#sameKey(keys, row)
-          : keysEqual(this.#keyTypes, this.#keyOrder, this.#keys.vectors(), 0, keys, row))
+        (at > 0 ||
+          !(this.#semanticKeys || this.#keys.fileBacked
+            ? await this.#sameKey(keys, row)
+            : keysEqual(this.#keyTypes, this.#keyOrder, this.#keys.vectors(), 0, keys, row)))
       )
-        await this.#emit(true);
+        await this.#emit(true, first < 0 ? null : keys, first);
       if (!this.#started) {
-        if (keys.length) await this.#keys.capture(keys, row);
+        first = row;
         this.#started = true;
       }
       let end = at + 1;
@@ -451,10 +522,14 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
         if ((end & 1023) === 0) await this.pace();
       }
       for (let i = at; i < end; i++) rows[i - at] = ids?.[i] ?? i;
-      for (const transition of this.#transitions)
-        await transition.add(batch, rows, 0, end - at, ordinal);
+      for (const transition of this.#transitions) {
+        const added = transition.add(batch, rows, 0, end - at, ordinal);
+        if (added) await added;
+      }
       at = end;
     }
+    // The next batch, or the end of the input, needs the open group's key.
+    if (first >= 0 && keys.length) await this.#keys.capture(keys, first);
   }
   async #sameKey(keys: readonly Vector[], row: number): Promise<boolean> {
     const extra = this.#semanticKeys
@@ -468,12 +543,21 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     });
     return result.equal;
   }
-  async #emit(restart: boolean): Promise<void> {
-    const fields: Array<Vector | import("../json-records.js").StreamedJsonField> = [];
-    for (const t of this.#transitions) fields.push(await t.result());
+  /** Writes the group's row: its key is `row` of `columns`, or the captured one without them. */
+  async #emit(restart: boolean, columns: readonly Vector[] | null, row: number): Promise<void> {
+    const fields: Array<Vector | StreamedJsonField> = [];
+    for (const t of this.#transitions) {
+      const field = t.result();
+      fields.push(field instanceof Promise ? await field : field);
+    }
     // Each transition shares one I/O lane: serialize the completed fields in column order.
-    await this.#keys.read(0, async (keys) => this.#prefix.writeStreamed([...keys, ...fields]));
-    if (restart) for (const t of this.#transitions) await t.restart();
+    if (columns) await this.#prefix.writeStreamed([...columns, ...fields], row, columns.length);
+    else await this.#keys.read(0, async (keys) => this.#prefix.writeStreamed([...keys, ...fields]));
+    if (restart)
+      for (const t of this.#transitions) {
+        const restarted = t.restart();
+        if (restarted) await restarted;
+      }
     this.#started = false;
   }
   finish(): Promise<void> {
@@ -497,7 +581,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
     }
     if (!this.#rowError && (this.#started || !this.rel.groupBy.length)) {
       try {
-        await this.#emit(false);
+        await this.#emit(false, null, 0);
       } catch (error) {
         if (!this.#defer(error)) throw error;
       }

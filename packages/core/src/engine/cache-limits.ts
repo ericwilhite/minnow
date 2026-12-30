@@ -6,10 +6,11 @@ export const MAX_CACHEABLE_TEXT_CHARACTERS = 16 * 1024;
  * allocations and recursion independently of the execution budget. They are intentionally much
  * larger than ordinary application SQL while remaining small enough for deterministic refusal.
  */
-export const MAX_SQL_TEXT_CHARACTERS = 1024 * 1024;
-export const MAX_SQL_TOKENS = 16_384;
+export const MAX_SQL_TEXT_CHARACTERS = 16 * 1024 * 1024;
+export const MAX_SQL_TOKENS = 1_048_576;
 export const MAX_SQL_NESTING_DEPTH = 128;
-export const MAX_SQL_PARAMETERS = 4_096;
+/** PostgreSQL's own limit: its protocol counts parameters in 16 bits. */
+export const MAX_SQL_PARAMETERS = 65_535;
 
 /**
  * Scalar functions that create a new string must not allocate an attacker-selected result before
@@ -22,8 +23,4 @@ export const MAX_SQL_SCALAR_RESULT_CHARACTERS = 1024 * 1024;
 export const MAX_SQL_STRUCTURED_VALUE_ITEMS = 65_536;
 export const MAX_SQL_STRUCTURED_VALUE_DEPTH = 128;
 
-/** SQL patterns compile outside the execution memory budget and may be retained in small caches. */
-export const MAX_SQL_PATTERN_CHARACTERS = 16 * 1024;
-/** Pattern matching step limit. */
-export const MAX_SQL_PATTERN_MATCH_STEPS = 8 * 1024 * 1024;
 export const MAX_SQL_NUMERIC_DIGITS = 100_000;

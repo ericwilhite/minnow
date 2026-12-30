@@ -1,22 +1,30 @@
 /**
  * An in-memory Web Locks implementation for Node tests of election, liveness and the broker,
- * following the platform semantics the storage probe measured (table 3): exclusive locks granted
- * FIFO, `ifAvailable` refused while held, `steal` rejecting the holder's request with
+ * following the platform semantics the storage probe measured (table 3): locks granted FIFO, shared
+ * ones together, `ifAvailable` refused while held, `steal` rejecting the holder's request with
  * `AbortError`, abortable waits, `query()`. Each `context()` stands for one tab or worker; killing
  * it releases its locks and drops its waits, as closing a tab does.
  */
-import type { WebLockManager } from "../owner/web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 
 interface Request {
+  readonly shared: boolean;
   readonly context: FakeLockContext;
   readonly grant: () => void;
   readonly reject: (error: Error) => void;
 }
 
 interface Held {
+  readonly shared: boolean;
   readonly context: FakeLockContext;
   readonly release: () => void;
   readonly steal: (error: Error) => void;
+}
+
+interface HeldInfo {
+  readonly name: string;
+  readonly clientId: string;
+  readonly mode: string;
 }
 
 const abortError = (message: string): Error => {
@@ -25,8 +33,16 @@ const abortError = (message: string): Error => {
   return error;
 };
 
+interface LockOptions {
+  readonly mode?: "exclusive" | "shared";
+  readonly steal?: boolean;
+  readonly signal?: AbortSignal;
+  readonly ifAvailable?: boolean;
+}
+
 export class FakeLockRegistry {
-  readonly #held = new Map<string, Held>();
+  /** Never an empty list. */
+  readonly #held = new Map<string, Held[]>();
   readonly #queues = new Map<string, Request[]>();
 
   context(): FakeLockContext {
@@ -37,9 +53,15 @@ export class FakeLockRegistry {
     return this.#held.has(name);
   }
 
-  query(): { held: Array<{ name: string; clientId: string }>; pending: Array<{ name: string }> } {
+  query(): { held: HeldInfo[]; pending: Array<{ name: string }> } {
     return {
-      held: [...this.#held].map(([name, held]) => ({ name, clientId: held.context.id })),
+      held: [...this.#held].flatMap(([name, held]) =>
+        held.map(({ context, shared }) => ({
+          name,
+          clientId: context.id,
+          mode: shared ? "shared" : "exclusive",
+        })),
+      ),
       pending: [...this.#queues].flatMap(([name, queue]) => queue.map(() => ({ name }))),
     };
   }
@@ -47,15 +69,12 @@ export class FakeLockRegistry {
   request(
     context: FakeLockContext,
     name: string,
-    options: {
-      readonly steal?: boolean;
-      readonly signal?: AbortSignal;
-      readonly ifAvailable?: boolean;
-    },
+    options: LockOptions,
     callback: (lock: unknown) => Promise<void> | void,
   ): Promise<unknown> {
     if (context.dead) return Promise.reject(abortError("context is gone"));
     if (options.signal?.aborted === true) return Promise.reject(abortError("aborted"));
+    const shared = options.mode === "shared";
     return new Promise((resolve, reject) => {
       const run = () => {
         let released = false;
@@ -63,17 +82,21 @@ export class FakeLockRegistry {
         const release = () => {
           if (released) return;
           released = true;
-          if (this.#held.get(name)?.context === context) this.#held.delete(name);
+          const others = this.#held.get(name)?.filter((other) => other !== held) ?? [];
+          if (others.length === 0) this.#held.delete(name);
+          else this.#held.set(name, others);
           this.#next(name);
         };
-        this.#held.set(name, {
+        const held: Held = {
+          shared,
           context,
           release,
           steal: (error) => {
             stolen?.(error);
             released = true;
           },
-        });
+        };
+        this.#held.set(name, [...(this.#held.get(name) ?? []), held]);
         context.track(name);
         const result = (async () => callback({ name }))();
         stolen = (error) => {
@@ -94,14 +117,15 @@ export class FakeLockRegistry {
           },
         );
       };
-      const holder = this.#held.get(name);
-      if (holder === undefined) {
+      const holders = this.#held.get(name) ?? [];
+      const joins = shared && !this.#queues.has(name) && holders.every((held) => held.shared);
+      if (holders.length === 0 || joins) {
         run();
         return;
       }
       if (options.steal === true) {
         this.#held.delete(name);
-        holder.steal(abortError("The lock was stolen"));
+        for (const holder of holders) holder.steal(abortError("The lock was stolen"));
         run();
         return;
       }
@@ -110,7 +134,7 @@ export class FakeLockRegistry {
         return;
       }
       const queue = this.#queues.get(name) ?? [];
-      const request: Request = { context, grant: run, reject };
+      const request: Request = { shared, context, grant: run, reject };
       queue.push(request);
       this.#queues.set(name, queue);
       options.signal?.addEventListener(
@@ -119,7 +143,9 @@ export class FakeLockRegistry {
           const index = queue.indexOf(request);
           if (index >= 0) {
             queue.splice(index, 1);
+            if (queue.length === 0) this.#queues.delete(name);
             reject(abortError("aborted"));
+            this.#next(name); // Shared requests that waited behind this one.
           }
         },
         { once: true },
@@ -127,22 +153,31 @@ export class FakeLockRegistry {
     });
   }
 
+  /** Grants what waits first, as far as the holders let it. */
   #next(name: string): void {
-    const queue = this.#queues.get(name);
-    const request = queue?.shift();
-    if (queue?.length === 0) this.#queues.delete(name);
-    request?.grant();
+    for (;;) {
+      const queue = this.#queues.get(name);
+      const request = queue?.[0];
+      const holders = this.#held.get(name) ?? [];
+      if (queue === undefined || request === undefined) return;
+      if (holders.length > 0 && !(request.shared && holders.every(({ shared }) => shared))) return;
+      queue.shift();
+      if (queue.length === 0) this.#queues.delete(name);
+      request.grant();
+    }
   }
 
   /** Releases every lock of `context` and drops its waits (a closed tab). */
   kill(context: FakeLockContext): void {
-    for (const held of [...this.#held.values()]) if (held.context === context) held.release();
+    for (const held of [...this.#held.values()].flat())
+      if (held.context === context) held.release();
     for (const [name, queue] of this.#queues) {
-      const kept = queue.filter((request) => request.context !== context);
-      for (const request of queue)
-        if (request.context === context) request.reject(abortError("context is gone"));
-      if (kept.length === 0) this.#queues.delete(name);
-      else this.#queues.set(name, kept);
+      for (const request of queue.filter((waiting) => waiting.context === context)) {
+        queue.splice(queue.indexOf(request), 1);
+        request.reject(abortError("context is gone"));
+      }
+      if (queue.length === 0) this.#queues.delete(name);
+      this.#next(name);
     }
   }
 }
@@ -166,17 +201,13 @@ export class FakeLockContext implements WebLockManager {
 
   request(
     name: string,
-    options: {
-      readonly steal?: boolean;
-      readonly signal?: AbortSignal;
-      readonly ifAvailable?: boolean;
-    },
+    options: LockOptions,
     callback: (lock: unknown) => Promise<void> | void,
   ): Promise<unknown> {
     return this.#registry.request(this, name, options, callback);
   }
 
-  query(): Promise<{ held: Array<{ name: string; clientId: string }> }> {
+  query(): Promise<{ held: HeldInfo[] }> {
     return Promise.resolve(this.#registry.query());
   }
 

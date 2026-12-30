@@ -1,9 +1,12 @@
 import {
   childExpressions,
   expressionSignatureWithIdentifiers,
+  hasAggregate,
   hasExplicitOrderDirection,
+  isOrderedSet,
+  orderedSetOverError,
 } from "../../engine/query.js";
-import { NUL } from "../../engine/minted-names.js";
+import { mint, NUL } from "../../engine/minted-names.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
@@ -13,14 +16,14 @@ import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
  * IR `window` operators. Specs with the same PARTITION BY and ORDER BY share one operator; the
  * result is the inner block's columns, then one column per spec, named by its alias.
  *
- * Types (PostgreSQL): row_number, rank, dense_rank are bigint (rendered `number`, R17.1);
+ * Types (PostgreSQL): row_number, rank, dense_rank are bigint (rendered `number`);
  * percent_rank and cume_dist double precision; ntile integer; lag, lead, first_value,
  * last_value and nth_value their argument's type; aggregates as their aggregate forms (SUM over
- * int2/int4 bigint, over int8 exact numeric rendered bigint; AVG of integers and floats double
- * precision, C11). A frame is null when the SQL names none: PostgreSQL's default (RANGE UNBOUNDED
+ * int2/int4 bigint, over int8 exact numeric rendered bigint; AVG of integers numeric and of
+ * floats double precision). A frame is null when SQL names none: PostgreSQL's default (RANGE UNBOUNDED
  * PRECEDING to CURRENT ROW with ORDER BY, the whole partition without).
  */
-import type { ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
+import type { ScalarExpr, SortKey, VarianceFn, WindowCall, WindowFrameBound } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import type {
@@ -32,18 +35,23 @@ import type {
 } from "../../plan/model.js";
 import {
   baseType,
+  canAssign,
+  canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
+  noSuchCall,
+  operandName,
   rememberWindowWrapperInfo,
   sameOrderExpression,
   type Typed,
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
+import { collatable, collationFields, keyCollation } from "./collation.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
+import { exactVariance, exactVarianceInput, square, varianceOf } from "./variance.js";
 import { floatLiteral, integerLiteral, nullLiteral } from "./literals.js";
 import {
-  at,
   column,
   outputColumns,
   type LoweredRel,
@@ -51,9 +59,11 @@ import {
   type RelColumn,
 } from "./plan.js";
 
+const NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 const INT8: PhysicalType = { kind: "int64" };
 const INT4: PhysicalType = { kind: "int32", bits: 32 };
 const FLOAT8: PhysicalType = { kind: "float64" };
+const INTERVAL: PhysicalType = { kind: "interval" };
 
 const RANKING: Readonly<Record<string, string>> = {
   ROW_NUMBER: "row_number",
@@ -70,6 +80,10 @@ const RANKING: Readonly<Record<string, string>> = {
   COUNT: "count",
   SUM: "sum",
   AVG: "avg",
+  VAR_POP: "var_pop",
+  VAR_SAMP: "var_samp",
+  STDDEV_POP: "stddev_pop",
+  STDDEV_SAMP: "stddev_samp",
   MIN: "min",
   MAX: "max",
 };
@@ -84,11 +98,18 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
   return literal;
 }
 
+/** An argument column as an error names it, by its type. */
+function argumentOf({ type, nullable, big, varchar }: RelColumn): Typed {
+  return { expr: column(0, type), nullable, big, ...(varchar === true ? { varchar } : {}) };
+}
+
 /** A spec's argument column, its type, and the call's result type (see the module comment). */
 function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
 ): { fn: string; type: PhysicalType; nullable: boolean; big: boolean; varchar?: true } {
+  // PostgreSQL refuses these too, once their arguments and filter have types.
+  if (isOrderedSet(spec.name)) throw orderedSetOverError(spec.name);
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
@@ -110,30 +131,36 @@ function signature(
         big: false,
       };
   }
-  if (arg === null)
+  if (argument === null || arg === null)
     throw new PlanningError(`${spec.name.toLowerCase()} needs an argument`, "42601");
-  // ir/functions.ts AGGREGATES (R19) types every aggregate.
+  const missing = () => noSuchCall({ kind: "function", name }, [argumentOf(argument)]);
+  // ir/functions.ts AGGREGATES types every aggregate.
   if (name === "sum") {
     const type = aggregateResult("sum", [arg]);
-    if (type === null) throw new PlanningError(`function sum(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     return { fn: name, type, nullable: true, big: arg.kind === "int64" };
   }
   if (name === "avg") {
     const type = aggregateResult("avg", [arg]);
-    if (type === null) throw new PlanningError(`function avg(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
+    return { fn: name, type, nullable: true, big: false };
+  }
+  if (varianceOf(spec.name) !== undefined) {
+    if (exactVarianceInput(arg)) return { fn: name, type: NUMERIC, nullable: true, big: false };
+    const type = aggregateResult(name as VarianceFn, [arg]);
+    if (type === null) throw missing();
     return { fn: name, type, nullable: true, big: false };
   }
   if (name === "min" || name === "max") {
     const type = aggregateResult(name, [arg]);
-    if (type === null)
-      throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
+    if (type === null) throw missing();
     const outType: PhysicalType =
       arg.kind === "decimal" || (arg.kind === "text" && arg.fixed !== true)
         ? type
         : arg.kind === "text" && arg.fixed === true
           ? { kind: "text", fixed: true }
           : arg;
-    return { fn: name, type: outType, nullable: true, big: argument?.big ?? false };
+    return { fn: name, type: outType, nullable: true, big: argument.big };
   }
   const valueType: PhysicalType =
     arg.kind === "decimal"
@@ -146,12 +173,12 @@ function signature(
   const keepVarchar =
     arg.kind === "text" &&
     arg.fixed !== true &&
-    (argument?.varchar === true || arg.maxLength !== undefined);
+    (argument.varchar === true || arg.maxLength !== undefined);
   return {
     fn: name,
     type: valueType,
     nullable: true,
-    big: argument?.big ?? false,
+    big: argument.big,
     ...(keepVarchar ? { varchar: true as const } : {}),
   };
 }
@@ -170,6 +197,84 @@ function fallbackOf(
   return coerce(typed, type, "implicit", builder.parameters).expr;
 }
 
+/** The ordering types whose RANGE offset is an INTERVAL (PostgreSQL's in_range for each). */
+function temporalKey(type: PhysicalType): boolean {
+  return type.kind === "date" || type.kind === "timestamp" || type.kind === "time";
+}
+
+/** Whether PostgreSQL has an in_range function for a key's type. */
+function hasRange(type: PhysicalType): boolean {
+  return (
+    temporalKey(type) ||
+    ["int32", "int64", "float32", "float64", "decimal", "interval"].includes(type.kind)
+  );
+}
+
+function noRange(key: PhysicalType, offset?: PhysicalType): PlanningError {
+  return new PlanningError(
+    `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${operandName(key)}${
+      offset === undefined ? "" : ` and offset type ${operandName(offset)}`
+    }`,
+    "0A000",
+  );
+}
+
+/** A frame offset written as an expression: a constant of the query, as PostgreSQL requires. */
+function offsetExpression(
+  expression: Expression,
+  unit: WindowFrame["unit"],
+  builder: PlanBuilder,
+): Typed {
+  const check = (node: Expression): void => {
+    if (node.kind === "column")
+      throw new PlanningError(
+        `argument of ${unit.toUpperCase()} must not contain variables`,
+        "42P10",
+      );
+    if (node.kind === "subquery" || node.kind === "exists")
+      throw unsupported("window", "a subquery in a window frame offset");
+    if (node.kind === "window")
+      throw new PlanningError(
+        `window functions are not allowed in window ${unit.toUpperCase()}`,
+        "42P20",
+      );
+    childExpressions(node).forEach(check);
+  };
+  check(expression);
+  if (hasAggregate(expression))
+    throw new PlanningError(
+      `aggregate functions are not allowed in window ${unit.toUpperCase()}`,
+      "42803",
+    );
+  return lowerExpression(expression, { column: () => undefined }, builder.state);
+}
+
+/** ROWS and GROUPS take a bigint, as an assignment would. */
+function countOffset(written: Typed, unit: WindowFrame["unit"], builder: PlanBuilder): ScalarExpr {
+  if (written.pending === undefined && !canAssign(written.expr.type, INT8))
+    throw new PlanningError(
+      `argument of ${unit.toUpperCase()} must be type bigint, not type ${operandName(written.expr.type)}`,
+      "42804",
+    );
+  return coerce(written, INT8, "assignment", builder.parameters).expr;
+}
+
+/** A RANGE offset in the type of its key's in_range function; an untyped constant takes it. */
+function rangeOffset(
+  written: Typed,
+  key: PhysicalType,
+  type: PhysicalType,
+  builder: PlanBuilder,
+): ScalarExpr {
+  if (written.pending === undefined) {
+    const from = written.expr.type;
+    // PostgreSQL also supplies cross-width in_range(int4,int4,int8).
+    if (key.kind === "int32" && from.kind === "int64") return written.expr;
+    if (!canImplicitlyCast(from, type)) throw noRange(key, from);
+  }
+  return coerce(written, type, "implicit", builder.parameters).expr;
+}
+
 function frameOf(
   frame: WindowFrame | undefined,
   orderType: PhysicalType | null,
@@ -182,9 +287,13 @@ function frameOf(
       ? FLOAT8
       : orderType?.kind === "decimal"
         ? baseType(orderType)
-        : orderType;
+        : orderType !== null && temporalKey(orderType)
+          ? INTERVAL
+          : orderType;
   const bound = (input: WindowFrame["start"]): WindowFrameBound => {
     if (input.offset === undefined) return { kind: input.kind, offset: null };
+    if (frame.unit === "range" && orderType !== null && !hasRange(orderType))
+      throw noRange(orderType);
     // Parser-owned metadata preserves the exact literal without adding public model fields.
     const metadata = frameOffsetMetadata(input);
     if (metadata?.nullOffset === true)
@@ -201,10 +310,26 @@ function frameOf(
       );
       return { kind: input.kind, offset: { op: "param", slot: metadata.parameter, type } };
     }
+    if (metadata?.expression !== undefined) {
+      const written = offsetExpression(metadata.expression, frame.unit, builder);
+      if (frame.unit !== "range")
+        return { kind: input.kind, offset: countOffset(written, frame.unit, builder) };
+      if (orderType === null || rangeOffsetType === null)
+        throw new PlanningError("RANGE with offset requires exactly one ORDER BY column", "42P20");
+      return {
+        kind: input.kind,
+        offset: rangeOffset(written, orderType, rangeOffsetType, builder),
+      };
+    }
     const exact = metadata?.exact ?? input.offset;
     if (frame.unit !== "range") return { kind: input.kind, offset: int(exact, INT8) };
     if (orderType === null)
       throw new PlanningError("RANGE with offset requires exactly one ORDER BY column", "42P20");
+    if (temporalKey(orderType))
+      throw noRange(
+        orderType,
+        metadata?.numeric === true ? NUMERIC : typeof exact === "bigint" ? INT8 : INT4,
+      );
     // PostgreSQL's in_range takes an integer key with an integer offset only: a decimal literal
     // (`0.5`, `-0.0`) is numeric there, refused before its value is checked.
     if (metadata?.numeric === true && (orderType.kind === "int32" || orderType.kind === "int64"))
@@ -309,18 +434,27 @@ export function lowerWindowed(
   }
   let rel = inner.rel;
   let columns: RelColumn[] = [...inner.columns];
-  const results = new Map<WindowSpec, number>();
+  /** Each spec's value over the window operators' columns, and the column it becomes. */
+  const results = new Map<WindowSpec, { readonly expr: ScalarExpr; readonly column: RelColumn }>();
   for (const specs of groups.values()) {
     const [first] = specs;
     if (first === undefined) continue;
     const dedupedPartition = dedupAliases(first.partitionAliases);
+    for (const index of dedupedPartition) {
+      const key = inner.columns[index];
+      if (key !== undefined) keyCollation(key.type, key, "equality");
+    }
     const dedupedOrder = dedupOrders(first.orderAliases);
-    const orderBy: SortKey[] = dedupedOrder.map(({ index, order }) => ({
-      expr: column(index, inner.columns[index]?.type ?? { kind: "text" }),
-      direction: order.direction,
-      nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
-      collation: inner.columns[index]?.collation ?? null,
-    }));
+    const orderBy: SortKey[] = dedupedOrder.map(({ index, order }) => {
+      const key = inner.columns[index];
+      if (key === undefined) throw new PlanningError("window ORDER BY key vanished", "XX000");
+      return {
+        expr: column(index, key.type),
+        direction: order.direction,
+        nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
+        collation: keyCollation(key.type, key),
+      };
+    });
     const orderType = orderBy.length === 1 ? (orderBy[0]?.expr.type ?? null) : null;
     const functions: WindowCall[] = [];
     const added: RelColumn[] = [];
@@ -362,6 +496,7 @@ export function lowerWindowed(
                       expr: column(index, input.type),
                       nullable: input.nullable,
                       big: input.big,
+                      ...(input.varchar === true ? { varchar: true as const } : {}),
                     };
               },
             },
@@ -374,10 +509,13 @@ export function lowerWindowed(
             args.push(coerce(offset, INT4, "implicit", builder.parameters).expr);
           } catch (error) {
             if (!(error instanceof PlanningError)) throw error;
-            throw new PlanningError(
-              `function ${result.fn} with this offset type does not exist`,
-              "42883",
-            );
+            throw noSuchCall({ kind: "function", name: result.fn }, [
+              ...(argument === null ? [] : [argumentOf(argument)]),
+              offset,
+              ...(inputs.fallbackExpression === undefined
+                ? []
+                : [lowerInput(inputs.fallbackExpression)]),
+            ]);
           }
         }
         const fallback =
@@ -420,13 +558,13 @@ export function lowerWindowed(
         "cume_dist",
         "ntile",
       ].includes(result.fn);
-      functions.push({
-        fn: result.fn,
-        args,
-        frame: independent ? null : frame,
-        type: result.type,
-      });
-      results.set(spec, columns.length + added.length);
+      const variance = varianceOf(spec.name);
+      const place = (fn: string, args: readonly ScalarExpr[], output: RelColumn): ScalarExpr => {
+        const index = columns.length + added.length;
+        functions.push({ fn, args, frame: independent ? null : frame, type: output.type });
+        added.push(output);
+        return column(index, output.type);
+      };
       const innerSelectByAlias = new Map(
         windowed.block.select.map((item) => [item.alias, item.expression]),
       );
@@ -466,13 +604,30 @@ export function lowerWindowed(
         extraArgs: args.slice(argument === null ? 0 : 1),
         frame: spec.frame,
       };
-      added.push({
+      const output: RelColumn = {
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
         ...(result.varchar ? { varchar: true as const } : {}),
+        ...(argument !== null && collatable(result.type) ? collationFields(argument) : {}),
         orderOrigin,
+      };
+      const [x] = args;
+      if (variance === undefined || x === undefined || !exactVarianceInput(x.type)) {
+        results.set(spec, { expr: place(result.fn, args, output), column: output });
+        continue;
+      }
+      // PostgreSQL's exact variance: its final runs over three windowed aggregates.
+      const part = (fn: "count" | "sum", input: ScalarExpr): ScalarExpr => {
+        const type = aggregateResult(fn, [input.type]);
+        if (type === null) throw new PlanningError(`${fn}(${input.type.kind}) vanished`, "XX000");
+        const name = mint("aggregate", columns.length + added.length);
+        return place(fn, [input], { name, type, nullable: fn === "sum", big: false });
+      };
+      results.set(spec, {
+        expr: exactVariance(variance, part("count", x), part("sum", x), part("sum", square(x))),
+        column: output,
       });
     }
     columns = [...columns, ...added];
@@ -486,19 +641,21 @@ export function lowerWindowed(
       output: outputColumns(columns),
     };
   }
+  const placed = windowed.windows.map((spec) => {
+    const result = results.get(spec);
+    if (result === undefined) throw new PlanningError(`window "${spec.alias}" vanished`, "XX000");
+    return result;
+  });
   const visible: RelColumn[] = [
     ...inner.columns.map((col, index) => {
       const origin = inner.orderExprs?.[index];
       return origin === undefined ? col : { ...col, orderOrigin: origin };
     }),
-    ...windowed.windows.map((spec) => at(columns, results.get(spec) ?? -1)),
+    ...placed.map(({ column: output }) => output),
   ];
   const exprs = [
     ...inner.columns.map((col, index) => column(index, col.type)),
-    ...windowed.windows.map((spec) => {
-      const index = results.get(spec) ?? -1;
-      return column(index, columns[index]?.type ?? { kind: "text" });
-    }),
+    ...placed.map(({ expr }) => expr),
   ];
   const topRel = {
     op: "project" as const,
@@ -507,9 +664,7 @@ export function lowerWindowed(
     exprs,
     output: outputColumns(visible),
   };
-  const windowOrigins = windowed.windows.map(
-    (spec) => at(columns, results.get(spec) ?? -1).orderOrigin,
-  );
+  const windowOrigins = placed.map(({ column: output }) => output.orderOrigin);
   rememberWindowWrapperInfo(
     topRel,
     inner.rel.op === "project" ? inner.rel.input : inner.rel,

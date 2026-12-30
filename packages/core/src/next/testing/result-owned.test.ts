@@ -1,4 +1,4 @@
-/** R8: only tight, explicitly detachable buffers in the result grant may enter a frame.
+/** Only tight, explicitly detachable buffers in the result grant may enter a frame.
  * Client values equal source values, and every cache/pool stand-in survives real detachment.
  */
 import fc from "fast-check";

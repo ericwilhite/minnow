@@ -1,4 +1,4 @@
-/** Lead's Result ownership boundary: delivery transfers memory to the caller; lazy
+/** Result ownership boundary: delivery transfers memory to the caller; lazy
  * projections share decoded entries rather than multiplying their payloads. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";

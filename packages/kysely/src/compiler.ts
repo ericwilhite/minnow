@@ -1,13 +1,17 @@
 import type { AnyTable, SchemaDefinition } from "@minnowdb/core";
 import {
+  AlterColumnNode,
   ColumnNode,
   DefaultInsertValueNode,
   InsertQueryNode,
   ListNode,
   MergeQueryNode,
+  ModifyColumnNode,
   PostgresQueryCompiler,
   PrimitiveValueListNode,
   RawNode,
+  ReferenceNode,
+  TableNode,
   ValueListNode,
   ValuesNode,
   type AggregateFunctionNode,
@@ -20,6 +24,7 @@ import {
   type DeleteQueryNode,
   type DropIndexNode,
   type DropTableNode,
+  type DropTypeNode,
   type DropViewNode,
   type ForeignKeyConstraintNode,
   type FunctionNode,
@@ -131,11 +136,6 @@ const REFUSED_STATEMENTS: ReadonlyMap<string, string> = new Map([
       "migrate the columns to it, and stop using the old one.",
   ],
   [
-    "DropTypeNode",
-    "Minnow does not support DROP TYPE; an enum type stays registered in the catalog once " +
-      "created.",
-  ],
-  [
     "RefreshMaterializedViewNode",
     "Minnow does not support materialized views, so there is nothing to refresh. Use an " +
       "ordinary view, or store the rows with CREATE TABLE ... AS SELECT.",
@@ -149,12 +149,16 @@ const MUTATION_NODE_KINDS: ReadonlySet<string> = new Set([
   "MergeQueryNode",
 ]);
 
-/** Detects the RawNode Kysely builds for MERGE's `thenDoNothing()`. */
-function isDoNothingResult(result: OperationNode | undefined): boolean {
-  return (
-    result !== undefined &&
-    RawNode.is(result) &&
-    result.sqlFragments.join(" ").toLowerCase().includes("do nothing")
+/**
+ * Kysely parses the string argument of `fn.jsonAgg()` and `fn.toJson()` as a table, so
+ * `fn.jsonAgg("orders.total")` arrives as table "total" in schema "orders". Its own type for that
+ * string is a column reference, which is what it means here.
+ */
+function columnArgument(node: OperationNode): OperationNode {
+  if (!TableNode.is(node) || node.table.schema === undefined) return node;
+  return ReferenceNode.create(
+    ColumnNode.create(node.table.identifier.name),
+    TableNode.create(node.table.schema.name),
   );
 }
 
@@ -227,12 +231,6 @@ export class MinnowQueryCompiler extends PostgresQueryCompiler {
             "and read the affected-row count, or query the rows separately after the merge.",
         );
       }
-      if (node.whens?.some((when) => isDoNothingResult(when.result)) === true) {
-        throw new TypeError(
-          "Minnow does not support MERGE ... THEN DO NOTHING. Narrow the WHEN clause with " +
-            "whenMatchedAnd/whenNotMatchedAnd so the merge skips those rows instead.",
-        );
-      }
     }
     return super.compileQuery(normalizeInsert(node, this.#tables), queryId);
   }
@@ -247,56 +245,12 @@ export class MinnowQueryCompiler extends PostgresQueryCompiler {
     super.visitSelectQuery(node);
   }
 
-  // Kysely's PostgreSQL-flavored JSON functions are the most common porting trap: the engine
-  // names the unsupported function, but only this adapter can name the Minnow replacement.
-  static readonly #JSON_FUNCTION_ALTERNATIVES: ReadonlyMap<string, string> = new Map([
-    [
-      "json_agg",
-      "Minnow does not provide PostgreSQL's json_agg. Import jsonArrayFrom from " +
-        "@minnowdb/kysely/helpers, or use JSON_ARRAYAGG through fn.agg.",
-    ],
-    [
-      "jsonb_agg",
-      "Minnow does not provide PostgreSQL's jsonb_agg. Import jsonArrayFrom from " +
-        "@minnowdb/kysely/helpers, or use JSON_ARRAYAGG through fn.agg.",
-    ],
-    [
-      "to_json",
-      "Minnow does not provide PostgreSQL's to_json. Import jsonBuildObject or jsonObjectFrom " +
-        "from @minnowdb/kysely/helpers.",
-    ],
-    [
-      "to_jsonb",
-      "Minnow does not provide PostgreSQL's to_jsonb. Import jsonBuildObject or jsonObjectFrom " +
-        "from @minnowdb/kysely/helpers.",
-    ],
-    [
-      "json_build_object",
-      "Minnow does not provide PostgreSQL's json_build_object. Import jsonBuildObject from " +
-        "@minnowdb/kysely/helpers; it emits Minnow's JSON_OBJECT.",
-    ],
-    [
-      "jsonb_build_object",
-      "Minnow does not provide PostgreSQL's jsonb_build_object. Import jsonBuildObject from " +
-        "@minnowdb/kysely/helpers; it emits Minnow's JSON_OBJECT.",
-    ],
-  ]);
-
-  #refuseJsonPortabilityTrap(functionName: string): void {
-    const alternative = MinnowQueryCompiler.#JSON_FUNCTION_ALTERNATIVES.get(
-      functionName.toLowerCase(),
-    );
-    if (alternative !== undefined) throw new TypeError(alternative);
-  }
-
   protected override visitFunction(node: FunctionNode): void {
-    this.#refuseJsonPortabilityTrap(node.func);
-    super.visitFunction(node);
+    super.visitFunction({ ...node, arguments: node.arguments.map(columnArgument) });
   }
 
   protected override visitAggregateFunction(node: AggregateFunctionNode): void {
-    this.#refuseJsonPortabilityTrap(node.func);
-    super.visitAggregateFunction(node);
+    super.visitAggregateFunction({ ...node, aggregated: node.aggregated.map(columnArgument) });
   }
 
   protected override visitJoin(node: JoinNode): void {
@@ -452,6 +406,21 @@ export class MinnowQueryCompiler extends PostgresQueryCompiler {
     super.visitDropTable(node);
   }
 
+  protected override visitDropType(node: DropTypeNode): void {
+    if ((node.additionalNames?.length ?? 0) > 0) {
+      throw new TypeError(
+        "Minnow drops one type per DROP TYPE statement. Call dropType() once for each name.",
+      );
+    }
+    if (node.cascade === true) {
+      throw new TypeError(
+        "Minnow does not support DROP TYPE ... CASCADE. Drop the columns that use the type " +
+          "first, then remove .cascade().",
+      );
+    }
+    super.visitDropType(node);
+  }
+
   protected override visitDropView(node: DropViewNode): void {
     if (node.materialized === true) {
       throw new TypeError(
@@ -595,9 +564,6 @@ export class MinnowQueryCompiler extends PostgresQueryCompiler {
           "with CREATE TABLE ... AS SELECT.",
       );
     }
-    if (node.temporary === true) {
-      throw new TypeError("Minnow does not support temporary views. Create an ordinary view.");
-    }
     if (node.ifNotExists === true) {
       throw new TypeError(
         "Minnow does not support CREATE VIEW IF NOT EXISTS. Use orReplace(), or check the " +
@@ -643,14 +609,24 @@ export class MinnowQueryCompiler extends PostgresQueryCompiler {
           "createIndex()/dropIndex() on the schema module instead.",
       );
     }
-    for (const alteration of node.columnAlterations ?? []) {
-      if (alteration.kind === "AlterColumnNode" || alteration.kind === "ModifyColumnNode") {
-        throw new TypeError(
-          "Minnow does not support altering a column's type, default, or nullability in " +
-            "place. Add a new column with the wanted definition, copy the values with UPDATE, " +
-            "and drop the old column.",
-        );
-      }
+    const alterations = node.columnAlterations ?? [];
+    if (alterations.length > 1) {
+      throw new TypeError(
+        "Minnow runs one change per ALTER TABLE. Split the chain into one alterTable() statement " +
+          "per column change, inside a transaction if they must apply together.",
+      );
+    }
+    if (
+      alterations.some(
+        (alteration) =>
+          ModifyColumnNode.is(alteration) ||
+          (AlterColumnNode.is(alteration) && alteration.dataType !== undefined),
+      )
+    ) {
+      throw new TypeError(
+        "Minnow does not support changing a column's type. Add a new column with the wanted " +
+          "type, copy the values with UPDATE, and drop the old column.",
+      );
     }
     super.visitAlterTable(node);
   }

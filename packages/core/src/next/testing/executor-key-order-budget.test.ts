@@ -229,10 +229,10 @@ it.each(seedsFor("next-key-order-parameter-admission", [0xe109, 0xe10a]))(
 );
 
 it("sizes an ordered scan's cursor by what it reads: a resident index fits small caps", async () => {
-  // Review of #41 (Astra): the diagnostic ordered scan funds its cursor with the query. A wholly
-  // resident index is read with the resident recipe (a small envelope); reserving the
-  // publication-wide plan instead refused 2,305 int rows at 9 and 10 MiB, which complete with a
-  // self-admitted cursor (query holdings 9,022,025 bytes, cursor 5,632). Only the query's governor
+  // An ordered scan funds its cursor with the query. A wholly resident index is read with the
+  // resident recipe (a small envelope); reserving the publication-wide plan instead would refuse
+  // 2,305 int rows at 9 and 10 MiB, which complete with a self-admitted cursor (query holdings
+  // 9,022,025 bytes, cursor 5,632). Only the query's governor
   // is small: the write path needs more than 9 MiB to open, so it keeps its own.
   const core = await new StorageCore().open();
   const original = core.harness.governor;

@@ -1,8 +1,8 @@
 /**
  * A staged group's memtable is admitted for what replay makes (write/engine.ts, staged commits):
  * `stagedGroupBytes` covers the memtable, its key deltas (their objects included) and its
- * deletion marks, and asks for the key deltas' objects once (#70 round 13 review, P2: they were
- * asked twice, 3,328 B more per index per step than the memtable charges).
+ * deletion marks, and asks for the key deltas' objects once (asking twice would overcharge by
+ * 3,328 B per index per step).
  *
  * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists, and a quote
  * is what the step makes plus its stated slack, here the summaries `emptyMemtableBytes` sizes for

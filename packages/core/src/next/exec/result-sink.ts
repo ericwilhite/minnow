@@ -1,8 +1,15 @@
-import { ownedController } from "../signals.js";
-import { DeferredGrant } from "./deferred-grant.js";
 /** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
+import { ownedController } from "../signals.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { allocatableFree } from "./row-expr-host.js";
 import type { MaybePromise } from "../access/key-index.js";
-import { OBJECT_OVERHEAD_BYTES, bigintBytes, type Grant, type Loan } from "../memory/governor.js";
+import {
+  OBJECT_OVERHEAD_BYTES,
+  ValueTooLargeError,
+  bigintBytes,
+  type Grant,
+  type Loan,
+} from "../memory/governor.js";
 import { type PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import {
@@ -32,6 +39,7 @@ import {
   ResultChannel,
   type WireVector,
 } from "./result.js";
+import { materializePackedFrame, planPackedFrame, resolvePackColumns } from "./result-pack.js";
 
 interface FrameStore extends DictionaryFrame {
   readonly store: ColumnStore | null;
@@ -45,8 +53,10 @@ interface FrameStore extends DictionaryFrame {
 export interface ResultSinkOptions {
   readonly deferEnd?: boolean;
   readonly maxRows?: number | null;
-  /** Test clock only; production uses the worker's R23.5 clock, without starting a slice. */
+  /** Test clock only; production uses the worker's task clock, without starting a slice. */
   readonly now?: () => number;
+  /** Classifies a single-row result frame refusal when neither grant growth nor step loan fits. */
+  readonly onRefuse?: (needed: number, available: number) => never;
 }
 
 /** Frame wrappers coexist with a source's already charged result-owned buffers. */
@@ -71,6 +81,7 @@ export class ResultSink implements Operator {
   readonly deferEnd: boolean;
   readonly #maxRows: number | null;
   readonly #clock: TaskClock;
+  readonly #onRefuse: ((needed: number, available: number) => never) | undefined;
   #zeroSent = 0;
   readonly #dictionaries: ResultDictionaries;
   #dictionaryPlan: DictionaryPlan | null = null;
@@ -105,6 +116,7 @@ export class ResultSink implements Operator {
     this.deferEnd = options.deferEnd ?? false;
     this.#maxRows = options.maxRows ?? null;
     this.#clock = clockFor(options.now);
+    this.#onRefuse = options.onRefuse;
     if (this.#maxRows !== null && (!Number.isSafeInteger(this.#maxRows) || this.#maxRows <= 0))
       throw new TypeError("positive result frame row limit required");
     this.#metadataBytes = resultFrameMetadataBytes(types.length);
@@ -129,12 +141,17 @@ export class ResultSink implements Operator {
   }
 
   /** This phase's complete admission already funds the requested result allocation.
-   * Only consumer-owned frames can postpone it: wait for their credit, never self-admit. */
+   * Only consumer-owned frames can postpone it: wait for their credit, never self-admit. With none
+   * left there is nothing to wait for: a retryable refusal (53200). */
   async allocateOwnedResult(bytes: number): Promise<ResultBuffers> {
     for (;;) {
       this.#check();
       if (this.#budgetSuspended) throw new TypeError("Result allocation between phases");
-      if (this.grant.held - this.grant.allocated - this.grant.loaned >= bytes) {
+      const free = () => this.grant.held - this.grant.allocated - this.grant.loaned;
+      // What names the dictionaries sent before lies in the same room, admitted for this row alone.
+      // They are sent once more if they come again.
+      if (free() < bytes && this.#frames.size === 0) this.#dictionaries.close();
+      if (free() >= bytes) {
         const owned = new ResultBuffers(this.grant, bytes, () =>
           this.#ownedAllocations.delete(owned),
         );
@@ -142,11 +159,13 @@ export class ResultSink implements Operator {
         return owned;
       }
       if (this.#frames.size === 0)
-        throw new Error("Result-owned allocation exceeds its admitted delivery minimum");
-      await abortable(
-        new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abortSignal(),
-      );
+        throw new MemoryAdmissionError(
+          `${this.grant.label} result-owned buffers`,
+          bytes,
+          Math.max(0, free()),
+          "needs room that its delivery has in use: retry",
+        );
+      await abortable(this.#credit(), this.#abortSignal());
     }
   }
 
@@ -191,10 +210,7 @@ export class ResultSink implements Operator {
     await this.ready();
     while (this.#frames.size > 0) {
       this.#check();
-      await abortable(
-        new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
-        this.#abortSignal(),
-      );
+      await abortable(this.#credit(), this.#abortSignal());
     }
     this.#check();
     this.#dictionaries.close();
@@ -324,9 +340,7 @@ export class ResultSink implements Operator {
       }
       if (this.#frames.size > 0) {
         this.#free(frame);
-        return new Promise<void>((resolve) => this.#creditWaiters.add(resolve)).then(() =>
-          this.#emptyFrames(),
-        );
+        return this.#credit().then(() => this.#emptyFrames());
       }
       this.#pending = frame;
       return this.grant.borrow(this.#metadataBytes, this.#abortSignal()).then((loan) => {
@@ -345,7 +359,7 @@ export class ResultSink implements Operator {
         this.#offer(frame, rows);
         this.#zeroSent += rows;
         // Loan-backed metadata is returned on credit before asking for another loan.
-        return returned.then(() => this.#emptyFrames());
+        return this.channel.waitForRelease(returned).then(() => this.#emptyFrames());
       });
     }
     this.#finishFrames();
@@ -448,25 +462,6 @@ export class ResultSink implements Operator {
           dictionaries: frame.dictionaries,
         },
         requiresLsn: this.requiresLsn,
-        adopt: (take) => {
-          if (frame.freed || frame.loan !== null) return null;
-          const bytes =
-            (frame.store?.retainedBytes ?? 0) +
-            frame.extraBytes +
-            (frame.metadata ? this.#metadataBytes : 0);
-          if (
-            !(this.grant instanceof DeferredGrant
-              ? this.grant.adopt(take, bytes)
-              : take(this.grant, bytes))
-          )
-            return null;
-          // Cache now owns the ordinary allocation and its spare capacities. Freeing the frame
-          // still retires wrappers/credit, but must not refund the adopted payload a second time.
-          if (frame.store !== null) frame.store.retainedBytes = 0;
-          frame.extraBytes = 0;
-          frame.metadata = false;
-          return bytes;
-        },
         free: () => this.#free(frame),
       });
     } catch (error) {
@@ -558,11 +553,82 @@ export class ResultSink implements Operator {
     const stage = (frame: FrameStore) =>
       this.#dictionaryPlan === null || this.#dictionaries.stage(this.#dictionaryPlan, frame);
     const count = batch.selection?.count ?? batch.length;
+    const resolved = resolvePackColumns(input);
+    const selection = batch.selection?.rows ?? null;
     while (this.#at < count) {
       this.#check();
       if (this.#at > 0 && this.#clock.due(YIELD_INTERVAL_MS)) {
         this.#wait(this.#yield());
         return "blocked";
+      }
+      if (resolved !== null) {
+        const remaining = count - this.#at;
+        const maxRows = Math.min(remaining, this.#maxRows ?? BATCH_ROWS);
+        const dictNeeded =
+          this.#dictionaryPlan === null ? 0 : this.#dictionaries.needed(this.#dictionaryPlan);
+        const targetPayload = Math.max(0, this.#target - dictNeeded);
+        let plan = planPackedFrame(resolved, selection, this.#at, maxRows, targetPayload);
+        let total = this.#metadataBytes + dictNeeded + plan.payloadBytes;
+        let allocated = this.grant.allocate(total);
+        if (!allocated && this.#frames.size === 0 && plan.rows > 1) {
+          const shrinkBudget = Math.max(
+            0,
+            allocatableFree(this.grant) - this.#metadataBytes - dictNeeded,
+          );
+          if (shrinkBudget > 0) {
+            plan = planPackedFrame(resolved, selection, this.#at, plan.rows - 1, shrinkBudget);
+            total = this.#metadataBytes + dictNeeded + plan.payloadBytes;
+            allocated = this.grant.allocate(total);
+          }
+        }
+        if (allocated) {
+          // Hand dictionary staging charge back momentarily so `stage(frame)` accounts for it once.
+          if (dictNeeded > 0) this.grant.free(dictNeeded);
+          const frame: FrameStore = {
+            store: null,
+            columns: null,
+            dictionaries: [],
+            extraBytes: 0,
+            metadata: true,
+            loan: null,
+            freed: false,
+            returned: null,
+          };
+          this.#pending = frame;
+          let payloadClaimed = false;
+          try {
+            if (dictNeeded > 0 && !stage(frame)) {
+              this.grant.free(plan.payloadBytes);
+              this.#free(frame);
+              allocated = false;
+            } else {
+              frame.extraBytes += plan.payloadBytes;
+              payloadClaimed = true;
+              const flats = materializePackedFrame(plan, selection, this.#at);
+              const dictPlan = this.#dictionaryPlan;
+              frame.columns =
+                dictPlan === null
+                  ? flats
+                  : flats.map((flat, c) => this.#dictionaries.wire(dictPlan, flat, c));
+              this.#at += plan.rows;
+              this.#rows += plan.rows;
+              if (this.#offer(frame, plan.rows) === "blocked") {
+                this.#wait(this.channel.ready());
+                if (this.#at === count) this.#releaseInput();
+                return "blocked";
+              }
+              continue;
+            }
+          } catch (error) {
+            if (!payloadClaimed) this.grant.free(plan.payloadBytes);
+            this.#free(frame);
+            throw error;
+          }
+        }
+        if (this.#frames.size > 0) {
+          this.#wait(this.#credit());
+          return "blocked";
+        }
       }
       const remaining = count - this.#at;
       let capacity =
@@ -604,7 +670,7 @@ export class ResultSink implements Operator {
           // construction scratch and wait for consumer credit before asking for another
           // bounded step; never retain one frame while seeking another execution's memory.
           this.#free(frame);
-          this.#wait(new Promise<void>((resolve) => this.#creditWaiters.add(resolve)));
+          this.#wait(this.#credit());
           return "blocked";
         }
         this.#pending = frame;
@@ -628,32 +694,75 @@ export class ResultSink implements Operator {
           )
             needed += bigintBytes(data.coefficients.values[slot] ?? 0n);
         }
-        this.#wait(
-          this.grant.borrow(needed, this.#abortSignal()).then((loan) => {
-            if (this.#aborted) {
-              if (this.grant.loaned > 0) loan.repay();
-              this.#check();
-            }
-            frame.loan = loan;
-            if (!frame.metadata) {
-              if (!this.grant.allocate(this.#metadataBytes))
-                throw new Error("result metadata reservation failed");
-              frame.metadata = true;
-            }
-            if (frame.extraBytes === 0 && !stage(frame))
-              throw new Error("result dictionary reservation failed");
-            if (pendingStore.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
-              throw new Error("result reservation did not cover one row");
-            this.#pending = null;
-            this.#at++;
-            this.#rows++;
+        const commitOneRow = (loan: Loan | null): PushResult => {
+          frame.loan = loan;
+          if (!frame.metadata) {
+            if (!this.grant.allocate(this.#metadataBytes))
+              throw new Error("result metadata reservation failed");
+            frame.metadata = true;
+          }
+          if (frame.extraBytes === 0 && !stage(frame))
+            throw new Error("result dictionary reservation failed");
+          if (pendingStore.append(input, batch.selection?.rows ?? null, this.#at, 1) !== 1)
+            throw new Error("result reservation did not cover one row");
+          this.#pending = null;
+          this.#at++;
+          this.#rows++;
+          if (loan !== null) {
             // A grant may own only one progress loan: do not start another frame until this one
             // returns its loan, even when its payload is smaller than the wire credit window.
             const returned = new Promise<void>((resolve) => {
               frame.returned = resolve;
             });
             this.#offer(frame, 1);
-            this.#wait(returned);
+            this.#wait(this.channel.waitForRelease(returned));
+            return "blocked";
+          }
+          if (this.#offer(frame, 1) === "blocked") {
+            this.#wait(this.channel.ready());
+            return "blocked";
+          }
+          return "ready";
+        };
+        const free = allocatableFree(this.grant);
+        const missing = Math.max(0, needed - free);
+        if (missing > 0 && this.grant.tryGrow(missing)) {
+          if (commitOneRow(null) === "blocked") {
+            if (this.#at === count) this.#releaseInput();
+            return "blocked";
+          }
+          continue;
+        }
+        const obtainRoom = (): Promise<Loan | null> => {
+          const signal = this.#abortSignal();
+          return this.grant.borrow(needed, signal).catch(async (error: unknown) => {
+            if (error instanceof MemoryAdmissionError || error instanceof ValueTooLargeError) {
+              if (!this.#aborted && this.grant.reclaimRoom !== undefined) {
+                await this.grant.reclaimRoom(needed, signal, true);
+                signal.throwIfAborted();
+                const afterReclaim = allocatableFree(this.grant);
+                if (afterReclaim >= needed || this.grant.tryGrow(needed - afterReclaim)) {
+                  return null;
+                }
+              }
+              if (this.#onRefuse !== undefined) {
+                this.#onRefuse(needed, allocatableFree(this.grant));
+              }
+            }
+            throw error;
+          });
+        };
+        this.#wait(
+          obtainRoom().then((loan) => {
+            if (this.#aborted) {
+              if (loan !== null && this.grant.loaned > 0) loan.repay();
+              this.#check();
+            }
+            if (loan === null) {
+              const curFree = allocatableFree(this.grant);
+              if (curFree < needed) this.grant.tryGrow(needed - curFree);
+            }
+            commitOneRow(loan);
           }),
         );
         return "blocked";
@@ -677,6 +786,13 @@ export class ResultSink implements Operator {
     const transfer = this.#transfer;
     this.#transfer = null;
     transfer?.release();
+  }
+
+  /** Settles when the consumer returns a frame: that wait is on the consumer, never on memory. */
+  #credit(): Promise<void> {
+    return this.channel.waitForRelease(
+      new Promise<void>((resolve) => this.#creditWaiters.add(resolve)),
+    );
   }
 
   #abortSignal(): AbortSignal {

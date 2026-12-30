@@ -9,7 +9,7 @@
  *   charges them again when the last lease releases it, or drops it if the governor has no room.
  *   Its `ENTRY_OVERHEAD` (the entry object and its map memberships) stays charged to the cache
  *   handle for as long as the entry is in the cache's maps or pinned, from its insertion to its
- *   eviction or last release (#70 round 9 review: a pin took a 32-byte page's accounting from
+ *   eviction or last release (a pin took a 32-byte page's accounting from
  *   800 B to 32 B while the entry lived). A reader's parsed descriptor (`attachParsed`) is
  *   charged to the cache handle from the moment it is attached until its entry is gone, whether
  *   the entry is pinned or not: pinning moves only the blob's bytes. The two fixed slabs (read and write, 1 MiB each) are charged once
@@ -20,12 +20,14 @@
  *   charged evicts probation (never protected) to make room, so a one-pass scan recycles
  *   probation and leaves hot directories, roots and fences alone. `oldestUnusedAt` is when the
  *   next victim was last used, so the governor can evict across caches oldest first.
- * - **Misses** of one call are planned into slabs (slabs.ts), read one slab at a time into the
- *   shared 1 MiB read slab (serialized: the slab is one buffer), verified and copied out.
+ * - **Misses** of one call are planned into slabs (slabs.ts), read into the shared 1 MiB read slab
+ *   (serialized: the slab is one buffer), verified and copied out: one slab at a time, or as many
+ *   as fit the buffer when the session reads them in one request (`readDataRanges`, IndexedDB).
  * - **Reentrancy.** The governor may call `evict` from inside any charge or release this class
  *   makes (`memory/governor.ts` rule 7). Every list or map change is complete before a call out,
  *   and pinned entries are never in a list, so a nested eviction sees a consistent cache.
  */
+import { quotaRefusal } from "../storage-errors.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { VERIFY_CACHED_BYTES, verifyCached } from "./verify-cached.js";
@@ -42,13 +44,13 @@ import {
   type ReadLease,
   type ReadOptions,
 } from "./extents.js";
-import { MAX_SLAB, MAX_SLAB_GAP, planSlabs } from "./slabs.js";
+import { MAX_SLAB, MAX_SLAB_GAP, planSlabs, type Slab } from "./slabs.js";
 
 /**
  * Bytes charged per cached entry beyond its data: the entry, its slots in the address and extent
  * maps and the recency list, its view and buffer headers. About 470-780 bytes live, measured over
  * 10,900 entries of an index build's replay, and 650 over 10,000 small extents
- * (testing/page-cache-heap.test.ts) (#70 round 8 review: charged 64, an index build over 4,096
+ * (testing/page-cache-heap.test.ts) (charged 64, an index build over 4,096
  * one-row groups held 5.1 MB more than the governor saw, growing with the entries).
  */
 export const ENTRY_OVERHEAD = 768;
@@ -68,7 +70,7 @@ interface Entry {
   pins: number;
   /**
    * Pins held by one-pass reads (`ReadOptions.once`). While every pin is one, the entry stays
-   * listed where it was, its recency untouched (review B2-p2h #1): `segment` is then its list,
+   * listed where it was, its recency untouched: `segment` is then its list,
    * not "pinned", and eviction skips it.
    */
   oncePins: number;
@@ -140,6 +142,12 @@ interface OwnedSlabs {
   pooled: ArrayBuffer | null;
 }
 
+/** One planned slab and the buffer it is read into. */
+interface SlabRead {
+  readonly slab: Slab;
+  readonly target: Uint8Array;
+}
+
 const align8 = (bytes: number): number => (bytes + 7) & ~7;
 
 /** Pooled one-pass buffers come in powers of two from this size... */
@@ -162,7 +170,7 @@ function poolClass(bytes: number): number | null {
 const charge = (entry: Entry) => entry.length + ENTRY_OVERHEAD + entry.parsedBytes;
 /**
  * The part of that charge that moves to the leases while an entry is pinned: its blob bytes. Its
- * header (#70 round 9 review) and an attached descriptor (review B2-p2e #1) stay charged to the
+ * header and an attached descriptor stay charged to the
  * cache until the entry is gone, pinned or not: readers' leases pay for blob bytes only.
  */
 const pinned = (entry: Entry) => entry.length;
@@ -211,8 +219,21 @@ export class PageCache implements EvictableCacheLike {
   readonly #pool = new Map<number, ArrayBuffer[]>();
   #poolIdle = 0;
   readonly #poolLimit: number;
-  /** Entries pinned only by one-pass reads, still listed where they were (review B2-p2h #1). */
+  /** Entries pinned only by one-pass reads, still listed where they were. */
   readonly #listedPinned = new Set<Entry>();
+  /**
+   * Running sums over `#listedPinned`, by the list each entry is in: bytes (`length` plus
+   * `parsedBytes`, as the lists count them) and entries, and their blob lengths. Kept exact on
+   * every membership, segment and descriptor change, so the governor's `evictableBytes` and a
+   * miss's probation check cost O(1), not a walk of every one-pass pinned entry.
+   */
+  readonly #held = {
+    probationBytes: 0,
+    probationCount: 0,
+    protectedBytes: 0,
+    protectedCount: 0,
+    length: 0,
+  };
   #hits = 0;
   #misses = 0;
   #platformReads = 0;
@@ -292,12 +313,8 @@ export class PageCache implements EvictableCacheLike {
   }
 
   get stats(): CacheStats {
-    let listedPinned = 0;
-    let protectedPinned = 0;
-    for (const entry of this.#listedPinned) {
-      listedPinned += entry.length;
-      if (entry.segment === "protected") protectedPinned += entry.length + entry.parsedBytes;
-    }
+    const listedPinned = this.#held.length;
+    const protectedPinned = this.#held.protectedBytes;
     return {
       residentBytes: this.#probation.bytes + this.#protected.bytes + this.#pinnedBytes,
       poolBytes: this.#poolIdle,
@@ -313,8 +330,11 @@ export class PageCache implements EvictableCacheLike {
   // ── Governor side ──────────────────────────────────────────────────────────────────────────
 
   get evictableBytes(): number {
-    let pinned = 0;
-    for (const entry of this.#listedPinned) pinned += charge(entry);
+    const held = this.#held;
+    const pinned =
+      held.probationBytes +
+      held.protectedBytes +
+      ENTRY_OVERHEAD * (held.probationCount + held.protectedCount);
     return (
       this.#poolIdle +
       this.#probation.bytes +
@@ -364,7 +384,7 @@ export class PageCache implements EvictableCacheLike {
   attachParsed(ref: BlobRef, parsed: object, bytes: number, of: Uint8Array): boolean {
     const entry = this.#find(ref);
     // Not resident, already carrying one, or a descriptor of other bytes (a one-pass read's
-    // private copy of this blob, review B2-p2g #3): no.
+    // private copy of this blob): no.
     if (entry?.parsed !== null || entry.bytes !== of || this.#closed) return false;
     if (!(Number.isSafeInteger(bytes) && bytes >= 0))
       throw new RangeError("A descriptor's size must be a byte count");
@@ -373,8 +393,11 @@ export class PageCache implements EvictableCacheLike {
     // Listed: its list's bytes include the descriptor from now on.
     if (entry.segment === "probation") this.#probation.bytes += bytes;
     else if (entry.segment === "protected") this.#protected.bytes += bytes;
+    const listedPinned = this.#listedPinned.has(entry);
+    if (listedPinned) this.#count(entry, -1);
     entry.parsed = parsed;
     entry.parsedBytes = bytes;
+    if (listedPinned) this.#count(entry, 1);
     return true;
   }
 
@@ -382,7 +405,7 @@ export class PageCache implements EvictableCacheLike {
     const entry = this.#find(ref);
     if (entry === null) return null;
     this.#hits += 1;
-    // A one-pass scan's hit is not a use: no promotion, no move, no recency (review B2-p2g #2).
+    // A one-pass scan's hit is not a use: no promotion, no move, no recency.
     if (options.once === true) return entry.bytes;
     entry.hot = true;
     entry.usedAt = performance.now();
@@ -392,7 +415,7 @@ export class PageCache implements EvictableCacheLike {
 
   /**
    * Requests are deduplicated by full identity (extent, offset, length, checksum), never by
-   * address alone (review B1-p2a finding 2): two different refs at one address are each resolved
+   * address alone: two different refs at one address are each resolved
    * and verified. A zero-length blob needs no I/O and no charge, but its checksum must still be
    * that of no bytes.
    */
@@ -435,7 +458,7 @@ export class PageCache implements EvictableCacheLike {
         if (entry.pins === 0) {
           uncharge += pinned(entry); // its header and descriptor stay charged here
           // A one-pass pin leaves the entry where it is, recency and segment untouched.
-          if (once) this.#listedPinned.add(entry);
+          if (once) this.#holdListed(entry);
           else this.#unlistPinned(entry);
         } else if (!once && entry.segment !== "pinned") this.#unlistPinned(entry);
         entry.pins += 1;
@@ -503,8 +526,8 @@ export class PageCache implements EvictableCacheLike {
       length: ref.length,
     }));
     const slabs = planSlabs(ranges);
-    await this.withReadSlab(async (buffer) => {
-      for (const slab of slabs) {
+    const work = async (buffer: Uint8Array): Promise<void> => {
+      for (let next = 0; next < slabs.length;) {
         // Keep exact export continuations cooperative even on synchronous OPFS handles.
         if (owned) {
           const pause = pauseIfDue({ ...task, ...(signal ? { signal } : {}) });
@@ -512,39 +535,98 @@ export class PageCache implements EvictableCacheLike {
         }
         signal?.throwIfAborted();
         this.#live();
-        const target = buffer.subarray(0, slab.length);
-        await this.#session.readDataInto(slab.offset, target);
-        this.#platformReads += 1;
-        this.#bytesRead += slab.length;
-        for (const member of slab.members) {
-          const miss = misses[member];
-          if (miss === undefined) continue;
-          const { key, ref } = miss;
-          const address = ref.extent.offset + ref.offset;
-          const start = address - slab.offset;
-          const bytes = target.slice(start, start + ref.length);
-          if (xxHash32(bytes) !== ref.checksum)
-            throw new StoreCorruptionError(
-              `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
-            );
-          this.#misses += 1;
-          if (owned !== undefined) {
-            owned.bytes += bytes.length;
-            this.#pinnedBytes += bytes.length;
-            if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
-            resolved.set(key, bytes);
-          } else {
-            const entry = this.#insertPinned(ref, address, bytes);
-            held.push(entry);
-            resolved.set(key, entry.bytes);
-          }
+        // As many slabs as the buffer holds, when the session reads them in one request.
+        const batch: SlabRead[] = [];
+        let used = 0;
+        for (; next < slabs.length; next++) {
+          const slab = slabs[next];
+          if (slab === undefined) break;
+          if (
+            batch.length > 0 &&
+            (this.#session.readDataRanges === undefined || used + slab.length > buffer.length)
+          )
+            break;
+          batch.push({ slab, target: buffer.subarray(used, used + slab.length) });
+          used += slab.length;
         }
+        await this.#readSlabs(batch, misses);
+        for (const { slab, target } of batch)
+          for (const member of slab.members) {
+            const miss = misses[member];
+            if (miss === undefined) continue;
+            const { key, ref } = miss;
+            const address = ref.extent.offset + ref.offset;
+            const start = address - slab.offset;
+            const bytes = target.slice(start, start + ref.length);
+            if (xxHash32(bytes) !== ref.checksum)
+              throw new StoreCorruptionError(
+                `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
+              );
+            this.#misses += 1;
+            if (owned !== undefined) {
+              owned.bytes += bytes.length;
+              this.#pinnedBytes += bytes.length;
+              if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
+              resolved.set(key, bytes);
+            } else {
+              const entry = this.#insertPinned(ref, address, bytes);
+              held.push(entry);
+              resolved.set(key, entry.bytes);
+            }
+          }
       }
-    });
+    };
+    await this.withReadSlab(work);
+  }
+
+  /** Whether every store read costs a transaction (`ExtentReader.transactionalReads`). */
+  get transactionalReads(): boolean {
+    return this.#session.readDataRanges !== undefined;
   }
 
   /**
-   * A one-pass read's misses (review B2-p2h, increment 9): never admitted, never findable, and
+   * Fills each slab's target. A slab also covers the gaps between its blobs, and on a full disk a
+   * gap can be bytes a refused write never stored, which the session refuses to read (contract.ts
+   * "Refused space"): then each blob is read alone, and only one that was lost itself is refused.
+   */
+  async #readSlabs(
+    batch: readonly SlabRead[],
+    misses: ReadonlyArray<{ readonly ref: BlobRef }>,
+  ): Promise<void> {
+    try {
+      await this.#readWhole(batch);
+    } catch (error) {
+      if (quotaRefusal(error) === null) throw error;
+      for (const { slab, target } of batch)
+        for (const member of slab.members) {
+          const ref = misses[member]?.ref;
+          if (ref === undefined) continue;
+          const offset = ref.extent.offset + ref.offset;
+          const start = offset - slab.offset;
+          await this.#session.readDataInto(offset, target.subarray(start, start + ref.length));
+          this.#platformReads += 1;
+          this.#bytesRead += ref.length;
+        }
+    }
+  }
+
+  /** One store request for all the slabs when the session has one. */
+  async #readWhole(batch: readonly SlabRead[]): Promise<void> {
+    if (batch.length > 1 && this.#session.readDataRanges !== undefined) {
+      await this.#session.readDataRanges(
+        batch.map(({ slab, target }) => ({ offset: slab.offset, target })),
+      );
+      this.#platformReads += 1;
+    } else
+      for (const { slab, target } of batch) {
+        await this.#session.readDataInto(slab.offset, target);
+        this.#platformReads += 1;
+      }
+    for (const { slab } of batch) this.#bytesRead += slab.length;
+  }
+
+  /**
+   * A one-pass read's misses: never admitted, never findable, and
    * never copied. Each slab is read into a buffer of its own, which this lease alone holds, and
    * every blob is a verified view of it (the writer starts pages at 8-byte offsets, so the views
    * are aligned for typed arrays). The lease is charged for the blobs (by `read`) and for the gap
@@ -587,33 +669,36 @@ export class PageCache implements EvictableCacheLike {
     this.#pinnedBytes += members;
     if (size !== null) owned.pooled = this.#takePooled(size);
     let cursor = 0;
-    for (const slab of slabs) {
+    const grouped = this.#session.readDataRanges !== undefined;
+    for (let next = 0; next < slabs.length;) {
       signal?.throwIfAborted();
       this.#live();
-      let buffer: Uint8Array;
-      if (owned.pooled === null) buffer = new Uint8Array(slab.length);
-      else {
-        buffer = new Uint8Array(owned.pooled, cursor, slab.length);
-        cursor += align8(slab.length);
+      const batch: SlabRead[] = [];
+      for (const slab of grouped ? slabs : slabs.slice(next, next + 1)) {
+        next += 1;
+        if (owned.pooled === null) batch.push({ slab, target: new Uint8Array(slab.length) });
+        else {
+          batch.push({ slab, target: new Uint8Array(owned.pooled, cursor, slab.length) });
+          cursor += align8(slab.length);
+        }
       }
-      await this.#session.readDataInto(slab.offset, buffer);
-      this.#platformReads += 1;
-      this.#bytesRead += slab.length;
-      for (const member of slab.members) {
-        const miss = misses[member];
-        if (miss === undefined) continue;
-        const { key, ref } = miss;
-        const address = ref.extent.offset + ref.offset;
-        const start = address - slab.offset;
-        const bytes = buffer.subarray(start, start + ref.length);
-        if (xxHash32(bytes) !== ref.checksum)
-          throw new StoreCorruptionError(
-            `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
-          );
-        this.#misses += 1;
-        resolved.set(key, bytes);
-        if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
-      }
+      await this.#readSlabs(batch, misses);
+      for (const { slab, target: buffer } of batch)
+        for (const member of slab.members) {
+          const miss = misses[member];
+          if (miss === undefined) continue;
+          const { key, ref } = miss;
+          const address = ref.extent.offset + ref.offset;
+          const start = address - slab.offset;
+          const bytes = buffer.subarray(start, start + ref.length);
+          if (xxHash32(bytes) !== ref.checksum)
+            throw new StoreCorruptionError(
+              `The blob at ${String(address)} (extent ${String(ref.extent.offset)}, ${String(ref.length)} bytes) failed its checksum`,
+            );
+          this.#misses += 1;
+          resolved.set(key, bytes);
+          if (VERIFY_CACHED_BYTES) owned.views.push({ bytes, checksum: ref.checksum });
+        }
     }
   }
 
@@ -671,7 +756,7 @@ export class PageCache implements EvictableCacheLike {
       if (existing.pins === 0) {
         this.#unlistPinned(existing);
         // Its blob bytes move to the lease; its header and an attached descriptor stay charged
-        // here (B2-p2e, #70 round 9 review).
+        // here.
         this.#memory?.release(pinned(existing));
       } else if (existing.segment !== "pinned") this.#unlistPinned(existing);
       existing.pins += 1;
@@ -683,7 +768,7 @@ export class PageCache implements EvictableCacheLike {
     if (other !== undefined && other.pins > 0) return this.#privateEntry(ref, address, bytes);
     if (other !== undefined) this.#drop(other);
     // Its header is charged to the cache before the entry exists (the lease pays its bytes),
-    // recycling probation to make room as any miss may (#70 round 10 review: a refused header
+    // recycling probation to make room as any miss may (a refused header
     // left every miss private, and a full probation never learned the page now hot). A refusal
     // still leaves the blob private to its lease, never cached.
     const memory = this.#memory;
@@ -752,13 +837,13 @@ export class PageCache implements EvictableCacheLike {
         if (!once && !listed && entry.pins === entry.oncePins && !entry.dropped && !this.#closed) {
           this.#pinnedBytes -= entry.length;
           this.#place(entry);
-          this.#listedPinned.add(entry);
+          this.#holdListed(entry);
         }
         continue;
       }
       if (listed) {
         // Only one-pass pins since it was last placed: charged again where it is.
-        this.#listedPinned.delete(entry);
+        this.#releaseListed(entry);
         if (!this.#chargeBase(entry)) {
           this.#unlist(entry);
           entry.segment = "probation";
@@ -780,7 +865,7 @@ export class PageCache implements EvictableCacheLike {
   /** A pinned entry leaves its list (an ordinary use pins it, or it is dropped while pinned). */
   #unlistPinned(entry: Entry): void {
     this.#unlist(entry);
-    this.#listedPinned.delete(entry);
+    this.#releaseListed(entry);
     entry.segment = "pinned";
     this.#pinnedBytes += entry.length;
   }
@@ -839,11 +924,13 @@ export class PageCache implements EvictableCacheLike {
     if (entry.hot) this.#touch(entry);
   }
 
-  /** What evicting probation could free, apart from pinned entries and `except`. */
+  /**
+   * What evicting probation could free, apart from pinned entries and `except`. Only probation
+   * entries come off `#probation.bytes`, each once: a listed pinned one in the loop, an unpinned
+   * `except` after it. An `except` in protected is not in probation, so nothing comes off for it.
+   */
   #probationCharge(except: Entry | null): number {
-    let pinned = 0;
-    for (const entry of this.#listedPinned)
-      if (entry.segment === "probation" || entry === except) pinned += charge(entry);
+    let pinned = this.#held.probationBytes + ENTRY_OVERHEAD * this.#held.probationCount;
     if (except?.segment === "probation" && !this.#listedPinned.has(except))
       pinned += charge(except);
     return this.#probation.bytes + ENTRY_OVERHEAD * this.#probation.count - pinned;
@@ -902,8 +989,11 @@ export class PageCache implements EvictableCacheLike {
 
   #find(ref: BlobRef): Entry | null {
     const entry = this.#byAddress.get(ref.extent.offset + ref.offset);
+    // The same address in another extent is another blob: `dropExtent` drops by extent offset,
+    // so an entry found through a different extent would outlive its own extent's free.
     return entry !== undefined &&
       !entry.dropped &&
+      entry.extent === ref.extent.offset &&
       entry.length === ref.length &&
       entry.checksum === ref.checksum
       ? entry
@@ -919,16 +1009,52 @@ export class PageCache implements EvictableCacheLike {
   #touch(entry: Entry): void {
     if (entry.segment === "pinned") return;
     this.#unlist(entry);
-    entry.segment = "protected";
+    this.#move(entry, "protected");
     this.#protected.pushFront(entry);
     const limit = PROTECTED_SHARE * (this.#protected.bytes + this.#probation.bytes);
     while (this.#protected.bytes > limit && this.#protected.tail !== entry) {
       const demoted = this.#protected.tail;
       if (demoted === null) break;
       this.#protected.remove(demoted);
-      demoted.segment = "probation";
+      this.#move(demoted, "probation");
       this.#probation.pushFront(demoted);
     }
+  }
+
+  // ── One-pass pinned, still listed ──────────────────────────────────────────────────────────
+
+  /** Adds (`sign` 1) or removes (-1) a listed pinned entry's share of `#held`, by its list. */
+  #count(entry: Entry, sign: 1 | -1): void {
+    const held = this.#held;
+    const bytes = sign * (entry.length + entry.parsedBytes);
+    held.length += sign * entry.length;
+    if (entry.segment === "probation") {
+      held.probationBytes += bytes;
+      held.probationCount += sign;
+    } else if (entry.segment === "protected") {
+      held.protectedBytes += bytes;
+      held.protectedCount += sign;
+    }
+  }
+
+  /** A listed entry becomes pinned by one-pass reads only: it stays where it is. */
+  #holdListed(entry: Entry): void {
+    if (this.#listedPinned.has(entry)) return;
+    this.#listedPinned.add(entry);
+    this.#count(entry, 1);
+  }
+
+  /** An entry leaves the listed pinned set (its last pin went, or an ordinary use pinned it). */
+  #releaseListed(entry: Entry): void {
+    if (this.#listedPinned.delete(entry)) this.#count(entry, -1);
+  }
+
+  /** Changes a listed entry's list, keeping `#held` exact when it is listed pinned. */
+  #move(entry: Entry, segment: "probation" | "protected"): void {
+    const listedPinned = this.#listedPinned.has(entry);
+    if (listedPinned) this.#count(entry, -1);
+    entry.segment = segment;
+    if (listedPinned) this.#count(entry, 1);
   }
 
   #live(): void {

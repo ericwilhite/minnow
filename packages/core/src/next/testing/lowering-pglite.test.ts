@@ -1,5 +1,5 @@
 /**
- * Lowering against PostgreSQL itself (PGlite): every finding of review B6-p2a, each probe a case.
+ * Lowering against PostgreSQL itself (PGlite).
  * The same setup and statement run in PGlite and through lowering + the IR reference interpreter
  * (lowering-harness.ts); the outcome must match: the same SQLSTATE, or the same rows and result
  * types. PostgreSQL is the authority here, so this evidence shares no code with lowering.
@@ -41,7 +41,7 @@ const BASE = [
   "INSERT INTO f VALUES (1, 1.5)",
 ];
 
-describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
+describe("lowering agrees with PostgreSQL on edge cases", () => {
   it("1: a VARCHAR key is never truncated into a false match", async () => {
     const next = await check(BASE, [
       { sql: "SELECT v FROM u WHERE v = 'abc'" },
@@ -117,7 +117,7 @@ describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
     ]);
   });
 
-  it("8: an explicit ::bigint renders bigint (R17.1)", async () => {
+  it("8: an explicit ::bigint renders bigint", async () => {
     await check(BASE, [
       {
         sql: "SELECT count(*)::bigint AS c, count(*) AS d, count(*) + 1 AS e FROM t",
@@ -148,14 +148,14 @@ describe("lowering agrees with PostgreSQL on review B6-p2a's findings", () => {
     ]);
   });
 
-  it("10: a composite IN over a NULL is FALSE in PostgreSQL; lowering does not lower it yet", async () => {
-    // The mark-join law (ir.ts, R20.1) is the joins track's; lowering emits no mark join yet.
+  it("10: a composite IN over a NULL is FALSE where another field differs", async () => {
+    await check(BASE, [
+      { sql: "SELECT (1, 2) IN (SELECT 3, NULL::int) AS m" },
+      { sql: "SELECT (1, 2) IN (SELECT 1, NULL::int) AS m" },
+    ]);
     expect(await pgOutcome("SELECT (1, 2) IN (SELECT 3, NULL::int) AS m")).toMatchObject({
       rows: [[false]],
     });
-    expect(() =>
-      new LoweredDatabase().lower("SELECT (1, 2) IN (SELECT 3, NULL::int) AS m"),
-    ).toThrow();
   });
 
   it("TRUNCATE is its own statement; CREATE TABLE AS supports WITH [NO] DATA", async () => {

@@ -1,5 +1,5 @@
 /** Private late-sort fetch: unique, non-null locators produced by one table scan.
- * This is a pipeline stage, not the general RowFetcher/IR fetch API. Read in physical order,
+ * This is a pipeline stage, not the IR's `fetch` relation. Read in physical order,
  * then restore the narrow sort's order using a charged, spillable ordinal sort of survivors.
  */
 import { trackSizing } from "../page/read-bounds.js";
@@ -22,7 +22,8 @@ import type { SpillService } from "../spill/contract.js";
 import { sortInSlices } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
-import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import { ColumnStore } from "./column-store.js";
 import type { CompileContext } from "./kernels/compile.js";
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
 import { drive, type Operator, type PushResult, type Transfer } from "./pipeline.js";
@@ -124,6 +125,7 @@ class SelectedMemory implements MemorySegment {
   readonly kind = "memory";
   readonly liveRowCount: number;
   readonly mask: Picks;
+  readonly portableChunk?: NonNullable<MemorySegment["portableChunk"]>;
   constructor(
     readonly source: MemorySegment,
     readonly index: number,
@@ -131,9 +133,19 @@ class SelectedMemory implements MemorySegment {
   ) {
     this.liveRowCount = rows.length;
     this.mask = new Picks(rows, source.rowCount);
+    if (source.portableChunk !== undefined) {
+      const readPortable = source.portableChunk.bind(source);
+      this.portableChunk = (columnId, chunkIndex) => readPortable(columnId, chunkIndex);
+    }
   }
   get rowCount() {
     return this.source.rowCount;
+  }
+  get borrowing(): boolean | undefined {
+    return (this.source as MemorySegment & { readonly borrowing?: boolean }).borrowing;
+  }
+  endBorrow(): void {
+    (this.source as MemorySegment & { endBorrow?: () => void }).endBorrow?.();
   }
   chunk(...args: Parameters<MemorySegment["chunk"]>) {
     return this.source.chunk(...args);
@@ -177,8 +189,8 @@ export function scopedGrant(grant: Grant, minimum: number): Grant {
     wait: (signal: AbortSignal) => Promise<T>,
     dispose?: (value: T) => void,
   ) =>
-    // `withLinkedSignal`: released on every exit, a synchronous refusal included (#84 review: 64
-    // listeners left by 64 refusals), and the outcome checked against the sources themselves.
+    // `withLinkedSignal`: released on every exit (including a synchronous refusal so listeners
+    // do not leak), and the outcome checked against the sources themselves.
     withLinkedSignal(signal === undefined ? [abort.signal] : [signal, abort.signal], wait, dispose);
   return {
     get label() {
@@ -248,11 +260,13 @@ export function scopedGrant(grant: Grant, minimum: number): Grant {
 }
 
 export interface LateFetchContext {
-  /** Winner payloads are consumed once in physical order, without cache admission. */
+  /**
+   * Winner payloads are consumed once in physical order, without cache admission. Ignored where a
+   * read costs a transaction (`ExtentReader.transactionalReads`): a repeated query would pay for
+   * its winners' pages again on every run, far more than their cache admission costs.
+   */
   readonly onePass?: boolean;
   readonly pages?: SpaceReader;
-  /** Ordered index input may already be in physical order; preserve its borrowed stream. */
-  readonly orderedShortcut?: boolean;
   readonly snapshot: Snapshot;
   readonly tableId: number;
   readonly columns: readonly number[];
@@ -271,6 +285,8 @@ export interface LateFetchContext {
   readonly onPipeline: () => void;
   readonly readTable?: () => TableSnapshot | Promise<TableSnapshot>;
   readonly boundedMemory?: boolean;
+  /** Free memory for pages read ahead (`TableScanOptions.admitAhead`). */
+  readonly admitAhead?: TableScanOptions["admitAhead"];
 }
 
 export class LateFetchOperator implements Operator {
@@ -423,13 +439,42 @@ export class LateFetchOperator implements Operator {
         finish: () => undefined,
         abort: (reason) => this.downstream.abort(reason),
       };
-      const direct =
-        context.orderedShortcut === true && order.every((ordinal, index) => ordinal === index);
+      const direct = order.every((ordinal, index) => ordinal === index);
       let sort: SortOperator | null = null;
+      let collected: ColumnStore | null = null;
+      let reordered: ColumnStore | null = null;
+      let fastChunkRows = 16;
+      while (fastChunkRows < count && fastChunkRows < BATCH_ROWS) fastChunkRows <<= 1;
+      const allColIndices = Array.from({ length: context.types.length }, (_, i) => i);
+      const restoreSortMin = sortMinimumBytes([...context.types, ORDINAL_TYPE]);
+      // While rows are collected, the sort they may still have to go to keeps its minimum: it is
+      // allocated, since a grant's `held` also counts bytes that only its loans may use.
+      let sortRoomKept = false;
+      const keepSortRoom = (): boolean =>
+        (sortRoomKept ||= context.restoreGrant.allocate(restoreSortMin));
+      const handOverSortRoom = (): void => {
+        if (sortRoomKept) context.restoreGrant.free(restoreSortMin);
+        sortRoomKept = false;
+      };
+      const closeFastStores = (): void => {
+        const had = collected !== null || reordered !== null || sortRoomKept;
+        collected?.close();
+        collected = null;
+        reordered?.close();
+        reordered = null;
+        handOverSortRoom();
+        if (had) {
+          const unused =
+            context.restoreGrant.held -
+            context.restoreGrant.allocated -
+            context.restoreGrant.loaned -
+            restoreSortMin;
+          if (unused > 0) context.restoreGrant.release(unused);
+        }
+      };
       const ensureSort = (): SortOperator => {
         if (sort === null) {
-          let chunkRows = 16;
-          while (chunkRows < count && chunkRows < 2048) chunkRows <<= 1;
+          handOverSortRoom();
           sort = new SortOperator(
             {
               types: [...context.types, ORDINAL_TYPE],
@@ -441,14 +486,11 @@ export class LateFetchOperator implements Operator {
               withTies: false,
             },
             {
-              grant: scopedGrant(
-                context.restoreGrant,
-                sortMinimumBytes([...context.types, ORDINAL_TYPE]),
-              ),
+              grant: scopedGrant(context.restoreGrant, restoreSortMin),
               spill: context.spill,
               queryId: context.queryId,
               signal: this.#abort.signal,
-              chunkRows,
+              chunkRows: fastChunkRows,
             },
             output,
           );
@@ -456,13 +498,61 @@ export class LateFetchOperator implements Operator {
         }
         return sort;
       };
+      const pushToSort = (
+        columns: readonly Vector[],
+        length: number,
+        selection: Selection | null,
+        fromAt: number,
+        transfer?: Transfer,
+      ): PushResult => {
+        const n = selection?.count ?? length;
+        const ordinal = this.#ordinal.vector;
+        if (ordinal.data.layout !== "f64") throw new TypeError("ordinal layout");
+        for (let c = 0; c < context.types.length; c++) {
+          const column = columns[c];
+          if (!column) throw new TypeError("missing fetched column");
+          this.#inputColumns[c] = column;
+        }
+        for (let k = 0; k < n; k++)
+          ordinal.data.values[selection?.rows[k] ?? k] = order[fromAt + k] ?? -1;
+        ordinal.length = length;
+        this.#inputColumns[context.types.length] = ordinal;
+        return ensureSort().push({ length, columns: this.#inputColumns, selection }, transfer);
+      };
+      let pendingDrain: Promise<void> | null = null;
+      const drainCollectedToSort = async (
+        store: ColumnStore,
+        nextBatch: Batch | null,
+        nextFromAt: number,
+        nextTransfer?: Transfer,
+      ): Promise<void> => {
+        try {
+          if (store.rows > 0) {
+            const r = pushToSort(store.vectors(), store.rows, null, 0);
+            if (r === "blocked") await ensureSort().ready();
+          }
+        } finally {
+          store.close();
+        }
+        if (nextBatch !== null) {
+          const r = pushToSort(
+            nextBatch.columns,
+            nextBatch.length,
+            nextBatch.selection,
+            nextFromAt,
+            nextTransfer,
+          );
+          if (r === "blocked") await ensureSort().ready();
+        }
+      };
       this.#sort = null;
       const pages =
         context.pages ??
         reclaimingReader(context.snapshot.pages, context.grant, this.#abort.signal);
       // Sparse winners often need one small page per column. Pooling rounds each lease up to
       // 64 KiB, so keep these one-pass slabs exact-sized rather than inflating scan admission.
-      const payloadPages: SpaceReader = context.onePass
+      const onePass = context.onePass === true && pages.transactionalReads !== true;
+      const payloadPages: SpaceReader = onePass
         ? {
             peek: (ref, options) => pages.peek(ref, options),
             parsed: (ref) => pages.parsed?.(ref) ?? null,
@@ -478,8 +568,9 @@ export class LateFetchOperator implements Operator {
         pages: payloadPages,
         ...(context.directories === undefined ? {} : { directories: context.directories }),
         reads: context.reads === directChunkReads ? chunkReads : context.reads,
-        ...(context.onePass ? { pageOnce: true } : {}),
+        ...(onePass ? { pageOnce: true } : {}),
         budget: context.grant,
+        ...(context.admitAhead === undefined ? {} : { admitAhead: context.admitAhead }),
         context: { ...context.compile, input: context.types },
         targetBytes: context.targetBytes,
         boundedMemory: context.boundedMemory === true,
@@ -502,31 +593,134 @@ export class LateFetchOperator implements Operator {
             at += n;
             return output.push(fetched, transfer);
           }
-          const ordinal = this.#ordinal.vector;
-          if (ordinal.data.layout !== "f64") throw new TypeError("ordinal layout");
-          for (let c = 0; c < context.types.length; c++) {
-            const column = fetched.columns[c];
-            if (!column) throw new TypeError("missing fetched column");
-            this.#inputColumns[c] = column;
+          // Fast path for <= BATCH_ROWS winners: permute directly in ColumnStore charged to
+          // restoreGrant instead of constructing a full SortOperator + RadixScratch.
+          if (sort === null && count <= BATCH_ROWS) {
+            if (at === 0 && n === count) {
+              const inv = new Int32Array(count);
+              for (let k = 0; k < count; k++) {
+                const rank = order[k] ?? -1;
+                if (rank < 0 || rank >= count) throw new RangeError("invalid late-fetch ordinal");
+                inv[rank] = fetched.selection?.rows[k] ?? k;
+              }
+              const store = new ColumnStore(context.types, context.restoreGrant, {
+                chunkRows: fastChunkRows,
+                varlenBytes: 256,
+              });
+              if (store.append(fetched.columns, inv, 0, count) === count) {
+                transfer?.release();
+                at = count;
+                reordered = store;
+                const pushed = output.push({
+                  length: count,
+                  selection: null,
+                  columns: store.vectors(),
+                });
+                if (pushed === "ready") closeFastStores();
+                return pushed;
+              }
+              store.close();
+            } else if (keepSortRoom()) {
+              const store =
+                collected ??
+                (collected = new ColumnStore(context.types, context.restoreGrant, {
+                  chunkRows: fastChunkRows,
+                  varlenBytes: 256,
+                }));
+              const written = store.append(fetched.columns, fetched.selection?.rows ?? null, 0, n);
+              if (written === n) {
+                transfer?.release();
+                at += n;
+                return "ready";
+              }
+              // Refused memory mid-collection: drain what was written into the spillable sort,
+              // then forward only the unwritten tail `written .. n - 1` of `fetched`.
+              collected = null;
+              if (store.rows === 0) {
+                store.close();
+              } else {
+                const remCount = n - written;
+                const remRows = new Uint16Array(remCount);
+                for (let k = 0; k < remCount; k++)
+                  remRows[k] = fetched.selection?.rows[written + k] ?? written + k;
+                const remBatch: Batch = {
+                  length: fetched.length,
+                  columns: fetched.columns,
+                  selection: { rows: remRows, count: remCount },
+                };
+                const tailAt = at + written;
+                at += n;
+                pendingDrain = drainCollectedToSort(store, remBatch, tailAt, transfer);
+                return "blocked";
+              }
+            }
           }
-          for (let k = 0; k < n; k++)
-            ordinal.data.values[fetched.selection?.rows[k] ?? k] = order[at++] ?? -1;
-          ordinal.length = fetched.length;
-          this.#inputColumns[context.types.length] = ordinal;
-          return ensureSort().push(
-            { length: fetched.length, columns: this.#inputColumns, selection: fetched.selection },
-            transfer,
-          );
+          const fromAt = at;
+          at += n;
+          return pushToSort(fetched.columns, fetched.length, fetched.selection, fromAt, transfer);
         },
-        ready: () => (sort === null ? output.ready() : sort.ready()),
+        ready: () => {
+          if (pendingDrain !== null) {
+            const p = pendingDrain;
+            pendingDrain = null;
+            return p;
+          }
+          if (sort !== null) return sort.ready();
+          if (reordered !== null) return output.ready().finally(closeFastStores);
+          return output.ready();
+        },
         finish: () => {
-          if (at !== count) throw new RangeError("fetch omitted requested rows");
+          if (at !== count) {
+            closeFastStores();
+            throw new RangeError("fetch omitted requested rows");
+          }
+          if (collected !== null) {
+            const src = collected;
+            collected = null;
+            const inv = new Int32Array(count);
+            for (let k = 0; k < count; k++) {
+              const rank = order[k] ?? -1;
+              if (rank < 0 || rank >= count) {
+                src.close();
+                throw new RangeError("invalid late-fetch ordinal");
+              }
+              inv[rank] = k;
+            }
+            const dst = new ColumnStore(context.types, context.restoreGrant, {
+              chunkRows: fastChunkRows,
+              varlenBytes: 256,
+            });
+            if (dst.appendFrom(src, allColIndices, inv, 0, count) === count) {
+              src.close();
+              reordered = dst;
+              const pushed = output.push({
+                length: count,
+                selection: null,
+                columns: dst.vectors(),
+              });
+              if (pushed === "ready") {
+                closeFastStores();
+                return undefined;
+              }
+              return output.ready().finally(closeFastStores);
+            }
+            dst.close();
+            return drainCollectedToSort(src, null, count).then(() => ensureSort().finish());
+          }
+          closeFastStores();
           return sort?.finish();
         },
-        abort: (reason) => (sort === null ? output.abort(reason) : sort.abort(reason)),
+        abort: (reason) => {
+          closeFastStores();
+          return sort === null ? output.abort(reason) : sort.abort(reason);
+        },
       };
       context.onPipeline();
-      await drive(scan, ordered, this.#abort.signal);
+      try {
+        await drive(scan, ordered, this.#abort.signal);
+      } finally {
+        closeFastStores();
+      }
     } catch (error) {
       this.#scan?.abort();
       this.#sort?.abort(error);

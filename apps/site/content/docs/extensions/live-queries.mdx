@@ -3,7 +3,7 @@ title: Live queries
 description: Subscribe to SQL queries and get automatic updates whenever underlying tables change — even across tabs.
 ---
 
-A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change to a table your query reads, Minnow re-runs the query on the owner worker and pushes the updated snapshot to every subscriber.
+A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change that can affect your query, Minnow re-runs it on the owner worker and pushes the updated snapshot to every subscriber. Commits whose changed rows cannot affect the query are skipped without re-running it.
 
 ## Creating a live query
 
@@ -27,17 +27,49 @@ unsubscribe();
 await pending.close();
 ```
 
-Every `NativeLiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
+Every `LiveStore` implements React's `useSyncExternalStore` contract (`getSnapshot()` + `subscribe()`), so you can pass it straight into [`@minnowdb/react`](/docs/extensions/react) with zero wrapper code.
+
+An error that your subscriber throws is reported as the browser reports an error in an event listener: it appears in the console and reaches `window.onerror`. The other subscribers still run, and the live query keeps updating.
+
+Minnow does not cache query results: `db.query()` runs the query each time you call it. To show one result in several places, keep one live query open and read its snapshot.
 
 ## Snapshot lifecycle
 
 `store.getSnapshot()` always returns a stable object with one of three statuses:
 
-| Status      | Fields                                   | Meaning                                                                                     |
-| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                 |
-| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes`, `patch`, `keyChanges` when keyed).  |
-| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database). |
+| Status      | Fields                                   | Meaning                                                                                           |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `"loading"` | `rows: []`                               | Initial query is in flight.                                                                       |
+| `"ready"`   | `rows: readonly R[]`, `version`, `reset` | Latest committed snapshot is available (plus `changes` and `patch` when keyed, and `keyChanges`). |
+| `"error"`   | `rows`, `version`, `error: unknown`      | Query failed (for example, a table was dropped or a snapshot import replaced the database).       |
+
+## When a result does not change
+
+Your subscribers hear only of results that changed. After a commit that changes nothing your query selects, or a `store.refresh()` that finds the same result, `getSnapshot()` returns the same object with the same `rows` array, and no subscriber is called. So React does not render again.
+
+`version` is the commit that the current result came from. It does not advance for later commits that leave the result as it is.
+
+### Ordering, ties, and floating-point sums
+
+When a commit only touches rows your query filters out or columns it does not read, Minnow skips re-running the query and keeps the current result. That result is still a valid answer for the new committed state, though running the same query afresh with `db.query()` could differ in ways SQL leaves unspecified:
+
+- **Missing `ORDER BY` or ties:** Rows without an `ORDER BY`, or rows tied on the `ORDER BY` keys, keep their previous order. Add a unique tie-breaker (such as the primary key) to `ORDER BY` if you want a fixed row order.
+- **`LIMIT` without a unique `ORDER BY`:** A `LIMIT` query without a deterministic `ORDER BY` keeps its previously chosen rows across skipped commits rather than picking a different valid subset.
+- **Floating-point sums:** `SUM()` over `DOUBLE PRECISION` or `REAL` keeps its previous rounded value across skipped commits, whereas a fresh run over a different physical row layout can differ in the last bit. Use `NUMERIC` when you need exact sums.
+
+### Queries that always run again
+
+Minnow cannot skip a query whose result can change without a change to its rows. These run after every commit to one of their tables: queries that use the current time or date (`NOW()`, `CURRENT_DATE`), random values, sequences, or full-text search. If such a query is slow and its tables change often, pass the time or date as a parameter, for example `WHERE placed_at >= $1` with the start of today, and open a new live query when the day changes.
+
+## Results of one commit appear together
+
+One commit can change many of your live queries. Their new results reach the page together, in one turn. So a component that reads several live queries renders once for the commit, and does not show some of them before the commit and others after it.
+
+This holds for all results that are ready within 200 ms after the first one. A slower query does not hold up the others: its result comes later, together with other late ones that are ready within the same time. Until then two live queries can show different commits for a moment. The quick ones also go on with later commits while the slow one still runs.
+
+Each result shows exactly one committed state and is never older than the one it replaces, and the last commit always arrives. A result brings the `keyChanges` it needs with it, also when it comes later. A snapshot does not tell you that a newer result is on its way: `version` is the commit that the result you see came from.
+
+The first results of new live queries appear one by one, as soon as each is ready.
 
 ## Keyed updates & structural sharing
 
@@ -50,6 +82,12 @@ const ordersLive = db.liveQuery<{ order_id: number; status: string; total: strin
   { key: "order_id" },
 );
 ```
+
+Treat the rows as read-only, and the JSON values inside them too. A row whose data did not change keeps its object, so a change you make to it would still be there in later results. Copy a row before you change it.
+
+A row can also change its primary key, for example when an offline row gets its server key. Add `table: "orders"`, the table that the key belongs to, and the row is reported as one `"rekey"` change. Every snapshot also lists the changed keys in `keyChanges`. See [Changing primary keys](/docs/sql/changing-keys#live-queries).
+
+When the page's memory for live queries is almost full, a result may also come as `reset: true`, with a new object for every row and no `changes`. That needs less memory than keeping the old rows beside the new ones.
 
 ## Async iteration
 
@@ -65,7 +103,12 @@ for await (const snap of pending) {
 
 ## Bounds, refresh, and failover
 
-- **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much memory a single subscription can retain.
-- **Manual refresh:** Call `await store.refresh()` if you ever want to force an immediate re-evaluation.
+- **Memory bounds:** Pass `maxRows` or `memoryBytes` in `liveQuery` options to bound how much a single subscription can keep on the page. A result with more rows than `maxRows` is an error. `memoryBytes` counts the rows and the encoded result, and must leave room for the next result beside them: its encoded form and the rows that changed, not a second copy of every row. When every row changes at once, that is as much again. Without `memoryBytes`, one live query can use all of the page's memory for live queries.
+- **Many live queries at once:** You can open hundreds or thousands of live queries in one go. Minnow sends the first reads in batches, and the rest wait their turn. Up to 4,096 requests can be unfinished at a time. While a `cursor()` is open that limit is 256, and a live query past it gets a `RangeError`: call `store.refresh()` after you close the cursor. Live queries that are already open are never dropped by these limits.
+- **How many fit:** There is no fixed number: it depends on how much the results hold. Live queries keep memory in two places. The page keeps the rows you read, up to `memoryLimitBytes` for each tab. The owner worker keeps a new result only until your page has it, in at most a quarter of `memoryLimitBytes` for all tabs together. A row costs about 100 bytes plus its values; a live query without rows costs about 8 KB on the page. The page always leaves room for the next result of the live queries it shows, so a large new one may be refused although some memory is still free; a small one loads as long as it fits. If the page still has no room for the next result of a live query that shows rows, the rows stay, and after five seconds its status becomes `"error"` beside them, because they are out of date. A live query that has no rows yet reports the error after five seconds too. One that shows rows and only waits for its turn, because the results of others go out first, reports no error for as long as the line moves, also on a slow device. It reports one if the others stop: after five seconds in which nothing of theirs moves, or thirty while one of them has begun but takes no step or still waits for its own memory. One that is working counts as moving. And it reports one if the others have run about four times each before it. In all these cases it is a `MemoryAdmissionError` with `err.overCap` `false`, and the live query goes on by itself once there is room: the message says whether it only waits for the results of others to be sent. If not, close the live queries you no longer show. If `err.overCap` is `true`, that one result is too large by itself: select fewer rows or columns, or raise `memoryLimitBytes` (or `memoryBytes`, if you set it). See [memory of live queries](/docs/engine/memory#memory-of-live-queries).
+- **When an update does not fit in the worker:** After a commit, a live query runs again in the worker, and that run needs memory for its work and for the new result together. If other work holds that memory, the live query waits, sometimes without an error and with its last rows until that work ends, or it tries again, in the end with no other live query beside it. If that fails too, its status becomes `"error"` with a `MemoryAdmissionError`. `rows` still holds the last result, but it is out of date. The live query leaves the error by itself: it runs again when its data changes, and when the other work gives its memory back. If only a little memory comes back at a time, that can take up to 30 seconds. The message says what is missing and what you can do.
+- **When a result is too large:** A result that is larger than everything the worker keeps for live queries can never be shown. The run stops as soon as it is over that size, and the status becomes `"error"` with `err.overCap` `true`. The size in the message is then only what the worker had seen or expected of it: the whole result may be larger. The same happens when the query itself needs so much memory that its result does not fit beside it. Such a query runs again only now and then, so that it does not slow the rest of the page: after a change of its tables it waits ten times as long as its last run took, at least 2 seconds and at most 10 minutes. It starts earlier when one of its tables has lost an eighth of its rows or when the schema changes, and at once with new parameters or a call to `refresh()`. When the result fits again, the live query recovers by itself.
+- **Tabs in the background:** Browsers stop tabs that nobody looks at. A stopped tab does not hold up the others: if it does not take a new result within about two seconds, the worker no longer keeps memory for that result, and the tab gets no more results until it answers, except for one every few seconds as a check. When the tab goes on, it catches up by itself. You do not need to close live queries when a tab is hidden.
+- **Manual refresh:** Call `await store.refresh()` to run the query again now. A `ready` live query stays `ready` with its rows meanwhile; the promise resolves when the new result is in place.
 - **Cross-tab & worker failover:** Live subscriptions survive owner-worker failover automatically — when a new tab takes over ownership, Minnow re-subscribes behind the scenes.
-- **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly.
+- **Snapshot replacement:** If another tab imports a full portable snapshot (`importSnapshot`), live queries receive `DatabaseReplacedError` (`MINNOW_DATABASE_REPLACED`) so your app knows the entire dataset changed and can reload cleanly. A live query that is opened later on such a client gets the same error in its snapshot: `subscribe()` and `useLiveQuery` do not throw it.

@@ -1,11 +1,11 @@
 /**
  * Ownership acquisition shared by every backend: the Web Lock, then the backend's fence, with
  * bounded retry. The OPFS backend passes a function that opens its sync access handles; the
- * simulated disk passes one that opens simulated handles. Behaviour pinned by the browser probe
- * (2026-11-05): the lock frees 2 ms–2 s before the handle of a dead owner, and a lock steal does
- * not free a live owner's handle.
+ * simulated disk passes one that opens simulated handles. In browsers, the lock frees 2 ms–2 s
+ * before the handle of a dead owner, and a lock steal does not free a live owner's handle.
  */
 import { ownedOrNone } from "../signals.js";
+import type { HeldLock, LockManagerLike } from "../web-locks.js";
 import {
   OwnerUnresponsiveError,
   OwnershipLostError,
@@ -13,23 +13,7 @@ import {
   isBusyError,
 } from "./contract.js";
 
-/** The slice of the Web Locks API ownership needs (`navigator.locks` adapts to it). */
-export interface LockManagerLike {
-  /** Snapshot of held names, for native OPFS platforms that deny Blob reads of held files. */
-  query?(): Promise<readonly string[]>;
-  /**
-   * Resolves when `name` is held. With `steal`, takes it from the current holder, whose `lost`
-   * signal aborts (the platform's AbortError on its request). `signal` cancels a wait.
-   */
-  request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock>;
-}
-
-export interface HeldLock {
-  /** Aborted when another context steals the lock. */
-  readonly lost: AbortSignal;
-  /** Releases the lock if still held. Idempotent. */
-  release(): void;
-}
+export type { HeldLock, LockManagerLike };
 
 export const DEFAULT_ACQUIRE_TIMEOUT_MS = 5_000;
 const FIRST_RETRY_MS = 1;
@@ -80,7 +64,7 @@ export async function requestUntil(
   if (signal?.aborted === true || Date.now() > deadline)
     throw new OwnerUnresponsiveError(timeoutMs);
   // The lock manager's own target, one per request (it may be injected): the engine only reads
-  // `aborted` on it, never listens there (#84 round 4 review: it was given an owned signal).
+  // `aborted` on it, never listens there (it was given an owned signal).
   const waiting = new AbortController();
   const cancel = () => waiting.abort();
   ownedOrNone(signal)?.addEventListener("abort", cancel, { once: true });

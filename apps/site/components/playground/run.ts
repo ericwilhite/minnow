@@ -16,21 +16,26 @@ const IMPORT = /^[ \t]*import(?:\s+([\s\S]*?)\s+from)?\s*(['"])([^'"]+)\2\s*;?[ 
 const DYNAMIC_IMPORT = /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g;
 const REEXPORT = /^[ \t]*export\s+(?:\*|\{[\s\S]*?\})\s+from\s*(['"])([^'"]+)\1\s*;?[ \t]*$/gm;
 
-/** Runtime imports left after TypeScript erases `import type`, outside the page's module registry. */
-export function unsupportedRuntimeImports(compiled: string, allowed: readonly string[]): string[] {
-  const accepted = new Set(allowed);
-  const unsupported = new Set<string>();
+/** Runtime module specifiers left after TypeScript erases `import type`. */
+export function runtimeImports(compiled: string): string[] {
+  const specifiers = new Set<string>();
   for (const match of compiled.matchAll(new RegExp(IMPORT.source, IMPORT.flags))) {
     const specifier = match[3];
-    if (specifier !== undefined && !accepted.has(specifier)) unsupported.add(specifier);
+    if (specifier !== undefined) specifiers.add(specifier);
   }
   for (const pattern of [DYNAMIC_IMPORT, REEXPORT]) {
     for (const match of compiled.matchAll(new RegExp(pattern.source, pattern.flags))) {
       const specifier = match[2];
-      if (specifier !== undefined && !accepted.has(specifier)) unsupported.add(specifier);
+      if (specifier !== undefined) specifiers.add(specifier);
     }
   }
-  return [...unsupported].sort();
+  return [...specifiers].sort();
+}
+
+/** Runtime imports left after TypeScript erases `import type`, outside the page's module registry. */
+export function unsupportedRuntimeImports(compiled: string, allowed: readonly string[]): string[] {
+  const accepted = new Set(allowed);
+  return runtimeImports(compiled).filter((specifier) => !accepted.has(specifier));
 }
 
 /**
@@ -46,6 +51,10 @@ export function toRunnableBody(compiled: string): string {
       if (clause === undefined) return `__require(${JSON.stringify(specifier)});`;
       return `const ${binding(clause)} = __require(${JSON.stringify(specifier)});`;
     })
+    .replace(
+      DYNAMIC_IMPORT,
+      (_whole, _quote, specifier: string) => `__import(${JSON.stringify(specifier)})`,
+    )
     .replace(/^([ \t]*)export\s+(?=(?:async\s+)?(?:const|let|var|function|class)\b)/gm, "$1")
     .replace(/^[ \t]*export\s*\{[^}]*\}\s*;?[ \t]*$/gm, "");
 }
@@ -91,7 +100,7 @@ export interface RunResult {
   failure?: string;
 }
 
-export interface RunScope {
+interface RunScope {
   modules: Record<string, unknown>;
   /** Names bound in the snippet's scope: `db`, `database`, `sql`. */
   globals: Record<string, unknown>;
@@ -138,8 +147,16 @@ export async function runSnippet(compiled: string, scope: RunScope): Promise<Run
     return found;
   };
 
-  const names = [...Object.keys(scope.globals), "console", "__require"];
-  const values = [...Object.values(scope.globals), printer, require];
+  const dynamicImport = (specifier: string): Promise<unknown> => {
+    try {
+      return Promise.resolve(require(specifier));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+
+  const names = [...Object.keys(scope.globals), "console", "__require", "__import"];
+  const values = [...Object.values(scope.globals), printer, require, dynamicImport];
   const started = performance.now();
   try {
     const returned = await new AsyncFunction(...names, toRunnableBody(compiled))(...values);

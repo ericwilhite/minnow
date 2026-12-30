@@ -6,7 +6,7 @@ import { OutputArena } from "../exec/kernels/vectors.js";
 import { Pool } from "../exec/spill-pool.js";
 import { expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore } from "./storage-core.js";
 // A chunked/prepaid grant is not one request per buffer. Inject at the actual
 // constructor's admission/suballocation boundaries, retaining the original fault positions.
 const constructorFault = vi.hoisted(() => ({ active: false }));
@@ -35,7 +35,7 @@ const sql = `SELECT ('{"n":1e1000,"z":2.00}'::jsonb -> $1::text)::text AS n`;
 it.each(["append", "read", "close"] as const)(
   "settles JSON phase files and credit after %s failure",
   async (operation) => {
-    const core = await new StorageCore().open(),
+    const core = await spooledCore().open(),
       governor = new Governor(32 << 20),
       fault = new Error("injected JSON " + operation);
     let hit = false;
@@ -101,7 +101,7 @@ async function allocationFault(
   at: number,
   boundary: "all" | "grant" = "all",
 ): Promise<AllocationKind> {
-  const core = await new StorageCore().open(),
+  const core = await spooledCore().open(),
     governor = new Governor(32 << 20),
     fault = new Error("injected JSON allocation");
   let hit: AllocationKind | undefined,
@@ -225,7 +225,7 @@ it.each(seedsFor("next-jsonb-allocation-faults", [0xb6ea, 0xb6eb]))(
 );
 
 it("reports actual JSON checkpoint writes and restore passes", async () => {
-  const core = await new StorageCore().open();
+  const core = await spooledCore().open();
   let written = 0;
   const create = core.spill.create.bind(core.spill);
   const spy = vi.spyOn(core.spill, "create").mockImplementation(async (id) => {

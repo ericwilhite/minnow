@@ -1,8 +1,8 @@
 /**
  * Owner inspection (`describeCatalog`, `EXPLAIN`) in read-only transactions reports the session's
- * snapshot pin by identity, so a hold two sessions keep counts once (#77 r3 review finding 2).
+ * snapshot pin by identity, so a hold two sessions keep counts once.
  *
- * Law (#71 r6, memory/README.md "Knots": pins several statements share are counted once;
+ * Law (memory/README.md "Knots": pins several statements share are counted once;
  * `StatementHoldings`: an engine statement reports its snapshots by identity, never a figure).
  * As a figure (`pinned`), two inspections keeping one 11 MiB hold counted it twice: 22 + 0.5 over
  * the cap where 11 + 0.5 + 0.5 fits, and the younger one was refused (`["served", "53200"]`).

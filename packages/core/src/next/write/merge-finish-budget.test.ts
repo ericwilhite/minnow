@@ -45,8 +45,8 @@ for (const seed of seedsFor("next-write-merge-finish-budget", [0xb5f1]))
             : null;
           if (pressure) reach.reach("other minimum held");
           // Long keys reach the real 896 KiB split boundary with a compact input. Three
-          // independent encoder contexts reproduce the review's live private-grant footprint;
-          // the separate two-reader probe retains its repeated nine-byte, 19M-row workload.
+          // independent encoder contexts cover the live private-grant footprint;
+          // the separate two-reader test retains its repeated nine-byte, 19M-row workload.
           const perBlock = Math.floor((BLOCK_BYTES - 2) / (width + 14));
           const rows =
             (Math.ceil(DEFAULT_MERGE_POLICY.splitBytes / (width + 2)) + 2 + extra) * perBlock;

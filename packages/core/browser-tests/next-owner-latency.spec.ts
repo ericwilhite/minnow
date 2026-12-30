@@ -3,10 +3,10 @@ import { r6Policy, validateLatencySample } from "../src/next/testing/r6-policy.j
 import { test } from "./fixtures.js";
 
 /**
- * The cross-tab point-read latency lane (ruling R6): warm prepared point reads from one tab
+ * The cross-tab point-read latency suite (r6-acceptance): warm prepared point reads from one tab
  * against the owner in another, uncontended and beside an analytic load in the owner (stand-in
  * `SELECT spin($1)`, which works in 4 ms slices with a task yield between them, as the executor's
- * driver must, R16.4). Timed per request, from the call to its resolution, on cross-origin isolated
+ * driver must). Timed per request, from the call to its resolution, on cross-origin isolated
  * pages (fine timers). The engines are the stand-ins: owner-side work is the server's and the
  * stand-ins', not the real executor's. `baseline` is a bare round trip to the broker SharedWorker
  * under the same conditions: what the platform costs before this protocol adds anything.

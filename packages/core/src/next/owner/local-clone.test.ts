@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach, LOCAL_CLONE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { localClone } from "./local-clone.js";
+import { localClone, refuseSharedView } from "./local-clone.js";
 
 /** `ArrayBuffer.prototype.detached` (ES2024; the project's lib is older). */
 function detached(buffer: ArrayBufferLike): boolean {
@@ -287,4 +287,269 @@ describe("localClone", () => {
     expect(copy.list[0]).toBe(copy);
     expect(copy).not.toBe(node);
   });
+
+  // The one deliberate difference from structuredClone (local-clone.ts module comment): shared
+  // memory would stay shared through the copy, so the protocol refuses it on every path.
+  // The internal slots must decide rather than `view.buffer` or `Symbol.toStringTag`, both of
+  // which a caller can override on the instance.
+  it("refuses shared memory whatever a view's own buffer, the buffer's tag or its prototype claim", () => {
+    const refusal = /does not accept SharedArrayBuffer/u;
+    const shadowBuffer = <T extends ArrayBufferView>(view: T): T =>
+      Object.defineProperty(view, "buffer", { get: () => new ArrayBuffer(8) });
+    const variants: ReadonlyArray<readonly [string, () => unknown]> = [
+      ["a Uint8Array with an own buffer getter", () => shadowBuffer(new Uint8Array(sab(), 2, 4))],
+      [
+        "a whole-buffer Int32Array with own buffer, byteOffset and length",
+        () =>
+          Object.defineProperties(new Int32Array(sab()), {
+            buffer: { get: () => new ArrayBuffer(16) },
+            byteOffset: { value: 0 },
+            length: { value: 4 },
+          }),
+      ],
+      ["a DataView with an own buffer getter", () => shadowBuffer(new DataView(sab()))],
+      [
+        "a SharedArrayBuffer tagged ArrayBuffer",
+        () => Object.defineProperty(sab(), Symbol.toStringTag, { value: "ArrayBuffer" }),
+      ],
+      [
+        "a SharedArrayBuffer with ArrayBuffer.prototype",
+        () => Object.setPrototypeOf(sab(), ArrayBuffer.prototype) as unknown,
+      ],
+      [
+        "a SharedArrayBuffer with ArrayBuffer.prototype and its tag",
+        () =>
+          Object.defineProperty(
+            Object.setPrototypeOf(sab(), ArrayBuffer.prototype) as object,
+            Symbol.toStringTag,
+            { value: "ArrayBuffer" },
+          ),
+      ],
+      [
+        "a SharedArrayBuffer with Object.prototype",
+        () => Object.setPrototypeOf(sab(), Object.prototype) as unknown,
+      ],
+      [
+        "a SharedArrayBuffer with no prototype",
+        () => Object.setPrototypeOf(sab(), null) as unknown,
+      ],
+      [
+        "a view of one with Object.prototype",
+        () => Object.setPrototypeOf(new Uint8Array(sab()), Object.prototype) as unknown,
+      ],
+    ];
+    for (const [label, make] of variants) {
+      expect(() => refuseSharedView(make()), label).toThrow(refusal);
+      for (const wrap of [
+        (value: unknown) => value,
+        (value: unknown) => ({ nested: [{ deep: value }] }),
+        // Left to structuredClone by the walk: checked on the clone.
+        (value: unknown) => new Map([["k", value]]),
+      ]) {
+        let failure: unknown = null;
+        try {
+          localClone(wrap(make()));
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, label).toBeInstanceOf(TypeError);
+        expect((failure as Error).message, label).toMatch(refusal);
+      }
+    }
+    // The other way round: private memory that claims a shared buffer is private, and is copied
+    // from the memory it really views.
+    const real = Uint8Array.of(1, 2, 3, 4);
+    const claiming = Object.defineProperty(real.subarray(1, 3), "buffer", {
+      get: () => new SharedArrayBuffer(8),
+    });
+    expect(() => {
+      refuseSharedView(claiming);
+    }).not.toThrow();
+    const copied = localClone({ claiming }).claiming;
+    expect(copied).toEqual(Uint8Array.of(2, 3));
+    expect(copied.buffer).toBeInstanceOf(ArrayBuffer);
+  });
+
+  // Every buffer is identified by its internal slots, whatever its own keys or prototype: a
+  // SharedArrayBuffer given `null` or `Object.prototype` and an own key must not copy as
+  // `{ a: 1 }`, and one given `Date.prototype` must not throw "not a Date object".
+  it("refuses a SharedArrayBuffer given a plain or Date prototype, own keys or not", () => {
+    const refusal = /does not accept SharedArrayBuffer/u;
+    const disguise = (proto: object | null, keys: Record<string, unknown>) =>
+      Object.assign(Object.setPrototypeOf(sab(), proto) as object, keys);
+    const variants: ReadonlyArray<readonly [string, () => unknown]> = [
+      ["null prototype and { a: 1 }", () => disguise(null, { a: 1 })],
+      ["Object.prototype and { a: 1 }", () => disguise(Object.prototype, { a: 1 })],
+      ["Date.prototype", () => disguise(Date.prototype, {})],
+      ["Date.prototype and { a: 1 }", () => disguise(Date.prototype, { a: 1 })],
+      // `length` and an iterator take the throwing brand checks instead of the probe.
+      ["null prototype and { length: 4 }", () => disguise(null, { length: 4 })],
+      [
+        "Object.prototype and { length: 2 ** 40 }",
+        () => disguise(Object.prototype, { length: 2 ** 40 }),
+      ],
+      [
+        "null prototype and an own Symbol.iterator",
+        () =>
+          Object.defineProperty(disguise(null, { a: 1 }), Symbol.iterator, {
+            value: () => [][Symbol.iterator](),
+          }),
+      ],
+    ];
+    for (const [label, make] of variants) {
+      for (const wrap of [
+        (value: unknown) => value,
+        (value: unknown) => ({ nested: [{ deep: value }] }),
+        (value: unknown) => [1, value],
+      ]) {
+        const moving = new Uint8Array([7]);
+        let failure: unknown = null;
+        try {
+          localClone({ moving, value: wrap(make()) }, [moving.buffer]);
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure, label).toBeInstanceOf(TypeError);
+        expect((failure as Error).message, label).toMatch(refusal);
+        expect(detached(moving.buffer), label).toBe(false);
+      }
+    }
+  });
+
+  it("copies a private ArrayBuffer given a plain or Date prototype as structuredClone does", () => {
+    const disguised = (proto: object | null) =>
+      Object.assign(Object.setPrototypeOf(Uint8Array.of(1, 2, 3).buffer, proto) as object, {
+        a: 1,
+      });
+    for (const proto of [null, Object.prototype, Date.prototype]) {
+      const copy = localClone({ value: disguised(proto) }).value;
+      // structuredClone reads the slots: an ArrayBuffer with ArrayBuffer.prototype and its bytes.
+      expect(copy).toBeInstanceOf(ArrayBuffer);
+      expect([...new Uint8Array(copy as unknown as ArrayBuffer)]).toEqual([1, 2, 3]);
+      expect(copy).toEqual(structuredClone(disguised(proto)));
+    }
+    // A detached one is refused as structuredClone refuses it.
+    const gone = new ArrayBuffer(4);
+    structuredClone(gone, { transfer: [gone] });
+    expect(() => localClone({ value: Object.setPrototypeOf(gone, null) as unknown })).toThrow(
+      expect.objectContaining({ name: "DataCloneError" }),
+    );
+    // Plain objects with `length` or an iterator, and objects given Date.prototype, still copy.
+    expect(localClone({ length: 3, a: [1] })).toEqual({ length: 3, a: [1] });
+    // The buffer probe runs no caller code: a `length` getter runs once (the copy's read) and a
+    // symbol-keyed iterator getter never (symbol keys are not copied).
+    const reads = { length: 0, iterator: 0 };
+    const watched = Object.defineProperty(
+      {
+        get length() {
+          reads.length++;
+          return 2;
+        },
+      },
+      Symbol.iterator,
+      {
+        get() {
+          reads.iterator++;
+          return undefined;
+        },
+      },
+    );
+    expect(localClone({ watched })).toEqual({ watched: { length: 2 } });
+    const iterable = Object.defineProperty(Object.create(null) as object, Symbol.iterator, {
+      get() {
+        reads.iterator++;
+        return undefined;
+      },
+    });
+    expect(Object.keys(localClone({ iterable }).iterable)).toEqual([]);
+    expect(reads).toEqual({ length: 1, iterator: 0 });
+    const notADate = Object.assign(Object.create(Date.prototype) as object, { a: 1 });
+    expect(localClone({ notADate })).toEqual(structuredClone({ notADate }));
+    expect(localClone(new Date(5))).toEqual(new Date(5));
+  });
+
+  it("refuses a SharedArrayBuffer or a view of one anywhere, before anything moves", () => {
+    const shared = new SharedArrayBuffer(16);
+    const refusal = /does not accept SharedArrayBuffer/u;
+    for (const value of [
+      shared,
+      new Uint8Array(shared),
+      new Int32Array(shared, 4, 2),
+      new DataView(shared),
+      { nested: [{ deep: new Float64Array(shared) }] },
+      [1, "a", new BigInt64Array(shared)],
+      // Values the walk leaves to structuredClone: checked on the clone.
+      new Map([["k", new Uint8Array(shared)]]),
+      new Set([shared]),
+    ]) {
+      // structuredClone keeps the memory shared, which is what the protocol cannot allow.
+      expect(() => localClone(value)).toThrow(TypeError);
+      expect(() => localClone(value)).toThrow(refusal);
+    }
+    // An Error's own extra fields are not cloned (structuredClone keeps name, message, stack and
+    // cause), so nothing shared survives into its copy.
+    expect(
+      (
+        localClone(Object.assign(new Error("boom"), { payload: new Uint8Array(shared) })) as {
+          payload?: unknown;
+        }
+      ).payload,
+    ).toBeUndefined();
+    // A refused walk detaches nothing it was asked to move.
+    const moving = new Uint8Array([1, 2, 3]);
+    expect(() => localClone({ moving, shared: new Uint8Array(shared) }, [moving.buffer])).toThrow(
+      refusal,
+    );
+    expect(detached(moving.buffer)).toBe(false);
+    // The caller's memory stays as it was and private buffers still copy.
+    expect(new Uint8Array(shared)[0]).toBe(0);
+    const copy = localClone({ plain: Uint8Array.of(4) });
+    expect(copy.plain).toEqual(Uint8Array.of(4));
+  });
+
+  it("defines own properties even when Object.prototype has a setter or read-only property", () => {
+    Object.defineProperty(Object.prototype, "cloneSetterTest", {
+      set() {
+        throw new Error("prototype setter invoked");
+      },
+      configurable: true,
+    });
+    try {
+      const cloned = localClone({
+        cloneSetterTest: 1,
+        nested: { cloneSetterTest: "x", obj: { cloneSetterTest: true } },
+      });
+      expect(cloned).toEqual({
+        cloneSetterTest: 1,
+        nested: { cloneSetterTest: "x", obj: { cloneSetterTest: true } },
+      });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).cloneSetterTest;
+    }
+
+    Object.defineProperty(Object.prototype, "cloneReadOnlyTest", {
+      value: 1,
+      writable: false,
+      configurable: true,
+    });
+    try {
+      const cloned = localClone({
+        cloneReadOnlyTest: 5,
+        nested: { cloneReadOnlyTest: { cloneReadOnlyTest: 6 } },
+      });
+      expect(cloned).toEqual({
+        cloneReadOnlyTest: 5,
+        nested: { cloneReadOnlyTest: { cloneReadOnlyTest: 6 } },
+      });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).cloneReadOnlyTest;
+    }
+  });
 });
+
+/** A fresh SharedArrayBuffer with recognizable bytes. */
+function sab(): SharedArrayBuffer {
+  const buffer = new SharedArrayBuffer(16);
+  new Uint8Array(buffer).set([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  return buffer;
+}

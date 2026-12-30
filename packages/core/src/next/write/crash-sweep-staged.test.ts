@@ -1,5 +1,5 @@
 /**
- * The exhaustive crash sweep over large transactions (review B3-p2a-1): crash-sweep.test.ts's
+ * The exhaustive crash sweep over large transactions: crash-sweep.test.ts's
  * staged scenario (staging, commit, fold) crashed at every physical step. It is one of the sweep's
  * longest cases, in a file of its own only so a parallel runner can start it beside the others.
  *

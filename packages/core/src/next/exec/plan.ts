@@ -1,6 +1,11 @@
-import { compileFastPoint, tryFastPoint } from "./fast-point.js";
+import {
+  compileFastInitPlan,
+  compileFastPoint,
+  tryFastInitPlanSync,
+  tryFastPoint,
+} from "./fast-point.js";
 import { resultFrameMetadataBytes } from "./result-sink.js";
-import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { MODIFY_TARGET_SET_BYTES, targetSetRoom, tracksTargets } from "./modify-target-set.js";
 import { BatchInputSource, batchInputMinimumBytes, checkInputTypes } from "./batch-input.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
@@ -13,7 +18,6 @@ import {
   indexMetadata,
   indexFetchTarget,
   INDEX_KEY_FIXED_SLACK,
-  SMALL_INDEX_IN_KEYS,
 } from "./index-access.js";
 import {
   UpsertWriter,
@@ -22,14 +26,9 @@ import {
   upsertMetadata,
   upsertWorkspace,
 } from "./modify-upsert.js";
-import {
-  MergeWriter,
-  MergeExpressions,
-  mergeMetadata,
-  mergeWorkspace,
-  mergeHooksFor,
-} from "./modify-merge.js";
-import { runTruncate } from "./modify-truncate.js";
+import { MergeWriter, MergeExpressions, mergeMetadata, mergeWorkspace } from "./modify-merge.js";
+import { rowHooksFor } from "./row-hooks.js";
+import { clearTable, runTruncate } from "./modify-truncate.js";
 import {
   ReturningWriter,
   returningShape,
@@ -37,6 +36,7 @@ import {
   MODIFY_ROWS,
 } from "./modify-returning.js";
 import {
+  directModifyHandoff,
   MODIFY_SPOOL_BATCH_BYTES,
   MODIFY_SPOOL_RETURN_BATCH_BYTES,
   ModifySpool,
@@ -49,7 +49,34 @@ import {
   expressionInputBytes,
   projectedInputBytes,
   sourceValueBytes,
+  type InputSizes,
 } from "./input-size-plan.js";
+import {
+  chooseExpansion,
+  expansionDeliveredBytes,
+  expansionMinimumBytes,
+  expansionProgressBytes,
+  expansionQuickBytes,
+  expansionReserve,
+  expansionStepBytes,
+  expansionTightens,
+  tightenExpansion,
+  makesValues,
+  widensValues,
+  expansionSites,
+  sitesUnderAggregates,
+  type ExpansionReserve,
+} from "./expansion.js";
+import {
+  captureTableStamps,
+  hasPlanSizingObserver,
+  isPlanSizingCacheEnabled,
+  matchTableStamps,
+  notifyPlanSizingObserver,
+  putBoundedSizingEntry,
+  type SizingSpace,
+  type TableStamp,
+} from "./plan-sizing-cache.js";
 import { KeyLayout } from "./join-keys.js";
 import { byteArrayGroupKey } from "./agg/json-array-key.js";
 import {
@@ -66,23 +93,52 @@ import {
   isJsonAggregate,
 } from "./agg/json.js";
 import {
-  RecursiveOperator,
-  recursiveLayout,
-  validateRecursive,
-  compileRecursiveStep,
+  childrenOf,
+  Recursion,
+  recursesOverWideValues,
+  recursiveStep,
+  relay,
+  type RecursiveStep,
 } from "./recursive.js";
+import { RowSet } from "./row-set.js";
+import { WorkQueue, workLayout } from "./work-queue.js";
+import {
+  canDirectJoinLookup,
+  canDirectUniqueJoin,
+  DirectJoinLookup,
+  DirectUniqueJoin,
+  findDirectJoinIndex,
+  JoinLookup,
+  lookupMinimumBytes,
+  lookupScan,
+  lookupSide,
+  recursionLookupLimits,
+} from "./join-lookup.js";
 import type { JoinCheckpoint } from "./join-checkpoint.js";
 import type { WindowCheckpoint } from "./window-checkpoint.js";
 import { SeriesOperator } from "./series.js";
-import { rankingBounds } from "./window-topk-plan.js";
+import { JsonRowsOperator, jsonRowsDemand } from "./json-rows.js";
+import { rankingBounds, resolveRankingBound, type RankingBound } from "./window-topk-plan.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 /** Immutable pipeline recipes; every execution instantiates its own operators and kernels. */
 import type { MaybePromise } from "../access/key-index.js";
 import { columnsRead } from "../ir/columns-read.js";
-import type { Bound, PhysicalPlan, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
+import type {
+  Bound,
+  IndexBound,
+  OrderedPage,
+  PhysicalPlan,
+  Rel,
+  ScalarExpr,
+  SortKey,
+  WindowFrameBound,
+} from "../ir/ir.js";
+import { FEW_LOOKUP_KEYS, LOOKUP_BATCH_ROWS } from "../ir/costs.js";
 import { ResultSink, resultRowStepBytes } from "./result-sink.js";
 import { aggregateProgressLayout, simpleAggregateType } from "./agg/parameter-copies.js";
 import { packAggregateInputs } from "./agg/input-layout.js";
+import { aggregateSetOperations } from "./set-operations.js";
 import { outputCopyLayout, checkpointDeliveryCopies } from "./output-copies.js";
 import {
   ExceptOperator,
@@ -94,15 +150,27 @@ import { UnionAllOperator, unionAllMinimumBytes, type UnionAllCheckpoint } from 
 import {
   readValue,
   boundSource,
+  boundSpan,
+  LEAST_INTERVAL_BYTES,
   trackSizing,
   type ReadSource,
   type ReadBound,
+  NO_ALLOCATION,
+  readsEveryColumn,
 } from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
-import { batchTargetFor, MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import { deterministicAdmissionError } from "../memory-values.js";
+import {
+  batchTargetFor,
+  MemoryAdmissionError,
+  type Grant,
+  type MemoryGovernor,
+} from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import {
   RowExpressionHost,
+  KeyStepCharge,
+  StepCharge,
   allocatableFree,
   ensureRowExpressionHost,
   grantGrow,
@@ -120,15 +188,33 @@ import {
   jsonExpression,
   expandingJsonExpression,
   nativeTextExpression,
+  runsInFrame,
+  slicedJsonInspect,
 } from "../ir/json-expression.js";
+import { operandsOf } from "../ir/operands.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { samePhysicalType, type PhysicalType } from "../types.js";
-import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import { layoutOf, samePhysicalType, type PhysicalType } from "../types.js";
+import {
+  BATCH_ROWS,
+  dataBytes,
+  type Batch,
+  type FlatVector,
+  type Selection,
+  type Vector,
+} from "../vector/vector.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { int64At } from "../vector/int64.js";
-import { HybridAggregateOperator, closeHybridPhase, type HybridPhase } from "./agg/hybrid.js";
+import {
+  HybridAggregateOperator,
+  chargeFixedPass,
+  closeHybridPhase,
+  type HybridPhase,
+  HYBRID_IO_BYTES,
+  LEAST_HYBRID_IO_BYTES,
+} from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
+import { scratchBytes } from "../page/select.js";
 import { acquirePhasePool } from "./phase-pool.js";
 import { AggregateOperator, type AggregateOptions } from "./agg/aggregate.js";
 import {
@@ -148,21 +234,13 @@ import { probeDictionaryGroups } from "./agg/dictionary-probe.js";
 import { starDictionaryShape, type StarDictionaryShape } from "./star-shape.js";
 import {
   starBound,
+  starParameterFootprint,
   starPrimaryKeys,
   starPredicate,
   terminalStar,
   type StarBound,
 } from "./star-bound.js";
 import { StarDictionaryBooks } from "./star-dictionary.js";
-import { StarLookups } from "./join-star-lookups.js";
-import { starParameterFootprint } from "./join-star-parameters.js";
-
-import {
-  starLookupShape,
-  starLookupBound,
-  type StarLookupShape,
-  type StarLookupBound,
-} from "./join-star-shape.js";
 import { starColumns } from "./star-pipeline.js";
 import type { PartitionBounds } from "./agg/partition-probe.js";
 import {
@@ -178,7 +256,8 @@ import {
   OrderedSetOperator,
 } from "./agg/ordered-set.js";
 import { ExecutionError, UnsupportedPlanError } from "./errors.js";
-import { FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
+import { stackDepthError } from "../planning-error.js";
+import { conjuncts, FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
 import {
   HashJoin,
   hashJoinMinimumBytes,
@@ -186,6 +265,8 @@ import {
   type HashJoinSpec,
   type VectorPredicate,
 } from "./join.js";
+import { joinEitherOf } from "./join-either.js";
+import { joinRangeOf } from "./join-range.js";
 import {
   compileExpr,
   DeferredInitPlanError,
@@ -194,15 +275,44 @@ import {
   type CallResolver,
 } from "./kernels/compile.js";
 import { bindCall } from "./kernels/bindings.js";
-import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
-import { ReservedGrant } from "./admission.js";
+import {
+  ExpressionMemoryError,
+  OutputArena,
+  isValidSlot,
+  slotOf,
+  type Compiled,
+} from "./kernels/vectors.js";
+import { releaseIdle, ReservedGrant, returnIdleOnReclaim } from "./admission.js";
+import { growRequiredStep } from "./required-step.js";
 import { LimitOperator } from "./limit.js";
+import { numbersRows, RowOrdinalOperator, type RowCounter } from "./row-ordinal.js";
 import { nullParameter, integerParameterBytes } from "./parameters.js";
+import {
+  bindKeySlots,
+  fillKeySlots,
+  KeySlotTap,
+  keySetsOf,
+  keySlotBytes,
+  type KeySlotSource,
+} from "./key-slots.js";
+import { rowsBudget, runCtePlan } from "./cte-rows.js";
+import { runPageAttempt } from "./page-attempt.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
-import { runInitPlan, type QueryRuntime, type Program, type OperatorIdentity } from "./run.js";
+import {
+  QueryRuntime,
+  runInitPlan,
+  throwExpressionAdmissionError,
+  type Program,
+  type ExpressionEnvelope,
+  type OperatorIdentity,
+  type OperatorInputs,
+} from "./run.js";
+import { operatorInputs, operatorsOver } from "./operator-inputs.js";
 import { lateSortShape, type LateSortShape } from "./late-sort.js";
+import { collectTopNConstProbes } from "../ir/can-raise.js";
+import { pagedTable, pageLocators } from "./ordered-page.js";
 import { LateFetchOperator, ORDINAL_TYPE } from "./late-fetch.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
@@ -215,9 +325,18 @@ import {
   remapWindowFunction,
   literalWindowAmount,
 } from "./window-input.js";
-import { TableScan, EncodedTableScan, memoryScanBufferBytes } from "./table-scan.js";
+import {
+  TableScan,
+  EncodedTableScan,
+  memoryScanBufferBytes,
+  columnsOf,
+  scanScratchBytes,
+  type ScanTopNHint,
+} from "./table-scan.js";
 import {
   orderedSort,
+  distinctColumns,
+  repeatColumns,
   indexMinimums,
   indexReadTarget,
   admittedIndexMinimums,
@@ -230,6 +349,7 @@ import {
   type WindowSegments,
 } from "./key-order.js";
 import { holdsAcrossAdmission, PreparationGovernor } from "./preparation.js";
+import { Turns } from "./turns.js";
 import {
   WindowOperator,
   windowMinimumBytes,
@@ -237,27 +357,102 @@ import {
   validateWindowSpec,
   type WindowFunctionSpec,
 } from "./window.js";
+import type { FrameBound } from "./window-frames.js";
+import { intervalSign, temporalKey } from "./window-interval.js";
 
 import { windowSuppliesOrder } from "./window-order.js";
 
-/** Retained rows choose a real byte target, not an asserted value-width bound. */
+/** Joins keep their full buffers while the plan's minimum is at most the room divided by this. */
+const FULL_JOIN_SHARE = 16;
+
+/** The most bytes a number of `type` takes as a decimal; null: its type sets no limit. */
+function declaredDecimalBytes(type: PhysicalType): number | null {
+  if (type.kind === "int32" || type.kind === "int64") return 32;
+  return type.kind === "decimal" && type.precision !== null ? 16 + type.precision : null;
+}
+
+/** Whether `expr` can allocate variable-width intermediate/output buffers at runtime. */
+function variableWidthExpr(expr: ScalarExpr): boolean {
+  const computed = expr.op !== "column" && expr.op !== "literal" && expr.op !== "param";
+  return (
+    runsInFrame(expr) ||
+    (computed && layoutOf(expr.type) === "varlen") ||
+    operandsOf(expr).some(variableWidthExpr)
+  );
+}
+
+/**
+ * A value of variable width in the target of a small table, whose real widths take a read to know.
+ * Most are far narrower. Wider ones split the at most `BATCH_ROWS` rows of the table into more
+ * batches, down to a row in each, which costs less than a reservation for wide rows in every plan
+ * over small tables. A row wider than the whole target has its room from the read bound
+ * (`ReadSource.fullTarget`), not from here.
+ */
+const ROOMY_VALUE_BYTES = 512;
+/** What a small table's scan may hold of `rows` rows: a batch of them all, and beside it each
+ * column's page decoder (a lane of floats, the rows compared after decoding, a dictionary's
+ * matches). */
+function smallTableBytes(rows: number, input: readonly PhysicalType[]): number {
+  const decoder = 8 * rows + scratchBytes(rows) + ((rows + 31) >>> 5) * 4;
+  return input.reduce(
+    (sum, type) =>
+      sum + decoder + rows * (layoutOf(type) === "varlen" ? ROOMY_VALUE_BYTES : dataBytes(type, 1)),
+    4096,
+  );
+}
+/** The smallest target of a scan whose plan has no room for the usual one. */
+const LEAST_BATCH_BYTES = 32 * 1024;
+/** The target of a table's scan whose batches are `smaller` times smaller than the usual ones. */
+function tableTarget(
+  runtime: QueryRuntime,
+  tableId: number,
+  input: readonly PhysicalType[],
+  smaller: number,
+): number {
+  const usual = batchTargetFor(runtime.sizingBytes, 4),
+    stored = runtime.storedRows(tableId),
+    target =
+      smaller > 1
+        ? Math.min(usual, Math.max(LEAST_BATCH_BYTES, Math.floor(usual / smaller)))
+        : usual;
+  return stored !== null && stored < BATCH_ROWS
+    ? Math.min(target, smallTableBytes(stored, input))
+    : target;
+}
+/** What the filter of a scan decodes a stored group's pages into, for each column that it reads.
+ * It is held until the group ends (`ChunkReader.select`). */
+const filterDecoderBytes = (columns: number, groupRows: number): number =>
+  groupRows === 0
+    ? 0
+    : columns * (scratchBytes(Math.min(4096, groupRows)) + 4 * Math.ceil(groupRows / 32));
+/** Retained rows choose a real byte target, not an asserted value-width bound. That target is an
+ * estimate and may split a batch in two, so a source kept without need (`fullBatches`) reads its
+ * ordinary batches. Any other table takes no more than the rows it holds need: a scan of a few
+ * rows needs no whole batch. */
 function sourceTarget(
   runtime: QueryRuntime,
   tableId: number,
   input: readonly PhysicalType[],
 ): number {
   const rows = runtime.residentSourceRows(tableId),
-    cap = runtime.sizingBytes;
-  return rows === null ? batchTargetFor(cap, 4) : indexReadTarget(input, cap, rows);
+    cap = runtime.sizingBytes,
+    target = tableTarget(runtime, tableId, input, runtime.smallerBatches);
+  return rows === null || runtime.fullBatches
+    ? target
+    : Math.min(target, indexReadTarget(input, cap, rows));
 }
 type Stop = () => boolean;
+/** `context` for a stage whose rows go to a consumer that is done once any of `stops` is. */
+const untilStopped = (context: CompileContext, stops: readonly Stop[]): CompileContext =>
+  stops.length === 0 ? context : { ...context, stopped: () => stops.some((stop) => stop()) };
 type Recipe = (
   runtime: QueryRuntime,
   sink: Operator,
   stops: readonly Stop[],
   rowsNeeded?: () => number,
 ) => MaybePromise<void>;
-type Setup<T> = (context: CompileContext, grant: Grant) => T;
+/** `retire` closes the operator's buffers and grant before its pipeline ends. */
+type Setup<T> = (context: CompileContext, grant: Grant, retire: () => void) => T;
 const EMPTY: Batch = { length: 1, columns: [], selection: null };
 const DISCARD: Operator = {
   push: (_batch, transfer) => {
@@ -300,6 +495,9 @@ class Resources {
     this.#releaseClose = grant instanceof ReservedGrant ? grant.holdClose() : undefined;
     this.arena = new OutputArena(
       {
+        get allocated() {
+          return grant.allocated;
+        },
         allocate: (bytes) => grant.allocate(bytes),
         free: (bytes) => {
           if (grant.held !== 0) grant.free(bytes);
@@ -399,6 +597,44 @@ function arrayQuantifiedCacheBytes(
   return total;
 }
 
+/** The NULLs a plan's expressions are measured with, made once: a plan has many expressions. */
+const measuredParameters = new WeakMap<object, readonly FlatVector[]>();
+
+/** The least read-ahead window that saves reads. */
+const LEAST_WINDOW_BYTES = 1024 * 1024;
+/** The cursor of each governor that has the least window although its share of the cap is less. */
+const leastWindowOf = new WeakMap<MemoryGovernor, QueryRuntime>();
+
+/** Whether `runtime` has, or now takes, its governor's one least window; the first to ask
+ * keeps it until it ends. */
+function takesLeastWindow(runtime: QueryRuntime): boolean {
+  const { governor } = runtime.request;
+  const holder = leastWindowOf.get(governor);
+  if (holder !== undefined) return holder === runtime;
+  runtime.dispose(() => {
+    leastWindowOf.delete(governor);
+  });
+  leastWindowOf.set(governor, runtime);
+  return true;
+}
+function nullParameters(plan: {
+  readonly parameters: PhysicalPlan["parameters"];
+}): readonly FlatVector[] {
+  let slots = measuredParameters.get(plan);
+  if (slots === undefined) {
+    // One NULL per type: a statement can have tens of thousands of parameters.
+    const byType = new Map<string, FlatVector>();
+    slots = plan.parameters.map((type) => {
+      const key = JSON.stringify(type);
+      const known = byType.get(key) ?? nullParameter(type);
+      byType.set(key, known);
+      return known;
+    });
+    measuredParameters.set(plan, slots);
+  }
+  return slots;
+}
+
 /** Validate kernels with small compiler scratch, never constructing breaker pools or grants.
  * Kernel buffers are affine in capacity at multiples of 32 (validity words and power-of-two
  * decimal scratch included). Two small probes retain the fixed term and measure the per-row
@@ -428,7 +664,7 @@ export function measureCompilerBuffers<T>(
         {
           arena,
           input,
-          params: { slots: plan.parameters.map(nullParameter) },
+          params: { slots: nullParameters(plan) },
           resolveCall: plan.resolveCall,
           measuring: true,
         },
@@ -438,6 +674,8 @@ export function measureCompilerBuffers<T>(
       dispose(value);
       return retained;
     } catch (error) {
+      const tooDeep = stackDepthError(error);
+      if (tooDeep) throw tooDeep;
       if (error instanceof TypeError || error instanceof RangeError)
         throw new UnsupportedPlanError(error.message, { construct });
       throw error;
@@ -473,6 +711,9 @@ class BoundedGrant implements Grant {
   get loaned(): number {
     return this.#target.loaned;
   }
+  get lendable(): number | undefined {
+    return this.#target.lendable;
+  }
   allocate(bytes: number): boolean {
     return this.#target.allocated + bytes <= this.#minimum && this.#target.allocate(bytes);
   }
@@ -486,9 +727,9 @@ class BoundedGrant implements Grant {
     if (this.#target.makeRoom === undefined) return Promise.resolve(false);
     return this.#target.makeRoom(bytes, signal);
   }
-  reclaimRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
     if (this.#target.reclaimRoom === undefined) return Promise.resolve(false);
-    return this.#target.reclaimRoom(bytes, signal);
+    return this.#target.reclaimRoom(bytes, signal, required);
   }
   release(bytes: number): void {
     this.#target.release(bytes);
@@ -526,10 +767,7 @@ function instantiate<T>(
       configurePlanFtsArena(runtime, resources.arena);
       runtime.dispose(() => resources.close());
       // Fixed buffers remain charged. Only unused holdings can be surrendered to another admission.
-      grant.onReclaimRequest(() => {
-        const free = grant.held - grant.allocated - grant.loaned;
-        if (free > 0) grant.release(free);
-      });
+      returnIdleOnReclaim(grant);
       return runtime.resource(
         () => {
           const value = setup(
@@ -548,6 +786,7 @@ function instantiate<T>(
               recordSequenceLsn: (lsn) => runtime.recordSequenceLsn(lsn),
             },
             grant,
+            () => void resources.close(),
           );
           return use(value);
         },
@@ -566,10 +805,14 @@ function requireModifyRuntime(runtime: QueryRuntime, rel: Extract<Rel, { op: "mo
     rules === undefined ? statementRuleReach(statement.catalog, rel.tableId, rel) : null;
   if (
     (rules?.requiresTriggers ?? reach?.triggers ?? false) &&
-    !(rel.kind === "merge" && mergeHooksFor(statement) !== undefined)
+    statement.firesTriggers !== true &&
+    rowHooksFor(statement) === undefined
   )
     throw new UnsupportedPlanError("trigger firing requires its admitted native runtime");
-  if (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false)
+  if (
+    (rules?.requiresReferentialRuntime ?? reach?.unsupportedReferentialActions ?? false) &&
+    statement.runsReferentialActions !== true
+  )
     throw new UnsupportedPlanError("referential action requires its admitted native runtime");
 }
 
@@ -602,6 +845,7 @@ function retryInitPlan(
 
 function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   let pending: Promise<void> | null = null;
   return {
     get reclassifiesTransfers() {
@@ -611,6 +855,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
       runtime.readBoundary();
       profile.rowsOut += batch.selection?.count ?? batch.length;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       pending = null;
       try {
         return sink.push(batch, transfer);
@@ -646,6 +891,7 @@ function counted(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): 
 
 function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operator): Operator {
   const profile = runtime.profile(rel);
+  const room = runtime.countsResult === rel.id ? runtime.request.resultRoom : undefined;
   const base = counted(runtime, rel, sink);
   const output: Operator & ScanPageConsumer = {
     get pageConsumer() {
@@ -662,6 +908,7 @@ function countedPages(runtime: QueryRuntime, rel: OperatorIdentity, sink: Operat
       runtime.readBoundary();
       profile.rowsOut += count;
       profile.batchesOut++;
+      room?.expects?.(profile.rowsOut);
       const consumer = sink.pageConsumer;
       if (!consumer) throw new Error("Page consumer changed after preflight");
       return consumer.consumePages(columns, rows, count, columnsMap);
@@ -718,7 +965,11 @@ function order(keys: readonly SortKey[], indexes: readonly number[]): SortColumn
   }));
 }
 
-/** A compiled join condition observes original left ++ right positions, excluding hidden keys. */
+/**
+ * A compiled join condition observes original left ++ right positions, excluding hidden keys. As in
+ * a filter, each conjunct sees only the pairs the ones before it hold for: a NULL ends a pair like
+ * a FALSE, though not inside an AND. With `threeValued`, the condition is one value instead.
+ */
 function condition(
   expr: ScalarExpr | null,
   context: CompileContext,
@@ -729,13 +980,18 @@ function condition(
     readonly host?: RowExpressionHost | null | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly capBytes?: number | undefined;
+    readonly onRefuse?: ((bytes: number) => never) | undefined;
+    readonly threeValued?: boolean;
   },
 ): VectorPredicate | null {
   if (expr === null) return null;
-  const host = jsonExpression(expr)
-    ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
-    : null;
-  const compiled = compileExpr(expr, context);
+  const host =
+    options?.host ??
+    (jsonExpression(expr) || slicedJsonInspect(expr)
+      ? ensureRowExpressionHost(context.arena, { signal: options?.signal })
+      : null);
+  const parts = options?.threeValued === true ? [expr] : conjuncts(expr);
+  const terms = parts.map((part) => compileExpr(part, context));
   const cols: Vector[] = [];
   const projected: { length: number; selection: Selection | null; columns: Vector[] } = {
     length: 0,
@@ -743,14 +999,20 @@ function condition(
     columns: cols,
   };
   const one: Selection = { rows: new Uint16Array(1), count: 1 };
-  const select = (batch: Batch, out: Selection, unknown: boolean): Selection => {
+  /** Narrows `sel` into `out`, which may be the same selection. */
+  const select = (
+    compiled: Compiled,
+    batch: Batch,
+    sel: Selection | null,
+    out: Selection,
+    unknown: boolean,
+  ): Selection => {
     for (let c = 0; c < left; c++) cols[c] = at(batch.columns, c);
     for (let c = 0; c < right; c++) cols[left + c] = at(batch.columns, extendedLeft + c);
     projected.length = batch.length;
-    projected.selection = batch.selection;
+    projected.selection = sel;
     try {
-      const vector = compiled.evaluate(projected, batch.selection);
-      const sel = batch.selection;
+      const vector = compiled.evaluate(projected, sel);
       const n = sel !== null ? sel.count : batch.length;
       const target = out.rows;
       let count = 0;
@@ -839,11 +1101,11 @@ function condition(
     } catch (error) {
       if (!(error instanceof ExpressionMemoryError) || host === null) throw error;
       context.arena.retireVarlen();
-      const n = batch.selection?.count ?? batch.length;
+      const n = sel?.count ?? batch.length;
       let count = 0;
       for (let k = 0; k < n; k++) {
         options?.signal?.throwIfAborted();
-        const row = batch.selection?.rows[k] ?? k;
+        const row = sel?.rows[k] ?? k;
         one.rows[0] = row;
         projected.selection = one;
         try {
@@ -855,6 +1117,7 @@ function condition(
         } catch (rowError) {
           if (rowError instanceof ExpressionMemoryError) {
             const need = Math.max(rowError.bytes, host.consumeDenied());
+            if (options?.onRefuse !== undefined) options.onRefuse(need);
             throw new MemoryAdmissionError("join predicate", need, options?.capBytes ?? 0);
           }
           throw rowError;
@@ -868,11 +1131,19 @@ function condition(
       if (host !== null) context.arena.retireVarlen();
     }
   };
+  const run = (batch: Batch, out: Selection, unknown: boolean): Selection => {
+    let from = batch.selection;
+    for (const term of terms) {
+      from = select(term, batch, from, out, unknown);
+      if (from.count === 0) break;
+    }
+    return out;
+  };
   return {
     expr,
     leftColumns: left,
-    filter: (batch, out) => select(batch, out, false),
-    unknown: (batch, out) => select(batch, out, true),
+    filter: (batch, out) => run(batch, out, false),
+    ...(terms.length > 1 ? {} : { unknown: (batch, out) => run(batch, out, true) }),
   };
 }
 
@@ -880,6 +1151,7 @@ function setupWindow(
   rel: Extract<Rel, { op: "window" }>,
   input: readonly PhysicalType[],
   scalarAmounts: boolean,
+  initSlots: ReadonlySet<number>,
 ) {
   const amounts = rel.functions.map((call) =>
     scalarAmounts ? literalWindowAmount(call.args[call.fn === "ntile" ? 0 : 1]) : undefined,
@@ -896,8 +1168,21 @@ function setupWindow(
     }),
   );
   const keys = keyProjection(input, exprs);
-  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] =>
-    rel.functions.map((call, index) => {
+  const functions = (context: CompileContext, validating: boolean): WindowFunctionSpec[] => {
+    const lazy = (expr: ScalarExpr) => {
+      const compiled = compileExpr(expr, context);
+      const plain = !exprContainsVolatile(expr);
+      // A volatile expression runs once: whatever subquery it reads is run before it.
+      const reads = plain ? [] : [...initSlots].filter((slot) => readsSlot(expr, slot));
+      const value = (batch: Batch): Vector => {
+        for (const slot of reads)
+          if (context.params.pendingInitSlots?.has(slot) === true)
+            throw new DeferredInitPlanError(slot);
+        return compiled.evaluate(batch, batch.selection);
+      };
+      return { plain, value };
+    };
+    return rel.functions.map((call, index) => {
       const args = positions[index] ?? [];
       const arg =
         call.fn === "ntile" ? null : args[0] === undefined ? null : at(keys.indexes, args[0]);
@@ -909,26 +1194,45 @@ function setupWindow(
         (call.fn === "lag" || call.fn === "lead") &&
         offset !== undefined &&
         scalarAmount === undefined
-          ? compileExpr(offset, context)
+          ? lazy(offset)
           : null;
       const lazyDefault =
-        fallback !== undefined && fallback.op !== "literal" && fallback.op !== "param"
-          ? compileExpr(fallback, context)
+        fallback !== undefined &&
+        fallback.op !== "literal" &&
+        (fallback.op !== "param" || initSlots.has(fallback.slot))
+          ? lazy(fallback)
           : null;
-      const scalar = (expr: ScalarExpr | null): number | null => {
-        if (expr === null) return null;
-        if (expr.op !== "literal" && expr.op !== "param")
-          throw new UnsupportedPlanError("a row-dependent window frame offset", {
+      const frameBound = (bound: WindowFrameBound): FrameBound => {
+        const expr = bound.offset;
+        if (expr?.type.kind !== "interval") return { kind: bound.kind, offset: scalar(expr) };
+        const compiled = compileExpr(expr, context);
+        if (validating) return { kind: bound.kind, offset: 0 };
+        const [flat, at] = slotOf(compiled.evaluate(EMPTY, null), 0);
+        if (!isValidSlot(flat, at) || flat.data.layout !== "interval")
+          return { kind: bound.kind, offset: null };
+        const interval = {
+          months: flat.data.months[at] ?? 0,
+          days: flat.data.days[at] ?? 0,
+          micros: int64At(flat.data.micros, at),
+        };
+        const key = temporalKey(rel.orderBy[0]?.expr.type);
+        if (key === null)
+          throw new UnsupportedPlanError("an INTERVAL frame offset over this key", {
             construct: "window",
           });
+        return { kind: bound.kind, offset: intervalSign(interval, key), interval };
+      };
+      const scalar = (expr: ScalarExpr | null): number | null => {
+        if (expr === null) return null;
         if (!["int32", "int64", "float32", "float64"].includes(expr.type.kind))
           throw new UnsupportedPlanError("a non-numeric window frame offset", {
             construct: "window",
           });
         const range = call.frame?.unit === "range";
-        // B7 represents RANGE offsets as doubles. A parameter might require more than 53 bits;
-        // refuse that capability at prepare rather than discovering it after reading input.
-        if (range && expr.type.kind === "int64" && expr.op === "param")
+        // Window RANGE execution represents RANGE offsets as doubles. A parameter might require
+        // more than 53 bits; refuse that capability at prepare rather than discovering it after
+        // reading input.
+        if (range && expr.type.kind === "int64" && expr.op !== "literal")
           throw new UnsupportedPlanError("an int64 RANGE offset parameter", {
             construct: "window",
           });
@@ -962,7 +1266,10 @@ function setupWindow(
         arg,
         type: call.type,
         ...(lazyOffset !== null
-          ? { offsetValue: (batch: Batch) => lazyOffset.evaluate(batch, batch.selection) }
+          ? {
+              offsetValue: lazyOffset.value,
+              ...(lazyOffset.plain ? { plainOffset: true as const } : {}),
+            }
           : amountAt === undefined
             ? {}
             : amountAt === -1 && scalarAmount !== undefined
@@ -970,7 +1277,10 @@ function setupWindow(
               : { amount: { column: at(keys.indexes, amountAt) } }),
         ...(lazyDefault === null
           ? {}
-          : { defaultValue: (batch: Batch) => lazyDefault.evaluate(batch, batch.selection) }),
+          : {
+              defaultValue: lazyDefault.value,
+              ...(lazyDefault.plain ? { plainDefault: true as const } : {}),
+            }),
         fallback:
           fallback === undefined || lazyDefault !== null
             ? null
@@ -982,15 +1292,15 @@ function setupWindow(
             ? null
             : {
                 ...call.frame,
-                start: { kind: call.frame.start.kind, offset: scalar(call.frame.start.offset) },
-                end: { kind: call.frame.end.kind, offset: scalar(call.frame.end.offset) },
+                start: frameBound(call.frame.start),
+                end: frameBound(call.frame.end),
               },
       };
     });
+  };
   return { ...keys, functions, orderBy: order(rel.orderBy, keys.indexes) };
 }
 
-/** Compile capability checks and recipes, never retaining a mutable kernel instance. */
 /** Follow only row-preserving direct key projections; filters/joins/computed keys keep hashing. */
 function domainSource(rel: Extract<Rel, { op: "aggregate" }>) {
   const group = rel.groupBy[0];
@@ -1084,44 +1394,41 @@ function resolveSafeFloatAvgs(
 }
 
 export interface CompileOptions {
+  /** False disables fast-point and fast-initPlan shortcuts as a differential test control. */
+  readonly fastPoint?: boolean;
   /** False retains logical aggregate key copies for admission regression controls. */
   readonly aggregateInputPacking?: boolean;
   /** False retains ordinary TEXT producers for star-join diagnostic controls. */
   readonly starDictionary?: boolean;
-  /** False retains all three resident native star joins for diagnostic controls. */
-  readonly starLookups?: boolean;
   /** Diagnostic control for bounded sole rank/row_number windows. */
   readonly windowTopK?: boolean;
   /** Parent control for the resident full numeric columnar sort. */
   readonly columnarSort?: boolean;
-  readonly sortOwnership?: boolean;
-  readonly sortDictionaries?: boolean;
-  readonly sortCompression?: boolean;
   /** Keep the external ordered-set recipe for diagnostics. */
   readonly groupedPercentiles?: boolean;
   readonly lateSort?: boolean;
   /** True keeps the legacy unbounded diagnostic cursor recipe as a benchmark control. */
   readonly keyOrder?: boolean;
-  readonly lateFetchOnce?: boolean;
-  readonly groupTopN?: boolean;
   readonly groupedDistinctBitmap?: boolean;
   readonly scalarByteDistinct?: boolean;
   readonly groupedUpdateFusion?: boolean;
-  /** False retains independent AVG states as a benchmark control. */
-  readonly packedAverages?: boolean;
-  /** False retains independent integer states as a benchmark control. */
-  readonly packedIntegers?: boolean;
-  readonly typedLayout?: boolean;
   /** False retains per-row dictionary MIN/MAX updates as a benchmark control. */
   readonly batchDictionaryMinMax?: boolean;
   /** False retains the general hash recipe as a benchmark control. */
   readonly domainCountSum?: boolean;
-  /** Parent control for the aggregation memory-progress benchmark only. */
-  readonly aggregationProgress?: boolean;
-  /** False retains the original window inputs for component/query benchmark controls. */
-  readonly windowInputDeduplication?: boolean;
-  /** Parent control for literal-amount gather benchmarks. */
-  readonly windowScalarArguments?: boolean;
+  /**
+   * How expanding expressions run (exec/expansion.ts). Unset: chosen for each execution.
+   * `direct` and `spooled` compile only that plan.
+   */
+  readonly expansion?: "direct" | "spooled";
+}
+interface RecipeOptions extends CompileOptions {
+  /** The controls as given: each init plan chooses for itself. */
+  readonly controls: CompileOptions;
+  /** A direct plan's other plan, for an execution whose cap cannot hold the direct one (resolved lazily). */
+  readonly spooled?: () => Program | null;
+  /** The sites a spooled plan still runs as batches (exec/expansion.ts `sitesUnderAggregates`). */
+  readonly directSites?: ReadonlySet<number>;
 }
 // Page capability is selected at the aggregate recipe, then propagated only
 // through its proved direct-column projections. No ordinary scan/project
@@ -1169,14 +1476,171 @@ function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boole
   );
 }
 
+interface CachedPlanSizing<TChoice> {
+  readonly sizingBytes: number;
+  readonly capBytes: number;
+  readonly reserveBytes: number;
+  readonly outputBuffers: boolean;
+  readonly retainUpFront: boolean;
+  readonly expansion: ExpansionReserve | null;
+  readonly expansionTightens: boolean;
+  readonly activeIds: readonly number[];
+  readonly fixedAdmissions: ReadonlyArray<{
+    readonly relId: number;
+    readonly minimum: number;
+    readonly loanSlots: number;
+  }>;
+  readonly demandEntries: ReadonlyArray<readonly [number, number]>;
+  readonly preRetainStamps: readonly TableStamp[];
+  readonly retainedTableIds: readonly number[];
+  readonly postRetainStamps: readonly TableStamp[];
+  readonly useProbeFirst: boolean;
+  readonly coarseValues: boolean;
+  readonly bounds: ReadonlyMap<number, ReadBound>;
+  readonly joinKeyColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly jsonGroupColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly resultColumnBytes: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly boundedSourceRows: ReadonlyMap<number, ReadonlyMap<number, number>>;
+  readonly resultCopyProgress: number | null;
+  readonly io: number;
+  readonly progress: number;
+  readonly documentsProgress: number;
+  readonly expansionProgress: number;
+  readonly operatorInputs: ReadonlyMap<number, OperatorInputs>;
+  readonly jsonWidth: number;
+  readonly preChoiceEntryMinimums: readonly number[];
+  readonly preChoiceEntryLoanSlots: readonly number[];
+  readonly aggregateChoices: ReadonlyMap<number, TChoice> | null;
+  readonly postChoiceEntryMinimums: readonly number[] | null;
+  readonly postChoiceEntryLoanSlots: readonly number[] | null;
+  readonly restored: number;
+  readonly hasMemorySegmentScan: boolean;
+}
+
+function sameExpansionReserve(a: ExpansionReserve | null, b: ExpansionReserve | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (
+    a.delivered !== b.delivered ||
+    a.besideSource !== b.besideSource ||
+    a.computes !== b.computes ||
+    a.rows.size !== b.rows.size
+  )
+    return false;
+  for (const [id, bytes] of a.rows) if (b.rows.get(id) !== bytes) return false;
+  return true;
+}
+
+function sameActiveIds(cached: readonly number[], active: ReadonlySet<number>): boolean {
+  if (cached.length !== active.size) return false;
+  for (const id of cached) if (!active.has(id)) return false;
+  return true;
+}
+
+function sameDemand(
+  cached: ReadonlyArray<readonly [number, number]>,
+  demand: ReadonlyMap<number, number>,
+): boolean {
+  if (cached.length !== demand.size) return false;
+  for (const [id, rows] of cached) if (demand.get(id) !== rows) return false;
+  return true;
+}
+
+function cloneNestedMap(
+  source: ReadonlyMap<number, ReadonlyMap<number, number>>,
+): Map<number, Map<number, number>> {
+  const copy = new Map<number, Map<number, number>>();
+  for (const [k, inner] of source) copy.set(k, new Map(inner));
+  return copy;
+}
+
+function restoreNestedMap(
+  target: Map<number, Map<number, number>>,
+  source: ReadonlyMap<number, ReadonlyMap<number, number>>,
+): void {
+  target.clear();
+  for (const [k, inner] of source) target.set(k, new Map(inner));
+}
+
 export function compilePlan(plan: PhysicalPlan, options: CompileOptions = {}): Program {
-  return compileRecipe(plan, options, false);
+  return compileExpansion(plan, options, false);
 }
 /** Private native body/root producer: retain the complete MODIFY descriptor for source
  * admission, but construct no writer, rules, RETURNING or statement-end continuation. */
 export function compileModificationInput(plan: PhysicalPlan): Program {
   if (plan.root.op !== "modify") throw new TypeError("Expected complete modification input");
-  return compileRecipe(plan, {}, true);
+  return compileExpansion(plan, {}, true);
+}
+/** Expanding expressions keep two plans; each execution picks one from its values' widths. */
+function compileExpansion(
+  plan: PhysicalPlan,
+  options: CompileOptions,
+  inputOnly: boolean,
+): Program {
+  const sites = options.expansion !== undefined || plan.volatile ? [] : expansionSites(plan.root);
+  const recipe = { ...options, controls: options };
+  const compile = (
+    expansion: "direct" | "spooled",
+    other: {
+      readonly spooled?: () => Program | null;
+      readonly directSites?: ReadonlySet<number>;
+    } = {},
+  ) => compileRecipe(plan, { ...recipe, expansion, ...other }, inputOnly);
+  // A phase's memory is sized from stored values, and a recursion's values grow with its levels.
+  if (options.expansion === undefined && !plan.volatile && recursesOverWideValues(plan.root)) {
+    try {
+      const direct = compile("direct");
+      return sites.length === 0 ? direct : chooseExpansion(plan, sites, direct, null);
+    } catch (error) {
+      // Some kernels exist only as a resumable phase.
+      if (!(error instanceof UnsupportedPlanError)) throw error;
+    }
+  }
+  if (sites.length === 0) return compileRecipe(plan, recipe, inputOnly);
+  let cachedSpooled:
+    { readonly program: Program | null; readonly error: UnsupportedPlanError | null } | undefined;
+  const resolveSpooledResult = () => {
+    if (cachedSpooled === undefined) {
+      try {
+        cachedSpooled = { program: compile("spooled"), error: null };
+      } catch (error) {
+        if (error instanceof UnsupportedPlanError) cachedSpooled = { program: null, error };
+        else throw error;
+      }
+    }
+    return cachedSpooled;
+  };
+  const resolveSpooled = (): Program | null => resolveSpooledResult().program;
+  let direct: Program;
+  try {
+    direct = compile("direct", { spooled: resolveSpooled });
+  } catch (error) {
+    if (!(error instanceof UnsupportedPlanError)) throw error;
+    // Some kernels exist only as a resumable phase; when both direct and spooled are
+    // unsupported, preserve the spooled plan's refusal message.
+    const spooled = resolveSpooledResult();
+    if (spooled.program !== null) return spooled.program;
+    throw spooled.error ?? error;
+  }
+  const inner = sitesUnderAggregates(plan.root, sites, isJsonAggregate);
+  if (inner.length === 0) return chooseExpansion(plan, sites, direct, resolveSpooled);
+  const directSites = new Set(inner.map((site) => site.id));
+  let cachedMixed: Program | null | undefined;
+  const resolveMixed = (): Program | null => {
+    if (cachedMixed === undefined) {
+      try {
+        cachedMixed = compile("spooled", { spooled: resolveSpooled, directSites });
+      } catch (error) {
+        if (error instanceof UnsupportedPlanError) cachedMixed = null;
+        else throw error;
+      }
+    }
+    return cachedMixed;
+  };
+  return chooseExpansion(plan, sites, direct, resolveSpooled, {
+    sites: inner,
+    program: resolveMixed,
+  });
 }
 interface FastConstantPlan {
   readonly batch: Batch;
@@ -1230,15 +1694,21 @@ function compileFastConstant(plan: PhysicalPlan): FastConstantPlan | null {
   return { batch: { length: 1, columns: vectors, selection: null }, resultBytes };
 }
 
-function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: boolean): Program {
+/** Compile capability checks and recipes, never retaining a mutable kernel instance. */
+function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: boolean): Program {
+  // Volatile plans always run the ordinary batch operators.
+  const allDirect = plan.volatile || options.expansion === "direct";
+  const isDirect = (rel: Rel): boolean => allDirect || options.directSites?.has(rel.id) === true;
+  if (!plan.volatile && options.expansion !== "spooled")
+    plan = { ...plan, root: aggregateSetOperations(plan.root) };
   if (options.aggregateInputPacking !== false)
     plan = { ...plan, root: packAggregateInputs(plan.root) };
-  const fastPoint = inputOnly ? null : compileFastPoint(plan);
+  const fastPoint = inputOnly || options.fastPoint === false ? null : compileFastPoint(plan);
   const fastConstant = inputOnly || fastPoint !== null ? null : compileFastConstant(plan);
   const windowBounds =
     options.windowTopK === false || plan.volatile
-      ? new Map<number, number>()
-      : rankingBounds(plan.root);
+      ? new Map<number, RankingBound>()
+      : rankingBounds(plan.root, plan.placeholderCount);
   const bindings = new Map<string, ReturnType<typeof bindCall>>();
   const resolveCall: CallResolver = (fn, args) => {
     const key = fn + JSON.stringify(args);
@@ -1255,8 +1725,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     plan.ftsParameters !== undefined && plan.ftsParameters.length > 0
       ? new Map(plan.ftsParameters.map((mapping) => [mapping.slot, mapping]))
       : null;
-  const compiledInitPlans = plan.initPlans.map((entry) => {
+  const keySlots = joinKeySlots(plan.root);
+  /** Bytes the scans and filters reading a key slot keep for its lookup table (`keySlotBytes`). */
+  const keySlotCache = (spec: ArrayQuantifiedCacheSpec, copies: number, cap: number): number =>
+    spec.paramSlots.filter((slot) => keySlots.has(slot)).length * 4 * copies * keySlotBytes(cap);
+  const compileInner = (entry: { readonly slot: number; readonly plan: Rel }) => {
     const referencedSet = new Set(collectRelParamSlots(entry.plan));
+    // A key slot that nothing reads after all still has a join that fills it.
+    for (const slot of joinKeySlots(entry.plan)) referencedSet.add(slot);
     if (ftsBySlot !== null) {
       for (const slot of [...referencedSet]) {
         const mapping = ftsBySlot.get(slot);
@@ -1299,14 +1775,68 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       catalogVersion: plan.catalogVersion,
       volatile: plan.volatile,
     };
+    const fastInitSpec = options.fastPoint === false ? null : compileFastInitPlan(subPlan);
     return {
       slot: entry.slot,
       originalRoot: entry.plan,
       plan: subPlan,
-      program: compilePlan(subPlan, options),
+      program: compilePlan(subPlan, options.controls),
       referencedSlots,
+      slotMap,
+      ...(fastInitSpec === null
+        ? {}
+        : {
+            tryFastScalar: (parent: QueryRuntime) =>
+              tryFastInitPlanSync(parent, subPlan, fastInitSpec, entry.slot, referencedSlots, true),
+          }),
+    };
+  };
+  const compiledInitPlans = plan.initPlans.map(compileInner);
+  const compiledAttempts = (plan.pageAttempts ?? []).map((entry) => {
+    const { attempt } = entry,
+      { slotMap, ...compiled } = compileInner(entry);
+    return {
+      ...compiled,
+      attempt: {
+        ...attempt,
+        limit: remapBoundSlot(attempt.limit, slotMap) ?? attempt.limit,
+        outerLimit: remapBoundSlot(attempt.outerLimit, slotMap) ?? attempt.outerLimit,
+      },
     };
   });
+  const compiledCtePlans = (plan.ctePlans ?? []).map(compileInner);
+  const ctePlanMap = new Map((plan.ctePlans ?? []).map((entry) => [entry.slot, entry.plan]));
+  type CteTableRel = Extract<Rel, { op: "scan" | "keyLookup" | "indexRange" | "fetch" }>;
+  const cteTableSources = new Map<number, CteTableRel>();
+  if (ctePlanMap.size > 0) {
+    const collectCteSources = (rel: Rel): void => {
+      if (
+        rel.op === "scan" ||
+        rel.op === "keyLookup" ||
+        rel.op === "indexRange" ||
+        rel.op === "fetch"
+      ) {
+        cteTableSources.set(rel.id, rel);
+      }
+      for (const child of childrenOf(rel)) collectCteSources(child);
+    };
+    for (const cteRel of ctePlanMap.values()) collectCteSources(cteRel);
+  }
+  const withCteSizes = (base: Omit<InputSizes, "cte">): InputSizes => {
+    if (ctePlanMap.size === 0) return base;
+    const wrap = (visited: ReadonlySet<number>): InputSizes => ({
+      ...base,
+      cte(slot, column, coefficient) {
+        const entry = ctePlanMap.get(slot);
+        if (entry === undefined || visited.has(slot)) return null;
+        const next = new Set(visited);
+        next.add(slot);
+        return columnInputBytes(entry, column, wrap(next), coefficient);
+      },
+    });
+    return wrap(new Set());
+  };
+  const initSlots = new Set(compiledInitPlans.map((init) => init.slot));
   const volatileInitSlots = new Set<number>();
   for (const init of compiledInitPlans) {
     if (relContainsVolatile(init.originalRoot, volatileInitSlots)) {
@@ -1327,42 +1857,40 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
    * parent projection, or a parent inner join that passes on its own demand plus its keys.
    */
   const joinOutputDemand = new Map<number, ReadonlySet<number>>();
-  /** Whether an inner/cross/left join's demand can narrow what it gathers and what its inputs supply. */
-  const prunable = (join: Extract<Rel, { op: "join" }>): boolean =>
-    (join.kind === "inner" || join.kind === "cross" || join.kind === "left") &&
-    join.residual === null &&
-    (join.filter ?? null) === null;
+  let jsonRowsRead: ReadonlyMap<number, ReadonlySet<number>> | null = null;
+  /** A semi, anti or mark join: its output is its left input's rows, and a flag. */
+  const existence = ({ kind }: Extract<Rel, { op: "join" }>): boolean =>
+    kind === "semi" || kind === "anti" || kind === "mark";
   /**
-   * Build store columns an inner join need not gather: key-only columns it added past the
-   * build input, and input columns its consumer never reads. Not for a residual, a filter or
-   * an outer/semi/mark join. A star rewrite changes column types only, never positions.
+   * Columns of both inputs (`left ++ right`) a join's condition reads, or null where nothing the
+   * join gathers can be left out: an outer join's, and one with a condition that also emits what
+   * it gathers. An existence join gathers pairs for its condition alone.
    */
-  const unusedBuildOf = (
-    join: Rel,
-    probeWidth: number,
-    buildWidth: number,
-    storeWidth: number,
-  ): { unusedBuild?: number[] } => {
-    if (join.op !== "join" || !prunable(join)) return {};
-    const read = joinOutputDemand.get(join.id);
-    const unused: number[] = [];
-    for (let c = 0; c < storeWidth; c++)
-      if (c >= buildWidth || (read !== undefined && !read.has(probeWidth + c))) unused.push(c);
-    return unused.length === 0 ? {} : { unusedBuild: unused };
+  const conditionColumns = (join: Extract<Rel, { op: "join" }>): ReadonlySet<number> | null => {
+    const condition = [join.residual, join.filter ?? null].filter((expr) => expr !== null);
+    if (existence(join)) return columnsRead(condition);
+    const narrow = join.kind === "inner" || join.kind === "cross" || join.kind === "left";
+    return narrow && condition.length === 0 ? new Set() : null;
   };
-  const unusedProbeOf = (
-    join: Rel,
-    probeWidth: number,
-    storeWidth: number,
-  ): { unusedProbe?: number[] } => {
-    if (join.op !== "join" || !prunable(join)) return {};
-    const read = joinOutputDemand.get(join.id);
-    const unused: number[] = [];
-    for (let c = 0; c < storeWidth; c++)
-      if (c >= probeWidth || (read !== undefined && !read.has(c))) unused.push(c);
-    return unused.length === 0 ? {} : { unusedProbe: unused };
+  /**
+   * Columns of one stored input (`from` in `left ++ right`, `width` columns) that a join need not
+   * gather: key-only columns it added past the input, and those nothing reads. A star rewrite
+   * changes column types only, never positions.
+   */
+  const unusedOf = (join: Rel, from: number, width: number, storeWidth: number): number[] => {
+    if (join.op !== "join") return [];
+    const condition = conditionColumns(join);
+    if (condition === null) return [];
+    const read = existence(join) ? condition : joinOutputDemand.get(join.id);
+    if (read === undefined && width >= storeWidth) return [];
+    const out: number[] = [];
+    for (let c = 0; c < storeWidth; c++) {
+      if (c >= width || (read !== undefined && !read.has(from + c))) out.push(c);
+    }
+    return out;
   };
   const compoundCopies = new Map<number, number>();
+  const rowCounters = new WeakMap<QueryRuntime, Map<number, RowCounter>>();
   const indexFetchOwners = new Set<number>();
   /** Dynamic `= ANY(...)` lookups whose optional sizing pass already proved selectivity overflow. */
   const arrayLookupOverflows = new WeakMap<QueryRuntime, Map<number, number>>();
@@ -1376,10 +1904,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       (rel.arrayKeys.op === "param" &&
         !runtime.params.pendingInitSlots?.has(rel.arrayKeys.slot) &&
         rel.arrayKeys.slot < plan.parameters.length));
+  /** Lookups of keys the query lists whose memory was sized for a scan in their place. */
+  const scannableLookups = new WeakMap<QueryRuntime, Set<number>>();
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
   const lookupSizing = new Map<
     number,
-    { rel: IndexRel; keyMinimum: (runtime: QueryRuntime) => number }
+    {
+      rel: IndexRel;
+      keyMinimum: (runtime: QueryRuntime) => number;
+      usesDeferredSlot: boolean;
+    }
   >();
   interface IndexWorkspace {
     identity: OperatorIdentity;
@@ -1393,19 +1927,43 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const indexKeyPlans = new Map<number, IndexWorkspace>();
   const indexActive = new WeakMap<QueryRuntime, ReadonlySet<number>>();
   // These producers are serial: join builds its right input before probing its
-  // left, and every wrapper completes its child before another producer starts.
-  // Replay, recursion, windows and volatile plans retain independent workspaces.
+  // left, and every wrapper completes its child before another producer starts. An
+  // aggregation reads its input to the end before it emits, and a later phase of it reads
+  // what it spilled, not the input again; the row counter only passes batches on.
+  // Recursion, buffering windows and volatile plans retain independent workspaces.
   const serialIndexes = (rel: Rel): boolean => {
     if (["scan", "values", "input", "keyLookup", "indexRange"].includes(rel.op)) return true;
     if (rel.op === "join") return serialIndexes(rel.left) && serialIndexes(rel.right);
     if (rel.op === "setOp")
       return rel.kind === "except" && rel.inputs.length === 2 && rel.inputs.every(serialIndexes);
-    if (["filter", "project", "sort", "limit", "modify"].includes(rel.op) && "input" in rel)
+    if (rel.op === "window") return numbersRows(rel) && serialIndexes(rel.input);
+    if (
+      ["filter", "project", "aggregate", "sort", "limit", "modify"].includes(rel.op) &&
+      "input" in rel
+    )
       return serialIndexes(rel.input);
     return false;
   };
   const shareIndexes = !plan.volatile && serialIndexes(plan.root);
   let sharedIndexWorkspace: IndexWorkspace | null = null;
+  /** Joins of a recursive step whose build side stays for the whole recursion. */
+  const recursiveJoins = new Map<
+    number,
+    { readonly rel: Extract<Rel, { op: "recursive" }>; readonly shape: RecursiveStep }
+  >();
+  /** Those of a step that runs once per level: opens the join, then runs every level. */
+  const keptJoinRecipes = new Map<
+    number,
+    (runtime: QueryRuntime, levels: () => MaybePromise<void>) => MaybePromise<void>
+  >();
+  const recursiveShares = new Map<number, { readonly owner: number; readonly columns: number }>();
+  /** The running recursions of an execution, by work table. */
+  const recursions = new WeakMap<QueryRuntime, Map<number, Recursion>>();
+  /** A kept join's build side for one key, by join (exec/join-lookup.ts). */
+  const recursiveLookups = new Map<number, Rel>();
+  /** Parameter slots past the plan's own, for the keys of those lookups. */
+  let localSlots = plan.parameters.length;
+  for (const { slot } of plan.initPlans) localSlots = Math.max(localSlots, slot + 1);
   const optionalIndexSorts = new Map<number, (runtime: QueryRuntime) => boolean>();
   const sortRows = new Map<
     number,
@@ -1432,6 +1990,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         ["text", "bytes", "json", "array", "enum", "decimal"].includes(type.kind),
       ).length,
     );
+  /** Operators that read one of their inputs to its end before the next. */
+  const inTurn = new Set<number>();
+  /** Non-recursive joins eligible for runtime probe-first batched index lookup. */
+  const probeFirstCandidates = new Set<number>();
+  /** Whether probe-first lookup is active for a given execution (off when memory is tight). */
+  const probeFirstActive = new WeakMap<QueryRuntime, boolean>();
   const fixed = (
     rel: OperatorIdentity,
     minimum: number | ((cap: number, runtime: QueryRuntime) => number),
@@ -1450,41 +2014,92 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const potentialHybridIds = new Set<number>();
   const fts = new FtsPlan(plan);
   const findIds = (rel: Rel): void => {
-    if (
-      !plan.volatile &&
-      options.aggregationProgress !== false &&
-      (rel.op === "aggregate" || rel.op === "distinct")
-    )
+    if (!plan.volatile && (rel.op === "aggregate" || rel.op === "distinct"))
       potentialHybridIds.add(rel.id);
     fts.inspect(rel);
     nextPhysicalId = Math.max(nextPhysicalId, rel.id + 1);
-    if (rel.op === "recursive") {
-      findIds(rel.base);
-      findIds(rel.step);
-    }
-    if ("input" in rel) findIds(rel.input);
-    if ("left" in rel) findIds(rel.left);
-    if ("right" in rel) findIds(rel.right);
-    if ("inputs" in rel) for (const input of rel.inputs) findIds(input);
+    for (const child of childrenOf(rel)) findIds(child);
   };
   findIds(plan.root);
   const readSources = new Map<number, ReadSource>();
-  const scanRecipes = new Map<number, Recipe>();
+  /** The table scans of the plan, and how many columns the filter of each reads. */
+  const scanFilterColumns = new Map<number, number>();
   const starPlanners = new Map<
     number,
     { shape: StarDictionaryShape; identity: OperatorIdentity }
   >();
   const starCompilers = new Map<number, number>();
+  /** The bytes that a join's compact buffers save (`HashJoinSpec.compact`). */
+  const compactSavings = new Map<number, number>();
   const starChoices = new WeakMap<
     QueryRuntime,
-    {
-      shape: StarDictionaryShape;
-      identity: OperatorIdentity;
-      bound: StarBound;
-      lookup?: { shape: StarLookupShape; bound: StarLookupBound };
-    }
+    { shape: StarDictionaryShape; identity: OperatorIdentity; bound: StarBound }
   >();
   const starBooks = new WeakMap<QueryRuntime, StarDictionaryBooks>();
+  const scanTopN = new WeakMap<QueryRuntime, Map<number, ScanTopNHint>>();
+  const withScanTopN = <T>(
+    runtime: QueryRuntime,
+    scanId: number,
+    hint: ScanTopNHint | null,
+    run: () => MaybePromise<T>,
+  ): MaybePromise<T> => {
+    if (hint === null) return run();
+    let map = scanTopN.get(runtime);
+    if (map === undefined) {
+      map = new Map<number, ScanTopNHint>();
+      scanTopN.set(runtime, map);
+    }
+    const prev = map.get(scanId);
+    map.set(scanId, hint);
+    const restore = (): void => {
+      if (prev === undefined) map.delete(scanId);
+      else map.set(scanId, prev);
+    };
+    try {
+      const res = run();
+      if (isPromise(res)) return res.finally(restore);
+      restore();
+      return res;
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  };
+  const topNScanTarget = (
+    rel: Extract<Rel, { op: "sort" }>,
+  ): {
+    readonly scanId: number;
+    readonly column: number;
+    readonly probes: readonly ScalarExpr[];
+  } | null => {
+    const first = rel.keys[0];
+    if (first?.expr.op !== "column") return null;
+    const probes: ScalarExpr[] = [];
+    const safe = (expr: ScalarExpr): boolean => collectTopNConstProbes(expr, initSlots, probes);
+    if (!rel.keys.every((key) => safe(key.expr))) return null;
+    let col = first.expr.index;
+    let cur: Rel = rel.input;
+    for (;;) {
+      if (cur.op === "project") {
+        if (!cur.exprs.every(safe)) return null;
+        const expr = cur.exprs[col];
+        if (expr?.op !== "column") return null;
+        col = expr.index;
+        cur = cur.input;
+      } else if (cur.op === "filter") {
+        if (!safe(cur.predicate)) return null;
+        cur = cur.input;
+      } else if (cur.op === "scan") {
+        if (cur.filter !== null && !safe(cur.filter)) return null;
+        if (col < 0 || col >= cur.columns.length) return null;
+        const field = cur.output[col];
+        if (field === undefined || !samePhysicalType(field.type, first.expr.type)) return null;
+        return { scanId: cur.id, column: col, probes };
+      } else {
+        return null;
+      }
+    }
+  };
   const starRel = (runtime: QueryRuntime, rel: Rel): Rel =>
     starChoices.get(runtime)?.shape.typed.get(rel.id) ?? rel;
   const jsonWorkspaces = new Map<number, number>();
@@ -1495,6 +2110,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   // fetch source keeps the logical column ordinals. Sizing walks the logical plan, so every
   // source column it names resolves there.
   const lateResultSources = new Map<number, number>();
+  const lateParamSorts: Array<Extract<Rel, { op: "sort" }>> = [];
   const sourceOf = (logical: number) => lateResultSources.get(logical) ?? logical;
   const ids = new Set<number>();
   // A terminal names-only projection forwards export ownership while retaining profile counts.
@@ -1520,10 +2136,44 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       shape: NonNullable<ReturnType<typeof dictionaryHashShape>>;
     }
   >();
-  const hybridIo = 2 << 20;
   type Cut =
     | { readonly kind: "aggregate"; readonly rel: number; readonly phase: HybridPhase }
     | { readonly kind: "json"; readonly rel: number; readonly phase: JsonPhase };
+  /** `ReadBound.progress` of the widest row the producer behind `cut` hands on; null: unknown. */
+  const restoredProgress = (cut: Cut): number | null => {
+    if (cut.kind === "json") return 4 * cut.phase.retainedBytes;
+    const aggregate = aggregatePlanners.get(cut.rel)?.rel;
+    const { columnBytes, callBytes } = cut.phase;
+    if (aggregate === undefined || columnBytes === undefined || callBytes === undefined)
+      return null;
+    let row = 0;
+    for (const key of aggregate.groupBy) {
+      const type = aggregate.input.output[key]?.type;
+      if (type === undefined) return null;
+      if (type.kind === "uuid") continue;
+      const bytes = declaredDecimalBytes(type) ?? columnBytes[key] ?? -1;
+      if (bytes < 0) return null;
+      row += bytes;
+    }
+    for (const [index, call] of aggregate.aggregates.entries()) {
+      // The rows still to come can make a longer value than any seen. An extreme of a column is as
+      // wide as its widest input, and a sum has at most 19 digits more than the numbers it adds.
+      const [arg] = call.args;
+      if (call.type.kind === "decimal") {
+        const bytes = arg === undefined ? null : declaredDecimalBytes(arg.type);
+        if (bytes === null || !["sum", "avg", "min", "max"].includes(call.fn)) return null;
+        row += bytes + 64;
+        continue;
+      }
+      if (!simpleAggregateType(call.type) && call.type.kind !== "uuid") return null;
+      if (call.type.kind === "text" || call.type.kind === "bytes") {
+        const bytes = arg?.op === "column" ? (columnBytes[arg.index] ?? -1) : -1;
+        if ((call.fn !== "min" && call.fn !== "max") || bytes < 0) return null;
+        row += Math.max(bytes, callBytes[index] ?? 0);
+      }
+    }
+    return 4 * row;
+  };
   const closePhase = (phase: HybridPhase | JsonPhase): Promise<void> =>
     "checkpoint" in phase ? closeHybridPhase(phase) : closeJsonPhase(phase);
   const jsonPlanners = new Map<number, number>();
@@ -1543,24 +2193,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const hybridDescendants = new Set<number>();
   const findPhases = (rel: Rel): { readonly json: boolean; readonly hybrid: boolean } => {
     let json =
-      (!plan.volatile &&
+      (!isDirect(rel) &&
         ((rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
           (rel.op === "filter" && expandingJsonExpression(rel.predicate)))) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
     let hybrid = potentialHybridIds.has(rel.id);
-    if ("input" in rel) {
-      const child = findPhases(rel.input);
-      json = child.json || json;
-      hybrid = child.hybrid || hybrid;
-    }
-    if ("left" in rel && "right" in rel) {
-      const left = findPhases(rel.left),
-        right = findPhases(rel.right);
-      json = left.json || right.json || json;
-      hybrid = left.hybrid || right.hybrid || hybrid;
-    }
-    if ("inputs" in rel)
-      for (const input of rel.inputs) {
+    // The arms of a recursion run again for each level, so no phase can be cut inside them
+    // (`phaseRetainingParents` stops there too).
+    if (rel.op !== "recursive")
+      for (const input of childrenOf(rel)) {
         const child = findPhases(input);
         json = child.json || json;
         hybrid = child.hybrid || hybrid;
@@ -1684,10 +2325,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const markPhases = (rel: Rel): void => {
     if (phaseParents.has(rel.id) && (rel.op === "aggregate" || rel.op === "distinct"))
       phaseCapable.add(rel.id);
-    if ("input" in rel) markPhases(rel.input);
-    if ("left" in rel) markPhases(rel.left);
-    if ("right" in rel) markPhases(rel.right);
-    if ("inputs" in rel) for (const input of rel.inputs) markPhases(input);
+    for (const child of childrenOf(rel)) markPhases(child);
   };
   markPhases(plan.root);
   const aggregatePlanners = new Map<
@@ -1716,7 +2354,68 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     terminalInput.exprs.every((expr, k) => expr.op === "column" && expr.index === k)
   )
     terminalInput = terminalInput.input;
+  /** The recipes of a kept join's index lookups, or null when it has none. */
+  const lookupRecipe = (rel: Extract<Rel, { op: "join" }>) => {
+    const { lookup } = rel,
+      scan = lookupScan(rel.right);
+    if (lookup === undefined || scan === null || plan.volatile) return null;
+    const slots = lookup.keys.map(() => localSlots++),
+      { side, found } = lookupSide(rel, slots, () => nextPhysicalId++),
+      find = prepare(side),
+      identity: OperatorIdentity = { id: nextPhysicalId++, op: "join", profileAs: rel },
+      minimum = lookupMinimumBytes(slots.length);
+    recursiveLookups.set(rel.id, side);
+    // Its keys have no value before the first level, so nothing narrows what a lookup may read.
+    lookupSizing.delete(found.id);
+    fixed(identity, minimum, rel.id);
+    return {
+      gate: (
+        runtime: QueryRuntime,
+        join: HashJoin,
+        build: Operator,
+        keys: { readonly indexes: readonly number[] },
+        whole: () => MaybePromise<void>,
+      ) =>
+        new JoinLookup({
+          join,
+          build,
+          whole,
+          keys: lookup.keys.map((key) => at(keys.indexes, key)),
+          admit: () => runtime.admit(`join#${String(identity.id)}`, minimum, true, identity),
+          limits: async (grant) =>
+            recursionLookupLimits((await runtime.table(scan.tableId, grant)).liveRowCount),
+          async find(key, sink) {
+            for (const [k, slot] of slots.entries()) runtime.setLocalParameter(slot, at(key, k));
+            const profile = runtime.profile(found),
+              before = profile.rowsOut;
+            await runtime.repeat(() => find(runtime, sink, []));
+            const rows = profile.rowsOut - before;
+            // They stand for the side's scan, which may never run.
+            runtime.profile(scan).rowsOut += rows;
+            return rows;
+          },
+        }),
+    };
+  };
   const prepare = (rel: Rel, pageScan = false): Recipe => {
+    const own = prepareOwn(rel, pageScan);
+    // Values that grow are computed in phases, whose order counts on each producer to run
+    // (`jsonFrontier`).
+    if (rel.op !== "project" || rel.attempt === undefined || jsonDescendants.has(rel.id))
+      return own;
+    const slot = rel.attempt;
+    return (runtime, downstream, stops, rowsNeeded) =>
+      then(runtime.pageRows(slot), (rows) =>
+        rows === null
+          ? own(runtime, downstream, stops, rowsNeeded)
+          : rows.read(
+              counted(runtime, rel, downstream),
+              () => stops.some((stop) => stop()),
+              runtime.signal,
+            ),
+      );
+  };
+  const prepareOwn = (rel: Rel, pageScan: boolean): Recipe => {
     if (rel.op === "sort" && !rel.withTies && windowSuppliesOrder(rel.input, rel.keys))
       rel = { ...rel, op: "limit" };
 
@@ -1736,12 +2435,22 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         }
         const child = prepare(rel.input);
         if (inputOnly && rel === plan.root) return child;
+        // A DELETE of every row drops the storage where nothing needs its rows (`clearTable`).
+        const orClear = (visit: Recipe): Recipe =>
+          rel.everyRow !== true
+            ? visit
+            : (runtime, downstream, stops) =>
+                then(clearTable(runtime, rel), (rows) => {
+                  if (rows === null) return visit(runtime, downstream, stops);
+                  runtime.counts.deleted += rows;
+                  return downstream.finish();
+                });
         if (
           rel.returning !== null ||
           rel.kind === "upsert" ||
           rel.kind === "merge" ||
           rel.usesRules ||
-          (rel.onRepeat === "first" && !rel.uniqueTargets)
+          tracksTargets(rel)
         ) {
           if (
             rel.returning !== null &&
@@ -1779,6 +2488,24 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               (operator) => operator.abort(undefined),
             );
           const hasReturning = rel.returning !== null;
+          const isDirectBatchInput = (node: Rel): boolean =>
+            node.op === "input" || (node.op === "project" && isDirectBatchInput(node.input));
+          const directBatchCandidate =
+            (rel.kind === "insert" || rel.kind === "upsert") &&
+            !hasReturning &&
+            rel.onRepeat !== "first" &&
+            plan.initPlans.length === 0 &&
+            isDirectBatchInput(rel.input);
+          const isDirectBatchModify = (runtime: QueryRuntime): boolean => {
+            if (!directBatchCandidate) return false;
+            const catalog = runtime.request.statement?.catalog;
+            if (catalog !== undefined) {
+              if (catalog.triggers.some((t) => t.tableId === rel.tableId)) return false;
+              const table = catalog.table(rel.tableId);
+              if (table?.foreignKeys.some((fk) => fk.parentTableId === rel.tableId)) return false;
+            }
+            return true;
+          };
           const poolBase =
             compiler +
             modifySpoolBytes(rel.input.output.length) +
@@ -1802,7 +2529,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             2 * (variableColumns(types(rel)) + variableColumns(types(rel.input))),
           );
           fixed(rel, (_cap, runtime) => minimum(runtime));
-          return (runtime, _downstream, stops) => {
+          return orClear((runtime, _downstream, stops) => {
             requireModifyRuntime(runtime, rel);
             if (rel.kind === "upsert") {
               const table = runtime.request.statement?.catalog.table(rel.tableId);
@@ -1818,7 +2545,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 )
               )
                 throw new UnsupportedPlanError(
-                  "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+                  "ON CONFLICT DO UPDATE that sets a column of the primary key or of the conflict key: change the key with an UPDATE",
                 );
             }
             return then(
@@ -1827,24 +2554,37 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 if (!(grant instanceof ReservedGrant))
                   throw new TypeError("RETURNING needs atomic phase admission");
                 const release = grant.holdClose();
-                grant.onReclaimRequest(() => {
-                  const idle = grant.held - grant.allocated - grant.loaned;
-                  if (idle > 0) grant.release(idle);
-                });
+                returnIdleOnReclaim(grant);
                 const pool = new Pool(new Charge(grant), poolMinimum(runtime));
-                const input = new ModifySpool(
-                  types(rel.input),
-                  grant,
-                  runtime.request.spill,
-                  runtime.request.queryId,
-                  runtime.signal,
-                  pool,
-                  2 +
-                    (2 * variableColumns(types(rel))) /
-                      Math.max(1, variableColumns(types(rel.input))) +
-                    (runtime.request.rowRules?.progressCopies() ?? 0) /
-                      Math.max(1, variableColumns(types(rel.input))),
-                );
+                const classifyModifyRefusal = (missing: number, available: number): never =>
+                  throwExpressionAdmissionError(
+                    runtime,
+                    grant,
+                    grant.label,
+                    missing,
+                    grant.allocated + missing,
+                    Math.max(0, missing - available),
+                    false,
+                    0,
+                    false,
+                  );
+                const direct = isDirectBatchModify(runtime);
+                const input = direct
+                  ? null
+                  : new ModifySpool(
+                      types(rel.input),
+                      grant,
+                      runtime.request.spill,
+                      runtime.request.queryId,
+                      runtime.signal,
+                      pool,
+                      2 +
+                        (2 * variableColumns(types(rel))) /
+                          Math.max(1, variableColumns(types(rel.input))) +
+                        (runtime.request.rowRules?.progressCopies() ?? 0) /
+                          Math.max(1, variableColumns(types(rel.input))),
+                      classifyModifyRefusal,
+                    );
                 const returned = hasReturning
                   ? new ModifySpool(
                       types(rel),
@@ -1854,12 +2594,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       runtime.signal,
                       pool,
                       2,
+                      classifyModifyRefusal,
+                      undefined,
+                      true,
                     )
                   : null;
                 const arena = new OutputArena(pool, MODIFY_ROWS);
                 const rowHost = new RowExpressionHost(arena, {
                   signal: runtime.signal,
                   grow: grantGrow(grant),
+                  onRefuse: classifyModifyRefusal,
                 });
                 const statement = runtime.request.statement;
                 const table = statement?.catalog.table(rel.tableId);
@@ -1881,6 +2625,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     runtime.request.spill,
                     runtime.request.queryId,
                     { pool, grant },
+                    targetSetRoom(runtime),
                   );
                   writer =
                     rel.kind === "upsert"
@@ -1929,7 +2674,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 } catch (error) {
                   return (async () => {
                     try {
-                      await input.close();
+                      await input?.close();
                       await returned?.close();
                     } finally {
                       arena.close();
@@ -1944,12 +2689,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     throw error;
                   })();
                 }
+                const handoff = input === null ? directModifyHandoff(writer) : null;
+                const spool = handoff?.spool ?? input;
+                const sink = handoff?.sink ?? input;
+                if (spool === null || sink === null)
+                  throw new TypeError("Missing modification sink");
                 let retired: Promise<void> | null = null,
                   closed: Promise<void> | null = null;
                 const retireInput = () =>
                   (retired ??= (async () => {
                     await writer.close();
-                    await input.close();
+                    await input?.close();
                     arena.close();
                   })());
                 const close = () =>
@@ -1969,19 +2719,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     }
                   })());
                 runtime.modification = {
-                  spool: input,
+                  spool,
                   writer,
                   ...(returned === null ? {} : { returned }),
                   retireInput,
                   close,
                 };
                 runtime.onAbort((reason) => writer.abort(reason));
-                return child(runtime, input, stops);
+                return child(runtime, sink, stops);
               },
             );
-          };
+          });
         }
-        return (runtime, downstream, stops) => {
+        return orClear((runtime, downstream, stops) => {
           requireModifyRuntime(runtime, rel);
           const statement = runtime.request.statement;
           if (statement === null) throw new TypeError("modify requires a statement");
@@ -2038,7 +2788,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           if (!spool) throw new TypeError("Missing modification input spool");
           if (spool === sink) runtime.dispose(() => pending?.catch(() => undefined));
           return child(runtime, spool, stops);
-        };
+        });
       }
       case "keyLookup":
       case "indexRange": {
@@ -2083,7 +2833,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         }
         const input = types(rel).slice(0, rel.columns.length);
         let compiler = 0;
-        for (const tuple of indexTuples(rel))
+        const measuredTuples =
+          rel.op === "keyLookup" && rel.fallbackRange !== undefined
+            ? [
+                ...indexTuples(rel),
+                ...(rel.fallbackRange.lower?.keys ? [rel.fallbackRange.lower.keys] : []),
+                ...(rel.fallbackRange.upper?.keys ? [rel.fallbackRange.upper.keys] : []),
+              ]
+            : indexTuples(rel);
+        for (const tuple of measuredTuples)
           compiler = Math.max(
             compiler,
             measureCompilerBuffers(
@@ -2128,19 +2886,28 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const keyBudget = (runtime: QueryRuntime): MaybePromise<Grant> => {
           const previous = group.grants.get(runtime);
           if (previous) return previous;
+          const label = `${keyIdentity.op}#${String(keyIdentity.id)}`;
+          const lasting = runtime.isLastingShare(label);
           const grant = runtime.admit(
-            `${keyIdentity.op}#${String(keyIdentity.id)}`,
+            label,
             keyMinimum(runtime.sizingBytes, runtime),
             true,
             keyIdentity,
           );
           group.grants.set(runtime, grant);
+          // One level of a recursion closes what it admitted itself (`QueryRuntime.repeat`), and the
+          // next takes its workspace again. A share of the reservation stays open and is used on.
+          if (!lasting)
+            runtime.dispose(() => {
+              group.grants.delete(runtime);
+            });
           return grant;
         };
         indexFetchOwners.add(rel.id);
         lookupSizing.set(rel.id, {
           rel,
           keyMinimum: (runtime) => keyMinimum(runtime.governor.capBytes, runtime),
+          usesDeferredSlot: collectRelParamSlots(rel).some((slot) => slot >= plan.placeholderCount),
         });
         const fullKeys = (runtime: QueryRuntime) => {
           const width = runtime.view.index(rel.tableId, rel.indexId).def.columnIds.length;
@@ -2151,23 +2918,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const trackLocators = (runtime: QueryRuntime) =>
           plan.root.op !== "modify" &&
           rel.op === "keyLookup" &&
-          (rel.arrayKeys !== undefined || rel.keys.length > SMALL_INDEX_IN_KEYS) &&
+          (rel.arrayKeys !== undefined || rel.keys.length > FEW_LOOKUP_KEYS) &&
           fullKeys(runtime);
         const minimum = (cap: number, runtime: QueryRuntime) =>
           BATCH_ROWS * 32 +
           32768 +
           indexFetchTarget(cap) +
           (trackLocators(runtime) ? MODIFY_TARGET_SET_BYTES : 0);
-        const dynamicArrayLookup = rel.op === "keyLookup" && rel.arrayKeys !== undefined;
+        const scanOnly = rel.scanOnly ?? [];
+        const read = [...input, ...scanOnly.map(({ type }) => type)];
         readSources.set(rel.id, {
           id: rel.id,
           tableId: rel.tableId,
-          columns: rel.columns,
-          types: input,
-          stagingBytes: memoryScanBufferBytes(input),
+          columns: [...rel.columns, ...scanOnly.map(({ id }) => id)],
+          types: read,
+          stagingBytes: memoryScanBufferBytes(read),
           windowBytes: 0,
           rows: null,
-          ...(dynamicArrayLookup ? {} : { batchRows: 1, selectedRow: true }),
         });
         fixed(rel, minimum, rel.id);
         const sort =
@@ -2208,68 +2975,159 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             () => stops.some((stop) => stop()),
             stops.length > 0,
             rowsNeeded,
-            dynamicArrayLookup
-              ? Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024)
-              : indexFetchTarget(runtime.sizingBytes),
+            Math.min(sourceTarget(runtime, rel.tableId, input), 512 * 1024),
             arrayLookupOverflows.get(runtime)?.get(rel.id),
             preprobedLocators,
+            scannableLookups.get(runtime)?.has(rel.id) === true,
+            rel.page !== undefined && rel.page.instead !== true
+              ? (table) => pageLocators(runtime, rel, table)
+              : undefined,
+            rel.page?.instead === true ? (table) => pagedTable(runtime, rel, table) : undefined,
           );
         };
       }
       case "recursive": {
-        validateRecursive(rel);
         const input = types(rel),
-          layout = recursiveLayout(input),
+          shape = recursiveStep(rel),
           base = prepare(rel.base);
-        const stepMinimum = measureCompilerBuffers(
-          compilation,
-          input,
-          BATCH_ROWS,
-          (context) => compileRecursiveStep(rel.step, context, DISCARD),
-          (operator) => operator.abort(undefined),
-        );
-        const minimum = stepMinimum + layout.metadata + layout.pool;
-        fixed(rel, minimum);
+        for (const id of shape.keptJoins) recursiveJoins.set(id, { rel, shape });
+        const step = prepare(rel.step);
+        const layout = workLayout(input),
+          seenMinimum = rel.all ? 0 : RowSet.minimumBytes(input);
+        // A queue and the UNION set each lend their own grant, so none waits for another.
+        const share = (minimum: number): OperatorIdentity => {
+          const identity: OperatorIdentity = {
+            id: nextPhysicalId++,
+            op: "recursive",
+            profileAs: rel,
+          };
+          fixed(identity, minimum, rel.id);
+          recursiveShares.set(identity.id, { owner: rel.id, columns: variableColumns(input) });
+          return identity;
+        };
+        const queues = [share(layout.minimum), share(layout.minimum)] as const,
+          members = rel.all ? null : share(seenMinimum);
+        fixed(rel, Recursion.BYTES);
+        const admit = (runtime: QueryRuntime, identity: OperatorIdentity, minimum: number) =>
+          runtime.admit(`${identity.op}#${String(identity.id)}`, minimum, true, identity);
+        // Kept joins open once around the levels (exec/recursive.ts); a streaming step opens
+        // them itself, because it runs once.
+        const opened = (runtime: QueryRuntime, body: () => MaybePromise<void>) =>
+          shape.streaming
+            ? body()
+            : [...shape.keptJoins].reduceRight<() => MaybePromise<void>>(
+                (inner, id) => () => {
+                  const open = keptJoinRecipes.get(id);
+                  if (open === undefined) throw new TypeError("missing kept join recipe");
+                  return open(runtime, inner);
+                },
+                body,
+              )();
         return (runtime, downstream, stops, rowsNeeded) =>
           instantiate(
             runtime,
             rel,
             input,
-            minimum,
+            Recursion.BYTES,
             BATCH_ROWS,
-            (context, grant) =>
-              new RecursiveOperator(
-                rel,
-                context,
-                {
-                  grant,
-                  spill: runtime.request.spill,
-                  queryId: runtime.request.queryId,
-                  signal: runtime.signal,
-                  stopped: () => stops.some((stop) => stop()),
-                  ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+            (_, grant) => grant,
+            async () => {
+              const out = counted(runtime, rel, downstream),
+                live = recursions.get(runtime) ?? new Map<number, Recursion>();
+              recursions.set(runtime, live);
+              const levelBytes = Math.floor(runtime.governor.capBytes / 8);
+              let recursion: Recursion | null = null;
+              const check = () => {
+                  if (recursion === null) runtime.signal.throwIfAborted();
+                  else recursion.check();
                 },
-                counted(runtime, rel, downstream),
-                (node, sink) => counted(runtime, node, sink),
-              ),
-            (operator) => {
-              runtime.onAbort((reason) => operator.abort(reason));
-              runtime.dispose(() => operator.closed);
-              return (async () => {
-                try {
-                  await base(runtime, operator.base, stops, rowsNeeded);
-                  const profile = runtime.profile(rel);
-                  profile.spilledBytes = operator.profile.spilledBytes;
-                  profile.spillPasses = operator.profile.spillPasses;
-                } catch (error) {
-                  operator.abort(error);
-                  await operator.closed.catch(() => undefined);
-                  throw error;
+                pace = () => recursion?.pace() ?? null;
+              const open: WorkQueue[] = [];
+              let seen: RowSet | null = null;
+              try {
+                for (const [index, identity] of queues.entries())
+                  open.push(
+                    new WorkQueue(input, index, {
+                      grant: await admit(runtime, identity, layout.minimum),
+                      spill: runtime.request.spill,
+                      queryId: runtime.request.queryId,
+                      signal: runtime.signal,
+                      budget: { bytes: levelBytes },
+                      check,
+                      pace,
+                    }),
+                  );
+                if (members !== null) {
+                  const grant = await admit(runtime, members, seenMinimum);
+                  seen = new RowSet(
+                    input,
+                    grant,
+                    seenMinimum,
+                    (bytes) =>
+                      throwExpressionAdmissionError(
+                        runtime,
+                        grant,
+                        "recursive UNION rows",
+                        bytes,
+                        bytes,
+                        Math.max(0, bytes - grant.held),
+                        true,
+                      ),
+                    runtime.signal,
+                  );
                 }
-              })();
+                const running = (recursion = new Recursion(
+                  {
+                    streaming: shape.streaming,
+                    queues: [at(open, 0), at(open, 1)],
+                    seen,
+                    signal: runtime.signal,
+                    stopped: () => stops.some((stop) => stop()),
+                    ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+                  },
+                  out,
+                ));
+                live.set(rel.workTable, running);
+                runtime.onAbort((reason) => running.abort(reason));
+                await base(runtime, running.base, stops, rowsNeeded);
+                if (!running.ended())
+                  await opened(runtime, () =>
+                    running.run(() =>
+                      shape.streaming
+                        ? step(runtime, running.step, stops)
+                        : runtime.repeat(() => step(runtime, running.step, stops)),
+                    ),
+                  );
+                const profile = runtime.profile(rel);
+                profile.spilledBytes += running.profile.spilledBytes;
+                profile.spillPasses += running.profile.spillPasses;
+                await out.finish();
+              } catch (error) {
+                recursion?.abort(error);
+                throw error;
+              } finally {
+                live.delete(rel.workTable);
+                seen?.close();
+                await Promise.all(open.map((queue) => queue.close()));
+              }
             },
           );
       }
+      case "workTableScan":
+        return (runtime, downstream) => {
+          const recursion = recursions.get(runtime)?.get(rel.workTable);
+          if (recursion === undefined) throw new TypeError("work table outside its recursion");
+          return recursion.scan(counted(runtime, rel, downstream));
+        };
+      case "cteScan":
+        return (runtime, downstream, stops) =>
+          then(runtime.cteRows(rel.slot), (rows) =>
+            rows.read(
+              counted(runtime, rel, downstream),
+              () => stops.some((stop) => stop()),
+              runtime.signal,
+            ),
+          );
       case "series": {
         const input = types(rel.input),
           child = prepare(rel.input);
@@ -2295,6 +3153,39 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             BATCH_ROWS,
             (context) =>
               setup(context, counted(runtime, rel, downstream), {
+                signal: runtime.signal,
+                stopped: () => stops.some((stop) => stop()),
+                ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+              }),
+            (operator) => {
+              runtime.onAbort((reason) => operator.abort(reason));
+              runtime.dispose(() => operator.closed);
+              return then(child(runtime, operator, stops), () => undefined);
+            },
+          );
+      }
+      case "jsonRows": {
+        const child = prepare(rel.input);
+        const demand = (jsonRowsRead ??= jsonRowsDemand(plan.root)).get(rel.id);
+        const minimum = measureCompilerBuffers(
+          compilation,
+          [],
+          BATCH_ROWS,
+          (context) => new JsonRowsOperator(rel, context.arena, DISCARD, { demand }),
+          (operator) => operator.abort(undefined),
+        );
+        fixed(rel, Math.max(4096, minimum));
+        return (runtime, downstream, stops, rowsNeeded) =>
+          instantiate(
+            runtime,
+            rel,
+            [],
+            minimum,
+            BATCH_ROWS,
+            (context, grant) =>
+              new JsonRowsOperator(rel, context.arena, counted(runtime, rel, downstream), {
+                grant,
+                demand,
                 signal: runtime.signal,
                 stopped: () => stops.some((stop) => stop()),
                 ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
@@ -2335,6 +3226,39 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 sizingBytes: runtime.sizingBytes,
                 capBytes: runtime.governor.capBytes,
                 usedBytes: () => runtime.governor.usedBytes,
+                onRefuse: (bytes, ownNeed, borrowBytes, row) => {
+                  // A write of one row holds the statement's other grants, the row's batch and
+                  // the memtable step at once (`write/step-charge.ts`). Where they never fit
+                  // together, closing a cursor cannot help.
+                  let writeRowFloor = 0;
+                  const { root } = runtime.plan;
+                  if (row !== null && root.op === "modify" && root.kind !== "delete") {
+                    const step =
+                      (root.kind === "update"
+                        ? null
+                        : runtime.request.statement?.singleRowWriteFloor?.(
+                            root.tableId,
+                            row.payloads,
+                          )) ?? 2 * row.payloads.reduce((sum, bytes) => sum + bytes, 0);
+                    if (step > 0)
+                      writeRowFloor =
+                        runtime.ownGrantHeldBytes -
+                        grant.held +
+                        Math.max(minimum, row.batchBytes) +
+                        step;
+                  }
+                  return throwExpressionAdmissionError(
+                    runtime,
+                    grant,
+                    "batch input",
+                    bytes,
+                    ownNeed,
+                    borrowBytes,
+                    false,
+                    writeRowFloor,
+                    false,
+                  );
+                },
                 signal: runtime.signal,
                 stopped: () => stops.some((stop) => stop()),
               });
@@ -2348,7 +3272,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       case "values": {
         const hasVariable = rel.rows.some((row) => row.some(jsonExpression));
         const compileRows = (context: CompileContext, charge: ByteCharge, signal?: AbortSignal) => {
-          const grant = hasVariable && "tryGrow" in charge ? (charge as Grant) : undefined;
+          const grant = "tryGrow" in charge ? (charge as Grant) : undefined;
           const host = hasVariable
             ? new RowExpressionHost(context.arena, {
                 signal,
@@ -2387,6 +3311,69 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             (context, grant) => compileRows(context, grant, runtime.signal),
             ({ rows, host, arena, grant }) => {
               let at = 0;
+              const evaluateRowAsync = async (
+                row: (typeof rows)[number],
+                firstError?: DeferredInitPlanError | PendingSequenceError | ExpressionMemoryError,
+              ): Promise<{ readonly batch: Batch }> => {
+                host?.retire();
+                if (grant) {
+                  const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                  if (idle > 0) grant.release(idle);
+                }
+                const guard = retryGuard("values expression");
+                let columns: Vector[];
+                let need = 0;
+                const handleError = async (error: unknown): Promise<void> => {
+                  const retiredVarlen = arena.retireVarlenBytes();
+                  if (error instanceof DeferredInitPlanError) {
+                    await runtime.resolveInitPlan(error.slot);
+                    return;
+                  }
+                  if (error instanceof PendingSequenceError) {
+                    await error.wait;
+                    return;
+                  }
+                  if (!(error instanceof ExpressionMemoryError)) throw error;
+                  const denied = Math.max(retiredVarlen + error.bytes, host?.consumeDenied() ?? 0);
+                  const free = grant ? allocatableFree(grant) : 0;
+                  need = Math.max(need + Math.max(4096, denied), free + denied);
+                  guard.round(need);
+                  if (!grant)
+                    throw deterministicAdmissionError(
+                      "values expression",
+                      need,
+                      runtime.governor.capBytes,
+                    );
+                  const spare = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                  if (spare > 0) grant.release(spare);
+                  await growRequiredStep(runtime, grant, "values expression", need, {
+                    allowProgress: false,
+                  });
+                };
+                if (firstError !== undefined) await handleError(firstError);
+                for (;;) {
+                  runtime.signal.throwIfAborted();
+                  try {
+                    columns = [];
+                    for (const expr of row)
+                      columns.push(
+                        host && host.nodeCount > 0
+                          ? await host.evalAsync(() => expr.evaluate(EMPTY, null))
+                          : expr.evaluate(EMPTY, null),
+                      );
+                    break;
+                  } catch (error) {
+                    await handleError(error);
+                  }
+                }
+                return {
+                  batch: {
+                    length: 1,
+                    columns,
+                    selection: null,
+                  },
+                };
+              };
               const source: BatchSource = {
                 next() {
                   if (at === rows.length || stops.some((stop) => stop())) return null;
@@ -2402,100 +3389,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       };
                     } catch (error) {
                       if (
-                        !(error instanceof DeferredInitPlanError) &&
-                        !(error instanceof PendingSequenceError)
-                      )
-                        throw error;
-                      return (async () => {
-                        let next: DeferredInitPlanError | PendingSequenceError = error;
-                        for (;;) {
-                          arena.retireVarlen();
-                          if (next instanceof DeferredInitPlanError)
-                            await runtime.resolveInitPlan(next.slot);
-                          else await next.wait;
-                          try {
-                            return {
-                              batch: {
-                                length: 1,
-                                columns: row.map((expr) => expr.evaluate(EMPTY, null)),
-                                selection: null,
-                              },
-                            };
-                          } catch (retryError) {
-                            if (
-                              retryError instanceof DeferredInitPlanError ||
-                              retryError instanceof PendingSequenceError
-                            ) {
-                              next = retryError;
-                              continue;
-                            }
-                            throw retryError;
-                          }
-                        }
-                      })();
+                        error instanceof DeferredInitPlanError ||
+                        error instanceof PendingSequenceError ||
+                        error instanceof ExpressionMemoryError
+                      ) {
+                        return evaluateRowAsync(row, error);
+                      }
+                      throw error;
                     }
                   }
-                  return (async () => {
-                    host.retire();
-                    if (grant) {
-                      const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
-                      if (idle > 0) grant.release(idle);
-                    }
-                    const guard = retryGuard("values expression");
-                    let columns: Vector[];
-                    let need = 0;
-                    for (;;) {
-                      runtime.signal.throwIfAborted();
-                      try {
-                        columns = [];
-                        for (const expr of row)
-                          columns.push(await host.evalAsync(() => expr.evaluate(EMPTY, null)));
-                        break;
-                      } catch (error) {
-                        arena.retireVarlen();
-                        if (error instanceof DeferredInitPlanError) {
-                          await runtime.resolveInitPlan(error.slot);
-                          continue;
-                        }
-                        if (error instanceof PendingSequenceError) {
-                          await error.wait;
-                          continue;
-                        }
-                        if (!(error instanceof ExpressionMemoryError)) throw error;
-                        const denied = Math.max(error.bytes, host.consumeDenied());
-                        const free = grant ? Math.max(0, grant.held - grant.allocated) : 0;
-                        need = Math.max(need + Math.max(4096, denied), free + denied);
-                        guard.round(need);
-                        if (!grant)
-                          throw new MemoryAdmissionError(
-                            "values expression",
-                            need,
-                            runtime.governor.capBytes,
-                          );
-                        const spare =
-                          grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
-                        if (spare > 0) grant.release(spare);
-                        const totalNeed = Math.max(
-                          grant.allocated + need,
-                          runtime.governor.usedBytes + need,
-                        );
-                        const ok = await grant.reclaimRoom?.(need, runtime.signal);
-                        if (!ok || grant.held - grant.allocated < need)
-                          throw new MemoryAdmissionError(
-                            "values expression",
-                            totalNeed,
-                            runtime.governor.capBytes,
-                          );
-                      }
-                    }
-                    return {
-                      batch: {
-                        length: 1,
-                        columns,
-                        selection: null,
-                      },
-                    };
-                  })();
+                  return evaluateRowAsync(row);
                 },
                 abort() {
                   at = rows.length;
@@ -2544,14 +3447,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 (filter) => filter.abort(undefined),
               );
         const filterCache = arrayQuantifiedCacheSpec(filter);
+        // The scan's own lists of positions, and the filter's.
+        const scratch = scanScratchBytes(rel.emitLocator) + BATCH_ROWS * 8;
         // TableScan may compile both its disk residual predicate and its memory-segment predicate.
         fixed(
           rel,
           (_cap, runtime) =>
             kernelBytes * 2 +
             filterCache.literalBytes * 2 +
+            keySlotCache(filterCache, 2, runtime.governor.capBytes) +
             sourceTarget(runtime, rel.tableId, input) +
-            BATCH_ROWS * 16,
+            scratch,
           rel.id,
           0,
           arrayCacheParamExtra(filterCache, 2),
@@ -2564,15 +3470,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             runtime,
             rel,
             input,
-            kernelBytes * 2 + arrayCache + target + BATCH_ROWS * 16,
+            kernelBytes * 2 + arrayCache + target + scratch,
             BATCH_ROWS,
-            (context, grant) => ({ context, grant }),
-            ({ context, grant }) =>
-              then(runtime.table(rel.tableId, grant), (table) => {
-                const terminalFull =
-                  terminal &&
-                  rel.columns.length === table.columns.length &&
-                  rel.columns.every((id, k) => id === table.columns[k]?.id);
+            (context, grant, retire) => ({ context, grant, retire }),
+            ({ context, grant, retire }) =>
+              then(pagedTable(runtime, rel, runtime.table(rel.tableId, grant)), (table) => {
+                const terminalFull = terminal && readsEveryColumn(rel.columns, table);
                 const owner = terminalFull
                   ? downstream instanceof ResultSink
                     ? downstream
@@ -2587,16 +3490,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const countedSink = count(runtime, rel, outputSink);
                 const pageConsumer =
                   pageScan && !fts.enabled && !books ? countedSink.pageConsumer : undefined;
-                const oneRow = runtime.sourceBatchRows(rel.id) !== undefined;
-                const demand = oneRow
-                  ? () => Math.min(rowsNeeded?.() ?? BATCH_ROWS, 1)
-                  : rowsNeeded;
                 const scanDemand = pageConsumer
                   ? () => {
                       for (const stop of stops) if (stop()) return 0;
-                      return demand?.() ?? BATCH_ROWS;
+                      return rowsNeeded?.() ?? BATCH_ROWS;
                     }
-                  : demand;
+                  : rowsNeeded;
+                const topN = scanTopN.get(runtime)?.get(rel.id);
                 const scan = new Scan({
                   table,
                   pages: runtime.readPages(runtime.view.pages),
@@ -2604,12 +3504,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   ...(directories === undefined
                     ? {}
                     : { directories, directoryOnce: !runtime.sourceRetains(rel.id) }),
+                  ...(topN === undefined ? {} : { topN }),
                   budget: grant,
                   columns: rel.columns,
-                  filter: rel.filter,
+                  filter: bindKeySlots(rel.filter, keySlots, runtime.params.slots),
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
+                  growFilter: (bytes) =>
+                    growRequiredStep(runtime, grant, "filter expression", bytes, {
+                      allowBoundedExtra: true,
+                    }),
                   // An aborted scan's read in flight settles before the execution does.
                   retire: (work) => {
                     trackSizing(runtime.signal, work);
@@ -2641,12 +3546,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         borrowOutputOnRefusal: true,
                       }),
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),
+                  singleRows: runtime.sourceBatchRows(rel.id) !== undefined,
+                  intervalRows: runtime.sourceSpanRows(rel.id) ?? BATCH_ROWS,
+                  rowsAhead: () => rowsNeeded?.() ?? Infinity,
+                  admitAhead: runtime.admitAhead,
                 });
-                return fts.scan(runtime, rel, scan, countedSink, stops);
+                return fts.scan(runtime, rel, scan, countedSink, stops, retire);
               }),
           );
         };
-        scanRecipes.set(rel.id, scanRecipe);
+        scanFilterColumns.set(rel.id, filter === null ? 0 : new Set(columnsOf(filter)).size);
         return scanRecipe;
       }
       case "fts": {
@@ -2726,14 +3635,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const hasJsonExpr =
           rel.op !== "limit" &&
           (Array.isArray(exprs) ? exprs.some(jsonExpression) : jsonExpression(exprs as ScalarExpr));
-        if (hasJsonExpr && !plan.volatile) {
+        const hasSlicedInspect =
+          !hasJsonExpr &&
+          rel.op !== "limit" &&
+          (Array.isArray(exprs)
+            ? exprs.some(slicedJsonInspect)
+            : slicedJsonInspect(exprs as ScalarExpr));
+        if (hasJsonExpr && !isDirect(rel)) {
           const paramSlots = new Set<number>();
           if (
             rel.op === "project"
               ? (exprs as readonly ScalarExpr[]).some(
-                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots),
+                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots, ctePlanMap),
                 )
-              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots)
+              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots, ctePlanMap)
           )
             throw new UnsupportedPlanError("JSON document without a bounded source envelope", {
               construct: "function",
@@ -2803,10 +3718,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       nativeTextOutput,
                       ...(deliveryCopies === undefined ? {} : { deliveryCopies }),
                       grant,
-                      allocateResult: (bytes) => runtime.allocateResultOwned(bytes),
+                      allocateResult: (bytes: number) => runtime.allocateResultOwned(bytes),
                       spill: runtime.request.spill,
                       queryId: runtime.request.queryId,
                       capacity,
+                      quickBytes: expansionQuickBytes(runtime),
                       retainedBytes,
                       ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
                       stopped: () => stops.some((stop) => stop()),
@@ -2916,6 +3832,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               },
             );
         }
+        const computes = rel.op !== "limit" && makesValues(rel);
         let minimum = 4096;
         const setup = (
           context: CompileContext,
@@ -2924,14 +3841,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           grant?: Grant,
           stops: readonly Stop[] = [],
         ) => {
-          const rowHost = hasJsonExpr
-            ? ensureRowExpressionHost(context.arena, {
-                signal: runtime?.signal,
-                grow: grant ? grantGrow(grant) : undefined,
-              })
-            : null;
+          context = untilStopped(context, stops);
+          const rowHost =
+            hasJsonExpr || hasSlicedInspect
+              ? ensureRowExpressionHost(context.arena, {
+                  signal: runtime?.signal,
+                  grow: grant ? grantGrow(grant) : undefined,
+                })
+              : null;
           if (rowHost !== null && grant !== undefined && rel.op === "filter") {
-            rowHost.useSyncProgressFallback(grant);
+            rowHost.useStep(new StepCharge(grant));
           }
           const progress =
             runtime && grant
@@ -2940,40 +3859,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   available: () => runtime.projectionAvailable(grant),
                   ...(rowHost !== null ? { host: rowHost } : {}),
                   releaseIdle: () => {
-                    const effectiveMinimum = Math.max(4096, minimum + fts.extra(runtime, rel.id));
+                    const effectiveMinimum = Math.max(
+                      4096,
+                      minimum +
+                        fts.extra(runtime, rel.id) +
+                        expansionStepBytes(runtime, rel.id, computes),
+                    );
                     const idle =
                       grant.held - Math.max(effectiveMinimum, grant.allocated) - grant.loaned;
                     if (idle > 0) grant.release(idle);
                   },
-                  grow: async (bytes: number) => {
-                    const free = allocatableFree(grant);
-                    const shortfall = Math.max(0, bytes - free);
-                    const totalNeed = Math.max(
-                      grant.allocated + bytes,
-                      runtime.governor.usedBytes + shortfall,
-                    );
-                    const ok = await grant.reclaimRoom?.(bytes, runtime.signal);
-                    if (ok && allocatableFree(grant) >= bytes) return null;
-                    const afterFree = allocatableFree(grant);
-                    const borrowBytes = Math.max(0, bytes - afterFree);
-                    if (
-                      !(grant instanceof ReservedGrant && grant.bounded) &&
-                      !(
-                        grant instanceof ReservedGrant &&
-                        (grant.progress?.capacity ?? 0) < borrowBytes
-                      ) &&
-                      borrowBytes > 0 &&
-                      grant.loaned === 0 &&
-                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
-                    ) {
-                      return await grant.borrow(borrowBytes, runtime.signal);
-                    }
-                    throw new MemoryAdmissionError(
-                      "projection expression",
-                      totalNeed,
-                      runtime.governor.capBytes,
-                    );
-                  },
+                  grow: (bytes: number) =>
+                    growRequiredStep(
+                      runtime,
+                      grant,
+                      rel.op === "filter" ? "filter expression" : "projection expression",
+                      bytes,
+                    ),
                 }
               : undefined;
           let actualExprs = exprs;
@@ -2991,7 +3893,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           return (
             fts.expressions(actualExprs, context, sink, runtime, progress, stops) ??
             (rel.op === "filter"
-              ? new FilterOperator(actualExprs as ScalarExpr, context, sink, rowHost)
+              ? new FilterOperator(actualExprs as ScalarExpr, context, sink, rowHost, progress)
               : rel.op === "project"
                 ? new Project(actualExprs as readonly ScalarExpr[], context, sink, progress)
                 : new LimitOperator(null, 0, context.arena, sink))
@@ -3005,9 +3907,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (operator) => operator.abort(undefined),
         );
         const exprCache = arrayQuantifiedCacheSpec(exprs);
+        const least = Math.max(4096, minimum + exprCache.literalBytes);
         fixed(
           rel,
-          Math.max(4096, minimum + exprCache.literalBytes),
+          hasJsonExpr || computes || keySlots.size > 0
+            ? (_cap, runtime) =>
+                least +
+                (hasJsonExpr || computes ? expansionStepBytes(runtime, rel.id, computes) : 0) +
+                keySlotCache(exprCache, 1, runtime.governor.capBytes)
+            : least,
           rel.id,
           0,
           arrayCacheParamExtra(exprCache),
@@ -3047,7 +3955,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             input,
             minimum +
               arrayQuantifiedCacheBytes(exprCache, runtime.params) +
-              fts.extra(runtime, rel.id),
+              fts.extra(runtime, rel.id) +
+              expansionStepBytes(runtime, rel.id, computes),
             BATCH_ROWS,
             (context, grant) =>
               rel.op === "limit"
@@ -3114,18 +4023,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 groupingSets: null,
                 aggregates: [],
               };
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.groupBy.some((c) => input[c]?.kind === "array")
-        )
-          throw new UnsupportedPlanError("array group key", { construct: "aggregate" });
-        if (
-          !aggregate.aggregates.some(isJsonAggregate) &&
-          aggregate.aggregates.some(
-            (call) => call.distinct && call.args.some((arg) => arg.type.kind === "array"),
-          )
-        )
-          throw new UnsupportedPlanError("array distinct aggregate", { construct: "aggregate" });
         if (aggregate.aggregates.some(isJsonAggregate)) {
           const minimum = jsonAggregateMinimum(aggregate, input),
             loans = jsonAggregateLoans(aggregate);
@@ -3329,9 +4226,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           groupedDistinctBitmap: options.groupedDistinctBitmap !== false,
           scalarByteDistinct: options.scalarByteDistinct !== false,
           groupedUpdateFusion: options.groupedUpdateFusion !== false,
-          packedAverages: options.packedAverages !== false,
-          packedIntegers: options.packedIntegers !== false,
-          typedLayout: options.typedLayout !== false,
           batchDictionaryMinMax: options.batchDictionaryMinMax !== false,
         };
         const domain =
@@ -3361,411 +4255,355 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               : new DomainCountSumOperator(aggregate, context, grant, DISCARD, outputOptions),
           (operator) => operator.abort(undefined),
         );
-        if (options.aggregationProgress !== false) {
-          const star =
-            options.starDictionary === false ||
-            rel.op !== "aggregate" ||
-            !terminalStar(plan, rel.id)
-              ? null
-              : starDictionaryShape(aggregate, plan.volatile);
-          // Bound TEXT is new only for the exact three-lookup family. Existing
-          // literal dictionary recipes keep their broader, unchanged eligibility.
-          if (
-            star &&
-            (plan.parameters.length === 0 ||
-              (options.starLookups !== false && starLookupShape(star) !== null))
-          ) {
-            const identity: OperatorIdentity = {
-              id: nextPhysicalId++,
-              op: "project",
-              profileAs: rel,
-            };
-            starPlanners.set(rel.id, { shape: star, identity });
-            starCompilers.set(rel.id, minimum);
-            fixed(identity, 0, rel.id);
-          }
-          const externalCompiler = measureCompilerBuffers(
-            compilation,
-            input,
-            BATCH_ROWS,
-            (context) => aggregate.aggregates.map((call) => externalCallArguments(call, context)),
-            () => undefined,
-          );
-          const external: AggregateStrategy = {
-            kind: "external",
-            minimum:
-              externalCompiler +
-              externalAggregateMinimum(aggregate, input, outputOptions.outputTopN),
-            loans: externalAggregateLoans(aggregate, input, outputOptions.outputTopN),
+        const star =
+          options.starDictionary === false || rel.op !== "aggregate" || !terminalStar(plan, rel.id)
+            ? null
+            : starDictionaryShape(aggregate, plan.volatile);
+        if (star) {
+          const identity: OperatorIdentity = {
+            id: nextPhysicalId++,
+            op: "project",
+            profileAs: rel,
           };
-          const fixedHash =
-            aggregate.groupBy.length <= 8 &&
-            aggregate.groupBy.every((c) =>
-              [
-                "bool",
-                "int32",
-                "int64",
-                "float32",
-                "float64",
-                "date",
-                "time",
-                "timestamp",
-                "uuid",
-              ].includes(input[c]?.kind ?? ""),
-            ) &&
+          starPlanners.set(rel.id, { shape: star, identity });
+          starCompilers.set(rel.id, minimum);
+          fixed(identity, 0, rel.id);
+        }
+        const externalCompiler = measureCompilerBuffers(
+          compilation,
+          input,
+          BATCH_ROWS,
+          (context) => aggregate.aggregates.map((call) => externalCallArguments(call, context)),
+          () => undefined,
+        );
+        const external: AggregateStrategy = {
+          kind: "external",
+          minimum:
+            externalCompiler + externalAggregateMinimum(aggregate, input, outputOptions.outputTopN),
+          loans: externalAggregateLoans(aggregate, input, outputOptions.outputTopN),
+        };
+        const fixedHash =
+          aggregate.groupBy.length <= 8 &&
+          aggregate.groupBy.every((c) =>
+            [
+              "bool",
+              "int32",
+              "int64",
+              "float32",
+              "float64",
+              "date",
+              "time",
+              "timestamp",
+              "uuid",
+            ].includes(input[c]?.kind ?? ""),
+          ) &&
+          aggregate.aggregates.every(
+            (call) =>
+              !call.distinct &&
+              call.filter === null &&
+              call.orderBy.length === 0 &&
+              (call.fn === "count" ||
+                call.fn === "count_star" ||
+                (["sum", "avg"].includes(call.fn) &&
+                  ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
+          );
+        // Without a handoff nothing can fund a larger pass later: what the first row of any keys
+        // needs is part of the minimum.
+        const firstRow =
+          fixedHash && !phaseCapable.has(rel.id)
+            ? measureCompilerBuffers(
+                compilation,
+                input,
+                BATCH_ROWS,
+                (context, grant) =>
+                  chargeFixedPass(aggregate, context, grant, DISCARD, outputOptions),
+                (pass) => pass.abort(undefined),
+              )
+            : 0;
+        const hashMinimum = Math.max(minimum + (512 << 10), firstRow);
+        const restore: AggregateStrategy = {
+          kind: "restore",
+          minimum: minimum + restoredMinimum(aggregate, input),
+          loans: restoredLoans(aggregate),
+        };
+        aggregatePlanners.set(rel.id, {
+          rel: aggregate,
+          input,
+          compiler: minimum,
+          output: outputOptions,
+          external,
+          fixed: fixedHash,
+          hashMinimum,
+          restore,
+          hybrid:
+            !plan.volatile &&
+            (phaseCapable.has(rel.id) || fixedHash) &&
+            aggregate.groupingSets === null &&
             aggregate.aggregates.every(
               (call) =>
-                !call.distinct &&
-                call.filter === null &&
                 call.orderBy.length === 0 &&
-                (call.fn === "count" ||
-                  call.fn === "count_star" ||
-                  (["sum", "avg"].includes(call.fn) &&
-                    ["float32", "float64"].includes(call.args[0]?.type.kind ?? ""))),
-            );
-          const restore: AggregateStrategy = {
-            kind: "restore",
-            minimum: minimum + restoredMinimum(aggregate, input),
-            loans: restoredLoans(aggregate),
-          };
-          aggregatePlanners.set(rel.id, {
-            rel: aggregate,
-            input,
-            compiler: minimum,
-            output: outputOptions,
-            external,
-            fixed: fixedHash,
-            hashMinimum: minimum + (512 << 10),
-            restore,
-            hybrid:
-              !plan.volatile &&
-              (phaseCapable.has(rel.id) || fixedHash) &&
-              aggregate.groupingSets === null &&
-              aggregate.aggregates.every(
-                (call) =>
-                  call.orderBy.length === 0 &&
-                  (!call.distinct || call.fn === "count") &&
-                  call.args.every((arg) => arg.op === "column"),
-              )
-                ? {
-                    kind: "hybrid",
-                    // Only this producer phase exists now. The sorted restore graph
-                    // is atomically admitted after eviction retires these grants; reserving
-                    // its dormant sort lanes here would inflate a memory-fitting hash minimum.
-                    minimum: minimum + (512 << 10) + hybridIo,
-                    loans: 2,
-                  }
-                : null,
-            scalar: plan.volatile ? null : scalarHashMinimum(aggregate, input, minimum),
-            dictionary: plan.volatile ? null : dictionaryHashShape(aggregate, input),
-            domain,
-          });
-          if (aggregatePlanners.get(rel.id)?.hybrid != null) registerPhaseProducer(rel.id);
-          fixed(rel, external.minimum, rel.id, external.loans);
-          const executeAggregate: Recipe = (runtime, downstream) => {
-            const strategy = aggregateChoices.get(runtime)?.get(rel.id);
-            if (strategy === undefined) throw new Error("Aggregation strategy was not admitted");
-            return instantiate(
-              runtime,
-              rel,
-              input,
-              strategy.minimum,
-              BATCH_ROWS,
-              (context, grant) => {
-                const target = counted(runtime, rel, downstream);
-                const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
-                const config = {
-                  signal: runtime.signal,
-                  ...outputOptions,
-                  ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
-                };
-                const selected = starChoices.get(runtime);
-                if (selected?.shape.aggregate.id === rel.id) {
-                  // Equality IDs have no lexical order. The original parent sort/top-N sees
-                  // restored TEXT; never select groups by the encoded key values here.
-                  delete config.outputTopN;
-                  const actual = selected.shape.aggregate;
-                  return new AggregateOperator(
-                    actual,
-                    { ...context, input: types(actual.input) },
-                    grant,
-                    target,
-                    config,
-                  );
+                (!call.distinct || call.fn === "count") &&
+                call.args.every((arg) => arg.op === "column"),
+            )
+              ? {
+                  kind: "hybrid",
+                  // Only this producer phase exists now. The sorted restore graph
+                  // is atomically admitted after eviction retires these grants; reserving
+                  // its dormant sort lanes here would inflate a memory-fitting hash minimum.
+                  minimum: hashMinimum + HYBRID_IO_BYTES,
+                  loans: 2,
                 }
-                if (strategy.kind === "restore") {
-                  const resume = phases.get(runtime)?.resume;
-                  if (resume?.kind !== "aggregate" || resume.rel !== rel.id)
-                    throw new Error("Missing saved restoration phase");
-                  return new RestoredAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      sharedStep: runtime.aggregateSharedStep(rel),
-                      loans: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                    },
-                    resume.phase,
-                    target,
-                  );
-                }
-                if (strategy.kind === "hybrid") {
-                  const state = phases.get(runtime);
-                  if (!state) throw new Error("Missing aggregate phase execution");
-                  const resume =
-                    state.resume?.kind === "aggregate" && state.resume.rel === rel.id
-                      ? state.resume.phase
-                      : undefined;
-                  return new HybridAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      extras: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      hashMinimum: aggregatePlanners.get(rel.id)?.hashMinimum ?? 0,
-                      progressBytes: runtime.operatorStep(rel),
-                      ioMinimum: hybridIo,
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                      fixed: aggregatePlanners.get(rel.id)?.fixed ?? false,
-                      ...(resume === undefined ? {} : { resume }),
-                      ...(phaseCapable.has(rel.id)
-                        ? {
-                            handoff: async (phase: HybridPhase) => {
-                              if (state.pending) throw new Error("Concurrent aggregate handoffs");
-                              state.pending = { kind: "aggregate", rel: rel.id, phase };
-                              await checkpointRetainingParents(state, rel.id);
-                              runtime.beginHandoff();
-                            },
-                          }
-                        : {}),
-                    },
-                    target,
-                    safeFloatAvgs === undefined
-                      ? outputOptions
-                      : { ...outputOptions, safeFloatAvgs },
-                  );
-                }
-                if (strategy.kind === "external")
-                  return new ExternalAggregateOperator(
-                    aggregate,
-                    context,
-                    {
-                      grant,
-                      loans: Array.from({ length: strategy.loans }, (_, slot) =>
-                        runtime.loan(rel, slot),
-                      ),
-                      spill: runtime.request.spill,
-                      queryId: runtime.request.queryId,
-                      signal: runtime.signal,
-                    },
-                    target,
-                    outputOptions.outputTopN,
-                  );
-                if (strategy.kind === "domain" && domain !== null) {
-                  const certificate = runtime.sourceDomain(domain.scan.id);
-                  if (certificate === undefined) throw new Error("Missing admitted exact domain");
-                  const operator = new DomainCountSumOperator(
-                    aggregate,
-                    context,
-                    grant,
-                    target,
-                    config,
-                  );
-                  operator.bounds(certificate.low, certificate.high, certificate.rows);
-                  // Admitted direct, possibly for a sparse domain the general plan did not fit.
-                  operator.seal(true);
-                  return operator;
-                }
-                return new AggregateOperator(aggregate, context, grant, target, config);
-              },
-              (operator) => {
-                runtime.onAbort((reason) => operator.abort(reason));
-                if (
-                  !(operator instanceof ExternalAggregateOperator) &&
-                  !(operator instanceof HybridAggregateOperator) &&
-                  !(operator instanceof RestoredAggregateOperator)
-                ) {
-                  const lookup = starChoices.get(runtime)?.lookup;
-                  if (lookup === undefined) return child(runtime, operator, []);
-                  return instantiate(
-                    runtime,
-                    lookup.bound.owner,
-                    [],
-                    lookup.bound.minimum,
-                    1,
-                    (context, grant) => {
-                      const lookups = new StarLookups(
-                        lookup.shape,
-                        lookup.bound,
-                        grant,
-                        runtime.signal,
-                      );
-                      context.ownOperator?.(lookups);
-                      return lookups;
-                    },
-                    (lookups) =>
-                      (async () => {
-                        try {
-                          const c = scanRecipes.get(lookup.shape.c.scan.id),
-                            facts = scanRecipes.get(lookup.shape.fact.id),
-                            a = scanRecipes.get(lookup.shape.a.scan.id),
-                            b = scanRecipes.get(lookup.shape.b.scan.id);
-                          if (!c || !facts || !a || !b) throw new Error("Missing star scan");
-                          if (lookup.shape.order === "left-deep") {
-                            await b(runtime, lookups.dimension(1), []);
-                            let runFacts = lookups.hasDimensionRows(1);
-                            if (runFacts) {
-                              await a(runtime, lookups.dimension(0), []);
-                              runFacts = lookups.hasDimensionRows(0);
-                            }
-                            if (runFacts) {
-                              await c(runtime, lookups.dimension(2), []);
-                              runFacts = lookups.hasDimensionRows(2);
-                            }
-                            const probeOp = lookups.probe(operator);
-                            if (runFacts) {
-                              await facts(runtime, probeOp, []);
-                            } else {
-                              await probeOp.finish();
-                            }
-                          } else {
-                            // Keep the native source barriers and drain every B prefix before next().
-                            await c(runtime, lookups.dimension(2), []);
-                            await facts(runtime, lookups.fact(), []);
-                            await a(runtime, lookups.dimension(0), []);
-                            await lookups.linkFacts();
-                            await b(runtime, lookups.probe(operator), []);
-                          }
-                        } finally {
-                          lookups.close();
-                        }
-                      })(),
-                    true,
-                  );
-                }
-                runtime.dispose(() => operator.closed);
-                return (async () => {
-                  try {
-                    const state = phases.get(runtime);
-                    if (
-                      (operator instanceof HybridAggregateOperator ||
-                        operator instanceof RestoredAggregateOperator) &&
-                      state?.resume?.rel === rel.id
-                    )
-                      await operator.finish();
-                    else await child(runtime, operator, []);
-                    if (operator instanceof RestoredAggregateOperator) {
-                      runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
-                      runtime.profile(rel).spillPasses = operator.profile.spillPasses;
-                    }
-                    if (operator instanceof HybridAggregateOperator) {
-                      runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
-                      runtime.profile(rel).spillPasses =
-                        operator.profile.passes + operator.profile.evictions;
-                    }
-                  } catch (error) {
-                    operator.abort(error);
-                    await operator.closed.catch(() => undefined);
-                    throw error;
-                  }
-                })();
-              },
-              strategy.kind === "hash" || strategy.kind === "domain",
-            );
-          };
-          return (runtime, downstream, stops) => {
-            const selected = starChoices.get(runtime);
-            if (selected?.shape.aggregate.id !== rel.id)
-              return executeAggregate(runtime, downstream, stops);
-            return instantiate(
-              runtime,
-              selected.identity,
-              [],
-              selected.bound.books,
-              1,
-              (_context, grant) => new StarDictionaryBooks(selected.shape, grant),
-              (books) => {
-                starBooks.set(runtime, books);
-                return (async () => {
-                  try {
-                    await executeAggregate(
-                      runtime,
-                      starColumns((batch) => books.decode(batch), downstream),
-                      stops,
-                    );
-                  } finally {
-                    starBooks.delete(runtime);
-                    books.close();
-                  }
-                })();
-              },
-              true,
-            );
-          };
-        }
-        fixed(rel, Math.max(4096, minimum));
-        return (runtime, downstream) =>
-          instantiate(
+              : null,
+          scalar: plan.volatile ? null : scalarHashMinimum(aggregate, input, minimum),
+          dictionary: plan.volatile ? null : dictionaryHashShape(aggregate, input),
+          domain,
+        });
+        if (aggregatePlanners.get(rel.id)?.hybrid != null) registerPhaseProducer(rel.id);
+        fixed(rel, external.minimum, rel.id, external.loans);
+        const executeAggregate: Recipe = (runtime, downstream) => {
+          const strategy = aggregateChoices.get(runtime)?.get(rel.id);
+          if (strategy === undefined) throw new Error("Aggregation strategy was not admitted");
+          return instantiate(
             runtime,
             rel,
             input,
-            minimum,
+            strategy.minimum,
             BATCH_ROWS,
             (context, grant) => {
+              const target = counted(runtime, rel, downstream);
               const safeFloatAvgs = resolveSafeFloatAvgs(safeFloatAvgRefs, runtime);
               const config = {
                 signal: runtime.signal,
                 ...outputOptions,
                 ...(safeFloatAvgs === undefined ? {} : { safeFloatAvgs }),
               };
-              const certificate =
-                domain === null ? undefined : runtime.sourceDomain(domain.scan.id);
-              if (certificate === undefined || certificate.column !== domain?.column)
+              const selected = starChoices.get(runtime);
+              if (selected?.shape.aggregate.id === rel.id) {
+                // Equality IDs have no lexical order. The original parent sort/top-N sees
+                // restored TEXT; never select groups by the encoded key values here.
+                delete config.outputTopN;
+                const actual = selected.shape.aggregate;
                 return new AggregateOperator(
+                  actual,
+                  { ...context, input: types(actual.input) },
+                  grant,
+                  target,
+                  config,
+                );
+              }
+              if (strategy.kind === "restore") {
+                const resume = phases.get(runtime)?.resume;
+                if (resume?.kind !== "aggregate" || resume.rel !== rel.id)
+                  throw new Error("Missing saved restoration phase");
+                return new RestoredAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    sharedStep: runtime.aggregateSharedStep(rel),
+                    loans: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                  },
+                  resume.phase,
+                  target,
+                );
+              }
+              if (strategy.kind === "hybrid") {
+                const state = phases.get(runtime);
+                if (!state) throw new Error("Missing aggregate phase execution");
+                const resume =
+                  state.resume?.kind === "aggregate" && state.resume.rel === rel.id
+                    ? state.resume.phase
+                    : undefined;
+                return new HybridAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    extras: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    hashMinimum: aggregatePlanners.get(rel.id)?.hashMinimum ?? 0,
+                    progressBytes: runtime.operatorStep(rel),
+                    ioMinimum: strategy.minimum - (aggregatePlanners.get(rel.id)?.hashMinimum ?? 0),
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                    fixed: aggregatePlanners.get(rel.id)?.fixed ?? false,
+                    ...(resume === undefined ? {} : { resume }),
+                    ...(phaseCapable.has(rel.id)
+                      ? {
+                          handoff: async (phase: HybridPhase) => {
+                            if (state.pending) throw new Error("Concurrent aggregate handoffs");
+                            state.pending = { kind: "aggregate", rel: rel.id, phase };
+                            await checkpointRetainingParents(state, rel.id);
+                            runtime.beginHandoff();
+                          },
+                        }
+                      : {}),
+                  },
+                  target,
+                  safeFloatAvgs === undefined ? outputOptions : { ...outputOptions, safeFloatAvgs },
+                );
+              }
+              if (strategy.kind === "external")
+                return new ExternalAggregateOperator(
+                  aggregate,
+                  context,
+                  {
+                    grant,
+                    loans: Array.from({ length: strategy.loans }, (_, slot) =>
+                      runtime.loan(rel, slot),
+                    ),
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                  },
+                  target,
+                  outputOptions.outputTopN,
+                );
+              if (strategy.kind === "domain" && domain !== null) {
+                const certificate = runtime.sourceDomain(domain.scan.id);
+                if (certificate === undefined) throw new Error("Missing admitted exact domain");
+                const operator = new DomainCountSumOperator(
                   aggregate,
                   context,
                   grant,
-                  counted(runtime, rel, downstream),
+                  target,
                   config,
                 );
-              const operator = new DomainCountSumOperator(
-                aggregate,
-                context,
-                grant,
-                counted(runtime, rel, downstream),
-                config,
-              );
-              operator.bounds(certificate.low, certificate.high, certificate.rows);
-              operator.seal();
-              return operator;
+                operator.bounds(certificate.low, certificate.high, certificate.rows);
+                // Admitted direct, possibly for a sparse domain the general plan did not fit.
+                operator.seal(true);
+                return operator;
+              }
+              return new AggregateOperator(aggregate, context, grant, target, config);
             },
             (operator) => {
               runtime.onAbort((reason) => operator.abort(reason));
-              return child(runtime, operator, []);
+              if (
+                !(operator instanceof ExternalAggregateOperator) &&
+                !(operator instanceof HybridAggregateOperator) &&
+                !(operator instanceof RestoredAggregateOperator)
+              )
+                return child(runtime, operator, []);
+              runtime.dispose(() => operator.closed);
+              return (async () => {
+                try {
+                  const state = phases.get(runtime);
+                  if (
+                    (operator instanceof HybridAggregateOperator ||
+                      operator instanceof RestoredAggregateOperator) &&
+                    state?.resume?.rel === rel.id
+                  )
+                    await operator.finish();
+                  else await child(runtime, operator, []);
+                  if (operator instanceof RestoredAggregateOperator) {
+                    runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
+                    runtime.profile(rel).spillPasses = operator.profile.spillPasses;
+                  }
+                  if (operator instanceof HybridAggregateOperator) {
+                    runtime.profile(rel).spilledBytes = operator.profile.spilledBytes;
+                    runtime.profile(rel).spillPasses =
+                      operator.profile.passes + operator.profile.evictions;
+                  }
+                } catch (error) {
+                  operator.abort(error);
+                  await operator.closed.catch(() => undefined);
+                  throw error;
+                }
+              })();
             },
+            strategy.kind === "hash" || strategy.kind === "domain",
           );
+        };
+        return (runtime, downstream, stops) => {
+          const selected = starChoices.get(runtime);
+          if (selected?.shape.aggregate.id !== rel.id)
+            return executeAggregate(runtime, downstream, stops);
+          return instantiate(
+            runtime,
+            selected.identity,
+            [],
+            selected.bound.books,
+            1,
+            (_context, grant) => new StarDictionaryBooks(selected.shape, grant),
+            (books) => {
+              starBooks.set(runtime, books);
+              return (async () => {
+                try {
+                  await executeAggregate(
+                    runtime,
+                    starColumns((batch) => books.decode(batch), downstream),
+                    stops,
+                  );
+                } finally {
+                  starBooks.delete(runtime);
+                  books.close();
+                }
+              })();
+            },
+            true,
+          );
+        };
       }
       case "sort":
       case "window": {
+        if (rel.op === "window" && numbersRows(rel)) {
+          const child = prepare(rel.input),
+            input = types(rel.input);
+          // Its own identity: it needs none of the lanes a buffering window reserves.
+          const identity = { id: nextPhysicalId++, op: "limit" as const, profileAs: rel };
+          const minimum = measureCompilerBuffers(
+            compilation,
+            input,
+            BATCH_ROWS,
+            (context) => new RowOrdinalOperator(context.arena, { next: 1 }, DISCARD),
+            (operator) => operator.abort(undefined),
+          );
+          fixed(identity, minimum, rel.id);
+          return (runtime, downstream, stops, rowsNeeded) =>
+            instantiate(
+              runtime,
+              identity,
+              input,
+              minimum,
+              BATCH_ROWS,
+              (context) => {
+                let counters = rowCounters.get(runtime);
+                if (counters === undefined) {
+                  counters = new Map<number, RowCounter>();
+                  rowCounters.set(runtime, counters);
+                }
+                let counter = counters.get(rel.id);
+                if (counter === undefined) counters.set(rel.id, (counter = { next: 1 }));
+                return new RowOrdinalOperator(
+                  context.arena,
+                  counter,
+                  counted(runtime, rel, downstream),
+                );
+              },
+              (operator) => {
+                runtime.onAbort((reason) => operator.abort(reason));
+                return child(runtime, operator, stops, rowsNeeded);
+              },
+            );
+        }
         if (rel.op === "window") nativeParentIds.add(rel.id);
-        if (rel.op === "sort" && options.groupTopN !== false) {
+        if (rel.op === "sort") {
           const shape = groupTopNShape(rel);
           if (shape) groupTops.set(shape.aggregate.id, shape.spec);
         }
-        const late =
-          rel.op === "sort" && options.lateSort !== false && plan.parameters.length === 0
-            ? lateSortShape(rel)
-            : null;
-        if (late !== null && rel.op === "sort") return prepareLate(rel, late);
+        const late = rel.op === "sort" && options.lateSort !== false ? lateSortShape(rel) : null;
+        if (late !== null && rel.op === "sort") {
+          if (late.hasParamLimit) lateParamSorts.push(rel);
+          return prepareLate(rel, late);
+        }
+        const topNTarget = rel.op === "sort" ? topNScanTarget(rel) : null;
         const child = prepare(rel.input),
           input = types(rel.input);
         const keys =
@@ -3774,12 +4612,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 input,
                 rel.keys.map((key) => key.expr),
               )
-            : setupWindow(rel, input, options.windowScalarArguments !== false);
-        const physical = windowInputLayout(
-          keys.exprs,
-          inputBindings(rel.input),
-          rel.op === "sort" || options.windowInputDeduplication !== false,
-        );
+            : setupWindow(rel, input, true, initSlots);
+        const physical = windowInputLayout(keys.exprs, inputBindings(rel.input), true);
         const sortKeys = rel.op === "sort" ? order(rel.keys, keys.indexes.map(physical.index)) : [];
         if (
           rel.op === "sort" &&
@@ -3823,12 +4657,24 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             },
             downstream,
           );
-          const bound = windowBounds.get(rel.id);
+          const bound = resolveRankingBound(windowBounds.get(rel.id), runtime?.params.slots);
+          let estimatedWindowRows: number | undefined;
+          if (rel.op === "window" && bound !== undefined && runtime !== undefined) {
+            let cur: Rel = rel.input;
+            while (cur.op === "project") cur = cur.input;
+            if (cur.op === "scan" && cur.filter === null) {
+              estimatedWindowRows = runtime.knownSourceRows(cur.tableId) ?? undefined;
+            }
+          }
           const windowSpec =
             rel.op === "window"
               ? {
                   types: physical.types,
                   ...(bound === undefined ? {} : { topK: bound }),
+                  ...(estimatedWindowRows === undefined
+                    ? {}
+                    : { estimatedRows: estimatedWindowRows }),
+                  ...(runtime === undefined ? {} : { roomBytes: runtime.sizingBytes }),
                   ...(checkpointableWindows.has(rel.id) ? { checkpointable: true } : {}),
                   partitionBy: rel.partitionBy.map(physical.index),
                   orderBy: (keys as ReturnType<typeof setupWindow>).orderBy.map((key) => ({
@@ -3878,9 +4724,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               {
                 ...shared,
                 columnar: options.columnarSort !== false,
-                columnarOwnership: options.sortOwnership !== false,
-                columnarDictionaries: options.sortDictionaries !== false,
-                columnarCompression: options.sortCompression !== false,
+                columnarOwnership: true,
+                columnarDictionaries: true,
+                columnarCompression: true,
               },
               output,
             );
@@ -3888,7 +4734,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             if (windowSpec === null) throw new TypeError("missing window specification");
             breaker = new WindowOperator(
               windowSpec,
-              { ...shared, stopped: () => stops.some((stop) => stop()) },
+              {
+                ...shared,
+                stopped: () => stops.some((stop) => stop()),
+                retireVarlen: () => context.arena.retireVarlen(),
+                ...(context.resolveInitPlan === undefined
+                  ? {}
+                  : { resolveInitPlan: context.resolveInitPlan }),
+              },
               output,
             );
           }
@@ -3937,7 +4790,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         if (state?.savedWindows.get(rel.id) === saved)
                           state.savedWindows.delete(rel.id);
                       }
-                      await child(runtime, operator, []);
+                      const topNGate =
+                        breaker instanceof SortOperator ? breaker.topNScanGate : null;
+                      const activeTopN =
+                        topNTarget !== null &&
+                        topNGate !== null &&
+                        (topNTarget.probes.length === 0 ||
+                          probeTopNConstExprs(topNTarget.probes, runtime, resolveCall))
+                          ? { column: topNTarget.column, gate: topNGate }
+                          : null;
+                      await withScanTopN(runtime, topNTarget?.scanId ?? -1, activeTopN, () =>
+                        child(runtime, operator, []),
+                      );
                       const p = breaker.profile,
                         out = runtime.profile(rel);
                       out.spilledBytes = p.spilledBytes + ("sort" in p ? p.sort.spilledBytes : 0);
@@ -3955,6 +4819,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       }
       case "join": {
         nativeParentIds.add(rel.id);
+        const kept = recursiveJoins.get(rel.id);
         if (
           rel.algorithm === "nestedLoop" &&
           (rel.leftKeys.length !== 0 || rel.rightKeys.length !== 0)
@@ -3962,20 +4827,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           throw new UnsupportedPlanError("a keyed nested-loop physical join", {
             construct: "join",
           });
-        // A child join supplies only what this join's demand and keys read.
+        // A child join supplies only what this join's demand, condition and keys read.
         const read = joinOutputDemand.get(rel.id);
-        if (read !== undefined && prunable(rel)) {
-          const width = rel.left.output.length,
-            probe = new Set<number>(),
-            build = new Set<number>();
-          for (const c of read) (c < width ? probe : build).add(c < width ? c : c - width);
-          // Keys the walker cannot classify leave that child fully demanded.
-          const probeRead = columnsRead(rel.leftKeys, probe),
-            buildRead = columnsRead(rel.rightKeys, build);
-          if (rel.left.op === "join" && probeRead !== null)
-            joinOutputDemand.set(rel.left.id, probeRead);
-          if (rel.right.op === "join" && buildRead !== null)
-            joinOutputDemand.set(rel.right.id, buildRead);
+        const conditioned = conditionColumns(rel);
+        if (conditioned !== null) {
+          const width = rel.left.output.length;
+          const demand = (child: Rel, keys: readonly ScalarExpr[], from: number): void => {
+            const emitted = existence(rel) && from > 0 ? [] : read;
+            if (child.op !== "join" || emitted === undefined) return;
+            const columns = [...emitted, ...conditioned]
+              .filter((c) => c >= from && c < from + child.output.length)
+              .map((c) => c - from);
+            // Keys the walker cannot classify leave that child fully demanded.
+            const all = columnsRead(keys, new Set(columns));
+            if (all !== null) joinOutputDemand.set(child.id, all);
+          };
+          demand(rel.left, rel.leftKeys, 0);
+          demand(rel.right, rel.rightKeys, width);
         }
         const left = prepare(rel.left),
           right = prepare(rel.right),
@@ -3997,6 +4865,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           { input: rel.left, exprs: lk.exprs, repeats: repeated(lk.indexes, lk.types) },
           { input: rel.right, exprs: rk.exprs, repeats: repeated(rk.indexes, rk.types) },
         ]);
+        const lookup = kept === undefined ? null : lookupRecipe(rel);
+        if (
+          lookup === null &&
+          canDirectJoinLookup(
+            rel,
+            kept !== undefined,
+            plan.volatile,
+            jsonDescendants,
+            hybridDescendants,
+          )
+        ) {
+          probeFirstCandidates.add(rel.id);
+        }
         const correlated = rel.correlated ?? 0;
         const encodedGroup =
           rel.kind === "mark" &&
@@ -4011,178 +4892,306 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           grant: Grant | null,
           downstream: Operator,
           runtime?: QueryRuntime,
+          stops: readonly Stop[] = [],
+          fallbackMinimum = 0,
         ) => {
           const actual = runtime ? starRel(runtime, rel) : rel;
           if (actual.op !== "join") throw new Error("Star join changed operator");
           const lt = types(actual.left),
-            rt = types(actual.right),
-            lk = keyProjection(lt, actual.leftKeys),
-            rk = keyProjection(rt, actual.rightKeys),
-            predicateTypes = [...lt, ...rt];
-          const hasVariableLeftKey = lk.exprs.some(jsonExpression);
-          const hasVariableRightKey = rk.exprs.some(jsonExpression);
-          const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
-          const hasVariablePredicate =
-            (rel.residual !== null && jsonExpression(rel.residual)) ||
-            (rel.filter !== undefined && rel.filter !== null && jsonExpression(rel.filter));
-          const predicateRowHost = hasVariablePredicate
-            ? ensureRowExpressionHost(context.arena, {
-                signal: runtime?.signal,
-                grow: grant ? grantGrow(grant) : undefined,
-              })
-            : null;
-          if (predicateRowHost !== null && grant !== null)
-            predicateRowHost.useSyncProgressFallback(grant);
-          const predicateContext = { ...context, input: predicateTypes };
-          const conditionOptions = {
-            host: predicateRowHost,
-            signal: runtime?.signal,
-            capBytes: runtime?.governor.capBytes,
-          };
-          const spec: HashJoinSpec = {
-            oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
-            kind: rel.kind === "cross" ? "inner" : rel.kind,
-            probeTypes: lk.types,
-            buildTypes: rk.types,
-            probeKeys: lk.indexes,
-            buildKeys: rk.indexes,
-            nullSafe: rel.nullSafe,
-            ...(rel.correlated === undefined ? {} : { correlated: rel.correlated }),
-            residual: condition(
-              rel.residual,
-              predicateContext,
-              lt.length,
-              lk.types.length,
-              rt.length,
-              conditionOptions,
-            ),
-            filter: condition(
-              rel.filter ?? null,
-              predicateContext,
-              lt.length,
-              lk.types.length,
-              rt.length,
-              conditionOptions,
-            ),
-            // Runtime filters are optional acceleration; scans still evaluate every predicate.
-            publishes: [],
-            ...unusedBuildOf(actual, lt.length, rt.length, rk.types.length),
-            ...unusedProbeOf(actual, lt.length, lk.types.length),
-          };
-          if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
-          const join =
-            runtime === undefined || grant === null
+            rt = types(actual.right);
+          const leftIdentity = actual.leftKeys.every((expr) => expr.op === "column");
+          const rightIdentity = actual.rightKeys.every((expr) => expr.op === "column");
+          const lk = leftIdentity
+            ? {
+                exprs: null as readonly ScalarExpr[] | null,
+                indexes: actual.leftKeys.map((expr) => (expr as { readonly index: number }).index),
+                types: lt,
+              }
+            : keyProjection(lt, actual.leftKeys);
+          const rk = rightIdentity
+            ? {
+                exprs: null as readonly ScalarExpr[] | null,
+                indexes: actual.rightKeys.map((expr) => (expr as { readonly index: number }).index),
+                types: rt,
+              }
+            : keyProjection(rt, actual.rightKeys);
+          const directLookup =
+            lookup !== null ||
+            runtime === undefined ||
+            grant === null ||
+            probeFirstActive.get(runtime) !== true ||
+            !probeFirstCandidates.has(rel.id) ||
+            actual !== rel ||
+            phases.get(runtime)?.savedJoins.has(rel.id) === true
               ? null
-              : new HashJoin(
-                  spec,
-                  {
-                    grant,
-                    spill: runtime.request.spill,
-                    queryId: runtime.request.queryId,
-                    relId: rel.id,
-                    signal: runtime.signal,
-                    resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
-                  },
-                  phases.get(runtime)?.savedJoins.get(rel.id),
-                );
-          const output = columns(lk.types).slice(0, lt.length);
-          if (rel.kind === "mark")
-            output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
-          else if (rel.kind !== "semi" && rel.kind !== "anti")
-            for (let c = 0; c < rt.length; c++)
-              output.push({
-                op: "column",
-                index: lk.types.length + c,
-                type: at(rt, c),
-              });
-          const joinTypes =
-            rel.kind === "mark"
-              ? [...lk.types, { kind: "bool" } as const]
-              : rel.kind === "semi" || rel.kind === "anti"
-                ? lk.types
-                : [...lk.types, ...rk.types];
-          // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
-          // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
-          const keyArena = hasVariableKey
-            ? new OutputArena(context.arena.charge, BATCH_ROWS)
-            : null;
-          const keyRowHost =
-            keyArena !== null
-              ? new RowExpressionHost(keyArena, {
+              : findDirectJoinIndex(rel, lk.indexes, runtime.view.catalog);
+          const createHashJoin = () => {
+            const predicateTypes =
+              rel.residual !== null || (rel.filter !== undefined && rel.filter !== null)
+                ? [...lt, ...rt]
+                : lt;
+            const hasVariableLeftKey = lk.exprs?.some(variableWidthExpr) === true;
+            const hasVariableRightKey = rk.exprs?.some(variableWidthExpr) === true;
+            const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
+            const hasVariablePredicate =
+              (rel.residual !== null && variableWidthExpr(rel.residual)) ||
+              (rel.filter !== undefined && rel.filter !== null && variableWidthExpr(rel.filter));
+            const predicateRowHost = hasVariablePredicate
+              ? ensureRowExpressionHost(context.arena, {
                   signal: runtime?.signal,
                   grow: grant ? grantGrow(grant) : undefined,
                 })
               : null;
-          let keyGrant: Grant | null = null;
-          const setKeyGrant = (dedicated: Grant) => {
-            keyGrant = dedicated;
-            keyRowHost?.useVariableGrant(dedicated);
+            if (predicateRowHost !== null && grant !== null) {
+              const step = new StepCharge(grant);
+              context.arena.varlenCharge = step;
+              predicateRowHost.useStep(step);
+            }
+            const predicateContext = { ...context, input: predicateTypes };
+            const conditionOptions = {
+              host: predicateRowHost,
+              signal: runtime?.signal,
+              capBytes: runtime?.governor.capBytes,
+              onRefuse:
+                runtime !== undefined && grant !== null
+                  ? (need: number): never =>
+                      throwExpressionAdmissionError(
+                        runtime,
+                        grant,
+                        "join predicate",
+                        need,
+                        grant.allocated + need,
+                        Math.max(0, need - allocatableFree(grant)),
+                        false,
+                        0,
+                        false,
+                      )
+                  : undefined,
+            };
+            const spec: HashJoinSpec = {
+              oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
+              kind: rel.kind === "cross" ? "inner" : rel.kind,
+              probeTypes: lk.types,
+              buildTypes: rk.types,
+              probeKeys: lk.indexes,
+              buildKeys: rk.indexes,
+              nullSafe: rel.nullSafe,
+              ...(rel.correlated === undefined ? {} : { correlated: rel.correlated }),
+              residual: condition(
+                rel.residual,
+                predicateContext,
+                lt.length,
+                lk.types.length,
+                rt.length,
+                // [NOT] IN tells NULL from FALSE.
+                { ...conditionOptions, threeValued: rel.kind === "mark" },
+              ),
+              range:
+                rel.residual === null || rel.kind === "mark"
+                  ? null
+                  : joinRangeOf(
+                      rel.residual,
+                      lt.length,
+                      (expr) => compileExpr(expr, predicateContext),
+                      rel.nearest ?? null,
+                    ),
+              either:
+                rel.residual === null || rel.either !== true
+                  ? null
+                  : joinEitherOf(rel.residual, lt.length, (expr) =>
+                      compileExpr(expr, predicateContext),
+                    ),
+              filter: condition(
+                rel.filter ?? null,
+                predicateContext,
+                lt.length,
+                lk.types.length,
+                rt.length,
+                conditionOptions,
+              ),
+              // Runtime filters are optional acceleration; scans still evaluate every predicate.
+              publishes: [],
+              compact: runtime?.compactJoins.has(rel.id) === true,
+              unusedBuild: unusedOf(actual, lt.length, rt.length, rk.types.length),
+              unusedProbe: unusedOf(actual, 0, lt.length, lk.types.length),
+            };
+            if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
+            const join =
+              runtime === undefined || grant === null
+                ? null
+                : new HashJoin(
+                    spec,
+                    {
+                      grant,
+                      spill: runtime.request.spill,
+                      queryId: runtime.request.queryId,
+                      relId: rel.id,
+                      signal: runtime.signal,
+                      resolveInitPlan: (slot) => runtime.resolveInitPlan(slot),
+                    },
+                    phases.get(runtime)?.savedJoins.get(rel.id),
+                  );
+            const outputIdentity =
+              rel.kind === "mark" || rel.kind === "semi" || rel.kind === "anti"
+                ? leftIdentity
+                : leftIdentity && rightIdentity;
+            // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
+            // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
+            const keyCharge = hasVariableKey ? new KeyStepCharge(context.arena.charge) : null;
+            const keyArena = keyCharge !== null ? new OutputArena(keyCharge, BATCH_ROWS) : null;
+            const keyRowHost =
+              keyArena !== null
+                ? new RowExpressionHost(keyArena, {
+                    signal: runtime?.signal,
+                    grow: grant ? grantGrow(grant) : undefined,
+                  })
+                : null;
+            let keyGrant: Grant | null = null;
+            const setKeyGrant = (dedicated: Grant) => {
+              keyGrant = dedicated;
+              keyRowHost?.useVariableGrant(dedicated);
+              keyCharge?.useGrant(dedicated);
+            };
+            const keyProgress =
+              runtime !== undefined && grant !== null && keyRowHost !== null
+                ? {
+                    available: () => allocatableFree(keyGrant ?? grant),
+                    signal: runtime.signal,
+                    host: keyRowHost,
+                    releaseIdle: () => {
+                      if (keyGrant !== null) releaseIdle(keyGrant);
+                    },
+                    grow: (bytes: number) =>
+                      growRequiredStep(runtime, keyGrant ?? grant, "join key expression", bytes),
+                  }
+                : undefined;
+            const buildTarget: Operator =
+              join === null
+                ? DISCARD
+                : runtime === undefined || rel.keySlots === undefined
+                  ? join.build
+                  : new KeySlotTap(slots, keySetsOf(runtime, rel.id, slots.length), join.build);
+            const build =
+              rk.exprs === null
+                ? buildTarget
+                : new ProjectOperator(
+                    rk.exprs,
+                    {
+                      ...context,
+                      arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
+                      input: rt,
+                    },
+                    buildTarget,
+                    hasVariableRightKey ? keyProgress : undefined,
+                  );
+            const gate =
+              join === null || runtime === undefined
+                ? null
+                : lookup !== null
+                  ? lookup.gate(runtime, join, build, lk, () => right(runtime, build, []))
+                  : directLookup !== null && grant !== null
+                    ? new DirectJoinLookup({
+                        runtime,
+                        join,
+                        build,
+                        grant,
+                        spec: directLookup,
+                        scan: rel.right as Extract<Rel, { op: "scan" }>,
+                        whole: () => right(runtime, build, []),
+                      })
+                    : null;
+            let outputTarget: Operator;
+            if (outputIdentity) {
+              outputTarget = downstream;
+            } else {
+              const output = columns(lk.types).slice(0, lt.length);
+              if (rel.kind === "mark")
+                output.push({ op: "column", index: lk.types.length, type: { kind: "bool" } });
+              else if (rel.kind !== "semi" && rel.kind !== "anti")
+                for (let c = 0; c < rt.length; c++)
+                  output.push({
+                    op: "column",
+                    index: lk.types.length + c,
+                    type: at(rt, c),
+                  });
+              const joinTypes =
+                rel.kind === "mark"
+                  ? [...lk.types, { kind: "bool" } as const]
+                  : rel.kind === "semi" || rel.kind === "anti"
+                    ? lk.types
+                    : [...lk.types, ...rk.types];
+              outputTarget = new ProjectOperator(
+                output,
+                { ...context, input: joinTypes },
+                downstream,
+              );
+            }
+            const joined = join?.probe(outputTarget);
+            const probeTarget = joined === undefined ? DISCARD : (gate?.before(joined) ?? joined);
+            const probe =
+              lk.exprs === null
+                ? probeTarget
+                : new ProjectOperator(
+                    lk.exprs,
+                    {
+                      ...untilStopped(context, stops),
+                      arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
+                      input: lt,
+                    },
+                    probeTarget,
+                    hasVariableLeftKey ? keyProgress : undefined,
+                  );
+            return {
+              join,
+              build,
+              probe,
+              gate,
+              directUnique: null as DirectUniqueJoin | null,
+              spec,
+              keyArena,
+              setKeyGrant,
+              hasVariableKey,
+            };
           };
-          const keyProgress =
-            runtime !== undefined && grant !== null && keyRowHost !== null
-              ? {
-                  available: () => allocatableFree(keyGrant ?? grant),
-                  signal: runtime.signal,
-                  host: keyRowHost,
-                  releaseIdle: () => {
-                    const active = keyGrant;
-                    if (active === null) return;
-                    const idle = active.held - active.allocated - active.loaned;
-                    if (idle > 0) active.release(idle);
-                  },
-                  grow: async (bytes: number) => {
-                    const active = keyGrant ?? grant;
-                    const free = allocatableFree(active);
-                    const shortfall = Math.max(0, bytes - free);
-                    const totalNeed = Math.max(
-                      active.allocated + bytes,
-                      runtime.governor.usedBytes + shortfall,
-                    );
-                    const ok = await active.reclaimRoom?.(bytes, runtime.signal);
-                    if (ok && allocatableFree(active) >= bytes) return null;
-                    const afterFree = allocatableFree(active);
-                    const borrowBytes = Math.max(0, bytes - afterFree);
-                    if (
-                      !(active instanceof ReservedGrant && active.bounded) &&
-                      borrowBytes > 0 &&
-                      active.loaned === 0 &&
-                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
-                    ) {
-                      return await active.borrow(borrowBytes, runtime.signal);
-                    }
-                    throw new MemoryAdmissionError(
-                      "join key expression",
-                      totalNeed,
-                      runtime.governor.capBytes,
-                    );
-                  },
-                }
-              : undefined;
-          const probe = new ProjectOperator(
-            lk.exprs,
-            {
-              ...context,
-              arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
-              input: lt,
-            },
-            join === null
-              ? (new ProjectOperator(output, { ...context, input: joinTypes }, downstream), DISCARD)
-              : join.probe(
-                  new ProjectOperator(output, { ...context, input: joinTypes }, downstream),
-                ),
-            hasVariableLeftKey ? keyProgress : undefined,
-          );
-          const build = new ProjectOperator(
-            rk.exprs,
-            {
-              ...context,
-              arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
-              input: rt,
-            },
-            join?.build ?? DISCARD,
-            hasVariableRightKey ? keyProgress : undefined,
-          );
-          return { join, build, probe, spec, keyArena, setKeyGrant, hasVariableKey };
+          if (
+            runtime !== undefined &&
+            grant !== null &&
+            directLookup !== null &&
+            canDirectUniqueJoin(rel, directLookup, leftIdentity, rightIdentity)
+          ) {
+            const directUnique = new DirectUniqueJoin({
+              runtime,
+              grant,
+              fallbackMinimum,
+              kind: rel.kind as "left" | "inner",
+              spec: directLookup,
+              scan: rel.right as Extract<Rel, { op: "scan" }>,
+              downstream,
+              createFallback: () => {
+                const built = createHashJoin();
+                if (built.join === null) throw new TypeError("missing fallback execution join");
+                phases.get(runtime)?.joins.set(rel.id, built.join);
+                return {
+                  join: built.join,
+                  build: built.build,
+                  probe: built.join.probe(downstream),
+                  whole: () => right(runtime, built.build, []),
+                };
+              },
+            });
+            return {
+              join: null as HashJoin | null,
+              build: DISCARD,
+              probe: directUnique.probe(),
+              gate: null as JoinLookup | DirectJoinLookup | null,
+              directUnique,
+              spec: null as HashJoinSpec | null,
+              keyArena: null as OutputArena | null,
+              setKeyGrant: () => undefined,
+              hasVariableKey: false,
+            };
+          }
+          return createHashJoin();
         };
         let base = 0;
         const measured = measureCompilerBuffers(
@@ -4191,7 +5200,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           BATCH_ROWS,
           (context) => {
             const value = make(context, null, DISCARD);
+            if (value.spec === null) throw new TypeError("missing join spec");
             base = hashJoinMinimumBytes(value.spec);
+            compactSavings.set(
+              rel.id,
+              base - hashJoinMinimumBytes({ ...value.spec, compact: true }),
+            );
             return value;
           },
           (value) => {
@@ -4200,22 +5214,74 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             value.keyArena?.close();
           },
         );
+        const slots: KeySlotSource[] = (rel.keySlots ?? []).map(({ slot, key }) => {
+          const column = at(rk.indexes, key);
+          return { slot, column, type: at(rk.types, column) };
+        });
         const joinCache = arrayQuantifiedCacheSpec([rel.residual, rel.filter]);
         // The operator helper already includes its constructor's fixed buffers. Add only
         // this recipe's kernel arena; adding all measured bytes would count pools twice.
         const minimum = base + measured + joinCache.literalBytes;
         starCompilers.set(rel.id, measured);
         fixed(rel, minimum, rel.id, 0, arrayCacheParamExtra(joinCache));
-        return (runtime, downstream, stops) => {
+        // A lookup reads the build side while probe rows wait.
+        if (lookup === null) inTurn.add(rel.id);
+        // `levels`: a join of a recursive step that runs once per level. The build stays for all of
+        // them, and `levels` runs them.
+        const run = (
+          runtime: QueryRuntime,
+          downstream: Operator,
+          stops: Parameters<Recipe>[2],
+          levels: ((join: HashJoin, probe: Operator) => MaybePromise<void>) | null,
+        ): MaybePromise<void> => {
           const complete = starChoices.get(runtime)?.bound.joins.get(rel.id);
+          const saved = runtime.compactJoins.has(rel.id) ? (compactSavings.get(rel.id) ?? 0) : 0;
+          const admittedMin =
+            (complete ?? minimum - saved) + arrayQuantifiedCacheBytes(joinCache, runtime.params);
           return instantiate(
             runtime,
             rel,
             lt,
-            (complete ?? minimum) + arrayQuantifiedCacheBytes(joinCache, runtime.params),
+            admittedMin,
             BATCH_ROWS,
-            (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
-            ({ join, build, probe, keyArena, setKeyGrant, hasVariableKey }) => {
+            (context, grant) =>
+              make(context, grant, counted(runtime, rel, downstream), runtime, stops, admittedMin),
+            ({ join, build, probe, gate, directUnique, keyArena, setKeyGrant, hasVariableKey }) => {
+              if (directUnique !== null) {
+                runtime.onAbort((reason) => directUnique.abort(reason));
+                runtime.dispose(() => directUnique.closed);
+                return (async () => {
+                  const state = phases.get(runtime);
+                  try {
+                    await directUnique.open();
+                    if (runtime.handingOff) return;
+                    if (
+                      rel.skipEmptyProbe === true &&
+                      rel.kind === "inner" &&
+                      directUnique.emptyRight
+                    ) {
+                      checkEmptyProbeConstants(rel, runtime, resolveCall);
+                      await probe.finish();
+                    } else {
+                      await left(runtime, probe, stops);
+                    }
+                    const fallback = directUnique.fallbackJoin;
+                    if (fallback !== null) {
+                      const p = fallback.profile,
+                        out = runtime.profile(rel);
+                      out.spilledBytes = p.spilledBytes;
+                      out.spillPasses = p.spillPasses;
+                    }
+                  } catch (error) {
+                    directUnique.abort(error);
+                    await Promise.resolve(directUnique.closed).catch(() => undefined);
+                    throw error;
+                  } finally {
+                    state?.joins.delete(rel.id);
+                    directUnique.close();
+                  }
+                })();
+              }
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));
               runtime.dispose(() => join.closed);
@@ -4238,13 +5304,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     });
                     if (allocatedKeyGrant) {
                       dedicatedKeyGrant = allocatedKeyGrant;
-                      dedicatedKeyGrant.onReclaimRequest(() => {
-                        const free =
-                          allocatedKeyGrant.held -
-                          allocatedKeyGrant.allocated -
-                          allocatedKeyGrant.loaned;
-                        if (free > 0) allocatedKeyGrant.release(free);
-                      });
+                      runtime.keep(dedicatedKeyGrant);
+                      returnIdleOnReclaim(dedicatedKeyGrant);
                       setKeyGrant(dedicatedKeyGrant);
                     }
                   }
@@ -4253,9 +5314,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     await join.restore(saved);
                     if (state?.savedJoins.get(rel.id) === saved) state.savedJoins.delete(rel.id);
                   }
-                  if (!join.buildComplete) await right(runtime, build, []);
+                  if (gate !== null) await gate.open();
+                  else if (!join.buildComplete)
+                    await runtime.inTurn(rel.id, rel.right.id, () => right(runtime, build, []));
                   if (runtime.handingOff) return;
-                  if (
+                  if (slots.length > 0)
+                    fillKeySlots(runtime, slots, keySetsOf(runtime, rel.id, slots.length));
+                  if (levels !== null) {
+                    await levels(join, probe);
+                    await probe.finish();
+                  } else if (
                     rel.skipEmptyProbe === true &&
                     (rel.kind === "inner" || rel.kind === "cross" || rel.kind === "semi") &&
                     join.buildComplete &&
@@ -4264,6 +5332,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     checkEmptyProbeConstants(rel, runtime, resolveCall);
                     await probe.finish();
                   } else {
+                    // Every level of a recursion streams through this one run.
+                    if (kept !== undefined)
+                      recursions
+                        .get(runtime)
+                        ?.get(kept.rel.workTable)
+                        ?.onRound(() => join.finishRound());
                     await left(runtime, probe, stops);
                   }
                   const p = join.profile,
@@ -4276,13 +5350,53 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   throw error;
                 } finally {
                   state?.joins.delete(rel.id);
-                  await Promise.allSettled([probe.closed, build.closed]);
+                  const probeClosed = probe instanceof ProjectOperator ? probe.closed : undefined;
+                  const buildClosed = build instanceof ProjectOperator ? build.closed : undefined;
+                  if (probeClosed !== undefined || buildClosed !== undefined)
+                    await Promise.allSettled([probeClosed, buildClosed]);
+                  gate?.close();
                   keyArena?.close();
                   dedicatedKeyGrant?.close();
                 }
               })();
             },
             complete !== undefined,
+          );
+        };
+        if (kept === undefined || kept.shape.streaming)
+          return (runtime, downstream, stops) => run(runtime, downstream, stops, null);
+        const rounds = new WeakMap<
+          QueryRuntime,
+          { join: HashJoin; probe: Operator; output: ReturnType<typeof relay> }
+        >();
+        keptJoinRecipes.set(rel.id, (runtime, body) => {
+          const output = relay();
+          return run(runtime, output.sink, [], async (join, probe) => {
+            rounds.set(runtime, { join, probe, output });
+            try {
+              await body();
+            } finally {
+              rounds.delete(runtime);
+              output.to(null);
+            }
+          });
+        });
+        return (runtime, downstream, stops) => {
+          const round = rounds.get(runtime);
+          if (round === undefined) throw new TypeError("kept join outside its recursion");
+          const { join, probe, output } = round;
+          output.to(downstream);
+          return left(
+            runtime,
+            {
+              push: (batch, transfer) => probe.push(batch, transfer),
+              ready: () => probe.ready(),
+              finish: () => then(join.finishRound(), () => downstream.finish()),
+              abort: (reason) => {
+                probe.abort(reason);
+              },
+            },
+            stops,
           );
         };
       }
@@ -4297,7 +5411,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           // Lowering conforms each arm to the union's column types. When any arm can cut a
           // producer phase, UnionAllOperator tracks completed arms and checkpoints earlier arms
           // until no remaining arm can cut, preventing replay or loss in non-checkpointing parents.
-          const arms = rel.inputs.map((input) => prepare(input));
+          const arms = rel.inputs.map((input): Recipe => {
+            const recipe = prepare(input);
+            return (runtime, downstream, stops, rowsNeeded) =>
+              runtime.inTurn(rel.id, input.id, () =>
+                recipe(runtime, downstream, stops, rowsNeeded),
+              );
+          });
+          inTurn.add(rel.id);
           const streamAll: Recipe = async (runtime, downstream, stops, rowsNeeded) => {
             const out = counted(runtime, rel, downstream);
             const arm: Operator = {
@@ -4425,6 +5546,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           right = prepare(rightInput);
         const minimum = exceptMinimumBytes(input);
         fixed(rel, minimum);
+        inTurn.add(rel.id);
         return (runtime, downstream) =>
           instantiate(
             runtime,
@@ -4457,9 +5579,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     await operator.restore(saved);
                     state?.retained.delete(rel.id);
                   }
-                  if (!operator.leftComplete) await left(runtime, operator.left, []);
+                  if (!operator.leftComplete)
+                    await runtime.inTurn(rel.id, leftInput.id, () =>
+                      left(runtime, operator.left, []),
+                    );
                   if (runtime.handingOff) return;
-                  await right(runtime, operator.right, []);
+                  await runtime.inTurn(rel.id, rightInput.id, () =>
+                    right(runtime, operator.right, []),
+                  );
                   const profile = runtime.profile(rel);
                   profile.spilledBytes = operator.profile.spilledBytes;
                   profile.spillPasses = operator.profile.spillPasses;
@@ -4535,11 +5662,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   const directories = directoryCacheFor(runtime.view.pages);
                   return new LateFetchOperator(
                     {
-                      onePass: options.lateFetchOnce !== false,
+                      onePass: true,
                       snapshot: runtime.view,
                       readTable: () => runtime.table(scan.tableId, grant),
                       boundedMemory: true,
                       pages: runtime.readPages(runtime.view.pages),
+                      admitAhead: runtime.admitAhead,
                       tableId: scan.tableId,
                       columns: scan.columns,
                       types: payload,
@@ -4587,14 +5715,26 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     (sort) => {
                       runtime.onAbort((reason) => sort.abort(reason));
                       runtime.dispose(() => sort.closed);
-                      return then(child(runtime, sort, []), () => {
-                        const profile = runtime.profile(rel);
-                        profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
-                        profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
-                        runtime.profile(project).pagesRead = fetch.pagesRead;
-                        profile.rowsOut = fetch.rowsOut;
-                        profile.batchesOut = fetch.batchesOut;
-                      });
+                      const firstKey = keys[0];
+                      const topNGate = sort.topNScanGate;
+                      return then(
+                        withScanTopN(
+                          runtime,
+                          narrow.id,
+                          firstKey !== undefined && topNGate !== null
+                            ? { column: firstKey.column, gate: topNGate }
+                            : null,
+                          () => child(runtime, sort, []),
+                        ),
+                        () => {
+                          const profile = runtime.profile(rel);
+                          profile.spilledBytes = sort.profile.spilledBytes + fetch.spilledBytes;
+                          profile.spillPasses = sort.profile.mergePasses + fetch.spillPasses;
+                          runtime.profile(project).pagesRead = fetch.pagesRead;
+                          profile.rowsOut = fetch.rowsOut;
+                          profile.batchesOut = fetch.batchesOut;
+                        },
+                      );
                     },
                   );
                 },
@@ -4648,15 +5788,102 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         }
         return;
       }
-      for (const child of Object.values(value)) inspectCompile(child, nextRelId);
+      if (Array.isArray(value)) {
+        for (const item of value) inspectCompile(item, nextRelId);
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key in record) {
+        if (
+          key === "output" ||
+          key === "type" ||
+          key === "columns" ||
+          !Object.prototype.hasOwnProperty.call(record, key)
+        )
+          continue;
+        inspectCompile(record[key], nextRelId);
+      }
     };
     inspectCompile(plan.root, plan.root.id);
     for (const [id, bytes] of maxByRel) {
       if (bytes > 0) planVarlenLiterals.push({ id, bytes });
     }
   }
+  // Precompute compile-time provenance and static row bytes for keyed inputs (joins/aggregates)
+  // so repeated executions never re-walk the join chain per column on every reserve().
+  interface CompiledKeyedArm {
+    readonly arm: {
+      readonly input: Rel;
+      readonly exprs: readonly ScalarExpr[];
+      readonly repeats: ReadonlyMap<number, number>;
+    };
+    readonly repeatedSources: ReadonlyArray<{
+      readonly source: number;
+      readonly index: number;
+      readonly extra: number;
+    }>;
+    readonly repeatKeySources: ReadonlyArray<{ readonly source: number; readonly index: number }>;
+    readonly staticRow: number | null | undefined;
+  }
+  const compiledKeyedInputs = new Map<number, readonly CompiledKeyedArm[]>();
+  for (const [id, arms] of keyedInputs) {
+    const compiledArms: CompiledKeyedArm[] = [];
+    for (const arm of arms) {
+      const counts = new Map<number, Map<number, number>>();
+      const paramSeen = { value: false };
+      const row = projectedInputBytes(arm.exprs, arm.input, {
+        parameter: () => {
+          paramSeen.value = true;
+          return 0;
+        },
+        source(logical, index, coefficient) {
+          const source = sourceOf(logical);
+          let columns = counts.get(source);
+          if (columns === undefined) {
+            columns = new Map<number, number>();
+            counts.set(source, columns);
+          }
+          columns.set(index, (columns.get(index) ?? 0) + coefficient);
+          return 0;
+        },
+      });
+      const repeatedSources: Array<{
+        readonly source: number;
+        readonly index: number;
+        readonly extra: number;
+      }> = [];
+      for (const [source, columns] of counts)
+        for (const [index, count] of columns)
+          if (count > 1) repeatedSources.push({ source, index, extra: count - 1 });
+      const repeatKeySources: Array<{ readonly source: number; readonly index: number }> = [];
+      for (const column of arm.repeats.keys()) {
+        const expr = arm.exprs[column];
+        if (expr)
+          expressionInputBytes(expr, arm.input, {
+            parameter: () => 0,
+            source(logical, index) {
+              repeatKeySources.push({ source: sourceOf(logical), index });
+              return 0;
+            },
+          });
+      }
+      compiledArms.push({
+        arm,
+        repeatedSources,
+        repeatKeySources,
+        staticRow: paramSeen.value ? undefined : row,
+      });
+    }
+    compiledKeyedInputs.set(id, compiledArms);
+  }
+  let turns: Turns | null | undefined;
+  let probeTurns: Turns | null | undefined;
+  const planSizingCache = new WeakMap<SizingSpace, Array<CachedPlanSizing<AggregateStrategy>>>();
   const genericProgram: Program = (runtime, sink) => {
     runtime.resolveCall = resolveCall;
+    // Register the cheaper twin (if any) before sizing, aggregate choice, or reservation starts
+    // so every admission path (direct, phased, or inner plan) falls back through one mechanism.
+    runtime.setReservationFallback(fallback);
     // LIMIT zero never opens its input. Keep capability checks at prepare, but do not reserve
     // buffers for those unreachable pipelines (including when zero is a bound parameter).
     const active = new Set<number>();
@@ -4669,88 +5896,77 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const sort = jsonStructuralSort(rel);
         if (sort) structuralSorts.set(rel.id, sort);
       }
-      if (rel.op === "recursive") {
-        visit(rel.base);
-        visit(rel.step);
-      }
-      if (rel.op === "limit" && runtime.bounds(rel).limit === 0) return;
+      for (const child of childrenOf(rel)) visit(child);
       if (rel.op === "join") {
-        visit(rel.left);
-        visit(rel.right);
-      } else if ("inputs" in rel) {
-        for (const input of rel.inputs) visit(input);
-      } else if ("input" in rel) visit(rel.input);
+        const lookup = recursiveLookups.get(rel.id);
+        if (lookup !== undefined) visit(lookup);
+      }
     };
     visit(plan.root);
+    if (
+      fallback !== null &&
+      lateParamSorts.some((rel) => {
+        if (!active.has(rel.id)) return false;
+        const lim = runtime.bounds(rel).limit;
+        return lim === null || lim > BATCH_ROWS;
+      })
+    )
+      return fallback(runtime, sink);
     indexActive.set(runtime, active);
     // Query-local scalar key bounds. They are populated by complete sizing passes,
     // before any execution grant exists; no native vectors/grants are retained here.
     const joinKeySources = new Map<number, Set<number>>();
     const joinKeyColumnBytes = new Map<number, Map<number, number>>();
-    const rowSources = new Map<object, Map<number, Map<number, number>>>();
-    for (const [id, arms] of keyedInputs) {
+    for (const [id, compiledArms] of compiledKeyedInputs) {
       if (!active.has(id)) continue;
-      for (const arm of arms) {
-        const counts = new Map<number, Map<number, number>>();
-        projectedInputBytes(arm.exprs, arm.input, {
-          parameter: () => 0,
-          source(logical, index, coefficient) {
-            const source = sourceOf(logical);
-            const columns = counts.get(source) ?? new Map<number, number>();
-            columns.set(index, (columns.get(index) ?? 0) + coefficient);
-            counts.set(source, columns);
-            return 0;
-          },
-        });
-        rowSources.set(arm, counts);
-        for (const [source, columns] of counts)
-          for (const [index, count] of columns)
-            if (count > 1) {
-              const keys = joinKeySources.get(source) ?? new Set<number>();
-              keys.add(index);
-              joinKeySources.set(source, keys);
-            }
-        for (const column of arm.repeats.keys()) {
-          const expr = arm.exprs[column];
-          if (expr)
-            expressionInputBytes(expr, arm.input, {
-              parameter: () => 0,
-              source(logical, index) {
-                const source = sourceOf(logical);
-                const columns = joinKeySources.get(source) ?? new Set<number>();
-                columns.add(index);
-                joinKeySources.set(source, columns);
-                return 0;
-              },
-            });
+      for (const compiled of compiledArms) {
+        for (const entry of compiled.repeatedSources) {
+          let keys = joinKeySources.get(entry.source);
+          if (keys === undefined) {
+            keys = new Set<number>();
+            joinKeySources.set(entry.source, keys);
+          }
+          keys.add(entry.index);
+        }
+        for (const entry of compiled.repeatKeySources) {
+          let keys = joinKeySources.get(entry.source);
+          if (keys === undefined) {
+            keys = new Set<number>();
+            joinKeySources.set(entry.source, keys);
+          }
+          keys.add(entry.index);
         }
       }
       runtime.operatorColumnProgress(id, (slots, largest) => {
         let maximum = { row: 0, repeated: 0 };
-        for (const arm of arms) {
+        for (const compiled of compiledArms) {
+          const { arm } = compiled;
           const base = { parameter: (slot: number) => slots[slot] ?? largest, source: () => 0 };
-          const row = projectedInputBytes(arm.exprs, arm.input, base);
+          const row =
+            compiled.staticRow !== undefined
+              ? compiled.staticRow
+              : projectedInputBytes(arm.exprs, arm.input, base);
           if (row === null) return null;
           let rowExtra = row;
-          for (const [source, columns] of rowSources.get(arm) ?? [])
-            for (const [index, count] of columns)
-              if (count > 1) {
-                const bytes = joinKeyColumnBytes.get(source)?.get(index);
-                if (bytes === undefined) return null;
-                rowExtra += (count - 1) * bytes;
-              }
+          for (const entry of compiled.repeatedSources) {
+            const bytes = joinKeyColumnBytes.get(entry.source)?.get(entry.index);
+            if (bytes === undefined) return null;
+            rowExtra += entry.extra * bytes;
+          }
           let bytes = 0;
-          for (const [column, count] of arm.repeats) {
-            const expr = arm.exprs[column];
-            const key = expr
-              ? expressionInputBytes(expr, arm.input, {
-                  ...base,
-                  source: (source, index) =>
-                    joinKeyColumnBytes.get(sourceOf(source))?.get(index) ?? null,
-                })
-              : null;
-            if (key === null) return null;
-            bytes += (count - 1) * key;
+          if (arm.repeats.size > 0) {
+            for (const [column, count] of arm.repeats) {
+              const expr = arm.exprs[column];
+              const key = expr
+                ? expressionInputBytes(expr, arm.input, {
+                    ...base,
+                    source: (source, index) =>
+                      joinKeyColumnBytes.get(sourceOf(source))?.get(index) ?? null,
+                  })
+                : null;
+              if (key === null) return null;
+              bytes += (count - 1) * key;
+            }
           }
           maximum = {
             row: Math.max(maximum.row, rowExtra),
@@ -4768,6 +5984,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         }
     for (const [id, columns] of compoundColumns)
       if (active.has(id)) runtime.operatorParameterColumns(id, columns, compoundCopies.get(id));
+    for (const [id, { owner, columns }] of recursiveShares)
+      if (active.has(owner)) {
+        runtime.operatorStepOwner(id);
+        runtime.operatorParameterColumns(id, columns);
+      }
     const singleValueSources = new Map<number, Set<number>>();
     // Source recipes may shrink to one row under pressure. Sort merge progress
     // still includes its encoded keys and retained WITH TIES boundary row.
@@ -4863,6 +6084,26 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             }
             return resultColumnBytes.get(source)?.get(column) ?? null;
           },
+          saved(id, column) {
+            const cut = phases.get(runtime)?.resume;
+            if (cut?.kind !== "aggregate" || cut.rel !== id) return undefined;
+            const planner = aggregatePlanners.get(id);
+            const columns = cut.phase.columnBytes;
+            if (!planner || !columns) return undefined;
+            const key = planner.rel.groupBy[column];
+            if (key !== undefined) {
+              const bytes = columns[key];
+              return bytes !== undefined && bytes >= 0 ? bytes : undefined;
+            }
+            const callIndex = column - planner.rel.groupBy.length;
+            const call = planner.rel.aggregates[callIndex];
+            if (call && (call.fn === "min" || call.fn === "max") && call.args[0]?.op === "column") {
+              const bytes = columns[call.args[0].index];
+              const savedCall = cut.phase.callBytes?.[callIndex] ?? 0;
+              return bytes !== undefined && bytes >= 0 ? Math.max(bytes, savedCall) : undefined;
+            }
+            return undefined;
+          },
         });
         if (width === null) return null;
         widths.push(width);
@@ -4910,16 +6151,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       if (keyColumns.length === 0) continue;
       semanticAggregates.set(id, { rel: planner.rel, input: planner.input, keyColumns });
       for (const key of keyColumns) {
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const planner of jsonGroups) {
@@ -4933,30 +6178,38 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           )
         )
           continue;
-        columnInputBytes(planner.rel.input, key, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        columnInputBytes(
+          planner.rel.input,
+          key,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
       }
     }
     for (const sort of structuralSorts.values())
       for (const key of sort.keys)
-        expressionInputBytes(key, sort.input, {
-          parameter: () => 0,
-          source(logical, column) {
-            const source = sourceOf(logical);
-            const columns = jsonGroupSources.get(source) ?? new Set<number>();
-            columns.add(column);
-            jsonGroupSources.set(source, columns);
-            return 0;
-          },
-        });
+        expressionInputBytes(
+          key,
+          sort.input,
+          withCteSizes({
+            parameter: () => 0,
+            source(logical, column) {
+              const source = sourceOf(logical);
+              const columns = jsonGroupSources.get(source) ?? new Set<number>();
+              columns.add(column);
+              jsonGroupSources.set(source, columns);
+              return 0;
+            },
+          }),
+        );
     for (const planner of jsonGroups) runtime.helperOnlyProgress(planner.rel.id);
     let opaqueConsumerStep = 0;
     runtime.groupKeyProgress((id, loanSlot, slots, largest, minimum, ordinary) => {
@@ -5109,9 +6362,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           !jsonGroups.some((p) => p.rel.id === id))
       )
         return 0;
-      let fallback = Math.max(largest, jsonConstants);
+      // An unresolved width is a source's value, a literal's, or an expression's output.
+      let fallback = Math.max(largest, jsonConstants, expansionDeliveredBytes(runtime));
       for (const bound of bounds.values()) fallback = Math.max(fallback, bound.progress / 4);
-      const sizes = {
+      const sizes = withCteSizes({
         parameter: (slot: number) => slots[slot] ?? largest,
         source: (source: number, column: number) =>
           jsonGroupColumnBytes.get(sourceOf(source))?.get(column) ??
@@ -5122,7 +6376,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             ? cut.phase.prefix.columnBytes(column)
             : undefined;
         },
-      };
+      });
       if (needsSemanticAggSort) {
         // Restored/external DISTINCT & GROUP BY internal sorts decode JSONB/ARRAY keys in compare
         // mode; fund their two-page operand workspace on loanSlot 1.
@@ -5219,6 +6473,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       }
       return 0;
     });
+    /** What each aggregate that restores its rows makes of them. */
+    const expressions = new Map<number, ExpressionEnvelope>();
     const hasAggregateProgress = [
       ...aggregatePlanners.keys(),
       ...[...jsonAggregateRecipes.values()].filter((p) => p.loans > 1).map((p) => p.rel.id),
@@ -5228,7 +6484,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     );
     if (hasAggregateProgress || hasCompoundProgress) {
       // Inline values are <=64KiB by the stored format. This compound envelope is
-      // for heavy operators only: B2's plain export minimum is unchanged. Larger source steps
+      // for heavy operators only: plain page-export minimums are unchanged. Larger source steps
       // and owned parameter copies are added by the runtime's admitted progress rule.
       // Plan-owned literals can exceed the stored inline threshold. Their already-built
       // vectors give an exact byte bound without re-encoding or copying their payloads.
@@ -5241,9 +6497,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const literalBytes = Math.max(LARGE_VALUE_BYTES, operatorLiteralBytes);
       const jsonLiteralBytes = operatorLiteralBytes;
       if (hasCompoundProgress) runtime.operatorLiteralProgress(operatorLiteralBytes);
-      let inline = 0,
-        sourceMultiplicity = 1,
-        inputMultiplicity = 1;
+      let widest: ExpressionEnvelope = { bytes: 0, multiplicity: 1, sourceMultiplicity: 1 };
       for (const planner of [
         ...aggregatePlanners.values(),
         ...[...jsonAggregateRecipes.values()].filter((p) => p.loans > 1),
@@ -5253,10 +6507,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const variable = planner.input.reduce((n, type, column) => {
           if (["text", "bytes", "json", "array", "enum", "decimal"].includes(type.kind)) {
             const width = json
-              ? columnInputBytes(planner.rel.input, column, {
-                  parameter: () => 0,
-                  source: () => 0,
-                })
+              ? columnInputBytes(
+                  planner.rel.input,
+                  column,
+                  withCteSizes({
+                    parameter: () => 0,
+                    source: () => 0,
+                  }),
+                )
               : null;
             return n + (json ? (width ?? jsonLiteralBytes) : literalBytes);
           }
@@ -5276,16 +6534,28 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           json && planner.rel.groupBy.length > 0
             ? 2048 + 2560 * planner.rel.groupBy.length + (512 << 10)
             : 0;
-        inline = Math.max(inline, 4 * multiplicity * variable + keyWorkspace);
+        const bytes = 4 * multiplicity * variable + keyWorkspace;
         // The source hint already bounds all selected columns together. Only a
         // repeated key position duplicates that whole prefix; extra inline/literal
         // and parameter output is added separately by the runtime.
-        inputMultiplicity = Math.max(inputMultiplicity, multiplicity);
-        sourceMultiplicity = Math.max(sourceMultiplicity, multiplicity);
+        expressions.set(planner.rel.id, { bytes, multiplicity, sourceMultiplicity: multiplicity });
+        widest = {
+          bytes: Math.max(widest.bytes, bytes),
+          multiplicity: Math.max(widest.multiplicity, multiplicity),
+          sourceMultiplicity: Math.max(widest.sourceMultiplicity, multiplicity),
+        };
       }
-      if (hasAggregateProgress)
-        runtime.progressEnvelope(inline, inputMultiplicity, sourceMultiplicity);
+      if (hasAggregateProgress) runtime.progressEnvelope(widest);
     }
+    turns = turns === undefined ? Turns.of(plan.root, inTurn, admissions) : turns;
+    if (probeFirstCandidates.size > 0 && probeTurns === undefined) {
+      const reducedInTurn = new Set<number>();
+      for (const id of inTurn) if (!probeFirstCandidates.has(id)) reducedInTurn.add(id);
+      probeTurns = Turns.of(plan.root, reducedInTurn, admissions);
+    }
+    let useProbeFirst = probeFirstCandidates.size > 0;
+    runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : turns);
+    probeFirstActive.set(runtime, useProbeFirst);
     const entries = admissions
       .filter(
         (entry) =>
@@ -5301,6 +6571,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             ? entry.minimum
             : entry.minimum(runtime.sizingBytes, runtime),
       }));
+    runtime.compactSavings = compactSavings;
     const activeJsonParamSlots = new Set<number>();
     if (hasInputSizedJson)
       for (const [id, slots] of jsonWorkspaces) {
@@ -5356,10 +6627,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       if (jsonPlanners.size === 0) return;
       const frontier = chooseJsonFrontier(cut);
       jsonFrontier.set(runtime, frontier);
-      if (jsonPlanners.size > 0)
-        runtime.resultProgressEnvelope(
-          frontier !== null && !hasUnionLimit ? 0 : (cut?.phase.progressBytes ?? null),
-        );
+      runtime.resultProgressEnvelope(
+        frontier !== null && !hasUnionLimit ? 0 : (cut?.phase.progressBytes ?? null),
+      );
       for (const entry of list) {
         const base = jsonPlanners.get(entry.rel.id);
         if (base === undefined) continue;
@@ -5398,7 +6668,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         if (!nativeParentIds.has(entry.rel.id)) continue;
         const base = nativeBase.get(entry.rel.id);
         if (!base) throw new Error("Missing retained-parent admission");
-        entry.minimum = base.minimum + (saved?.minimumBytes ?? 0);
+        const compact = runtime.compactJoins.has(entry.rel.id);
+        entry.minimum =
+          base.minimum -
+          (compact ? (compactSavings.get(entry.rel.id) ?? 0) : 0) +
+          (saved?.minimumBytes ?? 0);
         entry.loanSlots = base.loanSlots + (saved?.restoreLoanSlots ?? 0);
         progress = Math.max(progress, saved?.progressBytes ?? 0);
       }
@@ -5449,7 +6723,70 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const planner = aggregatePlanners.get(id);
       if (planner) runtime.aggregateProgress(id, strategy.kind, aggregateLayout(planner.rel));
     };
+    /** The cap less what is held now, and less the room its caller wants. */
+    const unusedRoom = (): number => {
+      const { governor } = runtime.request;
+      // A query can share its governor with the native write owner too. Try
+      // smaller optional source recipes before queuing behind retained storage.
+      // This pressure bound selects alternatives only: admission still waits
+      // cancellably for temporary holders, and refusal uses the whole cap.
+      const creditBytes =
+        runtime.governor instanceof PreparationGovernor
+          ? runtime.governor.preparationCreditBytes
+          : 0;
+      return Math.min(
+        runtime.sizingBytes,
+        Math.max(
+          0,
+          governor.capBytes - governor.usedBytes - runtime.resultRoomWanted + creditBytes,
+        ),
+      );
+    };
+    /**
+     * Gives the plan's joins compact buffers when the full ones would take a large part of the
+     * room: first those that read stored values alone, whose steps are bounded, and the others
+     * only where the plan would not fit.
+     */
+    const fitJoins = (): void => {
+      if (compactSavings.size === 0) return;
+      const compact = (only: (id: number) => boolean): void => {
+        for (const entry of entries) {
+          const { id } = entry.rel,
+            saved = compactSavings.get(id);
+          if (saved === undefined || runtime.compactJoins.has(id) || !only(id)) continue;
+          entry.minimum -= saved;
+          runtime.compactJoins.add(id);
+        }
+      };
+      if (!runtime.leastJoins && runtime.requiredBytes(entries) * FULL_JOIN_SHARE <= unusedRoom())
+        return;
+      const room = Math.min(unusedRoom(), runtime.servableBytes());
+      compact((id) => runtime.leastJoins || runtime.readsStoredValues(id));
+      if (runtime.requiredBytes(entries) > room) compact(() => true);
+      // Without a source, no smaller read can make room.
+      if (sources.length === 0 && runtime.requiredBytes(entries) > runtime.servableBytes())
+        runtime.takeLeastJoins();
+    };
+    /** Gives the aggregates that may spill the least buffers to do it with. */
+    let spillReduced = false;
+    const wasSpillReduced = (): boolean => spillReduced;
+    const leastSpillBuffers = (): void => {
+      const choices = aggregateChoices.get(runtime);
+      for (const entry of entries) {
+        const { id } = entry.rel,
+          choice = choices?.get(id),
+          planner = aggregatePlanners.get(id);
+        if (choice?.kind !== "hybrid" || planner === undefined) continue;
+        const saved = choice.minimum - planner.hashMinimum - LEAST_HYBRID_IO_BYTES;
+        if (saved <= 0) continue;
+        entry.minimum -= saved;
+        choices?.set(id, { ...choice, minimum: choice.minimum - saved });
+        spillReduced = true;
+      }
+    };
     let choicesReady = false;
+    /** A probe had no memory: the choice made without its answer is for this run only. */
+    let probeRefused = false;
     const chooseAggregates = () => runSliced(choose(), new Slice(Infinity), () => undefined);
     const choose = function* (): SlicedJob<void> {
       const selectedPercentiles = new Map<number, { bound: PercentileBound; minimum: number }>();
@@ -5518,12 +6855,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 entry.loanSlots = strategy.loans;
                 if (
                   direct.minimum < strategy.minimum &&
-                  runtime.minimumBytes(entries) >
-                    Math.min(
-                      runtime.sizingBytes,
-                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
-                        Infinity,
-                    )
+                  runtime.minimumBytes(entries) > runtime.servableBytes()
                 )
                   strategy = direct;
               }
@@ -5541,6 +6873,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 read,
                 runtime.signal,
                 `query#${String(runtime.request.queryId)}/aggregate-domain-planning`,
+                undefined,
+                undefined,
+                () => (probeRefused = true),
               ),
             );
             if (proof !== null) {
@@ -5561,11 +6896,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         entry.minimum = strategy.minimum;
         entry.loanSlots = strategy.loans;
       }
+      fitJoins();
       // A certified hash workspace is optional. Prefer external spilling when it has a smaller
       // complete minimum and is what makes this execution admissible. No credit is held yet.
-      while (runtime.minimumBytes(entries) > runtime.sizingBytes) {
+      while (runtime.requiredBytes(entries) > runtime.sizingBytes) {
         let best: (typeof entries)[number] | undefined,
-          total = runtime.minimumBytes(entries);
+          total = runtime.requiredBytes(entries);
         for (const entry of entries) {
           const planner = aggregatePlanners.get(entry.rel.id),
             prior = choices.get(entry.rel.id);
@@ -5575,7 +6911,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           entry.minimum = fallback.minimum;
           entry.loanSlots = fallback.loans;
           configureChoice(entry.rel.id, fallback);
-          const candidate = runtime.minimumBytes(entries);
+          const candidate = runtime.requiredBytes(entries);
           Object.assign(entry, saved);
           configureChoice(entry.rel.id, prior);
           if (candidate < total) {
@@ -5592,6 +6928,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         best.minimum = external.minimum;
         best.loanSlots = external.loans;
       }
+      // The phase after a hand-over restores one aggregate beside those that have not started.
+      let restored = 0;
+      for (const [id, choice] of choices)
+        if (choice.kind === "hybrid")
+          restored = Math.max(
+            restored,
+            (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
+          );
+      if (
+        runtime.requiredBytes(entries) + restored >
+        Math.min(unusedRoom(), runtime.servableBytes())
+      )
+        leastSpillBuffers();
       starChoices.delete(runtime);
       if (runtime.request.statement === null)
         for (const planner of starPlanners.values()) {
@@ -5653,12 +7002,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             [identity.id, bound.books],
             [shape.aggregate.id, bound.aggregate],
           ]);
+          const compact: number[] = [];
           const saved = entries.flatMap((entry) => {
             const minimum = minima.get(entry.rel.id);
             if (minimum === undefined) return [];
             const prior = { entry, minimum: entry.minimum, loanSlots: entry.loanSlots };
             entry.minimum = minimum;
             entry.loanSlots = 0;
+            // The complete workspace is that of the full buffers.
+            if (runtime.compactJoins.delete(entry.rel.id)) compact.push(entry.rel.id);
             return [prior];
           });
           const priorStrategy = choices.get(shape.aggregate.id);
@@ -5672,6 +7024,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             ) > runtime.sizingBytes
           ) {
             if (priorStrategy) configureChoice(shape.aggregate.id, priorStrategy);
+            for (const id of compact) runtime.compactJoins.add(id);
             for (const prior of saved) {
               prior.entry.minimum = prior.minimum;
               prior.entry.loanSlots = prior.loanSlots;
@@ -5681,24 +7034,31 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           // All probe grants have closed. Only numeric facts survive this complete atomic
           // admission; no source buffer or private partial reservation waits for credit.
           choices.set(shape.aggregate.id, { kind: "hash", minimum: bound.aggregate, loans: 0 });
-          const lookup = options.starLookups === false ? null : starLookupShape(shape),
-            lookupBound =
-              lookup === null
-                ? null
-                : starLookupBound(shape, lookup, bound, proofs, runtime.view.catalog);
-          starChoices.set(runtime, {
-            shape,
-            identity,
-            bound,
-            ...(lookup === null || lookupBound === null
-              ? {}
-              : { lookup: { shape: lookup, bound: lookupBound } }),
-          });
+          starChoices.set(runtime, { shape, identity, bound });
           break;
         }
       choicesReady = true;
     };
     const needsChoices = aggregatePlanners.size + percentilePlanners.size > 0;
+    /**
+     * Reserves the plan's buffers. What the database holds for good can grow between the sizing
+     * and the admission (a wide plan is sized for seconds): a plan is refused in its least form only.
+     */
+    const reserve = (chosen: typeof entries): MaybePromise<void> => {
+      const refused = (error: unknown): MaybePromise<void> => {
+        if (!(error instanceof MemoryAdmissionError && error.overCap && runtime.takeLeastJoins()))
+          throw error;
+        fitJoins();
+        return runtime.reserve(chosen);
+      };
+      let reserved: MaybePromise<void>;
+      try {
+        reserved = runtime.reserve(chosen);
+      } catch (error) {
+        return refused(error);
+      }
+      return reserved instanceof Promise ? reserved.catch(refused) : reserved;
+    };
     const execute = () =>
       then(needsChoices && !choicesReady ? chooseAggregates() : undefined, () => {
         if (
@@ -5711,7 +7071,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             unionAllRecipes.size === 0
               ? entries
               : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
-          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+          return then(reserve(direct), () => recipe(runtime, sink, []));
         }
         runtime.enablePhases();
         const state: Phases = {
@@ -5741,7 +7101,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           let failed = false,
             failure: unknown;
           try {
-            await runtime.reserve(entries);
+            await reserve(entries);
             await recipe(runtime, guarded, []);
             while (state.pending) {
               const cut: Cut = state.pending;
@@ -5770,29 +7130,46 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   visitRemaining(node.left);
                   if (!state.savedJoins.get(node.id)?.buildComplete) visitRemaining(node.right);
                 } else if (node.op === "recursive") {
-                  // Its tables are read in the later phase too, so their recipes stay (#82 round
-                  // 7 review, P3: left unwalked, a table only a recursive CTE read lost its recipe
-                  // at the phase change). Only `tablesRead`: walked into `remaining`, its inputs'
-                  // entries joined the next phase's reservation and refused reads main served.
-                  readsIn(node.base);
-                  readsIn(node.step);
+                  // Its tables are read in the later phase too, so keep their recipes across the
+                  // phase change. Only `tablesRead`: walked into `remaining`, its inputs'
+                  // entries would join the next phase's reservation unnecessarily.
+                  // An operator that borrows (an aggregate) is the exception: it takes its loans
+                  // from that reservation alone.
+                  readsIn(node.base, borrowers);
+                  readsIn(node.step, borrowers);
                 } else if ("input" in node) visitRemaining(node.input);
               };
-              const readsIn = (node: Rel): void => {
+              const readsIn = (node: Rel, kept: ReadonlySet<number>): void => {
+                if (kept.has(node.id)) remaining.add(node.id);
                 if ("tableId" in node && typeof node.tableId === "number")
                   tablesRead.add(node.tableId);
-                if ("inputs" in node) for (const input of node.inputs) readsIn(input);
+                if ("inputs" in node) for (const input of node.inputs) readsIn(input, kept);
                 else if ("left" in node && "right" in node) {
-                  readsIn(node.left);
-                  readsIn(node.right);
+                  readsIn(node.left, kept);
+                  readsIn(node.right, kept);
                 } else if (node.op === "recursive") {
-                  readsIn(node.base);
-                  readsIn(node.step);
-                } else if ("input" in node) readsIn(node.input);
+                  readsIn(node.base, kept);
+                  readsIn(node.step, kept);
+                } else if ("input" in node) readsIn(node.input, kept);
               };
+              const borrowers = new Set(
+                entries.flatMap((entry) => (entry.loanSlots > 0 ? [entry.owner] : [])),
+              );
               visitRemaining(plan.root);
               await runtime.suspendProducer(sink, idle.pool, tablesRead);
-              const next = entries.filter((entry) => remaining.has(entry.owner));
+              // The lookups still to come share a workspace of the next phase's reservation; the
+              // retired phase closed the last one.
+              for (const group of indexKeyPlans.values()) group.grants.delete(runtime);
+              const next = entries.filter(
+                (entry) =>
+                  remaining.has(entry.owner) &&
+                  indexKeyPlans
+                    .get(entry.rel.id)
+                    ?.members.some((member) => remaining.has(member.owner)) !== false,
+              );
+              // What the next reservation leaves out is admitted as it starts, for what it was sized
+              // to read, not for its buffers alone.
+              runtime.sizedMinimums(entries.filter((entry) => !next.includes(entry)));
               if (cut.kind === "json") {
                 const target = next.find((entry) => entry.rel.id === cut.rel),
                   base = jsonPlanners.get(cut.rel);
@@ -5820,7 +7197,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 aggregateChoices.get(runtime)?.set(cut.rel, restore);
                 const planner = aggregatePlanners.get(cut.rel);
                 if (planner)
-                  runtime.aggregateProgress(cut.rel, restore.kind, aggregateLayout(planner.rel));
+                  runtime.aggregateProgress(
+                    cut.rel,
+                    restore.kind,
+                    aggregateProgressLayout(
+                      planner.rel,
+                      (source, column) =>
+                        boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
+                      cut.phase.columnBytes === undefined
+                        ? undefined
+                        : {
+                            columns: cut.phase.columnBytes,
+                            ...(cut.phase.callBytes === undefined
+                              ? {}
+                              : { calls: cut.phase.callBytes }),
+                          },
+                    ),
+                  );
               }
               semanticActive = remaining;
               configureJson(next, cut);
@@ -5834,7 +7227,23 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   io = Math.max(io, bound.io);
                   progress = Math.max(progress, bound.progress);
                 }
-              runtime.readMinimum(io, progress, Math.max(cut.phase.progressBytes, parentProgress));
+              const expanded = expansionProgressBytes(runtime, progress),
+                restored = restoredProgress(cut);
+              runtime.phaseMinimum(
+                io,
+                progress,
+                Math.max(cut.phase.progressBytes, parentProgress, expanded),
+                {
+                  over: operatorsOver(plan.root, cut.rel),
+                  progress: restored,
+                  // A document's row can be wider than any the plan reads.
+                  saved:
+                    cut.kind === "json" && restored !== null && restored <= cut.phase.progressBytes
+                      ? Math.max(parentProgress, restored)
+                      : parentProgress,
+                  expanded,
+                },
+              );
               if (jsonPlanners.size > 0) {
                 const frontier = jsonFrontier.get(runtime) !== null;
                 const suppressResult = frontier && !hasUnionLimit;
@@ -5917,13 +7326,39 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           }
         })();
       });
+    /** What to run in place of a recipe over what admission can ever grant, if there is anything. */
+    const smallerProgram = (least: () => number, other: Program | null): Program | null => {
+      const hasFallback = options.spooled !== undefined || other !== null;
+      // Most statements have neither, and `servableBytes` is not cheap.
+      if (!hasFallback && !expansionTightens(runtime)) return null;
+      if (least() <= runtime.servableBytes()) return null;
+      const smaller = options.spooled?.() ?? other;
+      // There is no other plan after all: with nothing to tighten, this one would run itself again.
+      if (smaller === null && !expansionTightens(runtime)) return null;
+      if (smaller === null) tightenExpansion(runtime);
+      return smaller ?? genericProgram;
+    };
     if (sources.length === 0) {
       for (const entry of entries) entry.minimum += fts.extra(runtime, entry.rel.id);
 
-      if (!hasJson) return execute();
+      runtime.readMinimum(0, 0, expansionProgressBytes(runtime, 0));
+      const smaller = smallerProgram(() => expansionMinimumBytes(runtime, entries), null);
+      if (smaller !== null) {
+        runtime.resetSizing();
+        return smaller(runtime, sink);
+      }
+      runtime.compactJoins.clear();
+      if (!hasJson) {
+        if (!needsChoices) fitJoins();
+        return execute();
+      }
       const width = jsonConstants + 1;
       // Literal documents also bound result copies; no storage read contributes that size.
-      runtime.readMinimum(0, hasInputSizedJson ? 4 * jsonConstants * jsonProgressColumns : 0);
+      runtime.readMinimum(
+        0,
+        hasInputSizedJson ? 4 * jsonConstants * jsonProgressColumns : 0,
+        expansionProgressBytes(runtime, 0),
+      );
       jsonWidths.set(runtime, width);
       if (hasInputSizedJson && activeJsonParamSlots.size > 0)
         runtime.jsonDocumentSizing(
@@ -5935,35 +7370,418 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (boundWidth) => jsonWidths.set(runtime, boundWidth),
         );
       for (const entry of entries) entry.minimum += (jsonWorkspaces.get(entry.rel.id) ?? 0) * width;
+      if (!needsChoices) fitJoins();
       return execute();
     }
     const sizeSources = function* (): SlicedJob<void> {
-      const fixedMinimums = entries.map((entry) => entry.minimum);
+      const fixedAdmissions = entries.map(({ rel, minimum, loanSlots }) => ({
+        relId: rel.id,
+        minimum,
+        loanSlots,
+      }));
+      const sourceTableIds: number[] = [];
+      const seenTables = new Set<number>();
+      for (const source of sources) {
+        if (!seenTables.has(source.tableId)) {
+          seenTables.add(source.tableId);
+          sourceTableIds.push(source.tableId);
+        }
+      }
+      const canUsePlanSizingCache =
+        isPlanSizingCacheEnabled() &&
+        !runtime.leastJoins &&
+        runtime.request.endsByItself === true &&
+        !fts.enabled &&
+        !(cteTableSources.size > 0 && jsonGroupSources.size > 0) &&
+        !sources.some((s) => lookupSizing.has(s.id)) &&
+        !entries.some((e) => percentilePlanners.has(e.rel.id)) &&
+        ![...starPlanners.values()].some((p) => active.has(p.shape.aggregate.id));
+      const emitSizingEvent = (
+        hit: boolean,
+        ioVal: number,
+        progressVal: number,
+        docsProgressVal: number,
+        expProgressVal: number,
+        jsonWidthVal: number,
+        hasMemScan: boolean,
+      ): void => {
+        if (!hasPlanSizingObserver()) return;
+        notifyPlanSizingObserver({
+          hit,
+          leastJoins: runtime.leastJoins,
+          hasFallback: fallback !== null,
+          cacheEntries: planSizingCache.get(runtime.view.pages)?.length ?? 0,
+          io: ioVal,
+          progress: progressVal,
+          documentsProgress: docsProgressVal,
+          expansionProgress: expProgressVal,
+          jsonWidth: jsonWidthVal,
+          requiredBytes: runtime.requiredBytes(entries),
+          hasMemorySegmentScan: hasMemScan,
+          useProbeFirst,
+          compactJoinIds: [...runtime.compactJoins].sort((a, b) => a - b),
+          entryMinimums: entries.map((e) => e.minimum),
+          entryLoanSlots: entries.map((e) => e.loanSlots),
+          boundBytes: sources.map((s) => [s.id, bounds.get(s.id)?.bytes ?? 0] as const),
+        });
+      };
+      const currentExpansion = expansionReserve(runtime);
+      const currentExpansionTightens = expansionTightens(runtime);
+      const finishSized = (): SlicedJob<void> =>
+        (function* () {
+          // The optional recipe must fit what admission can ever grant this statement
+          // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
+          // it would be refused where the ordinary recipe is served.
+          const smaller = smallerProgram(
+            () =>
+              options.spooled === undefined
+                ? runtime.requiredBytes(entries)
+                : expansionMinimumBytes(runtime, entries),
+            aggregatePlanners.size === 0 ? fallback : null,
+          );
+          if (smaller !== null) {
+            runtime.resetSizing();
+            return yield* readValue(smaller(runtime, sink));
+          }
+          return yield* readValue(execute());
+        })();
+      if (canUsePlanSizingCache && runtime.sourceView() === runtime.view) {
+        const cachedList = planSizingCache.get(runtime.view.pages);
+        if (cachedList !== undefined) {
+          const { capBytes, reserveBytes } = runtime.request.governor;
+          const outputBuffers = runtime.request.outputBuffers !== undefined;
+          const retainUpFront = QueryRuntime.retainUpFront;
+          let matched: CachedPlanSizing<AggregateStrategy> | null = null;
+          for (let i = cachedList.length - 1; i >= 0; i--) {
+            const candidate = cachedList[i];
+            if (candidate === undefined) continue;
+            if (
+              candidate.sizingBytes !== runtime.sizingBytes ||
+              candidate.capBytes !== capBytes ||
+              candidate.reserveBytes !== reserveBytes ||
+              candidate.outputBuffers !== outputBuffers ||
+              candidate.retainUpFront !== retainUpFront ||
+              candidate.expansionTightens !== currentExpansionTightens ||
+              !sameExpansionReserve(candidate.expansion, currentExpansion) ||
+              !sameActiveIds(candidate.activeIds, active) ||
+              candidate.fixedAdmissions.length !== fixedAdmissions.length ||
+              !sameDemand(candidate.demandEntries, demand)
+            )
+              continue;
+            let sameFixed = true;
+            for (let j = 0; j < fixedAdmissions.length; j++) {
+              const a = candidate.fixedAdmissions[j];
+              const b = fixedAdmissions[j];
+              if (a === undefined || b === undefined) {
+                sameFixed = false;
+                break;
+              }
+              if (a.relId !== b.relId || a.minimum !== b.minimum || a.loanSlots !== b.loanSlots) {
+                sameFixed = false;
+                break;
+              }
+            }
+            if (!sameFixed) continue;
+            if (matchTableStamps(runtime.view, runtime.view.catalog, candidate.preRetainStamps)) {
+              matched = candidate;
+              break;
+            }
+          }
+          if (matched !== null) {
+            const resetForFresh = (): void => {
+              bounds.clear();
+              joinKeyColumnBytes.clear();
+              jsonGroupColumnBytes.clear();
+              resultColumnBytes.clear();
+              boundedSourceRows.clear();
+              plainSized.on = false;
+              runtime.compactJoins.clear();
+              runtime.sourceBounds(new Map());
+              runtime.readMinimum(0, 0);
+              aggregateChoices.delete(runtime);
+              choicesReady = false;
+              for (let j = 0; j < entries.length; j++) {
+                const entry = entries[j];
+                const fixed = fixedAdmissions[j];
+                if (entry !== undefined && fixed !== undefined) {
+                  entry.minimum = fixed.minimum;
+                  entry.loanSlots = fixed.loanSlots;
+                }
+              }
+              useProbeFirst = probeFirstCandidates.size > 0;
+              runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : (turns ?? null));
+              probeFirstActive.set(runtime, useProbeFirst);
+            };
+            const applyAndCheckHeadroom = (): boolean => {
+              useProbeFirst = matched.useProbeFirst;
+              runtime.readsInTurn(useProbeFirst ? (probeTurns ?? null) : (turns ?? null));
+              probeFirstActive.set(runtime, useProbeFirst);
+              bounds.clear();
+              for (const [k, v] of matched.bounds) bounds.set(k, v);
+              restoreNestedMap(joinKeyColumnBytes, matched.joinKeyColumnBytes);
+              restoreNestedMap(jsonGroupColumnBytes, matched.jsonGroupColumnBytes);
+              restoreNestedMap(resultColumnBytes, matched.resultColumnBytes);
+              restoreNestedMap(boundedSourceRows, matched.boundedSourceRows);
+              plainSized.on = false;
+              if (matched.resultCopyProgress !== null)
+                runtime.resultCopySourceProgress(matched.resultCopyProgress);
+              if (hasJson) jsonWidths.set(runtime, matched.jsonWidth);
+              if (hasInputSizedJson && activeJsonParamSlots.size > 0)
+                runtime.jsonDocumentSizing(
+                  jsonWorkspaces,
+                  activeJsonParamSlots,
+                  jsonConstants,
+                  matched.jsonWidth,
+                  jsonProgressColumns,
+                  (boundWidth) => jsonWidths.set(runtime, boundWidth),
+                );
+              runtime.compactJoins.clear();
+              for (let j = 0; j < entries.length; j++) {
+                const entry = entries[j];
+                if (entry !== undefined) {
+                  entry.minimum = matched.preChoiceEntryMinimums[j] ?? 0;
+                  entry.loanSlots = matched.preChoiceEntryLoanSlots[j] ?? 0;
+                }
+              }
+              runtime.sourceBounds(bounds);
+              runtime.readMinimum(
+                matched.io,
+                matched.documentsProgress,
+                matched.expansionProgress,
+                matched.operatorInputs,
+              );
+              if (useProbeFirst) {
+                const probeMin = runtime.requiredBytes(entries);
+                const servableNow =
+                  runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
+                  Infinity;
+                const availRoom = Math.min(unusedRoom(), servableNow);
+                if (2 * (probeMin + matched.progress) > availRoom) return false;
+              }
+              if (needsChoices) {
+                if (
+                  matched.aggregateChoices === null ||
+                  matched.postChoiceEntryMinimums === null ||
+                  matched.postChoiceEntryLoanSlots === null
+                )
+                  return false;
+                const choices = new Map(matched.aggregateChoices);
+                aggregateChoices.set(runtime, choices);
+                for (const [id, strategy] of choices) configureChoice(id, strategy);
+                for (let j = 0; j < entries.length; j++) {
+                  const entry = entries[j];
+                  if (entry !== undefined) {
+                    entry.minimum = matched.postChoiceEntryMinimums[j] ?? 0;
+                    entry.loanSlots = matched.postChoiceEntryLoanSlots[j] ?? 0;
+                  }
+                }
+                choicesReady = true;
+                const aggMin = runtime.requiredBytes(entries);
+                if (aggMin > runtime.sizingBytes) return false;
+                if (compactSavings.size > 0 && aggMin * FULL_JOIN_SHARE > unusedRoom())
+                  return false;
+                if (aggMin + matched.restored > Math.min(unusedRoom(), runtime.servableBytes()))
+                  return false;
+              } else {
+                fitJoins();
+              }
+              const minimum = runtime.requiredBytes(entries);
+              const servable = runtime.servableBytes();
+              const room = Math.min(unusedRoom(), servable);
+              const overCap = minimum > room;
+              const tightHeadroom =
+                !overCap &&
+                matched.progress > 0 &&
+                minimum + matched.progress > room - runtime.request.governor.reserveBytes;
+              if (overCap || tightHeadroom) return false;
+              if (matched.coarseValues && 2 * (minimum + matched.progress) > room) return false;
+              return true;
+            };
+            let hitOk = applyAndCheckHeadroom();
+            if (hitOk && matched.retainedTableIds.length > 0) {
+              yield* readValue(
+                runtime.retryResidentSources(
+                  matched.retainedTableIds.map((tableId) => ({ tableId })),
+                  false,
+                ),
+              );
+              if (
+                !matchTableStamps(
+                  runtime.sourceView(),
+                  runtime.view.catalog,
+                  matched.postRetainStamps,
+                ) ||
+                !applyAndCheckHeadroom()
+              ) {
+                hitOk = false;
+              }
+            }
+            if (hitOk) {
+              runtime.setHasMemorySegmentScan(matched.hasMemorySegmentScan);
+              emitSizingEvent(
+                true,
+                matched.io,
+                matched.progress,
+                matched.documentsProgress,
+                matched.expansionProgress,
+                matched.jsonWidth,
+                matched.hasMemorySegmentScan,
+              );
+              return yield* finishSized();
+            }
+            resetForFresh();
+          }
+        }
+      }
+      let preRetainStamps: readonly TableStamp[] | null = null;
+      const retainedTables = new Set<number>();
+      let pressuredRetry = false;
+      let lastSized: {
+        io: number;
+        progress: number;
+        documentsProgress: number;
+        expansionProgress: number;
+        jsonWidth: number;
+        operatorInputs: ReadonlyMap<number, OperatorInputs>;
+        resultCopyProgress: number | null;
+        preChoiceMinimums: number[];
+        preChoiceLoanSlots: number[];
+        overCap: boolean;
+        tightHeadroom: boolean;
+      };
+      /** The batches that the fixed minimum of each table scan has room for. */
+      const usual = new Map(
+        sources.flatMap((source) =>
+          scanFilterColumns.has(source.id)
+            ? [[source.id, sourceTarget(runtime, source.tableId, source.types)]]
+            : [],
+        ),
+      );
+      /** What the batches of each table scan need. The usual ones have room for what the scan's
+       * filter decodes; smaller ones, and those of retained rows, have it beside them. */
+      const batches = (): Map<number, number> =>
+        new Map(
+          sources.flatMap(({ id, tableId, types }) => {
+            const columns = scanFilterColumns.get(id);
+            if (columns === undefined) return [];
+            const needed = Math.min(
+              tableTarget(runtime, tableId, types, 1),
+              sourceTarget(runtime, tableId, types) +
+                filterDecoderBytes(columns, bounds.get(id)?.groupRows ?? 0),
+            );
+            return [
+              [id, runtime.smallerBatches > 1 ? needed : Math.max(needed, usual.get(id) ?? 0)],
+            ];
+          }),
+        );
+      // A cursor keeps its window for as long as its caller leaves it open, read or not: a small
+      // part of the cap. Where that is below the 1 MiB that saves reads, one cursor at a time gets
+      // 1 MiB (from 64 MiB on), and the others none.
+      const share = Math.floor(runtime.sizingBytes / 128);
+      let mostWindow =
+        runtime.request.endsByItself === true ? Infinity : share >= LEAST_WINDOW_BYTES ? share : 0;
+      if (mostWindow === 0 && share >= LEAST_WINDOW_BYTES / 2)
+        for (const source of sources) {
+          if (source.windowBytes === 0) continue;
+          const table = yield* readValue(
+            runtime.sourceView().table(source.tableId, { budget: NO_ALLOCATION }),
+          );
+          if (readsEveryColumn(source.columns, table) && takesLeastWindow(runtime))
+            mostWindow = LEAST_WINDOW_BYTES;
+        }
       let windows = true,
         singleRows = false,
+        // The last recipe before refusing: two copies of each out-of-line value, not the
+        // four-copy envelope (page/read-bounds.ts `compactValues`).
+        compactValues = false,
         resultSizing = false,
+        // Single values are first bounded by their pages' lengths, which needs no page read.
+        exactValues = false,
+        coarseValues = false as boolean,
+        // Skip the full indexRange sizing pre-scan when OrderedPage will read only a page from the
+        // same index; enable it on retry if whole-table sizing exceeds the room.
+        probePagedLookups = false,
         // A source's selected chunk was retained at sizing (`retainSourceRow`).
         rowRetained = false;
+      const sizeBound: typeof boundSource = (
+        view,
+        source,
+        governor,
+        signal,
+        target,
+        prefixRows,
+        caches,
+      ) => {
+        const coarse = source.singleValueBound === true && !exactValues;
+        coarseValues ||= coarse;
+        return boundSource(
+          view,
+          {
+            ...source,
+            ...(compactValues ? { compactValues: true } : {}),
+            ...(coarse ? { coarseValue: true } : {}),
+          },
+          governor,
+          signal,
+          target,
+          prefixRows,
+          caches,
+        );
+      };
+      // Whether lookups of many rows may become scans: not once a sizing with them was over the cap.
+      let scanLookups = true;
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
-        if (rel.op === "join") {
-          collect(rel.left);
-          collect(rel.right);
-        } else if (rel.op === "recursive") {
-          collect(rel.base);
-          collect(rel.step);
-        } else if ("inputs" in rel) for (const child of rel.inputs) collect(child);
-        else if ("input" in rel) collect(rel.input);
+        for (const child of childrenOf(rel)) collect(child);
       };
       collect(plan.root);
+      // A cursor would hold the envelope for reading flushed recent rows for as long as its caller
+      // leaves it open, although it never used it. It keeps the rows instead, before it is sized,
+      // so it is sized once. A lookup keeps only the chunks its keys select (below).
+      if (runtime.request.endsByItself !== true && plan.root.op !== "modify") {
+        const whole = sources.filter((source) => !lookupSizing.has(source.id));
+        if (whole.length > 0)
+          runtime.fullBatches = yield* readValue(runtime.retryResidentSources(whole, false));
+      }
+      /** Halves the batches and read intervals of the plan's scans until the batches save `bytes`;
+       * false when that changes nothing. */
+      const smallerBatches = (bytes: number): boolean => {
+        const total = (): number =>
+          [...batches().values()].reduce((sum, target) => sum + target, 0);
+        const before = total(),
+          usual = batchTargetFor(runtime.sizingBytes, 4),
+          tried = runtime.smallerBatches;
+        while (
+          before - total() < bytes &&
+          Math.floor(usual / runtime.smallerBatches) > LEAST_BATCH_BYTES
+        )
+          runtime.smallerBatches *= 2;
+        if (runtime.smallerBatches === tried) return false;
+        const interval = intervalBytes();
+        return (
+          total() < before ||
+          [...scanFilterColumns.keys()].some((id) => (bounds.get(id)?.bytes ?? 0) > interval)
+        );
+      };
+      /** Kept rows need no publication envelope: the sizes chosen beside one are chosen again. */
+      const usualSizes = (): void => {
+        singleRows = false;
+        compactValues = false;
+        runtime.smallerBatches = 1;
+      };
+      /** About what the pages of a scan's read interval may hold. */
+      const intervalBytes = (): number =>
+        Math.max(LEAST_INTERVAL_BYTES, runtime.sizingBytes / 16 / runtime.smallerBatches);
       for (;;) {
         let io = 0,
           progress = 0;
+        let passResultCopyProgress: number | null;
         let ftsSourceBytes = fts.declared;
         bounds.clear();
         arrayLookupOverflows.delete(runtime);
         arrayLookupLocators.delete(runtime);
+        scannableLookups.delete(runtime);
         // Each lookup's segment list stays held (charged, a preparation admission) through every
         // sizing of its source in this pass, so none of them sizes the whole table.
         const held: Array<{ release(): void }> = [];
@@ -5986,20 +7804,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         try {
           for (const source of sources) {
             const lookup = lookupSizing.get(source.id);
-            const sizeMain = (found?: WindowSegments, selectedArrayLookup = false) =>
-              boundSource(
+            const sizeInterval = (spanRows: number, found?: WindowSegments, selectedRows = false) =>
+              sizeBound(
                 runtime.sourceView(),
                 {
                   ...source,
-                  ...(selectedArrayLookup && found?.locators !== undefined
-                    ? { batchRows: 1 as const, selectedRow: true as const }
-                    : {}),
-                  windowBytes: windows ? source.windowBytes : 0,
+                  ...(selectedRows ? { batchRows: 1 as const, selectedRow: true as const } : {}),
+                  windowBytes: windows ? Math.min(source.windowBytes, mostWindow) : 0,
                   ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
                     ? { retain: false }
                     : {}),
                   rows: demand.get(source.id) ?? null,
+                  fullTarget: batchTargetFor(runtime.sizingBytes, 4),
+                  ...(spanRows === BATCH_ROWS ? {} : { spanRows }),
                   ...selection(found),
                 },
                 runtime.governor,
@@ -6016,15 +7834,24 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   sources,
                 ),
               );
+            // A table scan of wide rows reads fewer of them at once, so its pages leave the
+            // statement's other operators their memory. An export's whole windows come first.
+            const sizeMain = (found?: WindowSegments, selectedRows = false) =>
+              scanFilterColumns.has(source.id) && !(windows && source.windowBytes > 0)
+                ? boundSpan(intervalBytes(), (span) => sizeInterval(span, found))
+                : sizeInterval(BATCH_ROWS, found, selectedRows);
+            const matches = { many: false };
             // A lookup's keys name its segments. The list and the sizing that follows are
             // preparation admissions: one that would wait while the list is held releases the whole
             // attempt and prepares again with a credit covering both (exec/preparation.ts). Without
             // the facade (a native body's prepaid shares) the source is sized whole.
             const found =
               lookup === undefined ||
+              (!probePagedLookups &&
+                lookup.rel.page !== undefined &&
+                lookup.rel.page.instead !== true) ||
               !holdsAcrossAdmission(runtime.governor) ||
-              compiledInitPlans.length > 0 ||
-              runtime.hasPendingInitPlans
+              lookup.usesDeferredSlot
                 ? null
                 : yield* readValue(
                     lookupSegments(
@@ -6041,13 +7868,22 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         }
                         map.set(source.id, arrayCount);
                       },
+                      () => {
+                        matches.many = true;
+                      },
                     ),
                   );
             const pureArrayLookup = lookup !== undefined && isPureArrayLookup(lookup.rel, runtime);
+            const readsArray = lookup?.rel.op === "keyLookup" && lookup.rel.arrayKeys !== undefined;
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
-              if (pureArrayLookup && found.locators !== undefined && found.locators.length <= 64) {
+              // Execution reads a few rows found here without looking their keys up again.
+              if (
+                (pureArrayLookup || !readsArray) &&
+                found.locators !== undefined &&
+                found.locators.length <= LOOKUP_BATCH_ROWS
+              ) {
                 let map = arrayLookupLocators.get(runtime);
                 if (map === undefined) {
                   map = new Map();
@@ -6060,8 +7896,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               // `retainSourceRow`). Modifications keep the writer's own memtables unborrowed.
               // Only a table's one source: a second source of it (UNION ALL, a self-join) may read
               // another memtable, which the one chunk does not cover, and it keeps the
-              // whole-table retry (`retryResidentSources`; #82 review: two keys in two memtables
-              // of one table were refused at 24 and 32 MiB, asking 32,857,456 bytes).
+              // whole-table retry (`retryResidentSources`).
               const first = found.locators?.[0];
               if (
                 plan.root.op !== "modify" &&
@@ -6086,9 +7921,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               }
             }
             const segments = selection(found ?? undefined);
-            const bound: ReadBound = yield* readValue(
-              sizeMain(found ?? undefined, pureArrayLookup),
-            );
+            // An index read takes a row at a time, unless a scan of batches may stand in for it.
+            let selectedRows = false;
+            if (lookup !== undefined)
+              if (readsArray) selectedRows = pureArrayLookup && found?.locators !== undefined;
+              else if (
+                scanLookups &&
+                found === null &&
+                (lookup.rel.columns.length > 0 || lookup.rel.emitLocator === true) &&
+                (matches.many || (lookup.rel.op === "keyLookup" && lookup.rel.keys.length > 1))
+              ) {
+                const scannable = scannableLookups.get(runtime) ?? new Set();
+                scannableLookups.set(runtime, scannable.add(source.id));
+              } else selectedRows = true;
+            const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined, selectedRows));
             bounds.set(source.id, bound);
             if (bound.batchRows === 1) {
               if (boundedColumns === null) {
@@ -6110,7 +7956,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 if (name === undefined || type === undefined)
                   throw new Error("Missing aggregate source column");
                 const cell = yield* readValue(
-                  boundSource(
+                  sizeBound(
                     runtime.sourceView(),
                     {
                       ...source,
@@ -6152,7 +7998,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     "XX000",
                   );
                 const row = yield* readValue(
-                  boundSource(
+                  sizeBound(
                     runtime.sourceView(),
                     {
                       ...source,
@@ -6183,7 +8029,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               if (name === undefined || type === undefined)
                 throw new Error("Missing semantic key column");
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6211,7 +8057,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               if (name === undefined || type === undefined)
                 throw new ExecutionError("Missing result column", "MINNOW_RESULT_SIZING", "XX000");
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6237,6 +8083,42 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             io = Math.max(io, bound.io);
             progress = Math.max(progress, bound.progress);
           }
+          if (cteTableSources.size > 0) {
+            for (const [sourceId, cols] of jsonGroupSources) {
+              if (jsonGroupColumnBytes.has(sourceId)) continue;
+              const rel = cteTableSources.get(sourceId);
+              if (rel === undefined) continue;
+              for (const column of cols) {
+                const name = rel.columns[column];
+                const output = rel.op === "fetch" ? rel.input.output.length + column : column;
+                const type = rel.output[output]?.type;
+                if (name === undefined || type === undefined) continue;
+                const row = yield* readValue(
+                  sizeBound(
+                    runtime.sourceView(),
+                    {
+                      id: rel.id,
+                      tableId: rel.tableId,
+                      columns: [name],
+                      singleValueBound: true,
+                      types: [type],
+                      batchRows: 1,
+                      stagingBytes: 0,
+                      windowBytes: 0,
+                      rows: null,
+                    },
+                    runtime.governor,
+                    runtime.signal,
+                    1,
+                    1,
+                  ),
+                );
+                const columns = jsonGroupColumnBytes.get(sourceId) ?? new Map<number, number>();
+                columns.set(column, row.valueBytes ?? row.progress / 4);
+                jsonGroupColumnBytes.set(sourceId, columns);
+              }
+            }
+          }
           if (resultCopies > 1 && resultLayout?.sourceBacked && !hasInputSizedJson) {
             let resultProgress = 0;
             for (const source of sources) {
@@ -6245,7 +8127,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               // into a fictitious >1-GiB minimum. This metadata-only, publication-stable
               // sizing pass releases every grant before complete execution admission.
               const row = yield* readValue(
-                boundSource(
+                sizeBound(
                   runtime.sourceView(),
                   {
                     ...source,
@@ -6267,6 +8149,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               resultProgress = Math.max(resultProgress, row.progress);
             }
             runtime.resultCopySourceProgress(resultProgress);
+            passResultCopyProgress = resultProgress;
+          } else {
+            passResultCopyProgress = null;
           }
         } finally {
           for (const list of held) list.release();
@@ -6283,127 +8168,328 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             jsonProgressColumns,
             (boundWidth) => jsonWidths.set(runtime, boundWidth),
           );
-        for (const [index, entry] of entries.entries())
+        runtime.compactJoins.clear();
+        const target = batches();
+        for (const [index, entry] of entries.entries()) {
+          // Each round chooses again, and a probe that succeeded in the last one may be refused in
+          // this one: the slots a choice gave up come back with the plan that needs them.
+          entry.loanSlots = fixedAdmissions[index]?.loanSlots ?? 0;
           entry.minimum =
-            (fixedMinimums[index] ?? 0) +
+            (fixedAdmissions[index]?.minimum ?? 0) +
+            (target.get(entry.rel.id) ?? 0) -
+            (usual.get(entry.rel.id) ?? 0) +
             (bounds.get(entry.rel.id)?.bytes ?? 0) +
             (hasJson ? (jsonWorkspaces.get(entry.rel.id) ?? 0) * jsonWidth : 0) +
             fts.extra(runtime, entry.rel.id);
+        }
+        const preChoiceMinimums = entries.map((e) => e.minimum);
+        const preChoiceLoanSlots = entries.map((e) => e.loanSlots);
         runtime.sourceBounds(bounds);
-        runtime.readMinimum(
-          io,
-          hasInputSizedJson
-            ? Math.max(progress, 4 * jsonConstants) * jsonProgressColumns
-            : progress,
-        );
+        const documents = (bytes: number): number =>
+          hasInputSizedJson ? Math.max(bytes, 4 * jsonConstants) * jsonProgressColumns : bytes;
+        const documentsProgress = documents(progress);
+        const expansionProgress = expansionProgressBytes(runtime, progress);
+        const opInputs = operatorInputs(plan.root, {
+          lookup: (rel) => recursiveLookups.get(rel.id),
+          progress: (rel) => {
+            const own = bounds.get(rel.id),
+              late = bounds.get(sourceOf(rel.id));
+            return own === undefined && late === undefined
+              ? null
+              : Math.max(own?.progress ?? 0, late?.progress ?? 0);
+          },
+          buildsJson: (rel) => (jsonWorkspaces.get(rel.id) ?? 0) > 0,
+          documents,
+          widens: (rel) => expansionStepBytes(runtime, rel.id) > 0,
+          widened: (bytes) => expansionProgressBytes(runtime, bytes),
+          expressions: (rel) => expressions.get(rel.id) ?? null,
+          makes: widensValues,
+        });
+        runtime.readMinimum(io, documentsProgress, expansionProgress, opInputs);
+        if (useProbeFirst) {
+          const probeMin = runtime.requiredBytes(entries);
+          const servableNow =
+            runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity;
+          const availRoom = Math.min(unusedRoom(), servableNow);
+          if (2 * (probeMin + progress) > availRoom) {
+            useProbeFirst = false;
+            runtime.readsInTurn(turns ?? null);
+            probeFirstActive.set(runtime, false);
+            pressuredRetry = true;
+            continue;
+          }
+        }
         // Judge the chosen native lanes, not dormant external helpers. Selection
         // happens once on the ordinary path; only a sizing retry repeats it.
+        spillReduced = false;
         if (needsChoices) yield* readValue(chooseAggregates());
-        const minimum = runtime.minimumBytes(entries);
-        // A query can share its governor with the native write owner too. Try
-        // smaller optional source recipes before queuing behind retained storage.
-        // This pressure bound selects alternatives only: admission still waits
-        // cancellably for temporary holders, and refusal uses the whole cap.
-        const creditBytes =
-          runtime.governor instanceof PreparationGovernor
-            ? runtime.governor.preparationCreditBytes
-            : 0;
-        const producerRoom = Math.max(
-          0,
-          runtime.request.governor.capBytes - runtime.request.governor.usedBytes + creditBytes,
-        );
-        const overCap = minimum > Math.min(runtime.sizingBytes, producerRoom);
-        if (windows && overCap && [...bounds.values()].some((bound) => bound.windowBytes > 0)) {
-          // Coalesced export windows are optional. All sizing holds have ended: retry the
-          // ordinary bounded batch before treating the execution minimum as over-cap.
-          windows = false;
+        else fitJoins();
+        const minimum = runtime.requiredBytes(entries);
+        const servable = runtime.servableBytes();
+        const room = Math.min(unusedRoom(), servable);
+        const overCap = minimum > room;
+        // Leave at least one row-width (`progress`) of headroom, so single-row expressions such as
+        // `upper(body)` do not run out of room beside large batches or an unflushed memtable. They
+        // grow into what is free, and the reserve is not.
+        const tightHeadroom =
+          !overCap &&
+          progress > 0 &&
+          minimum + progress > room - runtime.request.governor.reserveBytes;
+        lastSized = {
+          io,
+          progress,
+          documentsProgress,
+          expansionProgress,
+          jsonWidth,
+          operatorInputs: opInputs,
+          resultCopyProgress: passResultCopyProgress,
+          preChoiceMinimums,
+          preChoiceLoanSlots,
+          overCap,
+          tightHeadroom,
+        };
+        // Beyond half of what is servable now, the looser value bounds could choose a tighter
+        // recipe or wait for memory the statement does not need: measure the values first.
+        if (coarseValues && !exactValues && 2 * (minimum + progress) > room) {
+          exactValues = true;
+          pressuredRetry = true;
           continue;
         }
         if (
-          // A retained chunk's read is sized below the envelope that made it over the cap: it
-          // keeps the cheaper emitted-row sizing it took then (#82 review: a 3 MiB value at
-          // 64 MiB held 23.5 MB, not 12.0 MB, without it).
-          (overCap || rowRetained) &&
+          (overCap || tightHeadroom) &&
+          !probePagedLookups &&
+          sources.some((source) => {
+            const rel = lookupSizing.get(source.id)?.rel;
+            return rel?.page !== undefined && rel.page.instead !== true;
+          })
+        ) {
+          probePagedLookups = true;
+          pressuredRetry = true;
+          continue;
+        }
+        if ((overCap || tightHeadroom) && scannableLookups.get(runtime) !== undefined) {
+          scanLookups = false;
+          pressuredRetry = true;
+          continue;
+        }
+        if (runtime.fullBatches && 4 * minimum > room) {
+          // The rows were kept before there was a need. Whole batches are for when memory is
+          // plenty: the statement may have more plans to run beside this one, or the caller more
+          // cursors to open, and each needs what this one leaves.
+          runtime.fullBatches = false;
+          pressuredRetry = true;
+          continue;
+        }
+        if (
+          windows &&
+          (overCap || tightHeadroom) &&
+          [...bounds.values()].some((bound) => bound.windowBytes > 0)
+        ) {
+          // Coalesced export windows are optional. All sizing holds have ended: retry the
+          // ordinary bounded batch before treating the execution minimum as over-cap.
+          windows = false;
+          pressuredRetry = true;
+          continue;
+        }
+        if ((overCap || tightHeadroom) && smallerBatches(minimum + progress - room)) {
+          pressuredRetry = true;
+          continue;
+        }
+        if (
+          // A retained chunk's read is sized below the envelope that made it over the cap: keep
+          // the cheaper emitted-row sizing it took then.
+          (overCap || tightHeadroom || rowRetained) &&
           knownResult &&
           !resultSizing &&
           (resultSources.size > 0 || !aggregateResult)
         ) {
           // Ordinary source-result copies keep the already proven read envelope.
-          // Only an over-cap minimum needs these additional per-emitted-column facts.
+          // Only a minimum with too little beside it needs these additional per-emitted-column facts.
           // Plain delivery takes the emitted-row recipe here even when its columns are all
           // fixed-width (no source column to measure): its result holds those columns, not
           // four copies of the widest value the source reads.
           resultSizing = true;
           plainSized.on = true;
+          pressuredRetry = true;
           continue;
         }
-        if (overCap && !singleRows && sources.some((source) => boundedScans.has(source.id))) {
+        if (
+          (overCap || tightHeadroom) &&
+          !singleRows &&
+          sources.some((source) => boundedScans.has(source.id))
+        ) {
           // No producer is open. Shrink the real read step before declaring its complete
           // minimum irreducible: interval-wide multi-blob payloads need not coexist.
           // Enforce the same bound in TableScan, not just in the sizing arithmetic.
           singleRows = true;
           windows = false;
+          pressuredRetry = true;
           continue;
         }
         // Preserve an existing cheaper strategy before changing source retention.
         if (
-          overCap &&
-          !(fallback !== null && aggregatePlanners.size === 0) &&
-          (yield* readValue(runtime.retryResidentSources(sources)))
+          (overCap || tightHeadroom) &&
+          !(fallback !== null && aggregatePlanners.size === 0 && minimum > servable) &&
+          (yield* readValue(runtime.retryResidentSources(sources, overCap)))
         ) {
-          // Retaining resident memory sources drops the publication envelope; retry full batches
-          // before staying on single-row fallback (if full batches still exceed cap, singleRows
-          // is re-enabled on the next iteration and retryResidentSources returns false).
-          singleRows = false;
+          usualSizes();
+          pressuredRetry = true;
+          continue;
+        }
+        if ((overCap || tightHeadroom) && !compactValues) {
+          // Size out-of-line values at the two copies a scan holds rather than the four-copy
+          // envelope (e.g. a 64 MiB value at 256 MiB, or 4 x 5 MiB SELECT upper(body) at 64 MiB).
+          compactValues = true;
+          windows = false;
+          pressuredRetry = true;
+          continue;
+        }
+        if (minimum > servable && runtime.takeLeastJoins()) {
+          pressuredRetry = true;
           continue;
         }
         // Opportunistically retain unretained memory segments even when the initial minimum
         // fits under the cap: avoiding a ~25 MiB publication envelope per scan leaves real
         // growth headroom for joins and aggregates immediately after bulk loads, without
-        // waiting on credit (`wait = false`, `tryAdmit` only).
+        // waiting on credit (`wait = false`, `tryAdmit` only). A plan that fits only with smaller
+        // batches takes its usual ones without that envelope. A cursor's sources were kept before
+        // the first round, but for a lookup that became a scan.
         if (
           !overCap &&
           plan.root.op !== "modify" &&
-          entries.some(
-            (entry) =>
-              entry.rel.op === "aggregate" ||
-              entry.rel.op === "sort" ||
-              entry.rel.op === "window" ||
-              (entry.rel.op === "join" &&
-                "algorithm" in entry.rel &&
-                entry.rel.algorithm === "hash"),
-          )
+          (runtime.request.endsByItself !== true ||
+            runtime.smallerBatches > 1 ||
+            entries.some(
+              (entry) =>
+                entry.rel.op === "aggregate" ||
+                entry.rel.op === "sort" ||
+                entry.rel.op === "window" ||
+                (entry.rel.op === "join" &&
+                  "algorithm" in entry.rel &&
+                  entry.rel.algorithm === "hash"),
+            ))
         ) {
           const unretained = sources.filter(
             (source) => bounds.get(source.id)?.unretainedMemory === true,
           );
-          if (
-            unretained.length > 0 &&
-            (yield* readValue(runtime.retryResidentSources(unretained, false)))
-          ) {
-            singleRows = false;
-            continue;
+          if (unretained.length > 0) {
+            if (
+              preRetainStamps === null &&
+              retainedTables.size === 0 &&
+              canUsePlanSizingCache &&
+              !pressuredRetry &&
+              runtime.sourceView() === runtime.view
+            ) {
+              // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+              // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
+              preRetainStamps = captureTableStamps(
+                runtime.view,
+                runtime.view.catalog,
+                sourceTableIds,
+              );
+            }
+            if (yield* readValue(runtime.retryResidentSources(unretained, false))) {
+              for (const source of unretained) retainedTables.add(source.tableId);
+              usualSizes();
+              continue;
+            }
           }
         }
         break;
       }
-      // The optional recipe must fit what admission can ever grant this statement
-      // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
-      // it would be refused where the ordinary recipe is served.
+      const hasMemorySegmentScan = sources.some(
+        (source) => bounds.get(source.id)?.hasMemorySegment === true,
+      );
+      runtime.setHasMemorySegmentScan(hasMemorySegmentScan);
       if (
-        fallback !== null &&
-        aggregatePlanners.size === 0 &&
-        runtime.minimumBytes(entries) >
-          Math.min(
-            runtime.sizingBytes,
-            runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
-          )
+        canUsePlanSizingCache &&
+        !probeRefused &&
+        !pressuredRetry &&
+        !lastSized.overCap &&
+        !lastSized.tightHeadroom &&
+        !runtime.fullBatches &&
+        !rowRetained &&
+        !resultSizing &&
+        !singleRows &&
+        !compactValues &&
+        windows &&
+        runtime.smallerBatches === 1 &&
+        !runtime.leastJoins &&
+        (!needsChoices || (runtime.compactJoins.size === 0 && !wasSpillReduced()))
       ) {
-        runtime.sourceBounds(new Map());
-        runtime.readMinimum(0, 0);
-        return yield* readValue(fallback(runtime, sink));
+        if (retainedTables.size === 0 && preRetainStamps === null) {
+          // Safe after sizing only because MemorySegmentView.sizingIdentity() returns null
+          // once a concurrent flush publishes the segment's rows, refusing mixed-state caching.
+          preRetainStamps =
+            runtime.sourceView() === runtime.view
+              ? captureTableStamps(runtime.view, runtime.view.catalog, sourceTableIds)
+              : null;
+        }
+        const postRetainStamps =
+          preRetainStamps === null
+            ? null
+            : retainedTables.size === 0
+              ? preRetainStamps
+              : captureTableStamps(runtime.sourceView(), runtime.view.catalog, sourceTableIds);
+        if (preRetainStamps !== null && postRetainStamps !== null) {
+          const currentChoices = needsChoices ? (aggregateChoices.get(runtime) ?? null) : null;
+          let restored = 0;
+          if (currentChoices !== null) {
+            for (const [id, choice] of currentChoices)
+              if (choice.kind === "hybrid")
+                restored = Math.max(
+                  restored,
+                  (aggregatePlanners.get(id)?.restore.minimum ?? 0) - choice.minimum,
+                );
+          }
+          putBoundedSizingEntry(planSizingCache, runtime.view.pages, {
+            sizingBytes: runtime.sizingBytes,
+            capBytes: runtime.request.governor.capBytes,
+            reserveBytes: runtime.request.governor.reserveBytes,
+            outputBuffers: runtime.request.outputBuffers !== undefined,
+            retainUpFront: QueryRuntime.retainUpFront,
+            expansion: currentExpansion,
+            expansionTightens: currentExpansionTightens,
+            activeIds: [...active],
+            fixedAdmissions,
+            demandEntries: [...demand.entries()],
+            preRetainStamps,
+            retainedTableIds: [...retainedTables],
+            postRetainStamps,
+            useProbeFirst,
+            coarseValues,
+            bounds: new Map(bounds),
+            joinKeyColumnBytes: cloneNestedMap(joinKeyColumnBytes),
+            jsonGroupColumnBytes: cloneNestedMap(jsonGroupColumnBytes),
+            resultColumnBytes: cloneNestedMap(resultColumnBytes),
+            boundedSourceRows: cloneNestedMap(boundedSourceRows),
+            resultCopyProgress: lastSized.resultCopyProgress,
+            io: lastSized.io,
+            progress: lastSized.progress,
+            documentsProgress: lastSized.documentsProgress,
+            expansionProgress: lastSized.expansionProgress,
+            operatorInputs: lastSized.operatorInputs,
+            jsonWidth: lastSized.jsonWidth,
+            preChoiceEntryMinimums: lastSized.preChoiceMinimums,
+            preChoiceEntryLoanSlots: lastSized.preChoiceLoanSlots,
+            aggregateChoices: currentChoices === null ? null : new Map(currentChoices),
+            postChoiceEntryMinimums: needsChoices ? entries.map((e) => e.minimum) : null,
+            postChoiceEntryLoanSlots: needsChoices ? entries.map((e) => e.loanSlots) : null,
+            restored,
+            hasMemorySegmentScan,
+          });
+        }
       }
-      return yield* readValue(execute());
+      emitSizingEvent(
+        false,
+        lastSized.io,
+        lastSized.progress,
+        lastSized.documentsProgress,
+        lastSized.expansionProgress,
+        lastSized.jsonWidth,
+        hasMemorySegmentScan,
+      );
+      return yield* finishSized();
     };
     return runSliced(sizeSources(), new Slice(Infinity), () => undefined);
   };
@@ -6448,7 +8534,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         return pushed === "blocked" ? sink.ready().then(() => sink.finish()) : sink.finish();
       });
     }
-    if (resultCopies > 1 || compiledInitPlans.length > 0 || runtime.hasPendingInitPlans)
+    if (
+      resultCopies > 1 ||
+      compiledInitPlans.length > 0 ||
+      keySlots.size > 0 ||
+      runtime.hasPendingInitPlans
+    )
       return genericProgram(runtime, sink);
     if (ordered === null) return genericProgram(runtime, sink);
     const { rel, scan, project } = ordered;
@@ -6471,10 +8562,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const residentRows = runtime.residentSourceRows(scan.tableId);
       if (bounds.limit !== 1 && residentRows !== null && residentRows <= BATCH_ROWS)
         return genericProgram(runtime, sink);
+      const once = distinctColumns(ordered.columns);
+      const outputTypes = types(project);
       const shape: IndexShape = {
         tableId: scan.tableId,
-        columns: ordered.columns,
-        types: types(project),
+        columns: once?.columns ?? ordered.columns,
+        types: once
+          ? outputTypes.filter((_, at) => once.outputs.indexOf(once.outputs[at] ?? -1) === at)
+          : outputTypes,
         source: scan,
         fetch: project,
         restore: rel,
@@ -6508,7 +8603,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           then(
             runIndexOrder(
               runtime,
-              sink,
+              once ? repeatColumns(sink, once.outputs) : sink,
               shape,
               index.id,
               bounds.limit,
@@ -6607,7 +8702,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         };
         runtime.sourceBounds(new Map([[project.id, payload]]));
         runtime.readMinimum(payload.io, payload.progress);
-        if (runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) > cap) {
+        // Its batches do not shrink further: those of the generic recipe do, down to single rows.
+        if (
+          runtime.minimumBytes(admittedIndexMinimums(shape, cap, read), inputs) >
+          runtime.servableBytes()
+        ) {
           runtime.sourceBounds(new Map());
           runtime.readMinimum(0, 0);
           return yield* readValue(genericProgram(runtime, sink));
@@ -6618,20 +8717,36 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     });
   };
   const program: Program =
-    compiledInitPlans.length === 0 && !planHasVolatile
+    compiledInitPlans.length === 0 &&
+    compiledAttempts.length === 0 &&
+    compiledCtePlans.length === 0 &&
+    !planHasVolatile &&
+    keySlots.size === 0
       ? runOuter
       : (runtime, sink) => {
+          for (const slot of keySlots)
+            runtime.registerPendingInitPlan(slot, () =>
+              Promise.reject(new Error(`Key slot ${String(slot)} read before its join filled it`)),
+            );
           for (const init of compiledInitPlans) {
             runtime.registerPendingInitPlan(
               init.slot,
-              () => runInitPlan(runtime, init.plan, init.program, init.slot, init.referencedSlots),
+              () => runInitPlan(runtime, init),
               init.originalRoot,
             );
           }
+          const budget = rowsBudget(runtime.request.governor.capBytes);
+          for (const attempt of compiledAttempts)
+            runtime.registerRowsPlan(attempt.slot, () => runPageAttempt(runtime, attempt, budget));
+          for (const cte of compiledCtePlans)
+            runtime.registerRowsPlan(cte.slot, () => runCtePlan(runtime, cte, budget));
           if (planHasVolatile) {
             runPureConstantValidation([], plan.root, runtime, resolveCall);
           }
-          return runOuter(runtime, sink);
+          const first = runtime.beforeSizing?.();
+          return first === undefined
+            ? runOuter(runtime, sink)
+            : first.then(() => runOuter(runtime, sink));
         };
   return fts.wrap(program, () => nextPhysicalId++);
 }
@@ -6647,17 +8762,6 @@ function oneChunk(locators: Float64Array): boolean {
       Math.floor(locatorPosition(last) / BATCH_ROWS)
   );
 }
-
-const VOLATILE_PROBE_CONST_FNS = new Set([
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-  "timeofday",
-]);
 
 const EMPTY_CONST_BATCH: Batch = { length: 1, columns: [], selection: null };
 
@@ -6714,8 +8818,12 @@ function exprContainsVolatile(expr: ScalarExpr, volatileInitSlots?: ReadonlySet<
     expr,
     (node) =>
       (node.op === "param" && volatileInitSlots?.has(node.slot) === true) ||
-      (node.op === "call" && VOLATILE_PROBE_CONST_FNS.has(node.fn)),
+      (node.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)),
   );
+}
+
+function readsSlot(expr: ScalarExpr, slot: number): boolean {
+  return visitScalarExpr(expr, (node) => node.op === "param" && node.slot === slot);
 }
 
 function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
@@ -6723,6 +8831,42 @@ function collectExprColumns(expr: ScalarExpr, out: Set<number>): void {
     if (node.op === "column") out.add(node.index);
     return false;
   });
+}
+
+/** The slots the joins under `root` fill (`JoinRel.keySlots`). */
+function joinKeySlots(root: Rel): ReadonlySet<number> {
+  const out = new Set<number>();
+  const visit = (node: Rel): void => {
+    if (node.op === "join") for (const { slot } of node.keySlots ?? []) out.add(slot);
+    for (const name of ["input", "left", "right", "base", "step", "outer", "inner"] as const) {
+      const child = (node as Partial<Record<typeof name, unknown>>)[name];
+      if (typeof child === "object" && child !== null && "op" in child) visit(child as Rel);
+    }
+    if (node.op === "setOp") for (const input of node.inputs) visit(input);
+  };
+  visit(root);
+  return out;
+}
+
+function visitBound(bound: Bound | null, onSlot?: (slot: number) => void): void {
+  if (bound?.kind === "param") onSlot?.(bound.slot);
+  if (bound?.kind !== "end") return;
+  visitBound(bound.limit, onSlot);
+  visitBound(bound.offset, onSlot);
+}
+
+function visitPage(
+  page: OrderedPage | undefined,
+  onExpr: (expr: ScalarExpr) => boolean,
+  onSlot?: (slot: number) => void,
+): boolean {
+  if (page === undefined) return false;
+  visitBound(page.limit, onSlot);
+  visitBound(page.offset, onSlot);
+  return (
+    [...(page.lower?.keys ?? []), ...(page.upper?.keys ?? [])].some(onExpr) ||
+    (page.residual !== null && onExpr(page.residual))
+  );
 }
 
 function visitRel(
@@ -6735,13 +8879,25 @@ function visitRel(
     expr !== null && expr !== undefined && onExpr(expr);
   const checkAll = (list: readonly ScalarExpr[] | null | undefined): boolean =>
     list?.some(onExpr) === true;
+  if (node.op === "project" && node.attempt !== undefined) onSlot?.(node.attempt);
+  if (node.op === "cteScan") onSlot?.(node.slot);
   switch (node.op) {
     case "scan":
-      return check(node.filter);
+      return check(node.filter) || visitPage(node.page, onExpr, onSlot);
     case "keyLookup":
-      return node.keys.some((t) => checkAll(t)) || check(node.arrayKeys);
+      return (
+        node.keys.some((t) => checkAll(t)) ||
+        check(node.arrayKeys) ||
+        checkAll(node.fallbackRange?.lower?.keys) ||
+        checkAll(node.fallbackRange?.upper?.keys) ||
+        visitPage(node.page, onExpr, onSlot)
+      );
     case "indexRange":
-      return checkAll(node.lower?.keys) || checkAll(node.upper?.keys);
+      return (
+        checkAll(node.lower?.keys) ||
+        checkAll(node.upper?.keys) ||
+        visitPage(node.page, onExpr, onSlot)
+      );
     case "filter":
       return check(node.predicate) || visitRel(node.input, onExpr, onSlot, includeExtras);
     case "project":
@@ -6767,8 +8923,8 @@ function visitRel(
         ) || visitRel(node.input, onExpr, onSlot, includeExtras)
       );
     case "sort":
-      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
-      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      visitBound(node.limit, onSlot);
+      visitBound(node.offset, onSlot);
       return (
         node.keys.some((k) => check(k.expr)) || visitRel(node.input, onExpr, onSlot, includeExtras)
       );
@@ -6800,8 +8956,8 @@ function visitRel(
         visitRel(node.step, onExpr, onSlot, includeExtras)
       );
     case "limit":
-      if (node.limit !== null && node.limit.kind === "param") onSlot?.(node.limit.slot);
-      if (node.offset !== null && node.offset.kind === "param") onSlot?.(node.offset.slot);
+      visitBound(node.limit, onSlot);
+      visitBound(node.offset, onSlot);
       return visitRel(node.input, onExpr, onSlot, includeExtras);
     case "modify":
       return (
@@ -6823,6 +8979,7 @@ function visitRel(
         visitRel(node.input, onExpr, onSlot, includeExtras)
       );
     case "series":
+    case "jsonRows":
     case "fetch":
     case "distinct":
       return visitRel(node.input, onExpr, onSlot, includeExtras);
@@ -6886,28 +9043,75 @@ function remapExprParamSlots(expr: ScalarExpr, slotMap: ReadonlyMap<number, numb
 }
 
 function remapBoundSlot(bound: Bound | null, slotMap: ReadonlyMap<number, number>): Bound | null {
-  return bound !== null && bound.kind === "param"
-    ? { kind: "param", slot: slotMap.get(bound.slot) ?? bound.slot }
-    : bound;
+  if (bound?.kind === "param")
+    return { kind: "param", slot: slotMap.get(bound.slot) ?? bound.slot };
+  if (bound?.kind !== "end") return bound;
+  return {
+    ...bound,
+    limit: remapBoundSlot(bound.limit, slotMap) ?? bound.limit,
+    offset: remapBoundSlot(bound.offset, slotMap),
+  };
 }
 
 function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Rel {
+  if (node.op === "project" && node.attempt !== undefined)
+    node = { ...node, attempt: slotMap.get(node.attempt) ?? node.attempt };
   const mapE = (expr: ScalarExpr) => remapExprParamSlots(expr, slotMap);
   const mapR = (rel: Rel) => remapRelParamSlots(rel, slotMap);
+  const mapPage = ({ page }: { readonly page?: OrderedPage }): { page?: OrderedPage } => {
+    if (page === undefined) return {};
+    const end = (bound: IndexBound | null) =>
+      bound === null ? null : { ...bound, keys: bound.keys.map(mapE) };
+    return {
+      page: {
+        ...page,
+        limit: remapBoundSlot(page.limit, slotMap) ?? page.limit,
+        offset: remapBoundSlot(page.offset, slotMap),
+        lower: end(page.lower),
+        upper: end(page.upper),
+        residual: page.residual === null ? null : mapE(page.residual),
+      },
+    };
+  };
   switch (node.op) {
     case "scan":
-      return node.filter === null ? node : { ...node, filter: mapE(node.filter) };
+      return node.filter === null && node.page === undefined
+        ? node
+        : { ...node, filter: node.filter === null ? null : mapE(node.filter), ...mapPage(node) };
     case "keyLookup":
       return {
         ...node,
         keys: node.keys.map((tuple) => tuple.map(mapE)),
         ...(node.arrayKeys === undefined ? {} : { arrayKeys: mapE(node.arrayKeys) }),
+        ...(node.fallbackRange === undefined
+          ? {}
+          : {
+              fallbackRange: {
+                ...node.fallbackRange,
+                lower:
+                  node.fallbackRange.lower === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.lower,
+                        keys: node.fallbackRange.lower.keys.map(mapE),
+                      },
+                upper:
+                  node.fallbackRange.upper === null
+                    ? null
+                    : {
+                        ...node.fallbackRange.upper,
+                        keys: node.fallbackRange.upper.keys.map(mapE),
+                      },
+              },
+            }),
+        ...mapPage(node),
       };
     case "indexRange":
       return {
         ...node,
         lower: node.lower === null ? null : { ...node.lower, keys: node.lower.keys.map(mapE) },
         upper: node.upper === null ? null : { ...node.upper, keys: node.upper.keys.map(mapE) },
+        ...mapPage(node),
       };
     case "filter":
       return { ...node, predicate: mapE(node.predicate), input: mapR(node.input) };
@@ -6924,6 +9128,14 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
           ? {}
           : { filter: node.filter === null ? null : mapE(node.filter) }),
         residual: node.residual === null ? null : mapE(node.residual),
+        ...(node.keySlots === undefined
+          ? {}
+          : {
+              keySlots: node.keySlots.map(({ slot, key }) => ({
+                slot: slotMap.get(slot) ?? slot,
+                key,
+              })),
+            }),
         left: mapR(node.left),
         right: mapR(node.right),
       };
@@ -7029,13 +9241,62 @@ function remapRelParamSlots(node: Rel, slotMap: ReadonlyMap<number, number>): Re
         input: mapR(node.input),
       };
     case "series":
+    case "jsonRows":
     case "fetch":
     case "distinct":
       return { ...node, input: mapR(node.input) };
     case "setOp":
       return { ...node, inputs: node.inputs.map(mapR) };
+    case "cteScan":
+      return { ...node, slot: slotMap.get(node.slot) ?? node.slot };
     default:
       return node;
+  }
+}
+
+/**
+ * Evaluates column-free, non-volatile subexpressions collected by `topNScanTarget` once before a
+ * Top-N scan starts. If every probe succeeds, none of them can raise for any row, so block/page
+ * pruning is sound. If any probe throws (invalid cast, overflow, or scratch overflow), pruning is
+ * disabled for this execution so the unpruned scan preserves exact PostgreSQL error / short-circuit
+ * semantics identically across memory and compacted layouts.
+ */
+function probeTopNConstExprs(
+  probes: readonly ScalarExpr[],
+  runtime: QueryRuntime,
+  resolveCall: CallResolver,
+): boolean {
+  const scratchLimit = Math.min(256 * 1024, Math.max(64 * 1024, runtime.request.governor.capBytes));
+  let scratchBytes = 0;
+  const charge: ByteCharge = {
+    allocate: (n) => {
+      if (scratchBytes + n > scratchLimit) return false;
+      scratchBytes += n;
+      return true;
+    },
+    free: (n) => {
+      scratchBytes = Math.max(0, scratchBytes - n);
+    },
+  };
+  const arena = new OutputArena(charge, 1);
+  const rowHost = ensureRowExpressionHost(arena, { signal: runtime.signal });
+  const ctx: CompileContext = {
+    arena,
+    params: runtime.params,
+    input: [],
+    resolveCall,
+  };
+  try {
+    for (const expr of probes) {
+      compileExpr(expr, ctx).evaluate(EMPTY_CONST_BATCH, null);
+    }
+    return true;
+  } catch (error) {
+    if (runtime.signal.aborted) throw error;
+    return false;
+  } finally {
+    rowHost.retire();
+    arena.close();
   }
 }
 
@@ -7166,7 +9427,7 @@ function runPureConstantValidation(
             : null;
         }
         const foldedArgs: LitExpr[] = [];
-        let allConst = !VOLATILE_PROBE_CONST_FNS.has(expr.fn);
+        let allConst = !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
         for (const arg of expr.args) {
           const f = foldExpr(arg, owner);
           if (f !== null) foldedArgs.push(f);
@@ -7288,6 +9549,10 @@ function runPureConstantValidation(
           for (const k of tuple) foldExpr(k, owner);
         }
         if (node.arrayKeys !== undefined) foldExpr(node.arrayKeys, owner);
+        if (node.fallbackRange !== undefined) {
+          for (const k of node.fallbackRange.lower?.keys ?? []) foldExpr(k, owner);
+          for (const k of node.fallbackRange.upper?.keys ?? []) foldExpr(k, owner);
+        }
         return;
       case "indexRange":
         if (node.lower !== null) {
@@ -7458,6 +9723,7 @@ function runPureConstantValidation(
         walkRel(node.input, owner, null, false);
         return;
       case "series":
+      case "jsonRows":
       case "fetch":
         walkRel(node.input, owner, null, false);
         return;

@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_LARGE_TARGETS_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { Governor } from "../memory/governor.js";
 import { StatementImpl } from "../write/transaction.js";
 import { StorageCore } from "./storage-core.js";
@@ -30,8 +29,7 @@ it.each(seedsFor("next-modify-large-targets", [0xb5c7]))(
         return admit(options);
       };
       await core.open();
-      const pg = reference ? new PGlite() : null,
-        old = reference ? await currentEngine("memory") : null;
+      const pg = reference ? new PGlite() : null;
       await pg?.waitReady;
       let delta = 0;
       const touched = vi.spyOn(StatementImpl.prototype, "touched", "get").mockImplementation(() => {
@@ -64,15 +62,12 @@ it.each(seedsFor("next-modify-large-targets", [0xb5c7]))(
           expect(rows).toEqual(
             Array.from({ length: n }, (_, k) => ({ id: k + 1, v: k + 1 + delta })),
           );
-          if (pg && old) {
-            const b = await pg.query(sql),
-              c = await old.run({ kind: "sql", sql });
+          if (pg) {
+            const b = await pg.query(sql);
             expect(bag(rows)).toEqual(bag(b.rows));
-            expect(bag(rows)).toEqual(bag(c.rows));
           }
-        } else if (pg && old) {
+        } else if (pg) {
           await pg.query(sql);
-          await old.run({ kind: "sql", sql });
         }
         expect(core.spill.bytesInUse).toBe(0);
       };
@@ -119,7 +114,6 @@ it.each(seedsFor("next-modify-large-targets", [0xb5c7]))(
         ending.mockRestore();
         await core.close();
         await pg?.close();
-        await old?.close();
       }
       expect(governor.usedBytes).toBe(0);
       expect(

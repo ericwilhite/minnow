@@ -110,7 +110,7 @@ const anchors: Array<[Shape]> = [
   anchor(0.125, 0.0625, 2),
   anchor(1, 1, 3),
   anchor(1, 1, 4),
-  // Review of #66: odd-mantissa binary32 whose shortest decimal rounds (in binary64) to an endpoint.
+  // Odd-mantissa binary32 whose shortest decimal rounds (in binary64) to an endpoint.
   anchor(binary32(0x15ae43fd), 7.038530999999999e-26),
   anchor(binary32(0x95ae43fd), -7.038530999999999e-26),
 ];

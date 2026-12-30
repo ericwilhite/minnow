@@ -1,11 +1,11 @@
 /**
- * Cross-track wire test (ruling R16.5): B4's `ResultFrame` payload (exec/result.ts) is the one
+ * Frame wire contract: `ResultFrame` payload (exec/result.ts) is the one
  * wire definition. Frames go through `ResultChannel`, are transferred as `postMessage` would
  * (structured clone with the transfer list), and are decoded on the client side by
  * `StreamDictionaries`, applying frame-level dictionary deltas in frame order, including frames
  * that reuse earlier entries without sending new ones.
  *
- * `StreamDictionaries` is B5's client class (owner/frame.ts): deltas appended in frame order,
+ * `StreamDictionaries` (owner/frame.ts): deltas appended in frame order,
  * entries kept as the chunks that arrived (no copy); a delta that does not start at the
  * dictionary's current size, or a frame out of sequence, is a protocol error.
  */
@@ -118,7 +118,7 @@ function transfer(frame: ResultFrame): FramePayload {
   return received;
 }
 
-describe("B4 frames decoded by B5's StreamDictionaries", () => {
+describe("ResultChannel frames decoded by StreamDictionaries", () => {
   it("applies frame-level deltas in order, including frames with no new entries", async () => {
     const channel = new ResultChannel(COLUMNS);
     channel.offer(

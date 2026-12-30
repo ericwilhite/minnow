@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
+  ARRAY_SLICED_BIND_REACH,
   createReach,
   DECIMAL_RUN_BIND_REACH,
   NUMERIC_CLIENT_BIND_REACH,
@@ -22,6 +23,8 @@ import {
   prepareParameters,
 } from "./parameters.js";
 import { taskClock } from "./pipeline.js";
+import { withAlwaysDueClock } from "../task.test-support.js";
+import { decodeArrayValue } from "../vector/array-value.js";
 
 import { Governor, type Grant } from "../memory/governor.js";
 import type { ParameterValue } from "./executor.js";
@@ -43,7 +46,7 @@ let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
-  // The rebuild core's session time zone is UTC (types.ts), independent of the host's TZ.
+  // The engine's session time zone is UTC (types.ts), independent of the host's TZ.
   await pg.exec("SET TIME ZONE 'UTC'");
 }, 60_000);
 afterAll(async () => {
@@ -411,10 +414,9 @@ it("normalizes timestamp offsets exactly, with PostgreSQL's zoned/unzoned distin
     }
 });
 
-// float.c float4in_internal reads its text once, in time linear in its length (#94 r2 review
-// P2-1: the midpoint check stripped trailing zeros with /0+$/u, quadratic in a run of zeros that
-// does not end the text; 100,000 zeros took 9 s). Each text is just above the midpoint between
-// 16777216 and 16777218, so it rounds up.
+// float.c float4in_internal reads its text once, in time linear in its length (stripping
+// trailing zeros with /0+$/u is quadratic on long runs of zeros not at the end: 100,000 zeros
+// takes ~9 s). Each text is just above the midpoint between 16777216 and 16777218, so it rounds up.
 it("reads a long real text at a midpoint in linear time", () => {
   for (const text of [
     `16777217.${"0".repeat(100_000)}1`,
@@ -658,7 +660,7 @@ function decimalPlan(types: readonly PhysicalType[]): PhysicalPlan {
   };
 }
 
-// #151 review, P2: a NUMERIC run binds when conversion reaches it, so an earlier slot's refusal
+// A NUMERIC run binds when conversion reaches it, so an earlier slot's refusal
 // comes first, before any later NUMERIC is parsed.
 it("refuses an earlier slot before parsing a later NUMERIC run", async () => {
   const numeric: PhysicalType = { kind: "decimal", precision: null, scale: null };
@@ -679,7 +681,7 @@ it("refuses an earlier slot before parsing a later NUMERIC run", async () => {
   );
 });
 
-// #151 review, P2: the deadline is checked at the end of a short bind, so a bind that starts
+// The deadline is checked at the end of a short bind, so a bind that starts
 // after the task's slice is due yields instead of finishing synchronously.
 it("yields at the end of a short bind when the task's slice is already due", async () => {
   const types: PhysicalType[] = [{ kind: "int32", bits: 32 }];
@@ -714,7 +716,7 @@ it("ends a NUMERIC run where the precision changes", async () => {
   ).rejects.toMatchObject({ slot: 2, sqlState: "22003" });
 });
 
-// #151 re-review, P1: a NUMERIC bound alone may be costly ('1e131071' expands to 131,072
+// A NUMERIC bound alone may be costly ('1e131071' expands to 131,072
 // digits), so the deadline is checked right after it rather than amortized over cheap slots;
 // a cancellation queued behind it is observed before a later slot's refusal.
 it("checks the deadline right after a costly NUMERIC conversion", async () => {
@@ -736,7 +738,7 @@ it("checks the deadline right after a costly NUMERIC conversion", async () => {
   await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
 });
 
-// #151 third review, P2: an enum label is searched among its type's labels, so it is not a
+// An enum label is searched among its type's labels, so it is not a
 // cheap slot: the deadline is checked after it rather than amortized.
 it("checks the deadline right after an enum label search", async () => {
   const labels = Array.from(
@@ -760,4 +762,103 @@ it("checks the deadline right after an enum label search", async () => {
   }
   expect(result).toBeInstanceOf(Promise);
   await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
+});
+
+const arrayElement: fc.Arbitrary<{ type: PhysicalType; item: fc.Arbitrary<ParameterValue> }> =
+  fc.constantFrom(
+    { type: { kind: "int32", bits: 32 }, item: fc.integer({ min: -9, max: 9 }) },
+    { type: { kind: "text" }, item: fc.string({ maxLength: 3 }).filter((t) => !t.includes("\0")) },
+    {
+      type: { kind: "decimal", precision: null, scale: null },
+      item: fc.integer({ min: -999, max: 999 }).map((n) => `${String(n)}.5`),
+    },
+  );
+for (const seed of seedsFor("next-exec-bind-array-slices", [0xa11, 0xa12]))
+  it(`binds an array in slices as it does in one piece (${String(seed)})`, async () => {
+    const reach = createReach(`bind array slices ${String(seed)}`, ARRAY_SLICED_BIND_REACH);
+    const arrays = arrayElement.chain(({ type, item }) =>
+      fc.record({
+        type: fc.constant<PhysicalType>({ kind: "array", element: type }),
+        items: fc.array(fc.oneof({ weight: 20, arbitrary: item }, fc.constant(null)), {
+          minLength: 1,
+          maxLength: 300,
+          size: "max",
+        }),
+        // An element no type here accepts, put near the end.
+        broken: fc.integer({ min: 0, max: 4 }).map((n) => n === 0),
+        nested: fc.boolean(),
+      }),
+    );
+    await fc.assert(
+      fc.asyncProperty(arrays, async ({ type, items, broken, nested }) => {
+        reach.beginHistory();
+        const flat: ParameterValue[] = broken ? [...items, true] : items;
+        const value: ParameterValue = nested ? [flat, flat] : flat;
+        let whole: FlatVector | ParameterBindError;
+        try {
+          whole = bindParameter(type, value, 0);
+        } catch (error) {
+          if (!(error instanceof ParameterBindError)) throw error;
+          whole = error;
+        }
+        const grant = new Governor(256 << 20).tryAdmit({
+          label: "test/slices",
+          minimumBytes: 0,
+          spillable: true,
+        });
+        if (grant === null) throw new Error("parameter admission failed");
+        cellGrants.push(grant);
+        const sliced = withAlwaysDueClock(async () =>
+          bindParameters(decimalPlan([type]), [value], grant),
+        );
+        if (whole instanceof ParameterBindError) {
+          await expect(sliced).rejects.toMatchObject({
+            slot: 0,
+            sqlState: whole.sqlState,
+            message: whole.message,
+          });
+          if (items.length > 64) reach.reach("refused past the first piece");
+          return;
+        }
+        const [slot] = (await sliced).slots;
+        expect(slot).toEqual(whole);
+        if (type.kind !== "array" || slot?.data.layout !== "varlen")
+          throw new Error("array expected");
+        const decoded = decodeArrayValue(type.element, slot.data.bytes);
+        expect(decoded.dimensions).toEqual(nested ? [2, flat.length] : [flat.length]);
+        expect(decoded.elements.map((element) => element === null)).toEqual(
+          (nested ? [...flat, ...flat] : flat).map((element) => element === null),
+        );
+        reach.reach("accepted");
+        if (nested) reach.reach("nested");
+        if (items.length > 64) reach.reach("longer than one piece");
+        if (items.includes(null, 64)) reach.reach("null past the first piece");
+      }),
+      { seed, numRuns: 100 },
+    );
+    reach.assertReached();
+  });
+
+it("cancels in the middle of a long array", async () => {
+  const type: PhysicalType = { kind: "array", element: { kind: "int32", bits: 32 } };
+  // The last element is refused, so a bind in one piece would report that instead.
+  const values: ParameterValue[] = [
+    [...Array.from({ length: 200_000 }, (_, index) => index), true],
+  ];
+  const grant = new Governor(256 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  await withAlwaysDueClock(async () => {
+    const early = new AbortController();
+    const sizing = prepareParameters(decimalPlan([type]), values, early.signal);
+    expect(sizing).toBeInstanceOf(Promise);
+    early.abort(new Error("cancelled while sizing"));
+    await expect(sizing).rejects.toThrow("cancelled while sizing");
+    const late = new AbortController();
+    const binding = await prepareParameters(decimalPlan([type]), values, late.signal);
+    const bound = binding.bind(grant);
+    expect(bound).toBeInstanceOf(Promise);
+    late.abort(new Error("cancelled while binding"));
+    await expect(bound).rejects.toThrow("cancelled while binding");
+  });
 });

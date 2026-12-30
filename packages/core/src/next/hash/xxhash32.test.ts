@@ -72,7 +72,7 @@ describe("xxHash32", () => {
     expect(xxHash32(bytes, 0xffff_ffff)).toBeGreaterThanOrEqual(0);
   });
 
-  it("takes any number as the seed `seed >>> 0` (review B2-p2c)", () => {
+  it("takes any number as the seed `seed >>> 0`", () => {
     for (const length of [0, 5, 12, 20, 300])
       for (const seed of [
         1.5,
@@ -107,8 +107,8 @@ describe("xxHash32", () => {
 });
 
 /**
- * A plain byte-at-a-time XXH32 written from the spec (the implementation this file had before
- * the word reads, ruling R15.8): the reference the word path is compared with.
+ * A plain byte-at-a-time XXH32 written from the spec: the reference the word-at-a-time path is
+ * compared with.
  */
 function referenceXxHash32(bytes: Uint8Array, seed: number): number {
   const P1 = 0x9e3779b1;
@@ -145,7 +145,7 @@ function referenceXxHash32(bytes: Uint8Array, seed: number): number {
   return (hash ^ (hash >>> 16)) >>> 0;
 }
 
-describe("xxHash32 word reads (ruling R15.8)", () => {
+describe("xxHash32 word reads", () => {
   // Derived with the reference CLI (`xxhsum -H0`, xxHash 0.8.4, seed 0) from the sanity buffer:
   // lengths either side of WORD_READ_BYTES, a stripe boundary, and a 1 MiB + 5 blob.
   it.each([
@@ -296,7 +296,7 @@ describe("XxHash32Stream (the spec's streaming form)", () => {
     }
   });
 
-  it("takes its seed as seed >>> 0, like the one-shot hash (review B7-p2c-3 #3)", () => {
+  it("takes its seed as seed >>> 0, like the one-shot hash", () => {
     // Fractional, negative, non-finite and out-of-range numbers: the one-shot contract's
     // ToUint32, compared with the hash of the normalized seed and with the raw seed.
     const seeds = [-0.5, 0.5, -1.5, 2.9, -0, NaN, Infinity, -Infinity, 2 ** 32, 2 ** 32 + 5];
@@ -311,7 +311,7 @@ describe("XxHash32Stream (the spec's streaming form)", () => {
         expect(stream.digest(), `seed ${String(seed)} length ${String(length)}`).toBe(expected);
         expect(new XxHash32Stream(seed).update(bytes).digest()).toBe(xxHash32(bytes, seed));
       }
-    // The reviewer's case: empty input, seed −0.5 (ToUint32 = 0).
+    // Empty input, seed −0.5 (ToUint32 = 0).
     expect(new XxHash32Stream(-0.5).digest()).toBe(xxHash32(new Uint8Array(0), -0.5));
     expect(xxHash32(new Uint8Array(0), -0.5)).toBe(xxHash32(new Uint8Array(0), 0));
   });

@@ -20,13 +20,13 @@
  * Oracle gaps, both PGlite's strtof (musl) where PostgreSQL's is glibc's:
  * - It rounds a negative text just past a midpoint between two subnormal floats toward zero
  *   (`-2.1019477e-45` is -1e-45, and just past -2^-150 is refused 22003), where PostgreSQL's
- *   rounds it to the nearest float, as next/ does (-3e-45 and -1e-45). strtof is odd-symmetric
+ *   rounds it to the nearest float, as Minnow does (-3e-45 and -1e-45). strtof is odd-symmetric
  *   under round-to-nearest, and PGlite is right on every positive text, so a negative subnormal
  *   midpoint is checked against PGlite's answer for its positive text, negated
  *   (`subnormalMirror`); parameter-codes-postgres.json holds PostgreSQL's own answers for some.
  * - A hexadecimal float that overflows or underflows (`-0x.de363bdc76627fp164`,
  *   `0x7771ca0f.2638f49c76fp-259` for real) is ±Infinity or ±0 with no ERANGE, where PostgreSQL
- *   refuses it 22003, as next/ does. No hex float with an exponent is drawn;
+ *   refuses it 22003, as Minnow does. No hex float with an exponent is drawn;
  *   parameter-codes-postgres.json holds PostgreSQL's answers (`0x1.ffffffp127`, `0x1p-1075`,
  *   `0x1p99999999999`).
  */
@@ -202,8 +202,7 @@ const midpoint = fc
     fc.integer({ min: 1, max: 30 }),
   )
   .map(([f, side, depth]) => midpointValue(f, side, depth));
-/** Always checked: the midpoints next to zero, ±2^-150, and just past each (#94 r2 review P3-2:
- * a float next to zero of the wrong sign passed every suite). */
+/** Always checked: the midpoints next to zero, ±2^-150, and just past each (verifies sign near zero). */
 const NEAR_ZERO = [-(2 ** -149), 0].flatMap((f) =>
   (["exact", "above", "below", "number"] as const).map((side) => midpointValue(f, side, 20)),
 );
@@ -379,3 +378,54 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
     expect(wrong).toEqual([]);
     reach.assertReached();
   }, 300_000);
+
+it("reads an array of empty arrays as the empty array, at any depth", async () => {
+  const shapes = [
+    [],
+    [[]],
+    [[], []],
+    [[[]], [[]]],
+    [[[], []]],
+    [[1]],
+    [
+      [1, 2],
+      [3, null],
+    ],
+    [[], [1]],
+    [[1], []],
+    [[], [[]]],
+  ];
+  for (const type of ["integer", "text", "double precision", "date"])
+    for (const value of shapes) {
+      const written = JSON.stringify(value);
+      const sql = `SELECT cardinality($1::${type}[])::integer AS n`;
+      // Dates and texts take the numbers as text.
+      const given = JSON.parse(
+        written.replace(/\d/gu, (digit) =>
+          type === "date" ? `"2024-01-0${digit}"` : type === "text" ? `"${digit}"` : digit,
+        ),
+      ) as never;
+      const expected = await pg.query<{ n: number }>(sql, [given]).then(
+        (result) => result.rows[0]?.n,
+        () => "refused",
+      );
+      const actual = await db.query(sql, [given]).then(
+        (result) => result.tuples()[0]?.[0],
+        () => "refused",
+      );
+      expect(actual, `${sql} ${written}`).toBe(expected);
+    }
+});
+
+it("refuses a full-text query that is no string with 22023, as it refuses other values", async () => {
+  await db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+  await db.execute("INSERT INTO notes VALUES (1, 'red moss')");
+  for (const sql of [
+    "SELECT id FROM notes WHERE MATCH(body) AGAINST $1",
+    "SELECT id FROM notes ORDER BY BM25(body) AGAINST $1",
+  ]) {
+    expect((await db.execute(sql, ["moss"])).tuples()).toEqual([[1]]);
+    for (const value of [5, true, null])
+      await expect(db.execute(sql, [value]), sql).rejects.toMatchObject({ sqlState: "22023" });
+  }
+});

@@ -208,7 +208,7 @@ export function bindingCopyBytes(record: Uint8Array, type: PhysicalType): number
   return registryScalarBytes(record, type) + BINDING_COPY_OVERHEAD_BYTES;
 }
 /** A binding copy's offsets pair and validity word beyond the decoded value. */
-export const BINDING_COPY_OVERHEAD_BYTES = 8 + 4;
+const BINDING_COPY_OVERHEAD_BYTES = 8 + 4;
 
 /** The caller owns/refunds registryScalarBytes, and drops the vector before returning it.
  * Allocate only after that reservation; fixed lanes never alias the reusable record buffer. */

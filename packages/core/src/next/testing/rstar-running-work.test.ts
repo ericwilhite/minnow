@@ -2,13 +2,14 @@
  * A statement holding the writer turn waits beside the writer's own running work while other work
  * of the writer is queued for growth, and is decided once that running work ends.
  *
- * Law (R* PR 2, per-work release; lead ruling 2026-11-24; GOVERNOR-WAIT-POLICY point 5,
+ * Law (R* per-work release; GOVERNOR-WAIT-POLICY point 5,
  * next/memory/README.md "Running work"): what the writer holds is finite while its own work runs
  * (that work ends and returns it, and its end wakes the queue), so a request beside it is not
  * refused for what the writer keeps then; once the running work ends, the request is decided
  * exactly (served, or 53200), never left waiting for an unrelated event.
  *
- * A merge holds the publish lock (paused at its root selection, inside its running window). A
+ * A merge holds the publish lock (its root's write is
+ * held back, inside its running window). A
  * flush, still writing its groups, waits in the governor for metadata growth
  * (`tuning.flushMetadataBytes`) that cannot fit beside the statement's memory.
  */
@@ -27,6 +28,7 @@ import {
   TEXT,
   texts,
 } from "../write/test-support.js";
+import { gatedBackend } from "./gated-storage.fixture.js";
 
 const MiB = 1 << 20;
 const PENDING = Symbol("pending");
@@ -60,13 +62,16 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
   let flushExtra = 0;
   const h = new Harness("strict", "memory", 2, undefined, {
     merges: { mode: "manual", fanIn: 2 },
-    rootSelectionBoundary: (phase, kind) => {
-      if (!holdMerge || phase !== "before" || kind !== "merge") return Promise.resolve();
+    flushMetadataBytes: () => flushExtra,
+  });
+  // Its root's publication is slow: a merge that waits for storage is work that runs.
+  Object.defineProperty(h, "backend", {
+    value: gatedBackend(h.backend, "publish", () => {
+      if (!holdMerge) return Promise.resolve();
       holdMerge = false;
       paused.resolve();
       return resume.promise;
-    },
-    flushMetadataBytes: () => flushExtra,
+    }),
   });
   const governor = new Governor(32 * MiB);
   Object.defineProperty(h, "governor", { value: governor });
@@ -120,7 +125,7 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
     // idle credit, and more than the statement leaves). (The flush was started by autocommit
     // inserts before: each insert's commit then waited for its buffers behind that flush with the
     // writer turn held, so `begin()` got the turn only once the test-only stall watcher rejected
-    // the commit's wait, and the flush's own wait raced the same watcher: #86 r4 CI.)
+    // the commit's wait, racing the flush's own wait.)
     flushExtra = 14 * MiB;
     watching = true;
     for (let k = 0; k < 8 && waits.length === 0; k++) {
@@ -188,7 +193,7 @@ it("refuses at once, never stalls, while a merge waits in preparation beside a w
   // Limit of the running count (`flushesWriting + merging − queued`, write/engine.ts): a merge
   // waiting for its credit (before `#merging`) is queued but not counted as running, so beside a
   // flush that writes its groups the count reaches 0 and the writer's holdings count as staying.
-  // The request then takes PR 1's answer: refused with 53200 at once, never a wait that stalls.
+  // The request is then refused with 53200 at once, never a wait that stalls.
   Governor.stallAfterMs = 4_000;
   const paused = resolvable();
   const resume = resolvable();

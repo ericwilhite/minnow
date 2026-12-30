@@ -1,16 +1,21 @@
 /** inputView must remain live at every locator use, including after repeat-tracker I/O. */
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, TRIGGER_PREFIX_TARGET_REACH } from "../../testing/reach.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
 import { batch, ints, locators, rules } from "../write/test-support.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
-it.each(seedsFor("next-trigger-prefix-targets", [0xb5cc]))(
+const prefixSeeds = seedsFor("next-trigger-prefix-targets", [0xb5cc]);
+const prefixReach = createReach("prefix repeat wait", TRIGGER_PREFIX_TARGET_REACH);
+afterAll(() => {
+  prefixReach.assertReached();
+});
+it.each(prefixSeeds)(
   "refuses expired pins after async repeat tracking (seed %i)",
   async (seed) => {
-    const reach = createReach("prefix repeat wait", TRIGGER_PREFIX_TARGET_REACH);
+    const reach = prefixReach;
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 8 }),
@@ -108,20 +113,15 @@ it.each(seedsFor("next-trigger-prefix-targets", [0xb5cc]))(
           expect(core.harness.governor.usedBytes).toBe(0);
         },
       ),
-      {
-        seed,
-        numRuns: 6,
-        examples: [
-          [1, false, false, true],
-          [1, true, true, false],
-          [2, false, false, true],
-          [3, true, true, true],
-          [2, false, true, false],
-          [3, true, false, false],
-        ],
-      },
+      seededExamples(seed, prefixSeeds, 6, [
+        [1, false, false, true],
+        [1, true, true, false],
+        [2, false, false, true],
+        [3, true, true, true],
+        [2, false, true, false],
+        [3, true, false, false],
+      ]),
     );
-    reach.assertReached();
   },
   60000,
 );

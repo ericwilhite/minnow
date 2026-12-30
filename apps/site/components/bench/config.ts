@@ -135,7 +135,7 @@ export function storageLabel(choice: EngineChoice, observed?: string): string {
   }
 }
 
-export interface SuiteChoice {
+interface SuiteChoice {
   id: "reference" | "write" | "live" | "features";
   label: string;
   note: string;
@@ -170,7 +170,7 @@ export const SUITES: readonly SuiteChoice[] = [
   },
 ];
 
-export interface ScaleChoice {
+interface ScaleChoice {
   scale: number;
   label: string;
   rows: number;

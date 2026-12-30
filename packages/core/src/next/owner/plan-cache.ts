@@ -12,8 +12,8 @@ import {
 } from "../memory/governor.js";
 import { retainedBytes } from "./rule-cache.js";
 
-export const DEFAULT_PLAN_CACHE_ENTRIES = 512;
-export const DEFAULT_PLAN_CACHE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PLAN_CACHE_ENTRIES = 512;
+const DEFAULT_PLAN_CACHE_BYTES = 4 * 1024 * 1024;
 type Handle = ReturnType<MemoryGovernor["registerCache"]>;
 interface Entry<T> {
   readonly value: T;

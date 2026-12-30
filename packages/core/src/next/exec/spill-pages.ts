@@ -1,7 +1,7 @@
 /**
- * Spill pages and partition files: one codec for every operator that spills (ruling R20.2, owned
- * by track B7): hash-join partitions now, aggregation partitions and sort runs next. The page layout is the one spill/contract.ts fixes; the service checksums each
- * page (xxHash32) and refuses a corrupt one on read.
+ * Spill pages and partition files: one codec for every operator that spills (hash-join partitions,
+ * aggregation partitions and sort runs). The page layout is the one spill/contract.ts fixes; the
+ * service checksums each page (xxHash32) and refuses a corrupt one on read.
  *
  * ## Page layout (little-endian, every buffer 8-byte aligned)
  * ```text
@@ -29,6 +29,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, VectorData } from "../vector/vector.js";
 import { TIER_INT128, TIER_INT64, TIER_SAFE, TIER_WIDE } from "./column-store.js";
 import { WindowOwner } from "./window-owner.js";
+import { noRoom } from "./errors.js";
 
 const HEADER_BYTES = 32;
 const COLUMN_BYTES = 16;
@@ -111,15 +112,26 @@ function bytesToBigint(bytes: Uint8Array, start: number, end: number): bigint {
   return BigInt.asIntN((end - start) * 8, unsigned);
 }
 
+/**
+ * Charged decoded heap bytes for one wide-decimal slot whose two's-complement encoding is
+ * `byteLength` bytes (matches `memory/governor.ts` `bigintBytes`: header + 64-bit digits).
+ * Shared by `PageWriter` (measurement on encode) and `decodePage` (admission on decode) so
+ * encode-time reserves and decode-time charges can never drift apart.
+ */
+export function wideDecimalSlotBytes(byteLength: number): number {
+  return 16 + 8 * Math.max(1, Math.ceil(byteLength / 8));
+}
+
 /** The byte buffers of column `vector` (rows 0 … rows), in page order. */
 function buffersOf(
   vector: FlatVector,
   rows: number,
-): { flags: number; scale: number; buffers: Uint8Array[] } {
+): { flags: number; scale: number; buffers: Uint8Array[]; wideDecodeBytes: number } {
   const data = vector.data;
   const buffers: Uint8Array[] = [];
   let flags = 0;
   let scale = 0xffff_ffff;
+  let wideDecodeBytes = 0;
   const view = (array: ArrayBufferView, bytes: number) =>
     new Uint8Array(array.buffer, array.byteOffset, bytes);
   if (vector.validity !== null) {
@@ -176,7 +188,9 @@ function buffersOf(
         const offsets = new Int32Array(rows + 1);
         let total = 0;
         for (let i = 0; i < rows; i++) {
-          total += parts[i]?.length ?? 0;
+          const len = parts[i]?.length ?? 0;
+          total += len;
+          wideDecodeBytes += wideDecimalSlotBytes(len);
           offsets[i + 1] = total;
         }
         const bytes = new Uint8Array(total);
@@ -190,7 +204,7 @@ function buffersOf(
       break;
     }
   }
-  return { flags, scale, buffers };
+  return { flags, scale, buffers, wideDecodeBytes };
 }
 
 /** A reusable page buffer, grown under a charge. */
@@ -198,6 +212,7 @@ export class PageWriter {
   #bytes: Uint8Array | null = null;
   #view: DataView | null = null;
   #charged: number;
+  #lastWideBytes = 0;
   readonly #charge: ByteCharge;
   readonly #initial: number;
 
@@ -210,6 +225,11 @@ export class PageWriter {
 
   get retainedBytes(): number {
     return this.#charged;
+  }
+
+  /** Exact decoded wide-decimal bytes (`wideBytes`) of the page most recently produced by `encode`. */
+  get lastWideBytes(): number {
+    return this.#lastWideBytes;
   }
 
   /** At least `encodedBytes` of one row whose values total `valueBytes` over `columns`: each
@@ -235,8 +255,10 @@ export class PageWriter {
   encode(header: PageHeader, columns: readonly FlatVector[], rows: number): Uint8Array | null {
     const parts = columns.map((column) => buffersOf(column, rows));
     let total = HEADER_BYTES;
+    let wideTotal = 0;
     for (const part of parts) {
       total += COLUMN_BYTES;
+      wideTotal += part.wideDecodeBytes;
       for (const buffer of part.buffers) total += 8 + pad8(buffer.length);
     }
     if (total > this.#charged) {
@@ -251,6 +273,7 @@ export class PageWriter {
       this.#bytes = new Uint8Array(this.#charged);
       this.#view = new DataView(this.#bytes.buffer);
     }
+    this.#lastWideBytes = wideTotal;
     const view = this.#view;
     const bytes = this.#bytes;
     view.setUint32(0, SPILL_PAGE_MAGIC, true);
@@ -290,6 +313,15 @@ export class PageWriter {
   /** Bytes growing the buffer for this page would charge (0 when it fits). */
   growthFor(columns: readonly FlatVector[], rows: number): number {
     const total = PageWriter.encodedBytes(columns, rows);
+    return total > this.#charged ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
+  }
+
+  /**
+   * The most `encode` can ask for rows held in `held` bytes of buffers over `columns` columns: the
+   * new page buffer, charged beside the old one. Zero while the buffer already holds such a page.
+   */
+  growthBound(held: number, columns: number): number {
+    const total = PageWriter.oneRowBound(held, columns);
     return total > this.#charged ? Math.max(this.#initial, (total + 4095) & ~4095) : 0;
   }
 
@@ -389,7 +421,7 @@ function wideBytes(page: Uint8Array, types: readonly PhysicalType[]): number {
   // A BigInt of N magnitude bytes: a header plus 64-bit digits (memory/governor.ts
   // `bigintBytes`), computed from N alone, so nothing value-sized exists before admission.
   decodeViews(page, types, (length) => {
-    total += 16 + 8 * Math.max(1, Math.ceil(length / 8));
+    total += wideDecimalSlotBytes(length);
   });
   return total;
 }
@@ -530,6 +562,16 @@ function decodeViews(
   return { rows, columns };
 }
 
+/**
+ * One file for runs written together, such as the partitions of one pass. Sixteen files with a
+ * write buffer each would hold 4 MiB of the operator's memory, and without buffers every page is
+ * its own scratch write with its own extent. The runs' pages join one buffer instead. The space
+ * returns when the last run that wrote to the file is released; a later append opens another.
+ */
+export class SharedSpillFile {
+  file: SpillFile | null = null;
+}
+
 /** One side (build or probe) of one partition: its pages on spill. */
 export class SpilledRun {
   /** Optional bounded-directory sink. Ordinary sort/join runs retain their existing page list. */
@@ -545,7 +587,11 @@ export class SpilledRun {
   rows = 0;
   bytes = 0;
   file: SpillFile | null = null;
-  constructor(readonly rowIndexCharge: ByteCharge | null = null) {
+  constructor(
+    readonly rowIndexCharge: ByteCharge | null = null,
+    /** The file this run shares with others; null for a file of its own. */
+    readonly shared: SharedSpillFile | null = null,
+  ) {
     this.#rowIndex =
       rowIndexCharge === null
         ? null
@@ -559,7 +605,7 @@ export class SpilledRun {
     const index = this.#rowIndex.value;
     if (index === null) throw new SpillClosedError();
     if (!this.rowIndexCharge?.allocate(16))
-      throw new RangeError("A spill row index does not fit the grant");
+      throw noRoom("window", 16, "a spilled page's row index");
     this.#rowIndex.addCharge(16);
     index.pages.push(ref);
     index.starts.push(this.rows);
@@ -592,7 +638,8 @@ export class SpillClosedError extends Error {
 }
 
 /**
- * Lazily created spill files for a partitioned operator: one file per run, closed together.
+ * Lazily created spill files for a partitioned operator: one file per run, or per
+ * `SharedSpillFile`, closed together.
  *
  * Every operation that can still close a file (a creation that resolves after the close began,
  * a `release`, `closeAll` itself) is tracked; appends and reads retain their borrowed pages through settlement; `closed` settles only when all of them
@@ -608,6 +655,8 @@ export class SpillFiles {
   readonly #appends = new Set<Promise<void>>();
   readonly #reads = new Set<Promise<void>>();
   readonly #borrows = new WeakMap<SpillFile, Set<Promise<void>>>();
+  /** Runs that hold each shared file. */
+  readonly #holders = new Map<SpillFile, number>();
   readonly #failures: unknown[] = [];
   /** Each file's one close operation: a failed file contributes one failure, however many paths close it. */
   readonly #closes = new WeakMap<SpillFile, Promise<void>>();
@@ -711,6 +760,11 @@ export class SpillFiles {
     let borrowed: Set<Promise<void>> | undefined;
     try {
       if (this.#closing) throw new SpillClosedError();
+      const shared = run.shared;
+      if (run.file === null && shared?.file != null) {
+        run.file = shared.file;
+        this.#holders.set(run.file, (this.#holders.get(run.file) ?? 0) + 1);
+      }
       if (run.file === null) {
         // The creation and, if the close began meanwhile, the late file's close are one tracked
         // operation, so `closed` waits for that close and sees its failure.
@@ -728,6 +782,10 @@ export class SpillFiles {
         }
         run.file = file;
         this.#open.add(file);
+        if (shared !== null) {
+          shared.file = file;
+          this.#holders.set(file, 1);
+        }
       }
       borrowed = this.#borrows.get(run.file) ?? new Set<Promise<void>>();
       this.#borrows.set(run.file, borrowed);
@@ -746,13 +804,51 @@ export class SpillFiles {
     }
   }
 
-  /** Closes a run's file (its pages are gone); the close is tracked until it settles. */
+  /** The run (or every run of a shared file) is written: the file gives back its write buffer. */
+  async seal(run: SpilledRun | SharedSpillFile): Promise<void> {
+    const file = run.file;
+    if (file?.seal === undefined) return;
+    const release = this.beginRead(file);
+    try {
+      await file.seal();
+    } finally {
+      release();
+    }
+    if (this.isClosed) throw new SpillClosedError();
+  }
+
+  /** Seals every open file: none keeps a buffer charged to the budget. */
+  async sealAll(): Promise<void> {
+    for (const file of [...this.#open]) {
+      if (file.seal === undefined || this.#closes.has(file)) continue;
+      const release = this.beginRead(file);
+      try {
+        await file.seal();
+      } finally {
+        release();
+      }
+    }
+  }
+
+  /**
+   * Closes a run's file (its pages are gone), or leaves a shared one to the runs that still hold
+   * it. The close is tracked until it settles.
+   */
   async release(run: SpilledRun): Promise<void> {
     const file = run.file;
     run.file = null;
     run.pages.length = 0;
     run.closeRowIndex();
     if (file === null) return;
+    if (run.shared !== null) {
+      const others = (this.#holders.get(file) ?? 1) - 1;
+      if (others > 0) {
+        this.#holders.set(file, others);
+        return;
+      }
+      this.#holders.delete(file);
+      if (run.shared.file === file) run.shared.file = null;
+    }
     this.#open.delete(file);
     await this.#close(file);
   }

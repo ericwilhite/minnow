@@ -1,5 +1,5 @@
 /**
- * The public client API of the new core: what an app, the Kysely dialect, the React hooks and the
+ * The public client API: what an app, the Kysely dialect, the React hooks and the
  * devtools panel call. Every context uses it, the owner's own tab included; a context that is not
  * the owner loads this and the protocol only (no engine code).
  *
@@ -12,8 +12,8 @@
  *   buffer alias. Live stores retained by the engine remain charged.
  * - Row objects, tuples and decoded JS values are built only when asked for, and cached.
  *   Rows and tuples reference the same decoded per-column values, including shared entries.
- * - JS values follow DECISIONS.md: BIGINT → `bigint` (D2); COUNT and SUM(int2/int4) → `number`
- *   (`WireColumnMeta.render`); NUMERIC, DATE, TIME, TIMESTAMP(TZ) (ISO, six fraction digits, D1),
+ * - JS value mapping: BIGINT → `bigint`; COUNT and SUM(int2/int4) → `number`
+ *   (`WireColumnMeta.render`); NUMERIC, DATE, TIME, TIMESTAMP(TZ) (ISO, six fraction digits),
  *   INTERVAL, UUID, JSON/JSONB → `string`; REAL/DOUBLE → `number`; BYTEA → `Uint8Array`; arrays
  *   → JS arrays of these.
  *
@@ -38,15 +38,23 @@
  *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
  */
 import type { SnapshotApi } from "./snapshot-api.js";
-import type { WritePathStats } from "../access/write-path.js";
+import type {
+  CheckIntegrityOptions,
+  CompactOptions,
+  CompactReport,
+  IntegrityReport,
+  ReindexReport,
+  WritePathStats as StorageStats,
+} from "../access/write-path.js";
+import type { Catalog as SchemaCatalog } from "../../engine/catalog.js";
 import type { AnyTable, SchemaDefinition } from "../../engine/schema.js";
-import type { WireMigrationStep } from "../../engine/schema-wire.js";
 import type { MigrationOptions } from "./catalog-migration.js";
+import type { MemoryStats, WireMigrationPlan } from "./compose.js";
+import type { CatalogDescription, ExplainDescription } from "./inspection.js";
 import type { PhysicalType } from "../types.js";
 import type { Int128Values, Int64Values, WideCoefficients } from "../vector/vector.js";
-import type { Broker } from "./election.js";
 import type { WireColumnMeta, WireValue } from "./protocol.js";
-import type { NativeLiveOptions, NativeLiveStore } from "./live-store.js";
+import type { LiveStoreOptions, LiveStore } from "./live-store.js";
 
 /** A value as row access returns it. */
 export type Value = null | boolean | number | bigint | string | Uint8Array | readonly Value[];
@@ -55,12 +63,36 @@ export type Param = WireValue;
 
 export type Row = Record<string, Value>;
 
+/** One primary-key column's value, as a query returns it. */
+export type KeyValue = string | number | bigint | boolean | Uint8Array;
+/** A primary key: its column's value, or for a composite key one value per column in key order. */
+export type Key = KeyValue | readonly KeyValue[];
+/** A primary key as a caller names it: `Key`, where a timestamp column also takes a `Date`. */
+export type KeyInput = KeyValue | Date | ReadonlyArray<KeyValue | Date>;
+
+/**
+ * One rekeyed or merged row: the key it had and the key that one statement gave it. A row rekeyed
+ * twice is two changes, in commit order. Values have the type a query returns for the key column.
+ */
+export interface KeyChange {
+  readonly table: string;
+  readonly from: Key;
+  readonly to: Key;
+}
+
+export interface KeyChangeOptions extends CallOptions {
+  /** Told of an error the listener throws, and of an error that ends the subscription. */
+  readonly onError?: (error: unknown) => void;
+}
+
 /** A validity bitmap: bit `i % 8` of byte `i >> 3`, set = valid (the `Uint32Array` words' bytes). */
 export type ValidityBytes = Uint8Array;
 
 /**
- * A zero-copy typed view of one column (DECISIONS.md D1's descriptor). Never a bare typed-array
+ * A zero-copy typed view of one column. Never a bare typed-array
  * union: `kind` and `repr` say how to read the values. `validity` is null when every row is valid.
+ * Dates and timestamps are raw counts from `epoch`: `formatDate`, `formatTimestamp` and
+ * `unixMillisFromTimestamp` convert them.
  * Views alias the result's buffers: they stay valid as long as the `Result` is reachable.
  */
 export type ColumnView =
@@ -119,7 +151,7 @@ export type ColumnView =
       readonly validity: ValidityBytes | null;
     }
   | {
-      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (C9 binary). */
+      /** UTF-8 text-like values: TEXT, JSON/JSONB (canonical text), enum labels, BYTEA, arrays (binary). */
       readonly kind: "text" | "json" | "enum" | "bytes" | "array";
       readonly encoding: "plain";
       /** Value i is `bytes[offsets[i] … offsets[i + 1])`. */
@@ -186,7 +218,7 @@ export interface CursorOptions extends CallOptions {
   readonly frameRows?: number;
   /**
    * Result bytes the owner may send ahead of the consumer (the stream's window). Defaults to
-   * `DEFAULT_RESULT_WINDOW_BYTES` (two ~1 MiB frames). A frame is released to the owner when the
+   * two frames of about 1 MiB. A frame is released to the owner when the
    * iterator hands it out, so this bounds both the owner's charge and this client's backlog.
    */
   readonly prefetchBytes?: number;
@@ -231,10 +263,33 @@ export interface SqlExecutor {
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;
   insert(table: string, rows: WriteInput, options?: InsertOptions): Promise<Result>;
   upsert(table: string, rows: WriteInput, options?: UpsertOptions): Promise<Result>;
-  /** Rows carry the primary key plus the columns to set. */
-  update(table: string, rows: WriteInput, options?: WriteOptions): Promise<Result>;
+  /**
+   * Rows carry the primary key plus the columns to set. To change primary keys, pass `KeyedChanges`:
+   * the rows' keys apart from the new values. Two entries for one stored row are a `TypeError`, also
+   * when one names it by a retired key.
+   */
+  update(table: string, rows: WriteInput | KeyedChanges, options?: WriteOptions): Promise<Result>;
   /** Rows carry the primary key columns only. */
   delete(table: string, keys: WriteInput, options?: WriteOptions): Promise<Result>;
+  /**
+   * The current key of the row that `key` names: the new key while a rekey or a merge of it is
+   * still forwarded (`keyForwardRetentionMs`), else `key`. The answer has the column's own type.
+   * A value the key cannot hold comes back unchanged. It does not say that a row exists: a forward
+   * outlives its row. On a transaction it also sees that transaction's own rekeys, so a caller can
+   * check a key before an INSERT, which refuses a retired one.
+   */
+  resolveKey(table: string, key: KeyInput, options?: CallOptions): Promise<KeyInput>;
+  /** `resolveKey` for many keys at one snapshot, in input order; repeated keys stay repeated. */
+  resolveKeys(table: string, keys: readonly KeyInput[], options?: CallOptions): Promise<KeyInput[]>;
+  /**
+   * Merges the row `from` into the existing row `to`, in one atomic write: every declared reference
+   * to `from` moves to `to`, the row `from` goes, and its key forwards to `to`. The row `to` keeps
+   * its values, except a reference of its own to `from`. Both keys follow forwards first. A repeat
+   * of a finished merge, and a merge of a row into itself, change nothing. The two rows fire no
+   * triggers and no ON DELETE action; rows that reference `from` fire their UPDATE triggers.
+   * Throws `MissingKeyError` when either row does not exist.
+   */
+  mergeKey(table: string, from: KeyInput, to: KeyInput, options?: CallOptions): Promise<void>;
 }
 
 export interface PreparedStatement {
@@ -254,8 +309,8 @@ export type WriteInput = ReadonlyArray<Readonly<Record<string, Param>>> | Column
 /**
  * Columns by name. Typed arrays are sent without encoding, plain arrays are encoded by the
  * client. Input is structured-cloned, never transferred: the caller's arrays stay usable, and the
- * client keeps the clone source until the reply so it can resend the write after a reconnect
- * (ruling R9). Do not mutate them until the call settles.
+ * client keeps the clone source until the reply so it can resend the write after a reconnect. Do
+ * not mutate them until the call settles.
  */
 export interface ColumnarInput {
   readonly columns: Readonly<
@@ -271,6 +326,19 @@ export interface ColumnarInput {
         }
     >
   >;
+}
+
+/**
+ * Changes of rows named by their keys, for `update()`: `changes[column][i]` is the new value for the
+ * row `keys[i]`. A key column in `changes` rekeys the row; one call may swap or shift keys.
+ *
+ * ```ts
+ * await db.update("orders", { keys: [-1, -2], changes: { order_id: [900001, 900002] } });
+ * ```
+ */
+export interface KeyedChanges {
+  readonly keys: readonly KeyInput[];
+  readonly changes: ColumnarInput["columns"];
 }
 
 export interface WriteOptions extends CallOptions {
@@ -307,19 +375,6 @@ export interface TransactionOptions extends CallOptions {
 /** Statements of one transaction. Ends when the callback settles; using it later throws. */
 export type Transaction = SqlExecutor;
 
-/**
- * @deprecated Nothing returns this shape. `MinnowClient.liveQuery()` (`db.liveQuery(sql)`) returns
- * a `NativeLiveStore`, an external store with `getSnapshot()`, `subscribe()`, `refresh()` and
- * `close()` that the React hooks take directly.
- */
-export interface LiveQuery<TRow = Row> {
-  /** The latest result, or null before the first. */
-  readonly current: Result<TRow> | null;
-  /** Called with each new result, in order. Returns an unsubscribe function. */
-  subscribe(listener: (result: Result<TRow>) => void, onError?: (error: Error) => void): () => void;
-  close(): void;
-}
-
 export type ClientStatus =
   | "connecting"
   | "ready"
@@ -327,49 +382,12 @@ export type ClientStatus =
   | "reconnecting"
   /** No answer within `unresponsiveAfterMs`; calls fail with `OwnerUnresponsiveError`. */
   | "unresponsive"
-  /** A newer build owns the database; see `whenSuperseded`. */
+  /** A newer build owns the database: reload the page. */
   | "superseded"
   | "closed";
 
-export interface ClientOptions {
-  /** Database name: nonempty well-formed Unicode, <=80 UTF-8 bytes, never normalized. */
-  readonly database: string;
-  /**
-   * In a page: starts this page's owner worker when it wins the election
-   * (`@minnowdb/core/owner-worker`). Without it the page never hosts.
-   */
-  readonly ownerWorker?: () => Worker;
-  /**
-   * In a dedicated worker: run the owner in this worker when it wins the election (ruling R9).
-   * The page that created the worker should relay its lifecycle (`relayLifecycle(worker)`, which
-   * posts election.ts `LifecycleRelay` messages); without it this worker keeps the store until it
-   * ends, even while its page sits in bfcache.
-   */
-  readonly hostInPlace?: boolean;
-  /** Defaults to the SharedWorker broker shipped with the package. */
-  readonly broker?: Broker;
-  /** Owner settings, applied when this page hosts. */
-  readonly durability?: "strict" | "relaxed";
-  /**
-   * Owner setting, applied when this context hosts: a transaction idle this long is rolled back
-   * and its next call fails with `TransactionIdleTimeoutError`. Defaults to 30 s.
-   */
-  readonly transactionIdleTimeoutMs?: number;
-  /** The one optional memory cap of the owner, in bytes. */
-  readonly memoryLimitBytes?: number;
-  /** Silence before calls fail with `OwnerUnresponsiveError`. */
-  readonly unresponsiveAfterMs?: number;
-  /** As in 0.19: reload the page (at most once a minute) or only report. */
-  readonly whenSuperseded?: "reload" | "prompt";
-  readonly onSuperseded?: (event: { readonly reloading: boolean }) => void;
-  readonly onStatus?: (status: ClientStatus) => void;
-  /** Owner failures that belong to no call (protocol.ts `Diagnostic`). Default: console.error. */
-  readonly onOwnerError?: (event: {
-    readonly kind: string;
-    readonly context: string;
-    readonly error: Error;
-  }) => void;
-}
+// Exported by name, not as aliases: declaration emit can only name a type an entry exports.
+export type { SchemaCatalog, StorageStats };
 
 export interface MinnowClient extends SqlExecutor, SnapshotApi {
   readonly status: ClientStatus;
@@ -387,26 +405,56 @@ export interface MinnowClient extends SqlExecutor, SnapshotApi {
   liveQuery<R extends object = Row>(
     sql: string,
     params?: readonly Param[],
-    options?: NativeLiveOptions<R>,
-  ): NativeLiveStore<R>;
-  /** The catalog (tables, columns, indexes, views) for Kysely introspection and devtools. */
-  catalog(options?: CallOptions): Promise<unknown>;
-  /** Applies a declarative schema migration atomically on the owner. */
-  migrate?(
+    options?: LiveStoreOptions<R>,
+  ): LiveStore<R>;
+  /**
+   * Calls `listener` with every rekey and merge committed from now on, in any table and by any
+   * client, in commit order and each once. A change arrives no later than the live results of its
+   * commit. Several commits may arrive in one call. Await it before the first write to observe. The
+   * subscription outlives a reconnect and a change of owner, and then delivers what was committed
+   * meanwhile; it ends with the returned function or `close()`. A key that stays in use is not
+   * reported: of a shift (1 to 2, 2 to 3) only key 1 is, and of a swap neither.
+   */
+  onKeyChanges(
+    listener: (changes: readonly KeyChange[]) => void,
+    options?: KeyChangeOptions,
+  ): Promise<() => Promise<void>>;
+  /**
+   * The schema catalog (tables, columns with stable ids, keys, constraints, views), as Kysely
+   * introspection, devtools and schema tools read it.
+   */
+  catalog(options?: CallOptions): Promise<SchemaCatalog>;
+  /** A detached description of the catalog for display: tables, columns, indexes. */
+  describeCatalog(options?: CallOptions): Promise<CatalogDescription>;
+  /** The lowered plan of one statement; never executes it or claims runtime measurements. */
+  explain(sql: string, options?: CallOptions): Promise<ExplainDescription>;
+  /** Checks extents, catalog and index validity, and (by default) index contents on the owner. */
+  checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport>;
+  /**
+   * Rebuilds standalone secondary indexes (all, a table's, or one) in one atomic DDL write.
+   * Primary-key, unique-constraint and foreign-key support indexes are refused (2BP01).
+   */
+  reindex(tableName?: string, indexName?: string, options?: CallOptions): Promise<ReindexReport>;
+  /**
+   * Compacts dead/sparse row groups, refreshes table planning statistics, merges index runs, and
+   * relocates high-offset extents into lower free space so backing files can physically shrink.
+   */
+  compact(options?: CompactOptions): Promise<CompactReport>;
+  /** The owner's memory accounting: cap, use, peak, and waiting requests. */
+  memoryStats(options?: CallOptions): Promise<MemoryStats>;
+  /** The owner's write-path and storage accounting. */
+  storageStats(options?: CallOptions): Promise<StorageStats>;
+  /**
+   * Applies a declarative schema migration atomically on the owner. Takes the owner's DDL writer
+   * turn: do not await it inside an open transaction on the same client.
+   */
+  migrate(
     definition: SchemaDefinition<readonly AnyTable[]>,
     options?: MigrationOptions,
-  ): Promise<{ readonly steps: readonly WireMigrationStep[] }>;
-  /** Reports write-path and storage accounting statistics from the owner. */
-  storageStats?(options?: CallOptions): Promise<WritePathStats>;
+  ): Promise<WireMigrationPlan>;
   /** Waits for in-flight calls, then says `bye`; steps this page down if it hosts. */
   close(): Promise<void>;
 }
-
-/**
- * Relays the page's lifecycle events to a dedicated worker created with `hostInPlace`
- * (election.ts `LifecycleRelay`). Returns a function that stops relaying. Implemented in Phase 2.
- */
-export type RelayLifecycle = (worker: Worker) => () => void;
 
 /** Column metadata as the client keeps it (protocol.ts `WireColumnMeta` → `ResultColumn`). */
 export const resultColumn = (meta: WireColumnMeta): ResultColumn => ({

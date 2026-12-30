@@ -7,8 +7,6 @@ import { toCsv } from "./serialize.js";
 
 export interface GridColumn {
   name: string;
-  /** Visible label when the storage key is positional; legacy columns use name. */
-  displayName?: string;
   /** Right-aligns numbers and sizes the column; inferred from the values for a bare query result. */
   type?: string;
   /** What the header shows beside the name — the declared SQL type — when it is more than `type`. */
@@ -20,8 +18,6 @@ export interface GridColumn {
 }
 
 export interface GridDeps {
-  /** Override selected-row copy for a positional presentation; legacy CSV is the default. */
-  selectionText?(columns: readonly GridColumn[], rows: readonly QueryRow[]): string;
   /** Fired when a sortable header is clicked. */
   onSort?(column: string): void;
   /** Fired when the viewport nears the end of the loaded rows. */
@@ -281,7 +277,7 @@ export function createGrid(deps: GridDeps = {}): Grid {
     node.setAttribute("aria-colcount", String(columns.length));
     head.replaceChildren(
       ...columns.map((column, index) => {
-        const label = el("span", { class: "grid-name", text: column.displayName ?? column.name });
+        const label = el("span", { class: "grid-name", text: column.name });
         const children: Array<Node | string> = [label];
         const typeText = column.label ?? column.type;
         if (typeText !== undefined) {
@@ -573,15 +569,11 @@ export function createGrid(deps: GridDeps = {}): Grid {
           : formatForInput(cellValue);
     const text =
       picked.length > 0
-        ? (deps.selectionText?.(
-            columns,
-            picked.filter((row): row is QueryRow => row !== undefined),
-          ) ??
-          toCsv(
+        ? toCsv(
             names,
             picked.filter((row): row is QueryRow => row !== undefined),
             "\t",
-          ))
+          )
         : fullCellText;
     try {
       await navigator.clipboard.writeText(text);

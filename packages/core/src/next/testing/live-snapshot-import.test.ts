@@ -87,23 +87,19 @@ for (const seed of seedsFor("next-live-snapshot-import", [8900, 8901])) {
                 onResult(result, version, _generation, delivery) {
                   observed.push(result.rows());
                   visible = result.rows();
-                  keyChanges.push([...delivery.keyChanges]);
+                  keyChanges.push([...delivery.rekeys]);
                   if (observed.length === 1) initialVersion = version;
                   if (outstanding && observed.length === 1) return gate;
                 },
                 onReset(reason) {
                   resets.push(reason);
                   visible = null;
-                  try {
-                    observer
-                      .subscribeLive("SELECT 1", [], {
-                        onResult: () => undefined,
-                        onError: () => undefined,
-                      })
-                      .close();
-                  } catch (error) {
-                    replacementRefusal = error;
-                  }
+                  observer.subscribeLive("SELECT 1", [], {
+                    onResult: () => undefined,
+                    onError: (error) => {
+                      replacementRefusal = error;
+                    },
+                  });
                   if (throwsReset) throw new Error("isolated reset consumer failure");
                 },
                 onError(error) {
@@ -155,11 +151,12 @@ for (const seed of seedsFor("next-live-snapshot-import", [8900, 8901])) {
               expect(importerReset).toBe(1);
               expect(replacementRefusal).toMatchObject({ code: "MINNOW_DATABASE_REPLACED" });
               expect(visible, "old ready rows are invalid after identity reset").toBeNull();
-              expect(runtime.stats).toEqual({
+              expect(runtime.stats).toMatchObject({
                 subscriptions: 0,
                 dirty: 0,
                 running: 0,
                 waiting: 0,
+                short: 0,
                 bytes: 0,
               });
               reach.reach("explicit reset before consumer resumes");
@@ -198,7 +195,7 @@ for (const seed of seedsFor("next-live-snapshot-import", [8900, 8901])) {
                   freshRows = result.rows();
                   freshDeliveries.push({
                     reset: delivery.reset,
-                    keys: [...delivery.keyChanges],
+                    keys: [...delivery.rekeys],
                     version,
                   });
                 },

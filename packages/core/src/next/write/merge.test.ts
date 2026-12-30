@@ -7,7 +7,10 @@
  *   primary key, a UNIQUE column and a secondary index, with tiny memtables and fan-in, so merges
  *   run at every level, split, cancel pairs, drop tombstones at the bottom, interleave with flushes,
  *   publish under old snapshots, and survive reopen and crash. Every index answers like the model.
- * - Ruling R23: a merge yields to the event loop in slices, and stops at a slice when the write
+ *   `compact()` runs beside flushes asked for meanwhile, which wait a few tasks before publishing.
+ *   It leaves one sorted run an index, and a second call merges nothing (docs, "Automatic
+ *   maintenance & compacting storage").
+ * - A merge yields to the event loop in slices, and stops at a slice when the write
  *   path closes.
  */
 import { afterAll, describe, expect, it } from "vitest";
@@ -21,7 +24,8 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
 import { levelZero, mergeRuns, planMerge, sortedRuns, yieldTask } from "./merge.js";
-import { encodeRun, RunReader, runRef, type RunEntry } from "./runs.js";
+import { RunReader, runRef, type RunEntry } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import {
   autocommit,
   batch,
@@ -61,8 +65,7 @@ describe("streaming merge", () => {
         const length = long ? 300 + Math.floor(random() * 700) : 1 + Math.floor(random() * 12);
         return Uint8Array.from({ length }, () => 97 + Math.floor(random() * 3));
       });
-      // A hot key (review B3-p2b-1 #3): one long key holding many row ids, so splits must fall
-      // inside its entries.
+      // A hot key: one long key holding many row ids, so splits must fall inside its entries.
       const hot = random() < 0.5 ? new Uint8Array(600 + Math.floor(random() * 600)).fill(98) : null;
       // Entries per input run (index 0 = newest). Each (key, row) has at most one put and one
       // tombstone, the tombstone in the same run or a newer one; some tombstones' puts lie below.
@@ -248,7 +251,7 @@ describe("streaming merge", () => {
       maxKey: key(max),
     });
     // Level 1: two split pieces of one merge (the second continues it), then an older merge's
-    // run; equal or ascending endpoints alone prove nothing (review B3-p2b-2 B4).
+    // run; equal or ascending endpoints alone prove nothing.
     const runs = [
       run(0, 5, 9),
       run(1, 1, 3),
@@ -280,6 +283,8 @@ const MERGE_REACH = [
   "merge-during-flush",
   "snapshot-across-merge",
   "reopen-after-merge",
+  "flush-during-compact",
+  "compact-many-pieces",
 ] as const;
 const reach = createReach("next-write-merges", MERGE_REACH);
 
@@ -363,10 +368,14 @@ describe("merges in the engine (generated)", () => {
     it(`every index answers like the model across merges (seed ${String(seed)})`, async () => {
       const random = mulberry32(seed);
       const int = (n: number) => Math.floor(random() * n);
+      // Its own sequence, so the histories above stay those the seeds were chosen for.
+      const beside = mulberry32(seed ^ 0x5bd1e995);
+      let compacting = false;
       const harness = new Harness("strict", "sim", 6, undefined, {
         merges: { fanIn: 2 + int(2), splitEntries: 4 + int(24), sliceEntries: 3 + int(6) },
         // Some flushes wait a few tasks before publishing, so merges publish while they write.
         beforeFlushPublish: async () => {
+          if (compacting) reach.reach("flush-during-compact");
           for (let turns = random() < 0.5 ? int(12) : 0; turns > 0; turns--) await yieldTask();
         },
       });
@@ -524,6 +533,22 @@ describe("merges in the engine (generated)", () => {
           await path.quiesce();
           if (mergedBeforeReopen) reach.reach("reopen-after-merge");
         }
+        if (beside() < 0.15) {
+          compacting = true;
+          const compacted = path.compact();
+          for (let turns = Math.floor(beside() * 8); turns > 0; turns--) await yieldTask();
+          await Promise.all([compacted, path.quiesce()]);
+          compacting = false;
+          // Each index is one sorted run, however many pieces it has, so a second call finds
+          // nothing to merge.
+          for (const runs of path.state().tables.get(t)?.runs.values() ?? []) {
+            expect(sortedRuns(runs, 0, runs.length), `${label}: sorted runs`).toBeLessThanOrEqual(
+              1,
+            );
+            if (runs.length > 16) reach.reach("compact-many-pieces");
+          }
+          expect((await path.compact()).indexRunsMerged, `${label}: compacted twice`).toBe(0);
+        }
         const view = path.pin();
         try {
           await check(view, ids, model, label);
@@ -569,9 +594,7 @@ describe("merges in the engine (generated)", () => {
   });
 });
 
-// ── Ruling R23 ──────────────────────────────────────────────────────────────────────────────
-
-describe("merge slices (ruling R23)", () => {
+describe("merge slices", () => {
   async function loaded(rows: number) {
     const harness = new Harness("relaxed", "memory", rows / 8, undefined, {
       merges: { mode: "manual" },

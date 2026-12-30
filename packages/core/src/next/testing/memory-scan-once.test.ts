@@ -1,5 +1,5 @@
 /**
- * A table scan's memory reads keep the owner's caching rules (reviews of #61, P3).
+ * A table scan's memory reads keep the owner's caching rules.
  *
  * Law:
  * - exec/table-scan.ts `TableScanOptions.directoryOnce`: "Non-retaining sources borrow hits

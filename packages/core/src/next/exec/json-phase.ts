@@ -61,6 +61,8 @@ export interface JsonPhaseContext {
   readonly spill: SpillService;
   readonly queryId: number;
   readonly capacity: number;
+  /** The most room the row workspace asks for only to run faster (`JsonWorkspace.quick`). */
+  readonly quickBytes?: number;
   readonly retainedBytes: number;
   readonly progressBytes: number;
   readonly signal: AbortSignal;
@@ -142,7 +144,7 @@ export class JsonPhaseOperator implements Operator {
     this.#write = create();
     this.#directory = new TapeDirectory(this.#write, this.#write.pool);
     this.#constructionCleanup.push(() => this.#directory.detach());
-    this.#prefix = new JsonRecords(this.#write, shared.spill, output, shared.deliveryCopies);
+    this.#prefix = new JsonRecords(this.#write, shared.spill, output, shared.deliveryCopies, true);
     this.#constructionCleanup.push(() => this.#prefix.close());
     this.#suffix = new JsonRecords(this.#write, shared.spill, context.input);
     this.#constructionCleanup.push(() => this.#suffix.close());
@@ -160,7 +162,12 @@ export class JsonPhaseOperator implements Operator {
       : new JsonExpressions(
           exprs,
           context,
-          { bytes: shared.capacity, expanding: true, signal: this.#controller.signal },
+          {
+            bytes: shared.capacity,
+            expanding: true,
+            quickBytes: shared.quickBytes ?? 0,
+            signal: this.#controller.signal,
+          },
           collector,
         );
     this.#parentAbort = () => this.abort(shared.signal.reason);

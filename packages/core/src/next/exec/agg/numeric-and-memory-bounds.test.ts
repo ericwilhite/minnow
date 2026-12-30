@@ -1,0 +1,228 @@
+/**
+ * Aggregate NUMERIC limits and memory accounting: PostgreSQL via PGlite for NUMERIC values and
+ * limits; `memory/governor.ts` (`bigintBytes` per retained BigInt) for charges; `exec/pipeline.ts`
+ * for deadlines and cancellation.
+ */
+import { PGlite } from "@electric-sql/pglite";
+import { describe, expect, it } from "vitest";
+import { bigintBytes } from "../../memory/governor.js";
+import { NumericOutOfRangeError } from "../errors.js";
+import { I32, I64, UNCHARGED, col, decimal, decimals, valueAt } from "../kernels/test-support.js";
+import { IDENTITY, OutputArena } from "../kernels/vectors.js";
+import { AggregateOperator } from "./aggregate.js";
+import { avgOperator, counting, feed, sinkOf } from "./operator.test-support.js";
+import { accumulatorFor } from "./states.js";
+import { GroupValues } from "./values.js";
+
+const D = decimal(null, null);
+
+describe("aggregate NUMERIC limits and memory accounting", () => {
+  it("a huge SUM's state is charged by bigintBytes, grows with it, and returns at close", () => {
+    const charge = counting();
+    const sum = accumulatorFor("sum", D, D, charge);
+    sum.grow(1);
+    const x = 10n ** 9999n;
+    sum.update(decimals(D, [[x, 0]], "wide", 0), new Int32Array(1), IDENTITY, 1, true);
+    expect(charge.held).toBeGreaterThanOrEqual(bigintBytes(x));
+    const before = charge.held;
+    // Adding more makes the offset larger: the size change is charged.
+    const y = 10n ** 20000n;
+    sum.update(decimals(D, [[y, 0]], "wide", 0), new Int32Array(1), IDENTITY, 1, true);
+    expect(charge.held - before).toBeGreaterThanOrEqual(bigintBytes(x + y) - bigintBytes(x));
+    sum.close();
+    expect(charge.held).toBe(0);
+  });
+
+  it("a MIN/MAX replacement by a larger (or smaller) coefficient charges the size change", () => {
+    const charge = counting();
+    const values = new GroupValues(D, charge);
+    values.append(decimals(D, [[1n << 129n, 0]], "wide", 0), 0);
+    const before = charge.held;
+    const x = 10n ** 9999n;
+    values.set(0, decimals(D, [[x, 0]], "wide", 0), 0);
+    expect(charge.held - before).toBeGreaterThanOrEqual(bigintBytes(x) - bigintBytes(1n << 129n));
+    values.set(0, decimals(D, [[5n, 0]], "wide", 0), 0);
+    expect(charge.held).toBeLessThan(before);
+    expect(valueAt(values.emit(0, 1), 0)).toEqual([5n, 0]);
+    values.close();
+    expect(charge.held).toBe(0);
+  });
+
+  it("AVG over huge coefficients emits byte-bounded batches (real BigInt sizes)", async () => {
+    const charge = counting();
+    let oversized = 0;
+    let rows = 0;
+    const op = avgOperator(
+      charge,
+      sinkOf((batch) => {
+        const v = batch.columns[1];
+        const d = v?.form === "flat" ? v.data : null;
+        if (d?.layout === "decimal" && d.coefficients.repr === "wide") {
+          const bytes = d.coefficients.values.reduce((s, c) => s + bigintBytes(c), 0);
+          if (batch.length > 1 && bytes > 1 << 20) oversized += 1;
+        }
+        rows += batch.length;
+        return "ready";
+      }),
+      // A frozen clock: only the byte bound may cut batches here (not the deadline).
+      { now: () => 0 },
+    );
+    feed(op, 10n ** 9999n);
+    await op.finish();
+    expect(rows).toBe(2048);
+    expect(oversized).toBe(0);
+    expect(charge.held).toBe(0);
+  }, 120_000);
+
+  it("AVG's per-group divisions stop at the deadline mid-batch and resume after a task", async () => {
+    let tick = 0;
+    const lengths: number[] = [];
+    let timerRan = false;
+    let timerBeforeLast = false;
+    const op = avgOperator(
+      UNCHARGED,
+      sinkOf((batch) => {
+        lengths.push(batch.length);
+        if (timerRan) timerBeforeLast = true;
+        return "ready";
+      }),
+      // 1 ms per clock reading, 4 ms slices: a few huge divisions per slice.
+      { now: () => tick++, yieldIntervalMs: 4 },
+    );
+    feed(op, 10n ** 2000n, 256);
+    setImmediate(() => {
+      timerRan = true;
+    });
+    const done = op.finish();
+    expect(done).toBeInstanceOf(Promise);
+    await done;
+    expect(lengths.reduce((a, b) => a + b, 0)).toBe(256);
+    // Batches far smaller than the byte target: the deadline, not the size, cut them.
+    expect(Math.max(...lengths)).toBeLessThan(256);
+    expect(timerBeforeLast).toBe(true);
+  }, 120_000);
+
+  it("finish after abort rejects with the abort's reason", async () => {
+    const reason = new Error("cancelled");
+    const op = new AggregateOperator(
+      {
+        id: 1,
+        op: "aggregate",
+        output: [],
+        input: { id: 0, op: "values", output: [], rows: [] },
+        groupBy: [],
+        groupingSets: null,
+        aggregates: [],
+      },
+      { arena: new OutputArena(UNCHARGED, 2048), input: [], params: { slots: [] } },
+      UNCHARGED,
+      sinkOf(() => "ready"),
+    );
+    op.abort(reason);
+    await expect(Promise.resolve().then(() => op.finish())).rejects.toBe(reason);
+  });
+
+  it("a selection-buffer failure after a DISTINCT set unwinds every charge", () => {
+    const charge = counting();
+    const arena = new OutputArena(UNCHARGED, 2048);
+    const Real = globalThis.Uint16Array;
+    const error = new RangeError("injected selection allocation failure");
+    globalThis.Uint16Array = new Proxy(Real, {
+      construct(target, args: [number]) {
+        if (args[0] === 2048) throw error;
+        return Reflect.construct(target, args) as object;
+      },
+    });
+    try {
+      expect(
+        () =>
+          new AggregateOperator(
+            {
+              id: 1,
+              op: "aggregate",
+              output: [],
+              input: { id: 0, op: "values", output: [], rows: [] },
+              groupBy: [],
+              groupingSets: null,
+              aggregates: [
+                {
+                  fn: "count",
+                  type: I64,
+                  args: [col(0, I32)],
+                  distinct: true,
+                  filter: null,
+                  orderBy: [],
+                },
+              ],
+            },
+            { arena, input: [I32], params: { slots: [] } },
+            charge,
+            sinkOf(() => "ready"),
+          ),
+      ).toThrow(error);
+    } finally {
+      globalThis.Uint16Array = Real;
+      arena.close();
+    }
+    expect(charge.held).toBe(0);
+  });
+
+  it("NUMERIC results past PostgreSQL's limits are 22003 at emission, as PostgreSQL", async () => {
+    const pg = new PGlite();
+    try {
+      const x = 10n ** 131072n - 1n;
+      const text = x.toString();
+      // SUM(x, x) and AVG(x, x) overflow; SUM(x, x, -x) comes back into range and is fine.
+      for (const fn of ["sum", "avg"]) {
+        await expect(
+          pg.query(`select ${fn}(x) from (values ('${text}'::numeric), ('${text}'::numeric)) t(x)`),
+        ).rejects.toMatchObject({ code: "22003" });
+        const a = accumulatorFor(fn, D, D, UNCHARGED);
+        a.grow(1);
+        a.update(
+          decimals(
+            D,
+            [
+              [x, 0],
+              [x, 0],
+            ],
+            "wide",
+            0,
+          ),
+          new Int32Array(2),
+          IDENTITY,
+          2,
+          true,
+        );
+        expect(() => a.emit(0, 1)).toThrow(NumericOutOfRangeError);
+        a.close();
+      }
+      const back = await pg.query<{ n: number }>(
+        `select length(sum(x)::text) n from (values ('${text}'::numeric), ('${text}'::numeric), ('-${text}'::numeric)) t(x)`,
+      );
+      expect(back.rows[0]?.n).toBe(131_072);
+      const sum = accumulatorFor("sum", D, D, UNCHARGED);
+      sum.grow(1);
+      sum.update(
+        decimals(
+          D,
+          [
+            [x, 0],
+            [x, 0],
+            [-x, 0],
+          ],
+          "wide",
+          0,
+        ),
+        new Int32Array(3),
+        IDENTITY,
+        3,
+        true,
+      );
+      expect(valueAt(sum.emit(0, 1), 0)).toEqual([x, 0]);
+      sum.close();
+    } finally {
+      await pg.close();
+    }
+  }, 180_000);
+});

@@ -14,8 +14,9 @@ import { WritePathImpl } from "../dist/next/write/engine.js";
 import { Governor } from "../dist/next/memory/governor.js";
 import { reachableExtents } from "../dist/next/format/reachable.js";
 import { openExtentSpace } from "../dist/next/storage/space.js";
-import { createOpfsBackend, webLocks, OPFS_FILE_NAMES } from "../dist/next/storage/opfs.js";
+import { createOpfsBackend, OPFS_FILE_NAMES } from "../dist/next/storage/opfs.js";
 import type { Durability } from "../dist/next/access/write-path.js";
+import { webLocks } from "../dist/next/web-locks.js";
 
 export interface WriteBenchInput {
   dir: string;

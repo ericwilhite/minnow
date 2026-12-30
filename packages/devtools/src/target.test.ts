@@ -11,7 +11,7 @@ import {
   resolveTarget,
   runsOffMainThread,
   type DevtoolsTarget,
-  type NativeDevtoolsAttachable,
+  type DevtoolsClient,
 } from "./target.js";
 
 function stubTarget(): DevtoolsTarget {
@@ -80,8 +80,8 @@ describe("isSnapshotTarget", () => {
   });
 
   it("is satisfied by a real 1.0 database and type-checked for the worker client", async () => {
-    expectTypeOf<MinnowDatabase>().toExtend<NativeDevtoolsAttachable>();
-    expectTypeOf<MinnowDatabaseClient>().toExtend<NativeDevtoolsAttachable>();
+    expectTypeOf<MinnowDatabase>().toExtend<DevtoolsClient>();
+    expectTypeOf<MinnowDatabaseClient>().toExtend<DevtoolsClient>();
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       const target = resolveTarget(db);
@@ -103,8 +103,8 @@ describe("runsOffMainThread", () => {
 });
 
 describe("1.0 native target adaptation", () => {
-  it("adapts a 1.0 NativeDevtoolsAttachable into a full DevtoolsTarget", async () => {
-    const native: NativeDevtoolsAttachable = {
+  it("adapts a 1.0 DevtoolsClient into a full DevtoolsTarget", async () => {
+    const native: DevtoolsClient = {
       describeCatalog: async () => ({
         version: 1,
         catalogVersion: 1,
@@ -496,5 +496,28 @@ describe("1.0 native target adaptation", () => {
         explain: async () => ({}),
       }),
     ).toThrow(/missing: execute/);
+  });
+});
+
+describe("native deleteBatch before any table listing", () => {
+  it("learns the key by listing tables, as updateBatch does", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+      await database.insert("notes", [
+        { id: 1, body: "a" },
+        { id: 2, body: "b" },
+      ]);
+      const target = resolveTarget(database) as unknown as {
+        deleteBatch(
+          table: string,
+          input: { keys: unknown[] },
+        ): Promise<{ deletedRowCount: number }>;
+      };
+      expect((await target.deleteBatch("notes", { keys: [1] })).deletedRowCount).toBe(1);
+      expect((await database.query("SELECT id FROM notes")).rows()).toEqual([{ id: 2 }]);
+    } finally {
+      await database.close();
+    }
   });
 });

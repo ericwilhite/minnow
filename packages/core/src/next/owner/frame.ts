@@ -2,7 +2,7 @@
  * Columnar data on the wire: result frames (owner → client) and batch-write input (client →
  * owner).
  *
- * ## Result frames (rulings R3, R16.5)
+ * ## Result frames
  * - The executor's payload (exec/result.ts `FramePayload`) is the single definition, re-exported
  *   here. The owner posts `postMessage(frame.payload, frame.transfer)` as the executor built it:
  *   plain data, every typed array covering its whole buffer, no second compaction, no copy. The
@@ -23,7 +23,7 @@
  *   executor stops at `STREAM_DICTIONARY_BYTES` per stream and sends plain values after it. The
  *   client keeps a result's dictionaries for the life of the result (`StreamDictionaries`).
  *
- * ## Batch-write input (ruling R9)
+ * ## Batch-write input
  * Input columns are **structured-cloned, not transferred**: the client keeps them until the
  * request's terminal reply so it can resend them after a reconnect. One clone costs ~4–7 ms per
  * MiB (probe), paid once per write.
@@ -40,7 +40,11 @@ export type {
   WireVector,
 } from "../exec/result.js";
 
-/** Client-encoded input for a batch write: one per input column, `rowCount` slots each. Cloned. */
+/**
+ * Client-encoded input for a batch write: one per input column, `rowCount` slots each.
+ * Read-only on the receiver side: in-process `owned` deliveries share these buffers directly
+ * with the client's retained resend body, so the owner must never mutate them.
+ */
 export type WireInputColumn =
   | { readonly kind: "bool"; readonly values: Uint8Array; readonly validity: Uint32Array | null }
   | { readonly kind: "i32"; readonly values: Int32Array; readonly validity: Uint32Array | null }
@@ -67,7 +71,7 @@ export type WireInputColumn =
 
 /**
  * The client's per-stream dictionaries: deltas applied in frame order, entries kept as the chunks
- * that arrived (no copy by default; explicit recycling exports request compact owned copies). A delta whose `from` is not the dictionary's current size, or a frame
+ * that arrived. A delta whose `from` is not the dictionary's current size, or a frame
  * out of sequence, is a protocol error (a lost or reordered frame): `RangeError`.
  */
 export class StreamDictionaries {
@@ -78,14 +82,13 @@ export class StreamDictionaries {
   }
 
   /** Applies `payload.dictionaries`. Call once per frame, in sequence order, before reading it. */
-  apply(payload: FramePayload, ownDeltas = false): void {
+  apply(payload: FramePayload): void {
     if (payload.sequence !== this.#nextSequence)
       throw new RangeError(
         `Frame ${String(payload.sequence)} arrived, expected ${String(this.#nextSequence)}`,
       );
     this.#nextSequence++;
-    for (const delta of payload.dictionaries)
-      this.#append(ownDeltas ? { ...delta, values: structuredClone(delta.values) } : delta);
+    for (const delta of payload.dictionaries) this.#append(delta);
   }
 
   #append(delta: DictionaryDelta): void {
@@ -129,10 +132,10 @@ export class StreamDictionaries {
 }
 
 /**
- * Below this many transferable bytes a result message is structured-cloned, not transferred
- * (ruling R22.1): transferring tiny buffers costs more than copying them (Chromium measured
- * 50–80 µs per cross-process hop for a point read's four buffers, cloning 10–50 µs). Accounting is
- * unchanged: a cloned frame stays charged until the client releases it. Measured per engine by the
+ * Below this many transferable bytes a result message is structured-cloned, not transferred:
+ * transferring tiny buffers costs more than copying them (Chromium measured 50–80 µs per
+ * cross-process hop for a point read's four buffers, cloning 10–50 µs). Accounting is unchanged: a
+ * cloned frame stays charged until the client releases it. Measured per engine by the
  * owner latency lane (`transferCrossover`); one constant until the engines' crossovers differ by
  * more than noise.
  */

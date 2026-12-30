@@ -1,9 +1,9 @@
 /**
  * Retaining a key read's row up front touches only keys still in an unpublished memtable, and
  * builds at most the one wrapper it reads; a finished portable traversal's segment goes with its
- * borrow. #82 round 4 review (P2): the one-segment shortcut ran before the locator check, built 16
- * wrappers for a stored key and retained published ones at no charge; a portable export kept every
- * finished segment wrapper to its footer (24 of 24, main 1). Law: write/view.ts `prepareRead` and
+ * borrow. The one-segment shortcut must not run before the locator check (avoiding extra wrappers
+ * for a stored key or uncharged published retention), and a portable export must release each
+ * finished segment wrapper rather than keeping all 24 until its footer. Law: write/view.ts `prepareRead` and
  * `readRecipeBytes` (a stored or published key retains nothing, answered before any wrapper is
  * built) and access/snapshot.ts (an export keeps at most one temporary segment as it advances).
  */
@@ -149,8 +149,8 @@ function need<T>(value: T | undefined): T {
 }
 
 it("a key read builds only the segment wrappers it reads, sizing included", async () => {
-  // #82 round 5 review (P2): beside 64 stored groups, a stored key read built 130 wrappers (its
-  // sizing passes built every one) and a mixed read 197; main built 260.
+  // Beside 64 stored groups, a stored or mixed key read must build only the wrappers it reads
+  // during sizing and execution (not all 64 groups).
   const core = await new StorageCore(2).open();
   const proto = TableSnapshotImpl.prototype;
   const dense = Object.getOwnPropertyDescriptor(proto, "segments");
@@ -216,9 +216,9 @@ it("a key read builds only the segment wrappers it reads, sizing included", asyn
 });
 
 it("a dense segment list indexes none of the wrappers it makes", async () => {
-  // #82 round 5 review (P2): building the dense list filled and dropped a map the size of the
-  // directory (57 KB at 2,048 groups, uncharged). Wrappers built one at a time are reused; those
-  // made for the list are not indexed.
+  // Building the dense list must not fill and drop a map the size of the directory (57 KB at
+  // 2,048 groups, uncharged). Wrappers built one at a time are reused; those made for the list are
+  // not indexed.
   const core = await new StorageCore(2).open();
   const proto = TableSnapshotImpl.prototype;
   /* eslint-disable-next-line @typescript-eslint/unbound-method -- restored in finally */

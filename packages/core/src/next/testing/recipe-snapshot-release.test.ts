@@ -1,7 +1,7 @@
 /**
  * A key read's recipe returns its lent memtable chunk whether the query closes it before or after
- * its snapshot is released. #82 round 3 review (P3): closing the snapshot first left a
- * 1,064,964 B loan lent until the recipe closed. Law: the snapshot's borrow contract in
+ * its snapshot is released (closing the snapshot first must not leave a 1,064,964 B loan lent
+ * until the recipe closes). Law: the snapshot's borrow contract in
  * access/snapshot.ts ("Pin lifetime and ownership": release ends every borrow of every table
  * snapshot taken from it), so `borrowedChunkBytes` is 0 right after the snapshot is released.
  */

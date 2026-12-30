@@ -1,5 +1,5 @@
 /**
- * The one-pass buffer pool (increment 10, the lead's ruling: reuse a small set of buffers once
+ * The one-pass buffer pool (reuse a small set of buffers once
  * their last view is released, charged as one pooled reservation, so a scan's RSS does not
  * grow with garbage waiting for the collector). A one-pass read with `reuseBuffers` packs its
  * slabs into one pooled buffer of a power-of-two size, charged whole to its lease; on release the
@@ -139,7 +139,7 @@ describe("the one-pass buffer pool", () => {
   });
 
   it.each(["release", "read error", "checksum error", "close held", "refusal"] as const)(
-    "balances the reviewer's overlapping refs after %s",
+    "balances overlapping refs after %s",
     async (mode) => {
       const { pages, memory } = cache(
         () => false,

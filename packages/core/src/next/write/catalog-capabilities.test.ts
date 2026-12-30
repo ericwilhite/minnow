@@ -1,4 +1,4 @@
-/** Lead's1.0 extension decision: optional reads, complete writes, and no opaque retention. */
+/** Catalog extension rules: optional reads, complete writes, and no opaque retention. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

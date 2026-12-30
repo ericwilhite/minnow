@@ -6,8 +6,14 @@
 import { ExecutionError } from "../exec/errors.js";
 import { compileExpr, type ParameterSlots } from "../exec/kernels/compile.js";
 import { ExpressionMemoryError, OutputArena, validAt } from "../exec/kernels/vectors.js";
+import { RowExpressionHost } from "../exec/row-expr-host.js";
+import { VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import type { ScalarConstResult } from "../lower/const-eval.js";
+import {
+  CHECKED_JSON_LENGTH,
+  readsJsonNow,
+  type ScalarConstResult,
+} from "../lower/active-const-eval.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
 import {
@@ -24,7 +30,6 @@ const EMPTY_PARAMS: ParameterSlots = { slots: [] };
 const MAX_CONST_EVAL_BYTES = 16 * 1024 * 1024;
 const CONST_SCALAR_CACHE_MAX = 256;
 const MAX_CACHE_KEY_LEN = 16_384;
-const VOLATILE_IR_FNS = new Set(["nextval", "currval", "setval", "random", "gen_random_uuid"]);
 const constScalarCache = new Map<string, ScalarConstResult>();
 
 function typeKey(type: PhysicalType): string {
@@ -75,7 +80,7 @@ function scalarExprCacheKey(expr: ScalarExpr): string | null {
         return push(`L:${enc.key}`);
       }
       case "call": {
-        if (VOLATILE_IR_FNS.has(node.fn)) return false;
+        if (VOLATILE_OR_SEQUENCE_FUNCTIONS.has(node.fn)) return false;
         if (!push(`C:${node.fn}:${typeKey(node.type)}(`)) return false;
         for (let i = 0; i < node.args.length; i++) {
           if (i > 0 && !push(",")) return false;
@@ -249,8 +254,20 @@ function encodeValueKey(
   }
 }
 
-export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
-  const cacheKey = scalarExprCacheKey(expr);
+/** Whether `expr` is a constant's jsonb input, `'{"a": 1}'::jsonb`, that is read here. */
+function readsJsonb(expr: ScalarExpr, checksInput: boolean): boolean {
+  if (expr.op !== "cast" || expr.type.kind !== "json" || !expr.type.binary) return false;
+  if (expr.input.op !== "literal") return false;
+  const { data } = expr.input.value;
+  if (checksInput) return true;
+  if (data.layout !== "varlen" || data.bytes.length > CHECKED_JSON_LENGTH) return false;
+  return readsJsonNow(decodeUtf8(data, 0));
+}
+
+export function evalConstScalar(expr: ScalarExpr, checksInput = false): ScalarConstResult {
+  // A jsonb input is read once, so its key, as long as itself, would be made for nothing.
+  const jsonb = checksInput && readsJsonb(expr, true);
+  const cacheKey = jsonb ? null : scalarExprCacheKey(expr);
   if (cacheKey !== null) {
     const cached = constScalarCache.get(cacheKey);
     if (cached !== undefined) {
@@ -282,12 +299,16 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
   };
   const arena = new OutputArena(charge, 1);
   try {
+    // The JSON kernels run on a host; outside a suspendable epoch it runs them to the end.
+    if (readsJsonb(expr, checksInput)) new RowExpressionHost(arena);
     const compiled = compileExpr(expr, { arena, params: EMPTY_PARAMS, input: [] });
     const vec = compiled.evaluate(ONE_ROW_BATCH, null);
     if (isNullAt0(vec)) {
       return storeCache({ ok: true, isNull: true, key: `const:null:${typeKey(vec.type)}` });
     }
     const { flat, slot } = flatSlot(vec);
+    if (jsonb && flat.data.layout === "varlen")
+      return { ok: true, isNull: false, key: "", json: decodeUtf8(flat.data, slot) };
     const encoded = encodeValueKey(flat, slot);
     return storeCache({
       ok: true,
@@ -296,7 +317,12 @@ export function evalConstScalar(expr: ScalarExpr): ScalarConstResult {
     });
   } catch (error) {
     if (error instanceof ExpressionMemoryError) return { ok: false, mayError: false };
-    if (error instanceof ExecutionError) return storeCache({ ok: false, mayError: true });
+    if (error instanceof ExecutionError)
+      return storeCache({
+        ok: false,
+        mayError: true,
+        error: { message: error.message, sqlState: error.sqlState },
+      });
     return { ok: false, mayError: false };
   } finally {
     arena.close();

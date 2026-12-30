@@ -1,8 +1,8 @@
 /** Bytea uses the execution's admitted copy, never a caller buffer after admission. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it, vi } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, SEQUENCE_BYTES_REACH } from "../../testing/reach.js";
 import { QueryRuntime } from "../exec/run.js";
 import { Governor } from "../memory/governor.js";
@@ -10,11 +10,16 @@ import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 // eslint-disable-next-line @typescript-eslint/unbound-method -- supplied receiver
 const reserve = QueryRuntime.prototype.reserve;
-for (const seed of seedsFor("sequence-bytes", [47057, 47058]))
+const sequenceBytesSeeds = seedsFor("sequence-bytes", [47057, 47058]);
+const sequenceBytesReach = createReach("sequence byte delivery", SEQUENCE_BYTES_REACH);
+afterAll(() => {
+  sequenceBytesReach.assertReached();
+});
+for (const seed of sequenceBytesSeeds)
   it(`preserves owned byte parameters and aliases seed${String(seed)}`, async () => {
     const core = await new StorageCore().open(),
       pg = new PGlite(),
-      reach = createReach("sequence byte delivery", SEQUENCE_BYTES_REACH);
+      reach = sequenceBytesReach;
     try {
       await pg.waitReady;
       await fc.assert(
@@ -91,17 +96,14 @@ for (const seed of seedsFor("sequence-bytes", [47057, 47058]))
           },
         ),
         {
-          seed,
-          numRuns: 8,
-          endOnFailure: true,
-          examples: [
+          ...seededExamples(seed, sequenceBytesSeeds, 5, [
             [0, 0, 2],
             [200000, 17, 8],
             [32, 37, 4],
-          ],
+          ]),
+          endOnFailure: true,
         },
       );
-      reach.assertReached();
     } finally {
       await core.close();
       await pg.close();

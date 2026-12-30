@@ -27,6 +27,10 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_PREPARATION_SCALING_REACH } from "../../testing/reach.js";
 import { withCopyMeter, type CopyMeter } from "../../engine/copy-meter.js";
+import { compileExpr } from "../exec/kernels/compile.js";
+import { OutputArena } from "../exec/kernels/vectors.js";
+import type { ScalarExpr } from "../ir/ir.js";
+import { intervalLiteral } from "../lower/literals.js";
 import {
   PREPARATION_TEXT_BYTES,
   PREPARATION_TOKEN_BYTES,
@@ -89,6 +93,8 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
   "nested parentheses": (n) => `UPDATE t SET v = ${"(".repeat(n)}1${")".repeat(n)} WHERE id = 1`,
   "CASE arms": (n) =>
     `UPDATE t SET v = CASE ${Array.from({ length: n }, (_, i) => `WHEN v = ${String(i)} THEN ${String(i)}`).join(" ")} ELSE 0 END WHERE id = 1`,
+  "CASE arms in a condition": (n) =>
+    `SELECT id FROM t WHERE CASE ${Array.from({ length: n }, (_, i) => `WHEN v = ${String(i)} THEN ${String(i)}`).join(" ")} ELSE 0 END = 1`,
   "IN list": (n) =>
     `DELETE FROM t WHERE id IN (${Array.from({ length: n }, (_, i) => String(i)).join(", ")})`,
   "row IN list": (n) =>
@@ -109,12 +115,22 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `INSERT INTO log(n, note) VALUES ${Array.from({ length: n }, (_, i) => `(${String(i)}, DEFAULT)`).join(", ")}`,
   "correlated select items": (n) =>
     `SELECT ${Array.from({ length: n }, () => "(SELECT max(u.w) FROM u WHERE u.k = t.id)").join(" + ")} FROM t`,
+  // Outer columns, one probe column each, read by a LATERAL whose correlation is a range.
+  "range LATERAL conditions": (n) =>
+    `SELECT x.w FROM t, LATERAL (SELECT u.w FROM u WHERE ${Array.from({ length: n }, (_, i) => `u.k + ${String(i)} <= t.id`).join(" AND ")} ORDER BY u.k DESC LIMIT 1) x`,
+  "OR join chain": (n) =>
+    `SELECT u0.k FROM u u0${Array.from({ length: n }, (_, i) => ` JOIN u u${String(i + 1)} ON u${String(i + 1)}.k = u${String(i)}.k OR u${String(i + 1)}.w = u${String(i)}.w`).join("")}`,
 };
 
 /** Nesting stays under the parser's 128-level limit at 8N. */
 const NESTED = new Set(["nested parentheses", "function nesting", "subquery nesting"]);
 /** Shapes whose plan grows with joins x columns run at quarter size, to keep the 8N run short. */
-const JOINED = new Set(["join chain", "USING join chain", "correlated select items"]);
+const JOINED = new Set([
+  "join chain",
+  "USING join chain",
+  "correlated select items",
+  "OR join chain",
+]);
 const sizeOf = (shape: string, n: number): number =>
   NESTED.has(shape) ? Math.min(n, 15) : JOINED.has(shape) ? n >> 2 : n;
 
@@ -291,10 +307,14 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
         ),
         {
           seed,
-          // Every shape runs once as an example at size 48; 15 generated runs follow.
-          numRuns: Object.keys(SHAPES).length + 15,
+          // Every shape runs once as an example at size 48, plus a size-60 interval chain
+          // (whose 480-term run exceeds the constant cache key limit); 15 generated runs follow.
+          numRuns: Object.keys(SHAPES).length + 16,
           endOnFailure: true,
-          examples: Object.keys(SHAPES).map((shape) => [shape, 48] as [string, number]),
+          examples: [
+            ...Object.keys(SHAPES).map((shape) => [shape, 48] as [string, number]),
+            ["chain interval +", 60] as [string, number],
+          ],
         },
       );
       reach.assertReached();
@@ -302,3 +322,39 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
       await core.close();
     }
   }, 600000);
+
+it("compiles deep unflattened constant trees with linear allocation", () => {
+  const buildChain = (depth: number): ScalarExpr => {
+    const step = intervalLiteral(0, 1, 0n);
+    let expr: ScalarExpr = step;
+    for (let i = 0; i < depth; i++) {
+      expr = { op: "call", fn: "add", args: [expr, step], type: { kind: "interval" } };
+    }
+    return expr;
+  };
+  const runCompile = (expr: ScalarExpr): Map<string, number> => {
+    const sites = new Map<string, number>();
+    const charge = { allocate: () => true, free: () => undefined };
+    const arena = new OutputArena(charge, 1);
+    try {
+      sampleSites(sites, () => {
+        compileExpr(expr, { arena, params: { slots: [] }, input: [] });
+      });
+    } finally {
+      arena.close();
+    }
+    return sites;
+  };
+  const smallExpr = buildChain(60);
+  const largeExpr = buildChain(60 * FACTOR);
+  // Warm up once before sampling.
+  runCompile(smallExpr);
+  const small = runCompile(smallExpr);
+  const large = runCompile(largeExpr);
+  for (const [site, bytes] of large) {
+    expect(
+      bytes / Math.max(SITE_FLOOR, small.get(site) ?? 0),
+      `compileExpr allocation at ${site} (${String(small.get(site) ?? 0)} -> ${String(bytes)} bytes)`,
+    ).toBeLessThanOrEqual(SITE_SLACK * FACTOR);
+  }
+});

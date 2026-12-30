@@ -1,6 +1,6 @@
 /**
  * Write index range cursor admission classes (GOVERNOR-WAIT-POLICY point 6, the holder-chain
- * invariant; reviews of #41). Laws:
+ * invariant). Laws:
  * - a read snapshot's cursor never queues: a cursor cannot see its caller's grants, so a caller
  *   funds it atomically with its own admission (the ordered scan does); unfunded, it takes only
  *   credit granted at once and otherwise raises before anything queues;
@@ -140,7 +140,7 @@ it("never queues a read cursor; a statement view's cursor waits as writer-chain 
     held = await pressure(h, p);
     const cursor = statement.view.index(t, pk).range(ALL, "asc");
     const inside = Promise.resolve(cursor.next(out));
-    await yieldTask();
+    for (let turn = 0; turn < 50 && admissions.length === 0; turn++) await yieldTask();
     expect(admissions, "the statement view's cursor waits at admission").toHaveLength(1);
     expect(admissions[0]?.holdsCredit, "writer-chain holder growth").toBe(credits.holderChain);
     expect(credits.holderChain.kind).toBe("writer");
@@ -201,7 +201,7 @@ it("serves a waiting new admission once the writer's holdings become reclaimable
     for (let round = 0; round < 3; round++) {
       const before = holders.length;
       const growth = credits.growTo(credits.rows, credits.rows.held + MiB);
-      await yieldTask();
+      for (let turn = 0; turn < 50 && holders.length === before; turn++) await yieldTask();
       expect(holders.length, "the writer's growth queued as holder growth").toBe(before + 1);
       const need = holders.at(-1) ?? 0;
       held.free(need);
@@ -236,7 +236,7 @@ it("serves a waiting new admission once the writer's holdings become reclaimable
 });
 
 it("funds an ordered scan's cursor with the query, so it never waits mid-query", async () => {
-  // The diagnostic ordered-scan plan (review of #41, Astra): an explicit full-range index scan.
+  // Diagnostic ordered-scan plan: an explicit full-range index scan.
   const core = await new StorageCore().open();
   const governor = core.harness.governor;
   await core.execute("CREATE TABLE t(id INT PRIMARY KEY, n INT)");
@@ -288,7 +288,7 @@ it("funds an ordered scan's cursor with the query, so it never waits mid-query",
 });
 
 it("raises at once for a bare read cursor whose caller holds execution credit", async () => {
-  // Reviews of #41 (Astra): the caller retains a 2 MiB execution grant (or a first cursor's), and
+  // The caller retains a 2 MiB execution grant (or a first cursor's), and
   // a request that fits only once that grant is released queues. A bare cursor that waited behind
   // it would never be served; it raises instead, before anything queues.
   const { h, p, t } = await opened();

@@ -6,13 +6,23 @@
  * - Columns return the input batch's own vector (no copy). Literals and parameters are constants;
  *   parameter slots are read at evaluation time from `context.params`, so a plan compiled once
  *   serves every execution that binds new values into the same slots.
- * - Function names and overloads are ir/functions.ts's (R19); bindings.ts maps each overload to
+ * - Function names and overloads are ir/functions.ts's; bindings.ts maps each overload to
  *   a kernel or a refusal. Anything else is `UnsupportedPlanError` here, never a wrong answer
  *   later.
  */
 import { compileFtsMatch } from "./fts.js";
 import { compileLike } from "./like.js";
-import { compileConcat } from "./concat.js";
+import { compileBoundedTextcat, compileConcat, textcatOperands } from "./concat.js";
+import {
+  KEEP_ERROR,
+  KEEP_VALUE,
+  LEFT_FOLD,
+  VOLATILE_FUNCTIONS,
+  VOLATILE_OR_SEQUENCE_FUNCTIONS,
+} from "../../ir/functions.js";
+import { boundedTextcat, runsInFrame } from "../../ir/json-expression.js";
+import { operandsOf } from "../../ir/operands.js";
+import { identity } from "../../ir/join-range.js";
 import { compileIntervalExtract } from "./interval-extract.js";
 import { compileCalendarAdd } from "./calendar-add.js";
 import type { ScalarExpr } from "../../ir/ir.js";
@@ -32,17 +42,25 @@ import {
   type Selection,
   type Vector,
 } from "../../vector/vector.js";
+import { decodeUtf8 } from "../../vector/varlen.js";
 import { UnsupportedPlanError } from "../errors.js";
 import type { SequenceSession } from "../executor.js";
 import { compileArithmetic, compileNegate, type ArithOp } from "./arith.js";
 import { bindCall } from "./bindings.js";
 import { compileCase, compileCoalesce } from "./case.js";
+import { compileFold } from "./fold.js";
+import { compileIntervalArithmetic } from "./interval-arithmetic.js";
+import { compileTimeArithmetic } from "./time-arithmetic.js";
 import { compileTemporalSubtract } from "./temporal-subtract.js";
 import { compileDateTrunc } from "./date-trunc.js";
-import { compileJson } from "./json.js";
+import { compileJson, jsonHostOf } from "./json.js";
 import { compileRegex } from "./regex.js";
+import { compileJsonEdit } from "./json-edit.js";
+import { compileJsonInspect } from "./json-inspect.js";
 import { compileSqlJson } from "./sql-json.js";
 import { compileArray } from "./array.js";
+import { compileArrayInspect } from "./array-inspect.js";
+import { compileKept, compileRaiseKept } from "./kept-errors.js";
 import { compileMath } from "./math.js";
 import { compileNumericRound } from "./round.js";
 import {
@@ -55,7 +73,14 @@ import { compileExtremum, compileText } from "./text.js";
 import { compileCast } from "./cast.js";
 import { compileCompare, compileDistinctFrom } from "./compare.js";
 import { compileInList, compileJunction, compileNot, compileTest } from "./logic.js";
-import { isValidSlot, slotOf, type Compiled, type OutputArena } from "./vectors.js";
+import {
+  flatOf,
+  isValidSlot,
+  retyped,
+  slotOf,
+  type Compiled,
+  type OutputArena,
+} from "./vectors.js";
 
 /** Parameter slot values, filled per execution (`BoundParameters.slots` plus init plans and clock). */
 export interface ParameterSlots {
@@ -103,6 +128,9 @@ export interface CompileContext {
   readonly recordSequenceLsn?: (lsn: number) => void;
   /** Monotonic per-batch/per-row attempt id so async retries never double-advance completed sequence calls. */
   readonly sequenceAttempt?: { value: number };
+  /** True once the consumer takes no more rows (a met LIMIT): no expression runs for a later row,
+   * so none of its errors or sequence steps happen. Only for a stage whose output streams there. */
+  readonly stopped?: () => boolean;
   /** True only during `measureCompilerBuffers()` sizing probes. */
   readonly measuring?: boolean;
 }
@@ -112,21 +140,7 @@ function walkSequenceCalls(expr: ScalarExpr, counts: { total: number; nextval: n
     counts.total += 1;
     if (expr.fn === "nextval") counts.nextval += 1;
   }
-  for (const value of Object.values(expr)) {
-    if (value === null || typeof value !== "object") continue;
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (item === null || typeof item !== "object") continue;
-        if ("op" in item) walkSequenceCalls(item as ScalarExpr, counts);
-        else if ("when" in item && "then" in item) {
-          walkSequenceCalls((item as { when: ScalarExpr }).when, counts);
-          walkSequenceCalls((item as { then: ScalarExpr }).then, counts);
-        }
-      }
-    } else if ("op" in value) {
-      walkSequenceCalls(value as ScalarExpr, counts);
-    }
-  }
+  for (const operand of operandsOf(expr)) walkSequenceCalls(operand, counts);
 }
 
 const sequenceCallCache = new WeakMap<
@@ -180,7 +194,7 @@ class RetypeNode implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    return { ...this.input.evaluate(batch, rows), type: this.type };
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 
@@ -197,6 +211,102 @@ class ConstantNode implements Compiled {
     return this.#vector;
   }
 }
+
+/**
+ * An expression that two places of one evaluation read: computed for the first (`evaluate`), and
+ * given to the second as it is (`again`, asked for some of the same rows). Computed for each, a
+ * volatile expression would give them different values, and one that a slice stops (row-expr-host.ts)
+ * would drop the result for the one's rows whenever the other's were asked for, without end.
+ */
+class OnceNode implements Compiled {
+  #value: Vector | null = null;
+  readonly again: Compiled;
+  constructor(readonly inner: Compiled) {
+    this.again = {
+      type: inner.type,
+      evaluate: () => {
+        const value = this.#value;
+        if (value === null) throw new Error("An expression was read again before it was computed");
+        return value;
+      },
+    };
+  }
+  get type(): PhysicalType {
+    return this.inner.type;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    return (this.#value = this.inner.evaluate(batch, rows));
+  }
+}
+
+/** One row, for an expression that reads no column. */
+const ONE_ROW: Batch = { length: 1, columns: [], selection: null };
+
+/**
+ * An expression over constants and parameters, such as `CAST($1 AS TIMESTAMPTZ)`: evaluated for
+ * one row of a batch instead of every row. A batch without rows evaluates nothing, so an error in
+ * it stays hidden there, as in PostgreSQL.
+ */
+class SingleNode implements Compiled {
+  readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
+  constructor(readonly inner: Compiled) {
+    this.#vector = {
+      form: "constant",
+      type: inner.type,
+      length: 0,
+      value: allocateFlat(inner.type, 1),
+    };
+  }
+  get type(): PhysicalType {
+    return this.inner.type;
+  }
+  evaluate(batch: Batch, rows: Selection | null): Vector {
+    if ((rows?.count ?? batch.length) <= 1) return this.inner.evaluate(batch, rows);
+    this.#vector.value = flatOf(this.inner.evaluate(ONE_ROW, null));
+    this.#vector.length = batch.length;
+    return this.#vector;
+  }
+}
+
+/** Results held in fixed-width buffers a node reuses, never in charged per-batch ones. */
+const SINGLE_KINDS: ReadonlySet<PhysicalType["kind"]> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+  "date",
+  "time",
+  "timestamp",
+  "interval",
+  "uuid",
+] as const);
+
+/** What `isConstant` found, so that a deep expression is walked once, not once for each level. */
+const constants = new WeakMap<ScalarExpr, boolean>();
+
+/** Whether `expr` has one value for every row and is computed here, not in the resumable frame. */
+function isConstant(expr: ScalarExpr): boolean {
+  if (expr.op === "literal" || expr.op === "param") return true;
+  if (expr.op !== "cast" && expr.op !== "call") return false;
+  let constant = constants.get(expr);
+  if (constant === undefined) {
+    const ownRows =
+      expr.op === "cast"
+        ? expr.jsonCanonical === true
+        : VOLATILE_FUNCTIONS.has(expr.fn) || expr.fn === "fts_match";
+    constant = !ownRows && !runsInFrame(expr) && operandsOf(expr).every(isConstant);
+    constants.set(expr, constant);
+  }
+  return constant;
+}
+
+/** A computed fixed-width value that is the same in every row. */
+const computedConstant = (expr: ScalarExpr): boolean =>
+  (expr.op === "cast" || expr.op === "call") &&
+  SINGLE_KINDS.has(expr.type.kind) &&
+  isConstant(expr);
 
 class ParamNode implements Compiled {
   readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
@@ -227,12 +337,41 @@ function fillRandomBytes(target: Uint8Array): void {
   }
 }
 
+function sameVolatileSelection(
+  cachedRows: Uint16Array | null,
+  cachedCount: number,
+  rows: Selection | null,
+): boolean {
+  if (rows === null) return cachedCount === -1;
+  if (cachedRows === null || cachedCount !== rows.count) return false;
+  const b = rows.rows;
+  for (let k = 0; k < cachedCount; k++) {
+    if (cachedRows[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Compiled {
   if (fn === "random") {
     const out = arena.flat({ kind: "float64" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        // Look up the host lazily: `random()` is often compiled before a sibling JSON node
+        // installs the `RowExpressionHost` on `arena`.
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const values = (out.vector.data as { values: Float64Array }).values;
         if (rows === null) {
           for (let i = 0; i < batch.length; i++) values[i] = Math.random();
@@ -244,15 +383,42 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
   }
   if (fn === "gen_random_uuid") {
     const out = arena.flat({ kind: "uuid" });
+    let cachedEpoch = 0;
+    let cachedBatchLen = -1;
+    let cachedCount = -2;
+    let cachedRows: Uint16Array | null = null;
     return {
       type,
       evaluate(batch, rows) {
+        const epoch = jsonHostOf(arena)?.volatileEpoch ?? 0;
+        if (
+          epoch !== 0 &&
+          epoch === cachedEpoch &&
+          batch.length === cachedBatchLen &&
+          sameVolatileSelection(cachedRows, cachedCount, rows)
+        ) {
+          return out.vector;
+        }
         const bytes = (out.vector.data as { bytes: Uint8Array }).bytes;
         if (rows === null) {
           if (batch.length > 0) {
@@ -273,6 +439,20 @@ function compileVolatile(fn: string, type: PhysicalType, arena: OutputArena): Co
         }
         out.vector.length = batch.length;
         out.vector.validity = null;
+        if (epoch !== 0) {
+          cachedEpoch = epoch;
+          cachedBatchLen = batch.length;
+          if (rows === null) {
+            cachedCount = -1;
+            cachedRows = null;
+          } else {
+            cachedCount = rows.count;
+            if (cachedRows === null || cachedRows.length < rows.count) {
+              cachedRows = new Uint16Array(rows.count);
+            }
+            cachedRows.set(rows.rows.subarray(0, rows.count));
+          }
+        }
         return out.vector;
       },
     };
@@ -510,6 +690,12 @@ function compileSequence(
 }
 
 export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled {
+  return computedConstant(expr)
+    ? new SingleNode(compileNode(expr, context))
+    : compileNode(expr, context);
+}
+
+function compileNode(expr: ScalarExpr, context: CompileContext): Compiled {
   const { arena } = context;
   const sub = (child: ScalarExpr) => compileExpr(child, context);
   switch (expr.op) {
@@ -533,6 +719,18 @@ export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled
     case "compare":
       return compileCompare(expr.cmp, sub(expr.left), sub(expr.right), expr.collation, arena);
     case "distinctFrom":
+      // IS [NOT] TRUE and IS [NOT] FALSE: also what a bare boolean column in a WHERE is.
+      if (expr.right.op === "literal" && expr.right.type.kind === "bool") {
+        const { value } = expr.right;
+        if (value.data.layout === "bool" && isValidSlot(value, 0)) {
+          const truth = value.data.values[0] === 1;
+          return compileTest(
+            sub(expr.left),
+            expr.negated ? [truth, !truth, false] : [!truth, truth, true],
+            arena,
+          );
+        }
+      }
       return compileDistinctFrom(expr.negated, sub(expr.left), sub(expr.right), arena);
     case "and":
     case "or":
@@ -578,10 +776,50 @@ export function compileExpr(expr: ScalarExpr, context: CompileContext): Compiled
 }
 
 function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: CompileContext): Compiled {
-  const { arena } = context;
   const fusedMonthIndex = tryCompileCalendarMonthIndex(expr, context);
   if (fusedMonthIndex !== null) return fusedMonthIndex;
+  if (expr.fn === "textcat") {
+    const operands = textcatOperands(expr).map((arg) => compileExpr(arg, context));
+    return boundedTextcat(expr)
+      ? compileBoundedTextcat(expr.type, operands, context.arena)
+      : compileConcat(expr.fn, expr.type, operands, context.arena);
+  }
+  const [first] = expr.args;
+  if ((expr.fn === KEEP_VALUE || expr.fn === KEEP_ERROR) && first !== undefined)
+    return compileKept(expr.fn, identity(first), () => compileExpr(first, context), context.arena);
   const args = expr.args.map((arg) => compileExpr(arg, context));
+  return expr.fn === LEFT_FOLD
+    ? compileLeftFold(expr, args, context)
+    : bindKernel(expr, args, context);
+}
+
+function compileLeftFold(
+  expr: Extract<ScalarExpr, { op: "call" }>,
+  [, first, ...rest]: readonly Compiled[],
+  context: CompileContext,
+): Compiled {
+  const [steps, firstExpr, ...restExprs] = expr.args;
+  if (steps?.op !== "literal" || first === undefined || firstExpr === undefined)
+    throw new TypeError("Malformed operator chain");
+  const { data } = steps.value;
+  if (data.layout !== "varlen") throw new TypeError("Malformed operator chain");
+  const ops = decodeUtf8(data, 0).split(",");
+  return compileFold(expr.type, ops, first, rest, (fn, left, right) =>
+    bindKernel(
+      { ...expr, fn, args: [firstExpr, restExprs[0] ?? firstExpr] },
+      [left, right],
+      context,
+    ),
+  );
+}
+
+/** The kernel of a call whose arguments are compiled. */
+function bindKernel(
+  expr: Extract<ScalarExpr, { op: "call" }>,
+  args: readonly Compiled[],
+  context: CompileContext,
+): Compiled {
+  const { arena } = context;
   const binding = (context.resolveCall ?? bindCall)(
     expr.fn,
     args.map((arg) => arg.type),
@@ -597,10 +835,16 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       return compileConcat(expr.fn, expr.type, args, arena);
     case "json":
       return compileJson(expr.type, expr.fn, args, arena);
+    case "jsonInspect":
+      return compileJsonInspect(expr.fn, expr.type, args, arena);
+    case "jsonEdit":
+      return compileJsonEdit(expr.fn, expr.type, args, arena);
     case "sqlJson":
       return compileSqlJson(expr.fn, expr.type, args, arena);
     case "regex":
       return compileRegex(expr.fn, expr.type, args, arena);
+    case "arrayInspect":
+      return compileArrayInspect(expr.fn, expr.type, args, arena);
     case "array":
       return compileArray(expr.fn, expr.type, args, arena);
     case "arith": {
@@ -628,6 +872,12 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
     }
     case "temporalFn":
       return compileTemporalFunction(expr.fn, expr.type, args, arena);
+    case "keptError": {
+      const [value, error] = args;
+      if (value === undefined || error === undefined)
+        throw new TypeError("raise_kept takes two arguments");
+      return compileRaiseKept(value, error);
+    }
     case "volatile":
       return compileVolatile(expr.fn, expr.type, arena);
     case "sequence":
@@ -649,6 +899,14 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       if (left === undefined || right === undefined)
         throw new TypeError("Temporal subtraction takes two arguments");
       return compileTemporalSubtract(expr.type, left, right, arena);
+    }
+    case "intervalArith":
+      return compileIntervalArithmetic(expr.type, expr.fn, args, arena);
+    case "timeArith": {
+      const [left, right] = args;
+      if (left === undefined || right === undefined)
+        throw new TypeError("Time arithmetic takes two arguments");
+      return compileTimeArithmetic(expr.type, expr.fn, left, right, arena);
     }
     case "dateTrunc": {
       const [field, input] = args;
@@ -673,15 +931,16 @@ function compileCall(expr: Extract<ScalarExpr, { op: "call" }>, context: Compile
       const nullValue = allocateFlat(expr.type, 1);
       nullValue.length = 1;
       nullValue.validity = new Uint32Array(1);
+      const once = new OnceNode(a);
       return compileCase(
         expr.type,
         [
           {
-            when: compileCompare("=", a, b, null, arena),
+            when: compileCompare("=", once, b, null, arena),
             then: new ConstantNode(expr.type, nullValue),
           },
         ],
-        a,
+        once.again,
         arena,
       );
     }
@@ -777,14 +1036,7 @@ function isPureScalarExpr(expr: ScalarExpr): boolean {
     case "like":
       return isPureScalarExpr(expr.arg) && isPureScalarExpr(expr.pattern);
     case "call":
-      if (
-        expr.fn === "random" ||
-        expr.fn === "gen_random_uuid" ||
-        expr.fn === "nextval" ||
-        expr.fn === "currval"
-      ) {
-        return false;
-      }
+      if (VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn)) return false;
       return expr.args.every(isPureScalarExpr);
   }
 }

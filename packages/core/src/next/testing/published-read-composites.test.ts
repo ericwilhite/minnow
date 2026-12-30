@@ -1,8 +1,6 @@
 /**
- * Reads of a published memtable make no native composite per cold page read (#84 round 3 review,
- * P2: each read's own controller met the step's long-lived signal in a new `AbortSignal.any`, and
- * another for the I/O; a SELECT made 2, 10 and 20 composites for 1, 5 and 10 cold reads, and 64
- * point reads through a read step 129 with the memo and 385 without). Law: next/README.md's
+ * Reads of a published memtable make no native composite (`AbortSignal.any`) per cold page read.
+ * Law: next/README.md's
  * bounded-work rule (a statement's signals compose a bounded number of times, whatever its rows)
  * and next/signals.ts. The counts below are of `AbortSignal.any` calls while the statement runs.
  */

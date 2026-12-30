@@ -1,5 +1,5 @@
 /**
- * A waiting statement's memoized bound (`BoundMemo`, #71 r9 perf; under R*, the knot check's cache)
+ * A waiting statement's memoized bound (`BoundMemo`; under R*, the knot check's cache)
  * follows every input it was read from: each case lowers the bound through one input alone, and the
  * next drain refuses the waiter.
  *
@@ -59,7 +59,7 @@ interface Inputs {
  * A governor of 40 MiB (35 MiB ordinary) with an owner's 7 MiB account, of which its figure keeps
  * 4 MiB (beside the pins in it) to begin with: room inside the account for each change below, as
  * `LentHoldings.retained`'s contract requires (a figure never exceeds the owner's grants; test
- * builds throw `OwnerFigureContractError`, #71 r10), a holder of that owner
+ * builds throw `OwnerFigureContractError`), a holder of that owner
  * asking 28 MiB queued behind a finite blocker, and a waiter asking 1 MiB below its bound, which
  * fits nowhere now: it waits. The holder fits beside the owner (3 MiB of figure, 1 MiB of the
  * waiter's pin) and the waiter's own 2 MiB with 1 MiB to spare, so each change of 3 MiB below
@@ -156,7 +156,7 @@ async function lowered(f: Fixture, change: () => void): Promise<void> {
   expect(fresh, "the change lowers the bound below what it asks").toBeLessThan(f.asked);
   f.g.give(0);
   await turns();
-  // R* (#77): refused as the knot it now forms (memory/README.md "Knots"), with the room the
+  // Under R*, refused as the knot it now forms (memory/README.md "Knots"), with the room the
   // safety order leaves it, not FIFO's bound: what matters is that the change is seen at once,
   // through the knot check's cache (`#knotInputs`), never a cached "no knot".
   expect(f.outcome()).toMatch(/^refused at /);
@@ -208,8 +208,8 @@ it("follows the holder's walk", async () => {
   await f.close();
 });
 
-// The #71 r9 review's N14 witness: two owners' figures change in opposite directions, the walked
-// total stays, and only the per-bucket figure comparison (`sameWalk`) tells the walks apart.
+// Two owners' figures change in opposite directions while the walked total stays the same;
+// only the per-bucket figure comparison (`sameWalk`) tells the walks apart.
 it("follows opposite changes in two owners' figures that leave the walked total", async () => {
   const g = new Governor(20 * M);
   const stop = new AbortController();

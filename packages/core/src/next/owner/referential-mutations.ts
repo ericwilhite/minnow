@@ -2,7 +2,7 @@
  * Full OLD inputs are sealed before any mutation;
  * child BEFORE runs inline, while child AFTER appends through the caller's hooks. */
 import type { StatementImpl } from "../write/transaction.js";
-import type { CatalogView } from "../access/catalog.js";
+import { type CatalogView } from "../access/catalog.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -125,11 +125,11 @@ export class NativeReferentialMutations {
         for (const fk of table.foreignKeys) {
           if (fk.id !== entry.fkId || fk.parentTableId !== parent.tableId) continue;
           if (
-            (!fk.enforced && !(entry.kind === "follow" && entry.event === "parentUpdate")) ||
+            (!fk.enforced && entry.event !== "parentUpdate") ||
             (entry.event === "parentDelete"
               ? fk.onDelete
               : entry.event === "parentUpdate"
-                ? fk.onUpdate
+                ? scope.following.updateActionOf(table, fk)
                 : null) !== entry.kind
           )
             throw new TypeError("RI mode differs from catalog");
@@ -160,9 +160,17 @@ export class NativeReferentialMutations {
       if (
         parent.event === "update" &&
         !(await scope.checks.parentKeyChanged(parent, parentIndex.id, signal))
-      )
+      ) {
+        await scope.following.settle(entry, signal);
         return;
+      }
       check();
+      /** The action of another foreign key may have written the reference of a child since it was found. */
+      const sharesColumn =
+        entry.kind === "follow" &&
+        child.foreignKeys.some(
+          (other) => other.id !== fk.id && other.columnIds.some((id) => fk.columnIds.includes(id)),
+        );
       const targets =
         entry.kind === "follow"
           ? await scope.following.require(entry.id, signal)
@@ -183,6 +191,9 @@ export class NativeReferentialMutations {
           check();
           const row = await scope.inputs.row(input, i, signal);
           check();
+          const mine = await scope.following.actsOn(entry, parent, row.originalId, signal);
+          check();
+          if (!mine) continue;
           if (entry.kind === "follow") {
             const repeated = await scope.following.testAndSetFollowTarget(
               entry.id,
@@ -227,7 +238,17 @@ export class NativeReferentialMutations {
               }
             }
           }
-          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal);
+          if (sharesColumn) {
+            const isChild = await scope.checks.referencesOldKey(
+              { tableId: child.id, images },
+              fk,
+              parent,
+              signal,
+            );
+            check();
+            if (!isChild) continue;
+          }
+          await scope.rows.write(command, child.id, event, images, row.rowId, hooks, signal, "row");
           check();
         }
         // PG's SET DEFAULT action also checks the OLD parent key after its child
@@ -250,6 +271,8 @@ export class NativeReferentialMutations {
           );
           check();
         }
+        await scope.following.settle(entry, signal);
+        check();
       } finally {
         if (!signal.aborted && !scope.signal.aborted) await scope.inputs.retire(input, signal);
       }

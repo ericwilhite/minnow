@@ -1,12 +1,12 @@
 /**
- * Bounded slices of synchronous work (ruling R23.2), shared by the heavy operators: a deadline
+ * Bounded slices of synchronous work, shared by the heavy operators: a deadline
  * (`Slice`), jobs written as generators that yield when it is due or when they block
  * (`SlicedJob`), and the runner that gives the event loop a real task between slices.
  */
 import { TaskClock, afterYield, taskClock, yieldTask } from "./pipeline.js";
 
 /**
- * The deadline of synchronous work (R16.4, R23.2, R23.5): `due()` once `ms` have passed since the
+ * The deadline of synchronous work: `due()` once `ms` have passed since the
  * current **task** began, on the worker's task clock (pipeline.ts `TaskClock`). A slice keeps no
  * start of its own: every operator in a task shares the one bound. Long loops check it per chunk
  * of rows, never per element. `Slice(0)` is always due, `Slice(Infinity)` never; tests pass a
@@ -30,8 +30,14 @@ export class Slice {
   }
 }
 
-/** Comparisons between deadline checks (`Slice.tick`). */
-export const TICKS = 8;
+/**
+ * Comparisons between deadline checks (`Slice.tick`). A clock read (`performance.now()`, about
+ * 30 ns on a desktop and more on phones) costs as much as several cheap comparisons: at 8, a full
+ * ORDER BY over 200,000 rows ran about 8% slower and a top-k about 15% slower than at 32. 32 units
+ * of comparator work stay far inside a `YIELD_INTERVAL_MS` slice: the largest event-loop gap of a
+ * sort, a sliding-frame MIN over 1,000-row frames and a partitioned window was unchanged.
+ */
+export const TICKS = 32;
 
 /** Rows a sliced loop runs between deadline checks (cheap, fixed-cost work per row). */
 export const SLICE_ROWS = 8192;
@@ -47,24 +53,28 @@ export type SlicedJob<T> = Generator<Promise<void> | void, T, void>;
  * no Promise). A due slice gets a task yield (`yieldTask`, never a resolved Promise) and a fresh
  * slice; a blocked job awaits its Promise, then takes a task yield if its slice is due by then.
  * A Promise that is already resolved (a downstream's `ready()` when its backpressure cleared in
- * this task) resumes the job in a microtask of the same task (R23.4), so the deadline still
+ * this task) resumes the job in a microtask of the same task, so the deadline still
  * holds there. `between()` (the abort check) runs at every resumption.
  */
 export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => void): T | Promise<T> {
   let step = job.next();
   if (step.done === true) return step.value;
   return (async () => {
-    for (;;) {
-      const blocked = step.value;
-      if (blocked !== undefined) await blocked;
-      if (blocked === undefined || slice.due()) {
-        // The yield begins a task (it stamps the worker's clock; a test clock begins here).
-        await yieldTask();
-        afterYield(slice.clock);
+    try {
+      for (;;) {
+        const blocked = step.value;
+        if (blocked !== undefined) await blocked;
+        if (blocked === undefined || slice.due()) {
+          // The yield begins a task (it stamps the worker's clock; a test clock begins here).
+          await yieldTask();
+          afterYield(slice.clock);
+        }
+        between();
+        step = job.next();
+        if (step.done === true) return step.value;
       }
-      between();
-      step = job.next();
-      if (step.done === true) return step.value;
+    } finally {
+      if (step.done !== true) job.return(undefined as T);
     }
   })();
 }

@@ -1,24 +1,23 @@
 /**
  * Generated holder queues with three owners, three to five statement holders, identity pins and a
- * withdrawal, against an exact oracle (#71 r7 review, the reviewer's extended-orders scenario as a
- * seeded property). Holders may share their outer statement's grant: it stays held until the last
- * holder keeping it is served. The grant may also be named in other roles (#71 r8 review P2): one
+ * withdrawal, against an exact oracle. Holders may share their outer statement's grant: it stays held until the last
+ * holder keeping it is served. The grant may also be named in other roles: one
  * owner may list it in its accounts (its figure counts it), and a holder may name it in `returns`,
- * giving none of it back, and the waiting reader may keep it too (the #77 r3 review's
- * F-shared-account: a statement's own grant an owner lists). Each grant counts once, by identity,
+ * giving none of it back, and the waiting reader may keep it too (a statement's own grant listed by
+ * an owner). Each grant counts once, by identity,
  * whatever role names it.
  *
  * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Admission order (R*)", "Knots"): a
  * statement is refused 53200 only when no safety order could serve it once everything finite is
  * released. So when the FIFO order finishes nothing is refused or left waiting, and once the finite
- * holder goes the reader is served or refused, never left waiting (R*'s liveness). (#71's law
- * is the exact FIFO bound, `exactBound`, checked there; R*'s safety order is work-conserving, so
- * its bound may be higher, a holder that cannot fit is passed by, or lower.)
+ * holder goes the reader is served or refused, never left waiting (R*'s liveness). R*'s safety
+ * order is work-conserving, so its bound may be higher or lower than FIFO's `exactBound` when a
+ * holder that cannot fit is passed by.
  *
  * The owner that lists the grant places its figure by account (`LentHoldings.retainedIn`: the
  * outer statement's grant whole, its own account beyond the pins), as the contract requires of an
- * owner whose grant another role keeps (lead ruling 2026-12-01; #71 r10 and r11 reviews: a figure
- * alone cannot say whether it lies in that grant). So the bound is exact here too.
+ * owner whose grant another role keeps (a figure alone cannot say whether it lies in that grant).
+ * So the bound is exact here too.
  *
  * The oracle, physical and independent of the governor: each owner's account keeps two regions
  * whole while a holder of that owner is live, else the regions its space's live pins keep (the

@@ -9,7 +9,7 @@ import { Governor } from "../memory/governor.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
-it("keeps the review FOR UPDATE probe on the generic route", async () => {
+it("keeps FOR UPDATE queries on the generic route", async () => {
   const core = await new StorageCore().open();
   const spy = vi.spyOn(ViewIndex.prototype, "planRange");
   try {
@@ -107,8 +107,8 @@ it.each(seedsFor("next-executor-pk-offset-locking", [0xe143, 0xe144]))(
               // Both capabilities open admitted cursors. A complete two-row
               // retained input with LIMIT != 1 instead uses the cheaper generic sort.
               const cursor = !locking && limit !== 0 && (stored || limit === 1);
-              // Lead design decision under the governor law (size before admission, release,
-              // then admit): a stored LIMIT 1 window is sized by its own planned cursor first.
+              // Governor rule (size before admission, release, then admit): a stored LIMIT 1
+              // window is sized by its own planned cursor first.
               // An unbounded window and a resident LIMIT 1 range are not sized.
               const sized = cursor && stored && limit === 1;
               expect((spy?.mock.calls.length ?? 0) + (resident?.mock.calls.length ?? 0), sql).toBe(

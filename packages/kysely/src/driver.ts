@@ -20,6 +20,11 @@ export interface MinnowResultDecoding {
   readonly numeric?: "number";
   /** Parse JSON and JSONB text into JavaScript arrays, objects, and scalar values. */
   readonly json?: "parse";
+  /**
+   * Convert TIMESTAMP and TIMESTAMPTZ to a `Date`. It has milliseconds, not microseconds. A
+   * TIMESTAMP, which has no zone, is read as UTC, as when a `Date` is written to it.
+   */
+  readonly timestamp?: "Date";
 }
 
 function buildDecoders(
@@ -47,6 +52,16 @@ function buildDecoders(
         return parseJson(value);
       };
     }
+    if (column.type.kind === "timestamp" && decoding.timestamp === "Date") {
+      return (value: Value | undefined): unknown => {
+        if (typeof value !== "string") return value;
+        // The engine's text always has six fraction digits; a TIMESTAMP has no `Z`.
+        const decoded = new Date(`${value.slice(0, value.indexOf(".") + 4)}Z`);
+        if (Number.isNaN(decoded.getTime()))
+          throw new RangeError(`TIMESTAMP result cannot be represented as a Date: ${value}`);
+        return decoded;
+      };
+    }
     return undefined;
   });
 }
@@ -66,55 +81,73 @@ function setField(row: Record<string, unknown>, name: string, value: unknown): v
   }
 }
 
-/** Rows as the dialect hands them to Kysely: domain values decoded per `resultDecoding`. */
-export function decodedRows<R>(
-  rows: ReadonlyArray<Record<string, Value>>,
-  columns: readonly ResultColumn[],
-  decoding: MinnowResultDecoding,
-): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) {
-    return rows as unknown as R[];
-  }
-  const decoders = buildDecoders(columns, decoding);
-  if (decoders.every((decoder) => decoder === undefined)) return rows as unknown as R[];
-  // Last column wins when duplicate names share one row object.
-  const lastByName = new Map<string, number>();
-  columns.forEach((column, index) => {
-    lastByName.set(column.name, index);
-  });
-  return rows.map((row) => {
-    let decoded: Record<string, unknown> = row;
-    for (const [name, index] of lastByName) {
-      const decode = decoders[index];
-      if (decode === undefined) continue;
-      const before = Object.prototype.hasOwnProperty.call(row, name) ? row[name] : undefined;
-      const after = decode(before);
-      if (after === before) continue;
-      if (decoded === row) decoded = { ...row };
-      setField(decoded, name, after);
-    }
-    return decoded as R;
-  });
-}
-
 export function decodeResultRows<R>(result: Result, decoding: MinnowResultDecoding): R[] {
-  if (decoding.numeric === undefined && decoding.json === undefined) {
-    return result.rows() as unknown as R[];
-  }
   const decoders = buildDecoders(result.columns, decoding);
   if (decoders.every((decoder) => decoder === undefined)) {
     return result.rows() as unknown as R[];
   }
+  const width = result.columns.length;
   const names = result.columns.map((column) => column.name);
-  return result.tuples().map((tuple) => {
+  // Checked once per result, not per cell: only a `__proto__` column needs `setField`.
+  const plainNames = !names.includes("__proto__");
+  const rowCount = result.rowCount;
+  const columns = new Array<readonly Value[]>(width);
+  for (let c = 0; c < width; c++) {
+    const raw = result.values(c);
+    const decode = decoders[c];
+    if (decode === undefined) {
+      columns[c] = raw;
+    } else {
+      const decoded = new Array<unknown>(rowCount);
+      for (let r = 0; r < rowCount; r++) decoded[r] = decode(raw[r] ?? null);
+      columns[c] = decoded as readonly Value[];
+    }
+  }
+  const out = new Array<R>(rowCount);
+  for (let r = 0; r < rowCount; r++) {
     const row: Record<string, unknown> = {};
-    names.forEach((name, index) => {
-      const value = tuple[index] ?? null;
-      const decode = decoders[index];
-      setField(row, name, decode === undefined ? value : decode(value));
-    });
-    return row as R;
-  });
+    for (let c = 0; c < width; c++) {
+      const name = names[c] ?? "";
+      const val = columns[c]?.[r] ?? null;
+      if (plainNames) row[name] = val;
+      else setField(row, name, val);
+    }
+    out[r] = row as R;
+  }
+  return out;
+}
+
+/**
+ * Whether a raw SQL text (Kysely's `sql` template) is a plain read that a cursor may stream: its
+ * first keyword is SELECT, VALUES, TABLE or WITH, and no word in it could make it write or call a
+ * sequence (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `INTO`, `NEXTVAL`, `SETVAL`, and the rest of
+ * DDL and transaction control never start a read). Conservative: a read that merely mentions
+ * such a word (a string literal, `FOR UPDATE`) is buffered as before, never refused.
+ */
+export function isStreamableRawSql(text: string): boolean {
+  let i = 0;
+  for (;;) {
+    while (i < text.length && /[\s(]/u.test(text.charAt(i))) i++;
+    if (text.startsWith("--", i)) {
+      const end = text.indexOf("\n", i);
+      if (end < 0) return false;
+      i = end + 1;
+    } else if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) return false;
+      i = end + 2;
+    } else break;
+  }
+  const first = /^[A-Za-z]+/u.exec(text.slice(i, i + 16))?.[0]?.toLowerCase();
+  if (first !== "select" && first !== "values" && first !== "with" && first !== "table")
+    return false;
+  return !/\b(?:insert|update|delete|merge|into|nextval|setval|lock|copy|call|do)\b/iu.test(text);
+}
+
+/** Whether `streamQuery` reads `query` through a cursor rather than buffering its result. */
+export function streamsThroughCursor(query: CompiledQuery): boolean {
+  if (SelectQueryNode.is(query.query)) return true;
+  return RawNode.is(query.query) && isStreamableRawSql(query.sql);
 }
 
 interface Deferred<T> {
@@ -135,11 +168,22 @@ function deferred<T>(): Deferred<T> {
 
 const rollbackSentinel = new Error("minnow kysely rollback");
 
+/**
+ * A transaction a connection began: `ended` once `finish` (or `release`) ended it, which may be
+ * before its BEGIN completed; it is then never handed out.
+ */
+interface ActiveTransaction {
+  readonly end: Deferred<"commit" | "rollback">;
+  settled: Promise<void>;
+  ended: boolean;
+}
+
 class MinnowAcquiredConnection implements DatabaseConnection {
   readonly #driver: MinnowSqlDriver;
   readonly #resultDecoding: MinnowResultDecoding;
   #executor: MinnowSqlDriver | SqlExecutor;
-  #transaction: { end: Deferred<"commit" | "rollback">; settled: Promise<void> } | null = null;
+  #transaction: ActiveTransaction | null = null;
+  #settling: Promise<void> | null = null;
   #release: (() => void) | undefined;
 
   constructor(driver: MinnowSqlDriver, resultDecoding: MinnowResultDecoding, release: () => void) {
@@ -149,10 +193,15 @@ class MinnowAcquiredConnection implements DatabaseConnection {
     this.#release = release;
   }
 
+  #checkOpen(): void {
+    if (this.#release === undefined) throw new TypeError("Connection already released");
+  }
+
   async executeQuery<R>(
     compiledQuery: CompiledQuery,
     options?: AbortableOperationOptions,
   ): Promise<QueryResult<R>> {
+    this.#checkOpen();
     const result = await this.#executor.execute(
       compiledQuery.sql,
       kyselyQueryValues(compiledQuery.parameters),
@@ -170,10 +219,11 @@ class MinnowAcquiredConnection implements DatabaseConnection {
     chunkSize: number,
     options?: AbortableOperationOptions,
   ): AsyncIterableIterator<QueryResult<R>> {
+    this.#checkOpen();
     if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
       throw new RangeError("Query batch rows must be a positive whole number");
     }
-    if (!SelectQueryNode.is(compiledQuery.query)) {
+    if (!streamsThroughCursor(compiledQuery)) {
       const result = await this.executeQuery<R>(compiledQuery, options);
       for (let start = 0; start < result.rows.length; start += chunkSize) {
         yield { rows: result.rows.slice(start, start + chunkSize) };
@@ -192,7 +242,17 @@ class MinnowAcquiredConnection implements DatabaseConnection {
     }
   }
 
+  /** A transaction was begun here and has not been ended (it may still be starting). */
+  get inTransaction(): boolean {
+    return this.#transaction !== null;
+  }
+
   async begin(settings: TransactionSettings): Promise<void> {
+    this.#checkOpen();
+    // A second BEGIN would orphan the first transaction, whose end nobody could then resolve.
+    if (this.#transaction !== null || this.#settling !== null) {
+      throw new TypeError("Connection already has an active transaction");
+    }
     const levels = new Set([
       "read uncommitted",
       "read committed",
@@ -207,11 +267,14 @@ class MinnowAcquiredConnection implements DatabaseConnection {
     }
     const ready = deferred<undefined>();
     const end = deferred<"commit" | "rollback">();
+    const transaction: ActiveTransaction = { end, settled: Promise.resolve(), ended: false };
     const task = this.#driver.transaction(
       async (tx) => {
         if (settings.isolationLevel !== undefined) {
           await tx.execute(`SET TRANSACTION ISOLATION LEVEL ${settings.isolationLevel}`);
         }
+        // Released or finished while BEGIN ran: roll back without ever becoming the executor.
+        if (transaction.ended) throw rollbackSentinel;
         this.#executor = tx;
         ready.resolve(undefined);
         if ((await end.promise) === "rollback") throw rollbackSentinel;
@@ -225,7 +288,8 @@ class MinnowAcquiredConnection implements DatabaseConnection {
       },
     );
     void settled.catch(() => undefined);
-    this.#transaction = { end, settled };
+    transaction.settled = settled;
+    this.#transaction = transaction;
     try {
       await Promise.race([
         ready.promise,
@@ -233,22 +297,39 @@ class MinnowAcquiredConnection implements DatabaseConnection {
           throw new TypeError("Transaction ended before BEGIN");
         }),
       ]);
+      // Ready, but ended before this BEGIN could report it: it is not a transaction to use.
+      if (transaction.ended) throw new TypeError("Transaction ended before BEGIN");
     } catch (error) {
-      this.#transaction = null;
-      this.#executor = this.#driver;
+      if (this.#transaction === transaction) {
+        this.#transaction = null;
+        this.#executor = this.#driver;
+      }
       throw error;
     }
   }
 
   async finish(action: "commit" | "rollback"): Promise<void> {
     const tx = this.#transaction;
-    if (tx === null) return;
+    if (tx === null) {
+      if (this.#settling !== null) await this.#settling;
+      return;
+    }
     this.#transaction = null;
+    tx.ended = true;
     tx.end.resolve(action);
+    const settling = (async () => {
+      try {
+        await tx.settled;
+      } finally {
+        this.#executor = this.#driver;
+      }
+    })();
+    void settling.catch(() => undefined);
+    this.#settling = settling;
     try {
-      await tx.settled;
+      await settling;
     } finally {
-      this.#executor = this.#driver;
+      if (this.#settling === settling) this.#settling = null;
     }
   }
 
@@ -256,7 +337,11 @@ class MinnowAcquiredConnection implements DatabaseConnection {
     const release = this.#release;
     this.#release = undefined;
     try {
-      await this.finish("rollback");
+      if (this.#transaction !== null) {
+        await this.finish("rollback");
+      } else if (this.#settling !== null) {
+        await this.#settling.catch(() => undefined);
+      }
     } finally {
       release?.();
     }
@@ -304,6 +389,10 @@ export class MinnowKyselyDriver implements Driver {
   ): Promise<void> {
     if (!(connection instanceof MinnowAcquiredConnection)) {
       throw new TypeError("Foreign Minnow Kysely connection");
+    }
+    // Refused without releasing: the open transaction (and the connection) is still its owner's.
+    if (connection.inTransaction) {
+      throw new TypeError("Connection already has an active transaction");
     }
     try {
       await connection.begin(settings);
@@ -369,8 +458,9 @@ export class MinnowKyselyDriver implements Driver {
   async destroy(): Promise<void> {
     let tail: Promise<void>;
     do {
+      // A turn's promise only ever resolves (`acquireConnection`).
       tail = this.#queueTail;
-      await tail.catch(() => undefined);
+      await tail;
     } while (this.#queueTail !== tail);
   }
 }

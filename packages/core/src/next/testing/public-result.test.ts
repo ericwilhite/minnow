@@ -331,6 +331,50 @@ it("keeps duplicate and special identifier identity; row(i) decodes only that ro
   expect(() => result.row(-1)).toThrow(RangeError);
   expect(() => result.column("missing")).toThrow(RangeError);
 });
+it("gives wide rows the same properties, order and prototype as narrow ones", () => {
+  const special = ["__proto__", "constructor", "toString", "hasOwnProperty", "7", "b", "a", "b"];
+  for (const width of [8, 16, 17, 40, 300]) {
+    const names = Array.from({ length: width }, (_, at) => special[at] ?? `c${String(at % 250)}`);
+    const make = () =>
+      decodeResult({
+        columns: names.map((name) => meta(name, { kind: "text" })),
+        frames: [
+          {
+            sequence: 0,
+            rowCount: 2,
+            dictionaries: [],
+            columns: names.map((_, at) => text([`first ${String(at)}`, `second ${String(at)}`])),
+          },
+        ],
+        summary: SUMMARY,
+      });
+    ["first", "second"].forEach((label, index) => {
+      // `fromEntries` defines own properties one by one: a duplicate keeps its first place and
+      // takes the last value.
+      const expected = Object.fromEntries(
+        names.map((name, at) => [name, `${label} ${String(at)}`]),
+      );
+      for (const row of [make().row(index), make().rows()[index]] as Array<
+        Record<string, unknown>
+      >) {
+        expect(row).toEqual(expected);
+        expect(Object.keys(row)).toEqual(Object.keys(expected));
+        expect(Object.getOwnPropertyDescriptors(row)).toEqual(
+          Object.getOwnPropertyDescriptors(expected),
+        );
+        expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+        expect(Object.entries({ ...row })).toEqual(Object.entries(expected));
+        expect(structuredClone(row)).toEqual(structuredClone(expected));
+        row.b = "changed";
+      }
+      expect((make().rows()[index] as Record<string, unknown>).b).toBe(expected.b);
+    });
+    // A changed row does not show through to its neighbour or to rows made later.
+    const rows = make().rows() as Array<Record<string, unknown>>;
+    Object.assign(required(rows[0]), { b: "changed" });
+    expect(rows[1]?.b).toBe(`second ${String(names.lastIndexOf("b"))}`);
+  }
+});
 it("refuses unsafe number rendering while decoding exact decimal specials and infinity", () => {
   const column = meta("n", { kind: "decimal", precision: null, scale: null });
   const result = decodeResult({

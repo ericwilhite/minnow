@@ -12,7 +12,7 @@ export class SqlTypeModifierError extends SqlCompileError {
   }
 }
 
-/** Rebuild-only DDL provenance, outside the published CompiledStatement union. */
+/** The DROP TABLE statements that were written as DROP TYPE or DROP SEQUENCE. */
 const drops = new WeakMap<object, "type" | "sequence">();
 
 // A syntactically valid type name can fail when resolved. Keep the error on its domain so
@@ -99,7 +99,7 @@ export function copyCatalogDeclarations(source: object, target: object): void {
   if (scope !== undefined && !declarations.has(target)) declarations.set(target, scope);
 }
 
-/** Native-only identity mode, carried by the default object through column copies. */
+/** The GENERATED ALWAYS identities, by the default object that column copies share. */
 const alwaysIdentities = new WeakSet();
 export function rememberAlwaysIdentity(value: object): void {
   alwaysIdentities.add(value);
@@ -108,7 +108,7 @@ export function alwaysIdentity(value: object | undefined): boolean {
   return value !== undefined && alwaysIdentities.has(value);
 }
 
-/** Exact native clauses; the published compiled DTO keeps its shipped three-action shape. */
+/** A foreign key's actions as written; its definition has only three of them. */
 export type ReferentialSourceAction =
   "restrict" | "cascade" | "set null" | "no action" | "set default";
 export interface ForeignKeyActionSource {
@@ -123,7 +123,7 @@ export function foreignKeyActions(key: object): ForeignKeyActionSource | undefin
   return foreignKeys.get(key);
 }
 
-/** Rebuild-only MERGE DO NOTHING marker, outside the shipped MergeBranch union. */
+/** The MERGE actions that were written as DO NOTHING. */
 const mergeNothingActions = new WeakSet();
 export function rememberMergeNothingAction(action: object): void {
   mergeNothingActions.add(action);
@@ -132,7 +132,7 @@ export function isMergeNothingAction(action: object): boolean {
   return mergeNothingActions.has(action);
 }
 
-/** Rebuild-only IDENTITY sequence options text attached to autoincrement ColumnDefault objects. */
+/** The sequence options of an IDENTITY, by its default object. */
 const identityOptionsTextMap = new WeakMap<object, string>();
 export function rememberIdentityOptionsText(defaultValue: object, optionsText: string): void {
   identityOptionsTextMap.set(defaultValue, optionsText);

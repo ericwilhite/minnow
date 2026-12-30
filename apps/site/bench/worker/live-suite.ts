@@ -56,7 +56,7 @@ const NOTIFICATION_TIMEOUT_MS = 10_000;
  */
 const COLUMNS = ["key_id", "payload_num", "payload_text"] as const;
 
-export interface LiveCaseDefinition {
+interface LiveCaseDefinition {
   id: string;
   name: string;
   /** Subscriptions registered before the commit. */

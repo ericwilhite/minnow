@@ -1,6 +1,6 @@
 /**
  * Flush and publish: memtables become column groups and index runs in a durable root; readers that
- * pinned the memtable are re-pointed to the published group (ruling R16.3); deletions fold into
+ * pinned the memtable are re-pointed to the published group; deletions fold into
  * bitmaps; recovery reopens groups, runs and the log tail.
  */
 import { describe, expect, it } from "vitest";

@@ -109,7 +109,7 @@ export const engineNames: Record<EngineId, string> = {
 
 export type CompressionCodec = "raw" | "gzip";
 export type SecondaryIndexMode = "none" | "foreign-keys";
-export type RecordedSecondaryIndexMode = SecondaryIndexMode | "unknown";
+type RecordedSecondaryIndexMode = SecondaryIndexMode | "unknown";
 
 /** One engine's materialized copy of a dataset. */
 export interface EngineMaterialization {

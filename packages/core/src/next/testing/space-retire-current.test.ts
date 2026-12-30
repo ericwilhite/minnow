@@ -1,4 +1,4 @@
-/** Whole-root claims do not relax R8 exactness, ownership, cancellation or pin safety. */
+/** Whole-root claims do not relax two-generation reclamation exactness, ownership, cancellation or pin safety. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -8,7 +8,7 @@ import { MemoryBackend } from "../storage/memory-store.js";
 import { openExtentSpace } from "../storage/space.js";
 import { jsonReachable, rootOf, bytesOf } from "../storage/space-test-support.js";
 for (const seed of seedsFor("next-retire-current-root", [0xb26d, 0xb26e]))
-  it(`proves replacement claims without weakening R8 seed ${String(seed)}`, async () => {
+  it(`proves replacement claims without weakening reclamation exactness seed ${String(seed)}`, async () => {
     const reach = createReach("whole root retirement", SNAPSHOT_RETIRE_CURRENT_REACH);
     await fc.assert(
       fc.asyncProperty(fc.integer({ min: 2, max: 8 }), async (count) => {

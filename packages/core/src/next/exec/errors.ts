@@ -2,14 +2,16 @@
  * Errors the executor's entry point raises (executor.ts). Kernel errors (division by zero,
  * overflow, invalid input…) follow the same shape: a stable `code` and PostgreSQL's SQLSTATE.
  */
+import { MinnowError } from "../../minnow-error.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 
 /** Base of every error the executor raises on purpose. */
-export class ExecutionError extends Error {
+export class ExecutionError extends MinnowError {
   constructor(
     message: string,
     readonly code: string,
     /** PostgreSQL's SQLSTATE for the condition. */
-    readonly sqlState: string,
+    override readonly sqlState: string,
     options?: ErrorOptions,
   ) {
     super(message, options);
@@ -24,6 +26,15 @@ export function rowValueError(error: unknown): error is ExecutionError {
     error instanceof ExecutionError &&
     (error.sqlState.startsWith("22") || error.sqlState === "54000")
   );
+}
+
+/**
+ * An operator's step found no memory for `what`, which it cannot work without: SQLSTATE 53200,
+ * never an untyped error. Not for a buffer whose bytes were already reserved: missing there is a
+ * defect, and stays a plain error.
+ */
+export function noRoom(operator: string, bytes: number, what: string): MemoryAdmissionError {
+  return new MemoryAdmissionError(operator, Math.ceil(bytes), 0, `has no memory for ${what}`);
 }
 
 /** The execution was cancelled (signal, `Execution.cancel`, or the consumer cancelled results). */
@@ -65,7 +76,7 @@ export class ParameterBindError extends ExecutionError {
 
 /**
  * The plan uses an operator, function overload or type the executor does not implement: the one
- * shared class (next/errors.ts, ruling R17.6), `stage: "execute"` by default.
+ * shared class (next/errors.ts), `stage: "execute"` by default.
  */
 export { UnsupportedPlanError } from "../errors.js";
 
@@ -123,3 +134,9 @@ export class DatetimeOverflowError extends ExecutionError {
     this.name = "DatetimeOverflowError";
   }
 }
+
+/**
+ * A plan that nothing needs (`QueryRuntime.optional`) has too little memory to scan a table, and
+ * would look up a large part of its rows one by one.
+ */
+export class ScanRefused extends Error {}

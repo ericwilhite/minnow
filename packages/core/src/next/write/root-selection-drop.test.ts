@@ -1,4 +1,4 @@
-/** R25 / PublishDelta.added: every added extent is reached by the exact root being installed.
+/** PublishDelta.added (access/write-path.ts): every added extent is reached by the exact root being installed.
  * The publication lock excludes other publications, not ordinary catalog/WAL commits.
  * A delayed flush may therefore select a cut after DROP, or install a coherent older cut.
  */

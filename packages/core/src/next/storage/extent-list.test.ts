@@ -1,5 +1,5 @@
 /**
- * Ruling R25 at the storage layer (extent-list.ts): the page codec, the keeper (the write path's
+ * Extent-list storage (extent-list.ts): the page codec, the keeper (the write path's
  * extent-delta sink) and startup from the two roots' lists, over both simulated stores.
  *
  * The publisher here plays the write path: each round seals new blobs (some packed several to an

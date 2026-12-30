@@ -5,6 +5,9 @@
  * or reordered writes on crash, while `navigator.storage.persist()` asks the browser to protect
  * the entire origin from automatic quota eviction.
  */
+import { OriginPersistenceRequiredError } from "../errors.js";
+
+export { OriginPersistenceRequiredError };
 
 /** How an application wants the browser to treat origin-level eviction protection. */
 export type OriginPersistencePolicy = "best-effort" | "request" | "required";
@@ -23,17 +26,6 @@ export interface OriginPersistenceStatus {
   readonly reason: OriginPersistenceReason;
 }
 
-/**
- * The browser declined or could not provide eviction protection required by the application.
- *
- * This is separate from adapter durability. Strict IndexedDB/OPFS commits protect against torn
- * or reordered writes; only the browser can protect an entire origin from quota eviction.
- */
-export class OriginPersistenceRequiredError extends Error {
-  readonly code = "MINNOW_ORIGIN_PERSISTENCE_REQUIRED";
-  override readonly name = "OriginPersistenceRequiredError";
-}
-
 /** Minimal `navigator.storage` surface used for origin persistence checks and requests. */
 export interface PersistenceStorageManager {
   persisted?: () => Promise<boolean>;
@@ -43,6 +35,29 @@ export interface PersistenceStorageManager {
 function defaultStorageManager(): PersistenceStorageManager | undefined {
   if (typeof navigator === "undefined") return undefined;
   return navigator.storage;
+}
+
+/** Minimal `navigator.storage` surface used to learn how much the origin may still store. */
+export interface EstimateStorageManager {
+  estimate?: () => Promise<{ readonly quota?: number; readonly usage?: number }>;
+}
+
+/** The bytes the browser says this origin may still store, or null when it does not say. */
+export async function estimatedRoom(
+  storageManager: EstimateStorageManager | undefined = defaultEstimates(),
+): Promise<number | null> {
+  try {
+    const { quota, usage } = (await storageManager?.estimate?.()) ?? {};
+    return quota === undefined || usage === undefined ? null : Math.max(0, quota - usage);
+  } catch {
+    return null; // An estimate only: what depends on it goes on without.
+  }
+}
+
+function defaultEstimates(): EstimateStorageManager | undefined {
+  return typeof navigator === "undefined"
+    ? undefined
+    : (navigator as { readonly storage?: EstimateStorageManager }).storage;
 }
 
 /**

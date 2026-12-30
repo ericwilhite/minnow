@@ -1,4 +1,4 @@
-/** Review 8 of #11 (GOVERNOR-WAIT-POLICY): the writer's lifetime holdings are registered, and a
+/** GOVERNOR-WAIT-POLICY: the writer's lifetime holdings are registered, and a
  * statement ending wakes queued admissions that the now-idle writer's forecasts can serve. */
 import { expect, it } from "vitest";
 import {
@@ -167,7 +167,7 @@ it("wakes a queued admission when the writable statement holding the writer's fo
   expect(governor.usedBytes).toBe(0);
 });
 
-// Review 9: run readers kept only by an older snapshot are finite holders, not lifetime ones. A
+// Run readers kept only by an older snapshot are finite holders, not lifetime ones. A
 // request they block waits for the snapshot (no 53200), and releasing it changes no lifetime sum.
 it("waits for a snapshot's retired run readers instead of refusing", async () => {
   const h = new Harness("strict", "sim", 16);
@@ -226,7 +226,7 @@ it("waits for a snapshot's retired run readers instead of refusing", async () =>
   expect(governor.usedBytes).toBe(0);
 });
 
-// Review 9: a committed DELETE of published, indexed rows leaves only tombstones (index deltas)
+// A committed DELETE of published, indexed rows leaves only tombstones (index deltas)
 // in the live memtable; the idle spill flushes them too, and the registration is then exact.
 it("spills a deletion-only memtable, then serves the whole usable cap", async () => {
   const h = new Harness();
@@ -286,9 +286,9 @@ it("spills a deletion-only memtable, then serves the whole usable cap", async ()
   expect(governor.usedBytes).toBe(0);
 });
 
-// Review 10 (full 64 MiB run, write-query-reclaim seed 47226): close must wait for an idle spill
-// already running. Its no-change publication reads the FTS mutation entries; closing under it
-// failed with "FTS mutation owner closed before its work drained".
+// Close must wait for an idle spill already running: its no-change publication reads FTS
+// mutation entries, so closing under it would fail with "FTS mutation owner closed before its
+// work drained".
 it.each([0, 1, 2, 4, 8])("closes after an idle spill already running (%i turns)", async (turns) => {
   const h = new Harness();
   Object.defineProperty(h, "governor", { value: new Governor(32 << 20) });
@@ -341,7 +341,7 @@ it.each([0, 1, 2, 4, 8])("closes after an idle spill already running (%i turns)"
   expect(governor.usedBytes).toBe(0);
 });
 
-// Review 10: the idle spill republishes the state after freezing; a begin() racing it must see a
+// The idle spill republishes the state after freezing; a begin() racing it must see a
 // funded state (the previous one until the new pin's charge succeeds), never a ParseBudgetError.
 it.each([0, 1, 2, 4])(
   "begins a transaction while an idle spill publishes (%i turns)",

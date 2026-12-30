@@ -8,6 +8,8 @@ export interface MetadataWork {
   /** Exclusive scope from PageCache.withReadSlab; caller keeps it until all phases finish. */
   readonly slab: Uint8Array;
 }
+/** Where the frames of `pairPhase` start in the slab: it leaves the bytes below them alone. */
+export const PAIR_FRAMES_START = 640 * 1024;
 export function pairPhase<T>(
   journal: MetadataJournal,
   io: MetadataWork | undefined,
@@ -18,8 +20,8 @@ export function pairPhase<T>(
   return journal.workspace.run("spool", () => {
     const frames = Array.from({ length: 6 }, (_, at) =>
       io.slab.subarray(
-        640 * 1024 + at * METADATA_PAGE_BYTES,
-        640 * 1024 + (at + 1) * METADATA_PAGE_BYTES,
+        PAIR_FRAMES_START + at * METADATA_PAGE_BYTES,
+        PAIR_FRAMES_START + (at + 1) * METADATA_PAGE_BYTES,
       ),
     );
     return journal.workspace.withReadFrames(frames, (first) =>

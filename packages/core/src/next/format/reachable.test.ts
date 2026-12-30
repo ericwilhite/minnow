@@ -247,7 +247,7 @@ describe("reachability walk", () => {
     expect(found.map(({ ref, kind }) => key(ref, kind)).sort()).toEqual(
       expected.map(({ ref, kind }) => key(ref, kind)).sort(),
     );
-    // The review's probe (B2-1 #1): a staged transaction's index runs are reached.
+    // A staged transaction's index runs are reached.
     const staged = root.tables[1]?.staged[0]?.indexRuns.flatMap((each) => each.runs) ?? [];
     expect(staged.length).toBe(3);
     for (const each of staged)

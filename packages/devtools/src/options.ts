@@ -37,6 +37,12 @@ export interface DevtoolsOptions {
    * not. Ignored by a floating panel, which is sized by dragging.
    */
   height?: number | string;
+  /**
+   * Called after a snapshot restore replaces the database. Because a restore replaces the active
+   * database incarnation (`MINNOW_DATABASE_REPLACED`), an embedder can use this hook to close and
+   * reopen its client cleanly instead of requiring a manual page reload.
+   */
+  onRestored?: () => void | Promise<void>;
 }
 
 export interface ResolvedDevtoolsOptions {
@@ -51,6 +57,7 @@ export interface ResolvedDevtoolsOptions {
   theme: DevtoolsTheme;
   /** A CSS length, or empty when the caller said nothing and the container decides. */
   height: string;
+  onRestored?: () => void | Promise<void>;
 }
 
 const corners: readonly DevtoolsCorner[] = ["bottom-right", "bottom-left", "top-right", "top-left"];
@@ -93,6 +100,7 @@ export function resolveOptions(options: DevtoolsOptions = {}): ResolvedDevtoolsO
     storageKey: options.storageKey ?? "minnow-devtools",
     theme: oneOf(themes, options.theme, "system"),
     height: cssLength(options.height),
+    ...(options.onRestored === undefined ? {} : { onRestored: options.onRestored }),
   };
 }
 

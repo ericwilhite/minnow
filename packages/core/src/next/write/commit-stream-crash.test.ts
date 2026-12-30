@@ -41,6 +41,8 @@ for (const seed of seedsFor("next-write-streamed-crash", [0xc2a5]))
             let armed = false;
             let part = 0;
             let stop = 0;
+            let crash = (): void => undefined;
+            const crashed = new Promise<void>((resolve) => (crash = resolve));
             const open = h.backend.open.bind(h.backend);
             h.backend.open = async (lease) => {
               const session = await open(lease);
@@ -54,6 +56,7 @@ for (const seed of seedsFor("next-write-streamed-crash", [0xc2a5]))
                   if (part === stop) {
                     armed = false;
                     h.disk.powerLoss();
+                    crash();
                     throw new SimulatedCrash();
                   }
                 }
@@ -88,9 +91,19 @@ for (const seed of seedsFor("next-write-streamed-crash", [0xc2a5]))
             cuts.add(stop === parts ? "complete" : "prefix");
             reach.reach(stop === parts ? "complete" : "prefix");
             armed = true;
-            await expect(tx.commit(null)).rejects.toThrow();
+            const receipt = await tx.commit(null).catch(() => null);
+            // Only a relaxed commit may be acknowledged before its last part is flushed.
+            if (s.strict || stop < parts) expect(receipt).toBeNull();
+            await crashed;
             expect(part).toBe(stop);
-            await h.close();
+            if (receipt === null) await h.close();
+            else {
+              await expect(receipt.durable).rejects.toThrow();
+              await expect(
+                h.close(),
+                "an acknowledged commit was not made durable",
+              ).rejects.toThrow();
+            }
             if (!(h.backend instanceof SimBackend)) throw new Error("Not a crash backend");
             h.backend.restart();
             path = await h.open();

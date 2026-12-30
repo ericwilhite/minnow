@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
   "runner": "Erics-MacBook-Pro-2",
-  "recordedAt": "2026-12-14T02:22:15.829Z",
-  "commit": "3554ee2ba65aac3c559a276652ef4f8b37ff13bc",
+  "recordedAt": "2026-12-29T16:05:42.683Z",
+  "commit": "d35650c078626566958d3d52d5b26b67cb8cae6e",
   "qualification": {
     "platform": "darwin",
     "cpus": 12,
-    "baselineLoad1": 2.61962890625,
-    "maxLoad1": 3.4599609375,
-    "sampleCount": 207
+    "baselineLoad1": 3.76220703125,
+    "maxLoad1": 6.31005859375,
+    "sampleCount": 90
   },
   "browsers": [
     {
       "name": "chromium",
       "runs": 5,
       "p50Us": 75,
-      "loadedP95Us": 550
+      "loadedP95Us": 570
     },
     {
       "name": "firefox",
@@ -26,8 +26,8 @@
     {
       "name": "webkit",
       "runs": 5,
-      "p50Us": 260,
-      "loadedP95Us": 2160
+      "p50Us": 280,
+      "loadedP95Us": 2180
     }
   ]
 }

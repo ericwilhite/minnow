@@ -1,8 +1,8 @@
 /**
  * While an owner's own work waits as holder growth, the owner's accounts cannot gain ordinary
- * memory, so the job never comes to need more than it could ever get (#77 r3 review, for #71: in
- * the review's oracle an owner account grew while its own job waited until the job could never
- * fit, and the governor refuses no job).
+ * memory, so the job never comes to need more than it could ever get (an owner account growing
+ * while its own job waits could prevent the job from ever fitting, and the governor never refuses
+ * owner jobs).
  *
  * Law (memory/README.md "Holder inventory"; the holder-growth contract): growth of any grant is
  * refused while anything is queued (`Governor.grow`, so `Grant.tryGrow`), a new admission queues

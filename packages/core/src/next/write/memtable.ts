@@ -1,3 +1,4 @@
+import type { IndexBuild } from "./index-build.js";
 import type { StagedExtents } from "./staged-extents.js";
 /**
  * A memtable: one table's rows in memory, at most 65,536 of them (one locator segment), in row-id
@@ -12,7 +13,7 @@ import type { StagedExtents } from "./staged-extents.js";
  * ## Lifecycle
  * `live` (the table's newest memtable takes appends) → `frozen` (full; awaits its flush) →
  * `published` (its flush is in a durable root). Publishing frees the rows and deltas: readers still
- * on it are re-pointed (ruling R16.3) to the published group and runs, which `published` names,
+ * on it are re-pointed to the published group and runs, which `published` names,
  * protected by an extent-space pin the flush took during publication.
  *
  * ## Staged (a large transaction: format/replay.ts "Large transactions")
@@ -25,6 +26,13 @@ import type { StagedExtents } from "./staged-extents.js";
  * rollback truncates the marks only (`rowCount` drops; `storedRows` keeps the group's count). At
  * commit the marks are restamped like any memtable's; a later flush folds the staged group and
  * runs into the table's directory instead of writing them again.
+ *
+ * ## Built (an index built past its memory bound: write/index-build.ts)
+ * A rowless frozen memtable with `built` holds no rows and no deltas: it is the place of a build's
+ * unpublished runs among the table's memtables, at the build's sequence. The rows before it are in
+ * the runs, every later entry of the index is in a memtable after it, and the flush that publishes
+ * it names the runs in the table's root.
+ *
  * An emptied staging can still hold delta entries from before the rolled-back rows (including
  * committed tombstones). It stays frozen with an empty visible prefix until a rowless flush
  * publishes those entries; rollback must not remove that unrelated state.
@@ -73,6 +81,47 @@ class Counter implements Charge {
     this.grant.free(bytes);
     this.bytes -= bytes;
     residentChanged();
+  }
+}
+
+/**
+ * What a key delta outside any memtable is charged to (an index build's, while its rows are read):
+ * the write path's grant, counted here until a memtable takes the delta (`Memtable.adoptDelta`).
+ */
+export class DetachedCharge implements Charge {
+  bytes = 0;
+  #owner: Charge;
+  constructor(readonly grant: Charge) {
+    this.#owner = grant;
+  }
+  allocate(bytes: number): boolean {
+    if (!this.#owner.allocate(bytes)) return false;
+    this.bytes += bytes;
+    return true;
+  }
+  free(bytes: number): void {
+    this.#owner.free(bytes);
+    this.bytes -= bytes;
+  }
+  /** `counter` counts these bytes, and every later one, from now on. */
+  moveTo(counter: Counter): void {
+    if (counter.grant !== this.grant || this.#owner !== this.grant)
+      throw new TypeError("A detached charge moves once, within its grant");
+    counter.bytes += this.bytes;
+    this.#owner = counter;
+    residentChanged();
+  }
+  /** Moves these bytes from another grant (e.g. staging metadata budget) onto `counter` via
+   * an atomic credit transfer so `governor.usedBytes` does not change and allocation cannot fail. */
+  transferTo(counter: Counter, transferCredit: (bytes: number) => void): void {
+    const bytes = this.bytes;
+    if (bytes > 0) {
+      this.#owner.free(bytes);
+      transferCredit(bytes);
+      if (!counter.allocate(bytes))
+        throw new Error("Transferred credit did not fund detached charge");
+    }
+    this.#owner = counter;
   }
 }
 
@@ -148,8 +197,8 @@ export class ArenaPool {
 }
 
 /**
- * A group root read only when first needed (review B3-p2c-1 #2): a staged group recovered at open
- * names its root but does not read it, so an open walks no group root (R25).
+ * A group root read only when first needed: a staged group recovered at open
+ * names its root but does not read it, so an open walks no group root.
  */
 export class LazyGroupRoot {
   #value: GroupRoot | null = null;
@@ -160,7 +209,9 @@ export class LazyGroupRoot {
 
   get(budget?: ByteBudget): GroupRoot | Promise<GroupRoot> {
     if (this.#value !== null) return this.#value;
-    this.#loading ??= this.read(budget).then(
+    // Another reader's memory pays for the read under way: refused there, this one reads itself.
+    if (this.#loading !== null) return this.#loading.catch(() => this.get(budget));
+    this.#loading = this.read(budget).then(
       (root) => (this.#value = root),
       (error: unknown) => {
         this.#loading = null; // a failed read is tried again by the next reader
@@ -207,6 +258,11 @@ export interface Published {
 }
 
 export class Memtable {
+  static #nextId = 1;
+  /** Immutable monotonic identity of this memtable instance (for bounded sizing caches). */
+  readonly id = Memtable.#nextId++;
+  /** Incremented on every mutation that can affect sizing bounds (append, truncate, release, measure). */
+  sizingEpoch = 0;
   readonly columns: readonly ColumnDef[];
   /** `chunks[c][k]`: column c, rows `k × MEMORY_CHUNK_ROWS …`. */
   chunks: ColumnChunk[][];
@@ -214,8 +270,7 @@ export class Memtable {
   readonly deltas: Map<number, KeyDelta>;
   /**
    * Deleted positions of this memtable's rows → seq of the delete, charged to the write path's
-   * grant as they grow (not to `bytes`: marks do not make a memtable full). #70 round 12 review,
-   * P1: a `Map` of them was never charged, 29.6 MB beside 1,048,576 replayed deletes.
+   * grant as they grow (not to `bytes`: marks do not make a memtable full).
    */
   readonly deletions: MarkTable;
   /**
@@ -231,9 +286,16 @@ export class Memtable {
   #markRows: number[] = [];
   #markSeqs: number[] = [];
   state: "live" | "frozen" | "staged" | "published" = "live";
+  /**
+   * The first reader (`ReaderRegistry`) whose view can hold this memtable: the next to open when it
+   * was made. Its release waits for no older one. 0: not known, so it waits for all.
+   */
+  firstReader = 0;
   published: Published | null = null;
   /** Set once staged (see "Staged"); kept after a fold for its runs. */
   staged: StagedPart | null = null;
+  /** The index build whose unpublished runs this rowless memtable stands for (see "Built"). */
+  built: IndexBuild | null = null;
   /** Rows the staged group stores (≥ `rowCount`: a rollback truncates the marks only). */
   storedRows = 0;
   readonly #counter: Counter;
@@ -243,16 +305,19 @@ export class Memtable {
    * largest and the summed value bytes (write/memory-output.ts memoryValueBytes) of every row ever
    * appended to that chunk, at `[column × chunks + chunk]`. Appends only raise them. A rollback that
    * keeps a chunk keeps them: its dropped rows were appended, so the summary still covers every row
-   * the chunk holds. Only a dropped chunk resets them: a rollback past it, or publication
-   * (`release`), which drops every chunk and frees the summaries with the rows, so re-pointed
-   * readers size row by row. Rows that did not arrive through `append` (a recovered staged group)
-   * leave the memtable without summaries (`valueSummary` answers null).
+   * the chunk holds. Only a chunk a rollback drops resets them. They outlive the rows at
+   * publication (`release`): readers older than it read the same positions from the group, where
+   * measuring rows reads their pages, so the summaries stay until `dropDeltas`. Rows that did not
+   * arrive through `append` (a recovered staged group) leave the memtable without summaries
+   * (`valueSummary` answers null), until a read measures them (`keepMeasured`).
    */
   /** Column → summary index, maxima and sums; allocated (and charged) with the first row. */
   #summary: { columns: Int32Array; max: Float64Array; sum: Float64Array } | null = null;
   readonly #summaryChunks: number;
   readonly #summarySlots: number;
   #summaryBytes = 0;
+  /** What reads measured of a published group without summaries: rows, maximum and sum, by slot. */
+  #measured: Float64Array | null = null;
   /** Rows `0 … #appendedRows − 1` all arrived through `append` (or none did, when it is 0). */
   #appendedRows = 0;
   #summarized = true;
@@ -264,7 +329,8 @@ export class Memtable {
   /** `charge` is the write path's grant: every array is charged before it is allocated. */
   constructor(
     readonly tableId: number,
-    readonly firstRowId: number,
+    /** Fixed once the memtable holds rows; `skipRowIds` moves an empty one. */
+    public firstRowId: number,
     readonly schemaVersion: number,
     columns: readonly ColumnDef[],
     indexIds: readonly number[],
@@ -318,6 +384,51 @@ export class Memtable {
     return { max: summary.max[slot] ?? 0, sum: summary.sum[slot] ?? 0 };
   }
 
+  /** The slot of a varlen column's chunk among the summaries, or -1. */
+  #slot(column: number, chunk: number): number {
+    if (chunk < 0 || chunk >= this.#summaryChunks) return -1;
+    let varlen = 0;
+    for (let c = 0; c < column; c++) {
+      const type = this.columns[c]?.type;
+      if (type !== undefined && layoutOf(type) === "varlen") varlen++;
+    }
+    return varlen * this.#summaryChunks + chunk;
+  }
+
+  /** What `keepMeasured` kept of at least the first `rows` rows of a chunk, or null. */
+  measuredSummary(
+    column: number,
+    chunk: number,
+    rows: number,
+  ): { max: number; sum: number } | null {
+    const at = 3 * this.#slot(column, chunk);
+    const kept = this.#measured;
+    if (kept === null || at < 0 || !((kept[at] ?? 0) >= rows)) return null;
+    return { max: kept[at + 1] ?? 0, sum: kept[at + 2] ?? 0 };
+  }
+
+  /**
+   * Keeps what a read measured of the first `rows` rows of a chunk, whose summary is missing:
+   * measuring reads the column's pages, and each sizing of a statement would do it again. Rows of
+   * a published group never change. Optional: without room for it, the next read measures again.
+   */
+  keepMeasured(column: number, chunk: number, rows: number, max: number, sum: number): void {
+    const at = 3 * this.#slot(column, chunk);
+    if (this.published === null || this.deltasDropped || at < 0) return;
+    if (this.#measured === null) {
+      const bytes = 3 * this.#summarySlots * Float64Array.BYTES_PER_ELEMENT;
+      if (!this.#counter.allocate(bytes)) return;
+      this.#measured = new Float64Array(3 * this.#summarySlots);
+    }
+    this.#measured.set([rows, max, sum], at);
+  }
+
+  #dropMeasured(): void {
+    if (this.#measured === null) return;
+    this.#counter.free(this.#measured.byteLength);
+    this.#measured = null;
+  }
+
   #summarize(c: number, chunkIndex: number, chunk: ColumnChunk, from: number, to: number): void {
     const summary = this.#summary;
     const at = summary?.columns[c] ?? -1;
@@ -363,6 +474,17 @@ export class Memtable {
     return delta;
   }
 
+  /**
+   * Takes a delta filled outside the memtable, with its charge, in place of the index's own. That
+   * one is empty: the index is new, and ids are never reused (replay refuses a log that does).
+   */
+  adoptDelta(indexId: number, delta: KeyDelta, charge: DetachedCharge): void {
+    const own = this.deltas.get(indexId);
+    charge.moveTo(this.#counter);
+    this.deltas.set(indexId, delta);
+    own?.releaseCharge();
+  }
+
   /** Removes an index's delta (a rolled back CREATE INDEX), returning its memory. */
   removeDelta(indexId: number): void {
     this.deltas.get(indexId)?.releaseCharge();
@@ -406,6 +528,16 @@ export class Memtable {
     return total;
   }
 
+  /**
+   * Starts an empty live memtable past row ids given out elsewhere (row-group compaction). A
+   * rolled-back DELETE or UPDATE leaves one behind: it was opened for tombstones alone, so its
+   * first row id is the one compaction's rewritten rows start at.
+   */
+  skipRowIds(nextRowId: number): void {
+    if (this.state === "live" && this.rowCount === 0 && this.storedRows === 0)
+      this.firstRowId = Math.max(this.firstRowId, nextRowId);
+  }
+
   /** One past the last row id this memtable holds or held (staged rows keep their ids). */
   get rowIdEnd(): number {
     return this.firstRowId + Math.max(this.rowCount, this.storedRows);
@@ -427,6 +559,20 @@ export class Memtable {
     for (const delta of this.deltas.values()) delta.releaseCharge();
     this.deltas.clear();
     for (const [indexId, delta] of deltas) this.deltas.set(indexId, delta);
+  }
+
+  /** Replaces the key deltas with residuals built on another grant, transferring their credit
+   * atomically onto this memtable's counter after releasing the old deltas. */
+  replaceTransferredDeltas(
+    deltas: ReadonlyMap<number, { readonly delta: KeyDelta; readonly charge: DetachedCharge }>,
+    transferCredit: (bytes: number) => void,
+  ): void {
+    for (const delta of this.deltas.values()) delta.releaseCharge();
+    this.deltas.clear();
+    for (const [indexId, { delta, charge }] of deltas) {
+      charge.transferTo(this.#counter, transferCredit);
+      this.deltas.set(indexId, delta);
+    }
   }
 
   /** A key delta charged to this memtable (staging's residual deltas). */
@@ -457,6 +603,8 @@ export class Memtable {
    * physical rows `from …`. The caller has checked capacity. Positions `rowCount …` are theirs.
    */
   append(columns: readonly Vector[], rows: Uint16Array | null, from: number, count: number): void {
+    this.sizingEpoch++;
+    this.#dropMeasured();
     // Rows placed without `append` (recovery sets `rowCount`) have no summaries.
     if (this.#appendedRows !== this.rowCount) this.#summarized = false;
     if (this.#summarized && this.#summary === null && this.#summarySlots > 0 && count > 0) {
@@ -590,6 +738,8 @@ export class Memtable {
       this.#markRows.pop();
     }
     if (rowCount >= this.rowCount) return;
+    this.sizingEpoch++;
+    this.#dropMeasured();
     const keepChunks = Math.ceil(rowCount / MEMORY_CHUNK_ROWS);
     // Whole chunks past the kept rows return their memory (borrowed ones once their borrow ends).
     const chunkCount = this.chunks[0]?.length ?? 0;
@@ -616,7 +766,7 @@ export class Memtable {
   /**
    * Frees the rows once published: re-pointed readers read them from the group. The key deltas
    * stay (sequence-qualified, cancelled pairs intact) for readers older than the publication,
-   * until `dropDeltas` (ruling 2).
+   * until `dropDeltas`, and so do the sizing summaries.
    */
   release(): void {
     const chunkCount = this.chunks[0]?.length ?? 0;
@@ -626,11 +776,11 @@ export class Memtable {
       else for (const column of stored) this.#releaseChunk(column);
     }
     this.chunks = this.columns.map(() => []);
-    this.#dropSummaries();
   }
 
-  /** Every chunk is gone (publication or teardown): so are its summaries and their charge. */
+  /** No reader sizes the rows any more: gives back the summaries and their charge. */
   #dropSummaries(): void {
+    this.#dropMeasured();
     this.#summarized = false;
     this.#summary = null;
     if (this.#summaryBytes > 0) {
@@ -639,8 +789,9 @@ export class Memtable {
     }
   }
 
-  /** Frees the key deltas once no reader older than the publication remains. */
+  /** Frees the key deltas and summaries once no reader older than the publication remains. */
   dropDeltas(): void {
+    this.#dropSummaries();
     for (const delta of this.deltas.values()) delta.releaseCharge();
     this.deltas.clear();
     this.deltasDropped = true;

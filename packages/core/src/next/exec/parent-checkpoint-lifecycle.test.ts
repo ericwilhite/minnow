@@ -7,18 +7,12 @@ import { vectorOf } from "./join-fixtures.js";
 import { expect, it, afterAll } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, RETAINED_PARENT_IO_REACH } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "./join.js";
 import { WindowOperator, windowRetainingMinimumBytes, type WindowSpec } from "./window.js";
 import { INT, TEXT, batchesOf, CollectSink } from "./join-fixtures.js";
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 const reach = createReach("parent checkpoint IO", RETAINED_PARENT_IO_REACH);
 afterAll(() => reach.assertReached());
 for (const seed of seedsFor("next-parent-checkpoint-io", [0xb7a1, 0xb7a2]))
@@ -206,7 +200,8 @@ for (const seed of seedsFor("next-parent-checkpoint-close", [0xb7b1, 0xb7b2]))
         close = file.close.bind(file);
       file.close = async () => {
         closes.set(id, (closes.get(id) ?? 0) + 1);
-        if (armed && id === 2 + (seed % 2)) {
+        // Each checkpoint is one file: one owner fails while the other is still closing.
+        if (armed && id === 1 - (seed % 2)) {
           entered.resolve();
           await release.promise;
         }

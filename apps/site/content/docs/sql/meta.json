@@ -4,6 +4,7 @@
     "index",
     "select",
     "dml",
+    "changing-keys",
     "ddl",
     "triggers",
     "full-text-search",

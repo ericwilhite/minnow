@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_SOURCES_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 
@@ -12,17 +11,14 @@ it.each(seedsFor("next-modify-sources", [0xb5b3, 0xb5b4]))(
   "modifies joined targets once (seed %i)",
   async (seed) => {
     const core = await new StorageCore().open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("modify sources", MODIFY_SOURCES_REACH);
     const all = async (sql: string) => {
       const result = await core.execute(sql);
       const expected = await pg.query(sql);
-      const previous = await shipped.run({ kind: "sql", sql });
       if ("returning" in result) {
         expect(oracleRows(result.returning)).toEqual(expected.rows);
-        expect(oracleRows(result.returning)).toEqual(previous.rows);
       }
       return result;
     };
@@ -32,7 +28,6 @@ it.each(seedsFor("next-modify-sources", [0xb5b3, 0xb5b4]))(
       if (result.kind !== "rows" || !("batches" in result)) throw new Error("rows");
       const rows = oracleRows(result);
       expect(rows).toEqual((await pg.query(sql)).rows);
-      expect((await shipped.run({ kind: "sql", sql })).rows).toEqual(rows);
     };
     try {
       await all("CREATE TABLE target (id INTEGER PRIMARY KEY, v INTEGER)");
@@ -85,7 +80,6 @@ it.each(seedsFor("next-modify-sources", [0xb5b3, 0xb5b4]))(
       reach.assertReached();
     } finally {
       await core.close();
-      await shipped.close();
       await pg.close();
     }
   },

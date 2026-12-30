@@ -6,6 +6,7 @@ import { seedsFor } from "../../../testing/seeds.js";
 import { createReach } from "../../../testing/reach.js";
 import type { Rel } from "../../ir/ir.js";
 import type { ByteCharge } from "../../vector/varlen.js";
+import { deferred } from "../../async.test-support.js";
 import { OBJECT_OVERHEAD_BYTES } from "../../memory/governor.js";
 import type { Batch, Vector } from "../../vector/vector.js";
 import { taskClock, beginTask, YIELD_INTERVAL_MS, type Operator } from "../pipeline.js";
@@ -57,13 +58,6 @@ const options = {
   },
 };
 type Row = Array<number | null>;
-function deferred() {
-  let resolve: () => void = () => undefined;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 function compare(a: Row, b: Row): number {
   return (
     Number(b[1]) - Number(a[1]) ||

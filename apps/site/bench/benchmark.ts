@@ -110,7 +110,7 @@ const relationalBaseRows = {
   audit_events: 22_000,
 } as const;
 
-export type RelationalTableName = keyof typeof relationalBaseRows;
+type RelationalTableName = keyof typeof relationalBaseRows;
 
 export function relationalRowCount(name: RelationalTableName, scale: number): number {
   return Math.max(1, Math.ceil(relationalBaseRows[name] * scale));

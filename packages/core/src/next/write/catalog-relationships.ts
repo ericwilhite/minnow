@@ -1,6 +1,6 @@
 /** Semantic admission for the relational catalog extensions, after wire/physical shape checks. */
 import { int64At } from "../vector/int64.js";
-import { readDefaultLiteral } from "../access/catalog-default-source.js";
+import { defaultSourceFits, readDefaultLiteral } from "../access/catalog-default-source.js";
 import type { ExpressionDependencies, ViewDef } from "../access/catalog.js";
 import type { CatalogStreamData } from "./catalog-stream.js";
 import { CATALOG_NATIVE_GRAMMAR, DURABLE_CODECS, requireTag } from "../durable-format.js";
@@ -86,9 +86,7 @@ export function validateRelationalCatalog(data: CatalogStreamData): void {
         );
         if (column.defaultSource !== "expression") {
           check(
-            column.defaultSource === "number"
-              ? column.declared.type === "number" || column.declared.sqlDomain?.kind === "numeric"
-              : column.declared.type === column.defaultSource,
+            defaultSourceFits(column.defaultSource, column.declared),
             "Default source differs from declared type",
           );
           try {

@@ -1,5 +1,11 @@
-/** Fold only literal bags. No scalar evaluation, casts, duplicate removal or relational work. */
+/**
+ * One bag of rows for a UNION ALL of constant rows. No scalar evaluation, duplicate removal or
+ * relational work: a constant's cast (`DATE '2024-01-02'`) stays a cast that the bag evaluates.
+ */
 import type { Rel, ScalarExpr } from "../ir/ir.js";
+
+const isConstant = (expr: ScalarExpr): boolean =>
+  expr.op === "literal" || (expr.op === "cast" && isConstant(expr.input));
 
 export function constantRows(rel: Rel): ReadonlyArray<readonly ScalarExpr[]> | null {
   const rows: Array<readonly ScalarExpr[]> = [];
@@ -14,18 +20,18 @@ export function constantRows(rel: Rel): ReadonlyArray<readonly ScalarExpr[]> | n
         if (input !== undefined) stack.push(input);
       }
     } else if (node.op === "values") {
-      if (!node.rows.every((row) => row.every((expr) => expr.op === "literal"))) return null;
+      if (!node.rows.every((row) => row.every(isConstant))) return null;
       for (const row of node.rows) rows.push(row);
     } else if (
       node.op === "project" &&
-      node.exprs.every((expr) => expr.op === "literal" || expr.op === "column")
+      node.exprs.every((expr) => isConstant(expr) || expr.op === "column")
     ) {
       const input = constantRows(node.input);
       if (input === null) return null;
       for (const row of input)
         rows.push(
           node.exprs.map((expr) => {
-            if (expr.op === "literal") return expr;
+            if (expr.op !== "column") return expr;
             const value = row[expr.index];
             if (value === undefined) throw new TypeError("Literal projection column out of range");
             return value;

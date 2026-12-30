@@ -1,11 +1,13 @@
 /** Statement bindings are funded by the root admission, and outlive all root/FK writer borrows. */
+import { releaseIdle } from "./admission.js";
 import { statementRuleReach } from "./statement-reach.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { SpillService } from "../spill/contract.js";
-import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modify-target-set.js";
 import type { TableRules } from "../access/modify.js";
+import type { MaybePromise } from "../access/key-index.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
+import { allocateFlat, BATCH_ROWS, type Batch, type Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import {
   bindColumnRules,
@@ -34,7 +36,7 @@ export class StatementRules {
   #targets: ModifyTargetSet | null = null;
   #closing: Promise<void> | null = null;
   readonly targets = {
-    testAndSet: (tableId: number, rowId: number): Promise<boolean> => {
+    testAndSet: (tableId: number, rowId: number): MaybePromise<boolean> => {
       if (!this.#targets)
         throw new UnsupportedPlanError("repeat tracking requires its admitted scope");
       return this.#targets.testAndSet(tableId, rowId);
@@ -140,6 +142,7 @@ export class StatementRules {
     spill: SpillService,
     queryId: number,
     retry?: { readonly pool: Pool; readonly grant: Grant },
+    more?: ReturnType<typeof targetSetRoom>,
   ): void {
     if (this.#charge) throw new TypeError("Statement row rules already bound");
     this.#metadata = this.#tables.length === 0 ? 0 : 4096 + this.#tables.length * 1024;
@@ -162,7 +165,7 @@ export class StatementRules {
       },
     };
     try {
-      this.#targets = new ModifyTargetSet(counted, spill, queryId, signal);
+      this.#targets = new ModifyTargetSet(counted, spill, queryId, signal, more);
       for (const id of this.#tables) {
         const table = this.catalog.table(id);
         if (!table) throw new TypeError("Missing row-rule table");
@@ -269,8 +272,7 @@ export class StatementRules {
     } finally {
       if (kind === "validate") {
         pool.trimStep();
-        const idle = grant.held - grant.allocated - grant.loaned;
-        if (idle > 0) grant.release(idle);
+        releaseIdle(grant);
       }
     }
   }
@@ -306,7 +308,11 @@ export class StatementRules {
       try {
         const columns = generated
           ? batch.columns.map((vector, c) =>
-              table.columns[c]?.generatedSql !== null ? { ...vector } : vector,
+              table.columns[c]?.generatedSql === null
+                ? vector
+                : vector.form === "flat"
+                  ? { ...vector }
+                  : { ...allocateFlat(vector.type, batch.length), length: batch.length },
             )
           : batch.columns;
         this.#denied = 0;
@@ -339,6 +345,27 @@ export class StatementRules {
         guard.round(need);
         await ensurePoolRoom(pool, grant, need, signal);
       }
+    }
+  }
+
+  /**
+   * Writes the row of `batch` for a trigger body: `work` gets it with its generated columns
+   * computed and its rules checked, in the memory of the statement (`bind`).
+   */
+  async writeOwn<T>(
+    id: number,
+    generated: boolean,
+    work: (complete: (row: Batch) => Promise<readonly Vector[]>) => Promise<T>,
+  ): Promise<T> {
+    const retry = this.#retry;
+    if (!retry) throw new TypeError("Trigger bodies need the statement's bound row rules");
+    const { pool, grant, signal } = retry;
+    try {
+      return await work((row) => this.prepare(id, row, generated, pool, grant, signal));
+    } finally {
+      this.retire(id);
+      pool.trimStep();
+      releaseIdle(grant);
     }
   }
 

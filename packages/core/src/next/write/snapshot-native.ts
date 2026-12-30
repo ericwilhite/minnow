@@ -1,5 +1,5 @@
 /** Native page reconstruction from a bounded portable block; never materializes a large value. */
-import type { ColumnChunk, GroupRef, PageEntry } from "../format/manifest.js";
+import type { BlobRef, ColumnChunk, PageEntry } from "../format/manifest.js";
 import { encodeGroupRoot } from "../format/manifest-codec.js";
 import { encodeDirectory } from "../page/directory.js";
 import {
@@ -248,13 +248,12 @@ export class SnapshotNativeBuilder {
     snapshotCheck(blob !== undefined, "Missing native append result");
     return blob;
   }
+  /** Rows `[from, to)` of one block as a group of their own, streaming each value from its stage. */
   async group(
     columns: readonly SnapshotStagedColumn[],
     from: number,
     to: number,
-    firstRowId: number,
-    groupId: number,
-  ): Promise<{ group: GroupRef; chunks: readonly ColumnChunk[]; release(): void }> {
+  ): Promise<{ root: BlobRef; chunks: readonly ColumnChunk[]; release(): void }> {
     const local = new SnapshotAccount(this.budget);
     local.take(65536 + columns.length * 2048);
     try {
@@ -400,15 +399,7 @@ export class SnapshotNativeBuilder {
         root = written.blobs[0];
       snapshotCheck(root !== undefined, "Missing native group root");
       return {
-        group: {
-          groupId,
-          firstRowId,
-          lastRowId: firstRowId + to - from - 1,
-          rowCount: to - from,
-          liveRowCount: to - from,
-          root,
-          deletions: null,
-        },
+        root,
         chunks: complete,
         release: () => local.close(),
       };

@@ -1,10 +1,11 @@
 /**
  * Lowering plus the IR reference interpreter as a small database for tests: DDL applies to an
  * in-memory catalog, plans run row by row (ir-reference.ts). Used by the differential tests
- * against the current engine and against PostgreSQL (PGlite).
+ * against PostgreSQL (PGlite).
  */
 import type { ExecutorCosts } from "../ir/costs.js";
 import { createLowerer } from "../lower/create.js";
+import { evalConstScalar } from "../owner/const-eval.js";
 import type {
   LoweredModify,
   LoweredStatement,
@@ -61,7 +62,7 @@ export class LoweredDatabase {
   readonly catalog = new MemoryCatalog();
   readonly tables = new Map<number, Row[]>();
   readonly sequences = new Map<number, bigint>();
-  readonly lowerer = createLowerer();
+  readonly lowerer = createLowerer({ evalConst: evalConstScalar });
 
   context(): LoweringContext {
     return { catalog: this.catalog.view, statistics: { table: () => null }, costs: TEST_COSTS };
@@ -75,6 +76,8 @@ export class LoweredDatabase {
   execute(sql: string, params: readonly unknown[] = []): ResultRow[] {
     const lowered = this.lower(sql);
     if (lowered.kind === "ddl") {
+      if (lowered.added !== undefined)
+        throw new Error("This harness does not compute an added column's default");
       if (lowered.change !== null) {
         const created = this.catalog.apply(lowered.change);
         if (lowered.change.kind === "createTable" && created.id !== null)
@@ -109,7 +112,7 @@ export class LoweredDatabase {
   ): ResultRow[] {
     const plan = lowered.plan;
     // Every slot: placeholders, then the clock (a fixed instant); init plans run lazily, on the
-    // first read of their slot (R24.1).
+    // first read of their slot.
     const slots: Value[] = plan.parameters.map((type, index) =>
       index < plan.placeholderCount ? bindValue(params[index], type) : null,
     );

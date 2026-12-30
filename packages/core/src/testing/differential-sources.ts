@@ -1,14 +1,10 @@
 // eslint-disable-next-line no-restricted-imports -- Repository-only corpus IO, excluded from tarballs.
 import { readFileSync } from "node:fs";
 import fc from "fast-check";
-import { MemoryBlockStore } from "../storage/index.js";
 import { buildFixture, dims, templates } from "./conformance-source.js";
 import { simpleWrite, sqlOf } from "./live-write-source.js";
-import {
-  createDatabaseDriver,
-  generateInteractionPlan,
-  runInteractionPlan,
-} from "./interaction-simulator.js";
+import { generateInteractionPlan, runInteractionPlan } from "./interaction-simulator.js";
+import { createNextInteractionDriver } from "./next-driver.js";
 import { parseSqlLogicTest } from "./sqllogictest.js";
 import { mulberry32, seedsFor } from "./seeds.js";
 import type { Operation, Workload } from "./differential-harness.js";
@@ -86,12 +82,15 @@ export async function workloads(
       "reopen",
     ]);
     const operations: Operation[] = [];
-    const store = new MemoryBlockStore();
-    const driver = createDatabaseDriver(store);
+    const driver = await createNextInteractionDriver("memory", { faults: false });
     try {
       await runInteractionPlan(
         { ...plan, interactions: plan.interactions.filter((step) => allowed.has(step.kind)) },
         {
+          ...(driver.keyForwarding === undefined ? {} : { keyForwarding: driver.keyForwarding }),
+          ...(driver.dropColumnTakesOwnObjects === undefined
+            ? {}
+            : { dropColumnTakesOwnObjects: driver.dropColumnTakesOwnObjects }),
           async open(connection) {
             const inner = await driver.open(connection);
             return {
@@ -124,8 +123,7 @@ export async function workloads(
         },
       );
     } finally {
-      await driver.close?.();
-      store.close();
+      await driver.close();
     }
     result.push({ name: `interaction:${String(seed)}`, operations });
   }

@@ -8,12 +8,24 @@
  *   page lifetime: across reconnects and owner changes.
  * - A seq is **resolved** when the client holds its terminal reply, or has failed it locally
  *   without ever sending it. (The public API's early `OutcomeUnknownError { reason:
- *   "unresponsive" }`, api.ts, increment 3, leaves a write unresolved: its reply is still
- *   collected.)
+ *   "unresponsive" }`, api.ts, leaves a write unresolved: its reply is still
+ *   collected.) A read-only cursor is resolved once its frames reach its caller, while it still
+ *   streams (client.ts `#releaseWatermark`): it is never resent from then on, and a read records
+ *   no outcome, so the owner keeps nothing for it. One open cursor therefore never pins the
+ *   watermark, and a loop that runs a statement per frame is not capped at the window.
+ *   A session-free administration command (`checkIntegrity()`, `compact()`, …) is resolved while
+ *   it still runs once other requests would wait for it (client.ts `#releaseAdministration`): the
+ *   owner keeps nothing for it either, and its sequence is never sent again (below).
  * - `resolvedThrough` is the highest S with every seq ≤ S resolved. The owner uses it to drop
  *   outcomes the client holds (ledger `#acknowledge`).
- * - Window: a new seq is issued only while `seq ≤ resolvedThrough + maxOutstanding`, the bound the
- *   ledger enforces (`window`). Beyond it, the client queues new requests locally.
+ * - Window: at most `maxOutstanding` issued seqs are unresolved. Beyond it, the client queues new
+ *   requests locally. It is their number that counts, not how far apart they are: a write that
+ *   waits for an open transaction takes one place, however many statements that transaction runs
+ *   meanwhile. Once a seq is more than `maxOutstanding` past `resolvedThrough`, `resolvedThrough`
+ *   alone no longer says which outcomes the owner may drop, so requests carry the unresolved seqs
+ *   themselves (`unresolved`; format/ledger.ts "Identity").
+ * - An open transaction always has a place for one request (`issue(true)`, client.ts
+ *   `#ownPlace`): whatever fills the window may be waiting for that transaction to end.
  * - Expiry: a retry sent more than the retry window after its original is refused by the owner
  *   with `RequestExpiredError` (next/errors.ts), never answered from the ledger; that error says
  *   the original may have committed. The client resolves the seq on that reply. It has no expiry
@@ -25,7 +37,9 @@
  *   earlier session-0 request unresolved that may change that (its kind is not `other`: see
  *   `classifyStatementText`), since it could have been `BEGIN`. Concurrent autocommit statements stay resendable;
  * - session-free `prepare`, `subscribe` and `admin`; session-bound inspection follows
- *   the same known-idle rule as statements.
+ *   the same known-idle rule as statements. A session-free administration command goes under a
+ *   new sequence instead of its old one (client.ts `#reissue`); one that changes the store
+ *   (`compact`, `reindex`, `migrate`) is not resendable, and the client fails it itself.
  * Everything that depends on session state is not: statements and writes in sessions ≥ 1, or in
  * session 0 inside (or possibly inside) a transaction; `begin`, `commit`, `rollback`. On a new
  * connection, a non-resendable request is answered from the ledger if it committed, and is
@@ -41,9 +55,11 @@ import type { PreparedStatementKind, Request, TransactionState } from "./protoco
 export class RequestSequencer {
   readonly #maxOutstanding: number;
   #next = 1;
+  /** Issued and not resolved, oldest first (a Set keeps its insertion order). */
+  readonly #unresolved = new Set<number>();
+  /** Kept as a number, since every request reads it: in Firefox an iterator over the set, made
+   * for each read, slows the deletions after it. */
   #resolvedThrough = 0;
-  /** Resolved seqs above `#resolvedThrough`. */
-  readonly #resolvedAbove = new Set<number>();
 
   constructor(maxOutstanding: number = MAX_OUTSTANDING_REQUESTS) {
     if (!Number.isSafeInteger(maxOutstanding) || maxOutstanding < 1)
@@ -55,38 +71,55 @@ export class RequestSequencer {
     return this.#resolvedThrough;
   }
 
+  /**
+   * Every unresolved seq in order, for a request's header, or null while `resolvedThrough` says
+   * enough: no issued seq is more than `maxOutstanding` past it.
+   */
+  get unresolved(): readonly number[] | null {
+    return this.#next - 1 > this.resolvedThrough + this.#maxOutstanding
+      ? [...this.#unresolved]
+      : null;
+  }
+
   get maxOutstanding(): number {
     return this.#maxOutstanding;
   }
 
-  /** Remaining sequence slots before `canIssue` turns false (0 when window is full). */
+  /** Remaining places before `canIssue` turns false (0 when the window is full). */
   get remainingWindow(): number {
-    return Math.max(0, this.#resolvedThrough + this.#maxOutstanding - (this.#next - 1));
+    return Math.max(0, this.#maxOutstanding - this.#unresolved.size);
   }
 
   /** Issued seqs not yet resolved. */
   get outstanding(): number {
-    return this.#next - 1 - this.#resolvedThrough - this.#resolvedAbove.size;
+    return this.#unresolved.size;
   }
 
   /** Whether `issue` would succeed now. */
   get canIssue(): boolean {
-    return this.#next <= this.#resolvedThrough + this.#maxOutstanding;
+    return this.#unresolved.size < this.#maxOutstanding;
   }
 
-  /** The next seq, or null when the window is full (queue the request locally). */
-  issue(): number | null {
-    if (!this.canIssue) return null;
-    return this.#next++;
+  /**
+   * The next seq, or null when the window is full (queue the request locally). `ownPlace`: a
+   * request of an open transaction that has none in flight, which goes past a full window. The
+   * ledger takes as many of those again as the window holds (format/ledger.ts `MAX_UNRESOLVED`).
+   */
+  issue(ownPlace = false): number | null {
+    if (!this.canIssue && !(ownPlace && this.#unresolved.size < 2 * this.#maxOutstanding))
+      return null;
+    const seq = this.#next++;
+    this.#unresolved.add(seq);
+    return seq;
   }
 
   /** Marks `seq` resolved. Idempotent; throws for a seq never issued. */
   resolve(seq: number): void {
     if (!Number.isSafeInteger(seq) || seq < 1 || seq >= this.#next)
       throw new RangeError(`Sequence ${String(seq)} was never issued`);
-    if (seq <= this.#resolvedThrough) return;
-    this.#resolvedAbove.add(seq);
-    while (this.#resolvedAbove.delete(this.#resolvedThrough + 1)) this.#resolvedThrough++;
+    this.#unresolved.delete(seq);
+    if (this.#unresolved.size === 0) this.#resolvedThrough = this.#next - 1;
+    else while (!this.#unresolved.has(this.#resolvedThrough + 1)) this.#resolvedThrough++;
   }
 }
 
@@ -103,41 +136,33 @@ export function isResendable(
   request: { readonly t: Request["t"]; readonly session?: number; readonly op?: string },
   defaultSession: DefaultSessionView,
 ): boolean {
+  const idle =
+    request.session === 0 &&
+    defaultSession.transaction === "idle" &&
+    defaultSession.unresolvedControl === 0;
   switch (request.t) {
-    case "prepare":
-      return (
-        request.session === undefined ||
-        (request.session === 0 &&
-          defaultSession.transaction === "idle" &&
-          defaultSession.unresolvedControl === 0)
-      );
     case "subscribe":
+    case "keyChangesOpen":
       return true;
     case "admin":
       // Portable handles and a replacement finish belong to one connection generation.
       // A lost reply must never replay an import or bind a stream to a different snapshot.
       if (request.op?.startsWith("snapshot") === true) return false;
-      // Mutating DDL/index admin commands are not recorded in the request ledger, so resending
-      // them on a new connection would execute them twice instead of reporting unknown outcome.
-      if (request.op === "migrate" || request.op === "reindex") return false;
+      // Mutating DDL/index/compaction admin commands are not recorded in the request ledger, so
+      // resending them on a new connection would execute them twice instead of reporting unknown outcome.
+      if (request.op === "migrate" || request.op === "reindex" || request.op === "compact")
+        return false;
       // Inspection reads session 0 only when no transaction state can have changed.
-      return (
-        request.session === undefined ||
-        (request.session === 0 &&
-          defaultSession.transaction === "idle" &&
-          defaultSession.unresolvedControl === 0)
-      );
+      return request.session === undefined || idle;
+    case "prepare":
+      return request.session === undefined || idle;
     case "begin":
     case "commit":
     case "rollback":
       return false;
     case "statement":
     case "write":
-      return (
-        request.session === 0 &&
-        defaultSession.transaction === "idle" &&
-        defaultSession.unresolvedControl === 0
-      );
+      return idle;
   }
 }
 
@@ -147,10 +172,56 @@ export function isResendable(
  */
 export type StatementKind = PreparedStatementKind | "unknown";
 
-type Token =
-  | { readonly kind: "word"; readonly upper: string }
-  | { readonly kind: "semicolon" }
-  | { readonly kind: "other" };
+const BLANK = /\s+|--[^\n\r]*/uy;
+const WORD = /[A-Za-z_][A-Za-z0-9_]*/uy;
+const DOLLAR_TAG = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/uy;
+
+/** The index after what the sticky `pattern` matches at `index`: `index` when it does not. */
+function after(pattern: RegExp, sql: string, index: number): number {
+  pattern.lastIndex = index;
+  return pattern.test(sql) ? pattern.lastIndex : index;
+}
+
+/**
+ * The index after the closing `quote` of the text that starts at `index` (a doubled one is text),
+ * or -1 when nothing closes it.
+ */
+function quoteEnd(sql: string, quote: string, index: number): number {
+  for (;;) {
+    const end = sql.indexOf(quote, index);
+    if (end < 0) return end;
+    if (sql[end + 1] !== quote) return end + 1;
+    index = end + 2;
+  }
+}
+
+/** The same for an escape string, where a backslash escapes and another constant may continue it. */
+function escapeStringEnd(sql: string, index: number): number {
+  while (index < sql.length) {
+    const c = sql[index];
+    if (c === "\\" || (c === "'" && sql[index + 1] === "'")) index += 2;
+    else if (c === "'") {
+      const continued = quoteContinuation(sql, index + 1);
+      if (continued < 0) return index + 1;
+      index = continued + 1;
+    } else index++;
+  }
+  return -1;
+}
+
+/** The index after the bracketed comment that starts at `index`, or -1 when it stays open. */
+function commentEnd(sql: string, index: number): number {
+  let depth = 0;
+  while (index < sql.length) {
+    const opens = sql.startsWith("/*", index);
+    if (opens || sql.startsWith("*/", index)) {
+      depth += opens ? 1 : -1;
+      index += 2;
+      if (depth === 0) return index;
+    } else index++;
+  }
+  return -1;
+}
 
 /**
  * The front end's lexical rules (engine/query.ts `tokenize`, `normalizeSql`), as far as finding
@@ -158,86 +229,39 @@ type Token =
  * line (a line feed or a carriage return); bracketed comments, nested as the front end and
  * PostgreSQL nest them (`/* a /* b * / c * /` is one comment); string
  * literals `'…'` (`''` escapes), `E'…'` (backslash escapes) and `$tag$…$tag$`; quoted identifiers
- * `"…"`, which the front end routes like keywords when they spell one; bare identifiers. Returns
- * null for text the front end would refuse to lex (an unterminated literal or comment).
+ * `"…"`, which the front end routes like keywords when they spell one; bare identifiers.
+ *
+ * The tokens in order: a word or quoted identifier in upper case, anything else as null. Returns
+ * null for a text with a statement separator, and for one the front end would refuse to lex (an
+ * unterminated literal or comment).
  */
-function lex(sql: string): Token[] | null {
-  const tokens: Token[] = [];
+function lex(sql: string): Array<string | null> | null {
+  const tokens: Array<string | null> = [];
   let i = 0;
-  const n = sql.length;
-  while (i < n) {
+  while (i < sql.length) {
     const c = sql[i] ?? "";
-    if (/\s/u.test(c)) {
-      i++;
-    } else if ((c === "E" || c === "e") && sql[i + 1] === "'") {
-      i += 2;
-      for (;;) {
-        if (i >= n) return null;
-        const d = sql[i];
-        if (d === "'" && sql[i + 1] === "'") i += 2;
-        else if (d === "'") {
-          const continued = quoteContinuation(sql, i + 1);
-          if (continued >= 0) {
-            i = continued + 1;
-            continue;
-          }
-          i++;
-          break;
-        } else if (d === "\\") i += 2;
-        else i++;
-      }
-      tokens.push({ kind: "other" });
-    } else if (/[A-Za-z_]/u.test(c)) {
-      const begin = i++;
-      while (i < n && /[A-Za-z0-9_]/u.test(sql[i] ?? "")) i++;
-      tokens.push({ kind: "word", upper: sql.slice(begin, i).toUpperCase() });
-    } else if (c === "'" || c === '"') {
-      i++;
-      let text = "";
-      for (;;) {
-        if (i >= n) return null;
-        if (sql[i] === c && sql[i + 1] === c) {
-          text += c;
-          i += 2;
-        } else if (sql[i] === c) {
-          i++;
-          break;
-        } else text += sql[i++] ?? "";
-      }
-      tokens.push(c === '"' ? { kind: "word", upper: text.toUpperCase() } : { kind: "other" });
-    } else if (c === "$") {
-      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(i));
-      if (tag !== null) {
-        const close = sql.indexOf(tag[0], i + tag[0].length);
-        if (close < 0) return null;
-        i = close + tag[0].length;
+    if (c === ";") return null;
+    let end = sql.startsWith("/*", i) ? commentEnd(sql, i) : after(BLANK, sql, i);
+    if (end === i) {
+      let word = "";
+      if (c === "'") end = quoteEnd(sql, c, i + 1);
+      else if (c === '"') {
+        end = quoteEnd(sql, c, i + 1);
+        word = sql.slice(i + 1, end - 1).replaceAll('""', '"');
+      } else if ((c === "E" || c === "e") && sql[i + 1] === "'") end = escapeStringEnd(sql, i + 2);
+      else if (c === "$") {
+        const tag = sql.slice(i, after(DOLLAR_TAG, sql, i));
+        const close = tag === "" ? i + 1 : sql.indexOf(tag, i + tag.length);
+        end = close < 0 ? close : close + tag.length;
       } else {
-        i++;
-        while (i < n && /\d/u.test(sql[i] ?? "")) i++;
+        end = after(WORD, sql, i);
+        word = sql.slice(i, end);
+        if (end === i) end++;
       }
-      tokens.push({ kind: "other" });
-    } else if (sql.startsWith("--", i)) {
-      i += 2;
-      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
-    } else if (sql.startsWith("/*", i)) {
-      let depth = 0;
-      do {
-        if (i >= n) return null;
-        if (sql.startsWith("/*", i)) {
-          depth++;
-          i += 2;
-        } else if (sql.startsWith("*/", i)) {
-          depth--;
-          i += 2;
-        } else i++;
-      } while (depth > 0);
-    } else if (c === ";") {
-      tokens.push({ kind: "semicolon" });
-      i++;
-    } else {
-      tokens.push({ kind: "other" });
-      i++;
+      tokens.push(word === "" ? null : word.toUpperCase());
     }
+    if (end < 0) return null;
+    i = end;
   }
   return tokens;
 }
@@ -275,9 +299,8 @@ export function classifyStatementText(text: string): StatementKind {
     return cached.kind;
   }
   const [kind, tokens] = classify(text);
-  // Kept only when lexing cost more than the copy and lookup a repeat costs instead: a text
-  // with few tokens for its length (a long literal or comment) lexes about as fast as it copies
-  // (#151 re-review, P2: unique 200k-unit dollar-quoted texts paid the copy every time).
+  // Cache only when lexing costs more than the detached copy and lookup on a repeat: texts with
+  // few tokens for their length (such as a long literal or comment) lex about as fast as copying.
   if (text.length <= KIND_CACHE_TEXT && tokens * KIND_CACHE_UNITS_PER_TOKEN >= text.length) {
     const key = detached(text);
     kinds.set(key, { key, kind });
@@ -292,13 +315,12 @@ export function classifyStatementText(text: string): StatementKind {
 }
 
 /**
- * A copy of `text` that holds no reference to another string. An engine may represent a
- * substring as a view of its source (V8's sliced strings), and a cached view would keep the whole
- * source alive: eight 38-unit slices of 4 MiB strings held 32 MiB on Node 24 (#151 review, P1).
- * Built a character at a time, then flattened: a joined-and-sliced copy still kept its source on
- * a warmed JavaScriptCore (#151 third review, P1: 30 MiB in Bun 1.4.4). Lone surrogates iterate
- * as themselves, so the copy is exact for any UTF-16. Only texts dense in tokens are copied
- * (`KIND_CACHE_UNITS_PER_TOKEN`), where lexing costs more than this loop.
+ * A copy of `text` that holds no reference to another string. JS engines may represent a substring
+ * as a view of its source (V8 sliced strings, JSC ropes), so a cached view would retain the entire
+ * source string. Building character by character and flattening breaks that retention in both V8
+ * and JavaScriptCore; lone surrogates iterate as themselves, so the copy is exact for any UTF-16.
+ * Only texts dense in tokens are copied (`KIND_CACHE_UNITS_PER_TOKEN`), where lexing costs more
+ * than this loop.
  */
 function detached(text: string): string {
   let copy = "";
@@ -312,12 +334,9 @@ function classify(text: string): readonly [StatementKind, number] {
   return [kindOf(tokens), tokens?.length ?? 0];
 }
 
-function kindOf(tokens: Token[] | null): StatementKind {
+function kindOf(tokens: ReadonlyArray<string | null> | null): StatementKind {
   if (tokens === null) return "unknown";
-  if (tokens.some((token) => token.kind === "semicolon")) return "unknown";
-  const first = tokens[0];
-  if (first?.kind !== "word") return "other";
-  switch (first.upper) {
+  switch (tokens[0]) {
     case "BEGIN":
     case "START":
       return "begin";
@@ -330,10 +349,8 @@ function kindOf(tokens: Token[] | null): StatementKind {
       // ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name undoes to a savepoint; the front end
       // accepts only the bare spelling and refuses the others, but none of them ends the
       // transaction, so none is a rollback.
-      let next = tokens[1];
-      if (next?.kind === "word" && (next.upper === "WORK" || next.upper === "TRANSACTION"))
-        next = tokens[2];
-      return next?.kind === "word" && next.upper === "TO" ? "savepoint" : "rollback";
+      const next = tokens[1] === "WORK" || tokens[1] === "TRANSACTION" ? tokens[2] : tokens[1];
+      return next === "TO" ? "savepoint" : "rollback";
     }
     case "SAVEPOINT":
     case "RELEASE":

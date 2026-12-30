@@ -30,8 +30,7 @@ function readStringField(error: object, key: "code" | "sqlState"): string | unde
 }
 
 /**
- * Formats an error for display, preserving 1.0 typed error metadata (`sqlState` and `code`)
- * alongside the message while leaving plain 0.x errors untouched.
+ * Formats an error for display, with a Minnow error's `sqlState` and `code` beside its message.
  */
 export function messageOf(error: unknown): string {
   if (error === null || error === undefined) return String(error);

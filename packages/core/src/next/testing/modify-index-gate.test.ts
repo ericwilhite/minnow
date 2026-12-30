@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createReach, MODIFY_INDEX_GATE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import { createExecutor } from "../exec/create.js";
 import { StorageCore } from "./storage-core.js";
@@ -24,8 +23,7 @@ for (const seed of seedsFor("next-modify-index-gate", [0xb609, 0xb60a]))
   it(`admits query and DML index inputs with the same typed semantics seed ${String(seed)}`, async () => {
     const reach = createReach("general index admission", MODIFY_INDEX_GATE_REACH),
       core = await new StorageCore(8).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     const context = core.context.bind(core);
     core.context = () => ({
       ...context(),
@@ -34,7 +32,6 @@ for (const seed of seedsFor("next-modify-index-gate", [0xb609, 0xb60a]))
     const all = async (sql: string) => {
       await core.execute(sql);
       await pg.exec(sql);
-      await shipped.run({ kind: "sql", sql });
     };
     const bag = (rows: readonly unknown[]) =>
       [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -141,19 +138,14 @@ for (const seed of seedsFor("next-modify-index-gate", [0xb609, 0xb60a]))
             }
             expect(() => createExecutor({ keyOrder: true }).prepare(select)).not.toThrow();
             const actual = await core.execute(sql),
-              expected = await pg.query(sql),
-              old = await shipped.run({ kind: "sql", sql });
+              expected = await pg.query(sql);
             if (!("returning" in actual)) throw new Error("Expected RETURNING");
             expect(bag(oracleRows(actual.returning))).toEqual(bag(expected.rows));
-            expect(bag(oracleRows(actual.returning))).toEqual(bag(old.rows ?? []));
             for (const name of ["src", "dst"]) {
               const query = `SELECT * FROM ${name} ORDER BY id`,
                 rows = await core.execute(query);
               if (rows.kind !== "rows" || !("batches" in rows)) throw new Error("Expected rows");
               expect(oracleRows(rows)).toEqual((await pg.query(query)).rows);
-              expect(oracleRows(rows)).toEqual(
-                (await shipped.run({ kind: "sql", sql: query })).rows,
-              );
             }
             expect(core.spill.bytesInUse).toBe(0);
             reach.reach(form);
@@ -183,7 +175,6 @@ for (const seed of seedsFor("next-modify-index-gate", [0xb609, 0xb60a]))
     } finally {
       await core.close();
       await pg.close();
-      await shipped.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);
   }, 120000);

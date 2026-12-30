@@ -2,10 +2,9 @@
  * `jsonFloatText(value, true)` prints the binary32 a value is stored as, for every double, and
  * always returns.
  *
- * #58's limits (2026-11-23): in single-precision mode a double outside the binary32 range did
- * not terminate. Below the smallest subnormal (about 1.4e-45) the value's binary32 is zero, so
- * `exactFloatText`'s exact numerator is 0 and its decimal-exponent search (`comparePower < 0`,
- * then one power lower) never ends; the event loop stops. SQL never reaches it today (REAL
+ * In single-precision mode a double outside the binary32 range must still terminate. Below the
+ * smallest subnormal (about 1.4e-45) the value's binary32 is zero, so `exactFloatText`'s exact
+ * numerator is 0 and its decimal-exponent search must not loop forever. SQL never reaches it today (REAL
  * arithmetic raises 22003 on overflow and underflow, as PostgreSQL does), so it is the kernel's
  * contract that is fixed, before a caller relies on it.
  *
@@ -61,10 +60,10 @@ const f32 = (word: number): number => {
   return view.getFloat32(0);
 };
 
-// Review of #66 (2026-11-24): for 0x15ae43fd (odd mantissa) the 7-digit decimal 7.038531e-26 is
-// inside the rounding interval, but Number() rounds it to the upper endpoint, whose binary32 ties
-// to the even neighbour. The fast path skipped precision 7 instead of falling back and printed
-// 7.0385307e-26; PostgreSQL 18 prints 7.038531e-26 (json-float-pglite.test.ts anchors it).
+// For 0x15ae43fd (odd mantissa) the 7-digit decimal 7.038531e-26 is inside the rounding interval,
+// while Number() rounds it to the upper endpoint whose binary32 ties to the even neighbour.
+// The fast path must fall back instead of skipping precision 7 so it prints PostgreSQL 18's
+// 7.038531e-26 rather than 7.0385307e-26 (json-float-pglite.test.ts anchors it).
 it("falls back at a rounded endpoint whatever the mantissa's parity", () => {
   expect(jsonFloatText(f32(0x15ae43fd), true)).toBe("7.038531e-26");
   expect(jsonFloatText(f32(0x95ae43fd), true)).toBe("-7.038531e-26");

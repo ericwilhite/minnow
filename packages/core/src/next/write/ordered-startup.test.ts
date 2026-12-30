@@ -3,7 +3,6 @@ import { encodeListPage, sortedListedExtents } from "../storage/extent-list.js";
 import { expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { openExtentSpace } from "../storage/space.js";
-import { FreeSpaceMap } from "../storage/free-space.js";
 import { countingBudget, countingMemory } from "../storage/space-test-support.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { METADATA_WORKSPACE_BYTES } from "../storage/metadata-journal.js";
@@ -30,7 +29,6 @@ it("stream-merges ordered roots without the unordered sort constructor", async (
     },
     { ordered: true },
   ) satisfies ReachableExtents;
-  const sorted = vi.spyOn(FreeSpaceMap, "fromAllocatedAsync");
   let space;
   try {
     // Refuse before a workspace exists. Previous-only extents are disk-derived tickets,
@@ -57,12 +55,10 @@ it("stream-merges ordered roots without the unordered sort constructor", async (
     });
     expect(budget.used).toBe(0);
     expect(memory.used).toBe(FIXED_CACHE_BYTES + retainedBytes);
-    expect(sorted).not.toHaveBeenCalled();
     expect(visited).toBe(100_000);
     expect(space.stats.dataBytes).toBe(length);
     await space.audit();
   } finally {
-    sorted.mockRestore();
     await space?.close();
     await lease.release();
   }

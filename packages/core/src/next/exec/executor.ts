@@ -3,7 +3,7 @@
  * statement, over the write path's access contracts (access/).
  *
  * ```text
- *  owner (B5)                              executor (B4)                    write path (B3)
+ *  owner                                   executor                         write path
  *  prepared = executor.prepare(plan)       (cached with the plan)
  *  // execute admits the inputs and binds them using its own grant.
  *  SELECT: view = writePath.pin()   ───────────────────────────────────▶  Snapshot
@@ -40,12 +40,12 @@
  *   Non-spillable inputs are admitted with the fixed buffers; inputs exceeding normal capacity
  *   raise MemoryAdmissionError. Other non-spillable grants hold bounded batch/I/O buffers. The
  *   progress-loan size error is a single value larger than the reserve (`ValueTooLargeError`). Dictionaries
- *   a scan decodes are charged to the query, not the cache (ruling R5).
+ *   a scan decodes are charged to the query, not the cache.
  * - **Result grant.** One per execution, spillable, admitted at start with the credit window as
  *   its minimum. Frames are charged to it until released (exec/result.ts). It outlives `executed`
  *   and closes when every frame is released after the end, or at once when the stream is cancelled.
  * - **Sequences.** `SequenceAccess` (access/write-path.ts) serves `nextval`/`setval`; values come
- *   from blocks reserved by standalone log frames (ruling R4). Session state for `currval` and
+ *   from blocks reserved by standalone log frames. Session state for `currval` and
  *   `lastval` is the owner's `SequenceSession`, passed per session.
  * - **Clock.** `statementTime` fills `plan.clockSlot`: int64 µs on the 2000 epoch (temporal.ts),
  *   the transaction's start time, as in PostgreSQL.
@@ -63,8 +63,8 @@
  *   cascades); `executed` resolves after it. On any error or cancellation before that it calls
  *   `statement.rollback()`. It never commits: the owner commits the transaction.
  *
- * ## The three completions (ruling R2)
- * Names (ruling R16.8): **executed** is `Execution.executed`, **committed** is the owner's
+ * ## The three completions
+ * Names: **executed** is `Execution.executed`, **committed** is the owner's
  * `acknowledgeCommit()` call, **delivered** is `Execution.delivered`.
  * 1. **`executed`** resolves with the summary when the plan has run: for a query, when its last
  *    frame has been offered; for DML, after `statement.end()`. By then every pipeline grant and
@@ -75,13 +75,13 @@
  *    RETURNING rows go into the result spool, a charged, spillable store; no frame is offered
  *    until the owner calls `acknowledgeCommit()`, once the commit is acknowledged under the
  *    durability mode. A failed commit or a cancel discards the spool. Inside an explicit
- *    transaction (`"atExecuted"`, ruling R11) the spool flows when `executed` resolves, as
+ *    transaction (`"atExecuted"`) the spool flows when `executed` resolves, as
  *    PostgreSQL returns the rows before COMMIT; the delivery rule still applies (`requiresLsn`).
  *    A query (always `"atExecuted"`: it streams at once) or DML without RETURNING ignores it.
  * 3. **`delivered`** resolves when the stream has ended and every frame was released: the result
  *    grant and spool are closed. It rejects when the stream is cancelled or failed.
  *
- * ## Running, latency and the synchronous fast path (ruling R6)
+ * ## Running, latency and the synchronous fast path
  * - `execute` starts the work inside the call and runs synchronously until it meets a Promise
  *   (an uncached page, index block, deletion bitmap or group root, a memory wait, a spill) or
  *   `YIELD_INTERVAL_MS` of work. Every access call is `MaybePromise` (access/, exec/scan.ts): the
@@ -129,7 +129,13 @@ import type { Statement } from "../access/modify.js";
 import type { SequenceAccess } from "../access/write-path.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, PhysicalPlan } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type {
+  CallerHoldings,
+  Grant,
+  LentHoldings,
+  MemoryGovernor,
+  StatementHoldings,
+} from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -205,7 +211,7 @@ export interface BoundParameters {
 
 /**
  * Per-session sequence state (`currval`, `lastval`), owned by the owner's `EngineSession` and
- * passed with each execution (ruling R4). The executor records every value `nextval` returns.
+ * passed with each execution. The executor records every value `nextval` returns.
  */
 export interface SequenceSession {
   /** The last value `nextval(sequenceId)` returned in this session; 55000 error if none. */
@@ -238,6 +244,26 @@ export interface PreparedPlan {
   execute(request: ExecuteRequest): Execution;
 }
 
+/**
+ * Room for rows that the caller keeps until the query has ended. It is admitted together with the
+ * plan's own memory, so the plan sizes itself beside it, never takes it, and nothing is held while
+ * the two wait. The plan comes first: a plan whose least memory leaves less room gets it all the same.
+ */
+export interface ResultRoom {
+  readonly bytes: number;
+  /**
+   * The room, with `bytes` or less: the caller closes it. Not called by a run without a plan. An
+   * attempt that ends before it gave a frame closes it, since the caller has nothing in it then: a
+   * run that starts over asks for another, and would wait beside this one.
+   */
+  granted(room: Grant): void;
+  /**
+   * The result has at least so many rows: told while a sort still collects them, before any is
+   * delivered, so that a caller who can never keep them ends the run by throwing.
+   */
+  expects?(rows: number): void;
+}
+
 interface ExecuteBase {
   /** Shared admitted row rules, also used by native FK actions. Required for NEW RETURNING
    * with column restrictions, so failed batch preparation can replay in complete-row order. */
@@ -263,6 +289,13 @@ interface ExecuteBase {
   readonly sequences: SequenceAccess | null;
   readonly sequenceSession: SequenceSession | null;
   readonly signal?: AbortSignal;
+  /**
+   * The query ends by itself: neither its caller's pace nor an open transaction can hold it up. It
+   * may then use memory other holders keep idle (`Grant.takesIdle`).
+   */
+  readonly endsByItself?: boolean;
+  /** Room beside the plan for the rows that the caller keeps. */
+  readonly resultRoom?: ResultRoom;
   /** Credit window of the result stream (default `RESULT_WINDOW_BYTES`). */
   readonly resultWindowBytes?: number;
   /** Optional maximum rows per result frame (null/absent: byte-bounded framing only). */
@@ -284,6 +317,11 @@ export type ExecuteRequest =
        * writer turn, so they stay however long the query waits (`Statement.writerHoldings`).
        */
       readonly writerHoldings?: () => LentHoldings | null;
+      /**
+       * What the statement this query runs for keeps until the query ends: a trigger body's rows
+       * are computed while the statement that fired it still holds its own.
+       */
+      readonly outerGrants?: () => readonly Grant[];
     })
   /** A DML plan inside an open statement: it reads `statement.view` and ends the statement. */
   | (ExecuteBase & { readonly snapshot: null; readonly statement: Statement });
@@ -305,6 +343,14 @@ export interface Execution {
   /** Lazy native resource fence: drains deferred launch and program work (including sizing)
    * in addition to the existing completions. Optional on injected test executors. */
   settled?(): Promise<void>;
+  /** Grants and pins this execution holds until delivered/cancelled (used by autocommit
+   * `tx.commit()` so commit-buffer growth never deadlocks behind an `atCommit` RETURNING statement). */
+  waitingHoldings?(): StatementHoldings;
+  /** What this execution holds while it waits for something outside it that may wait for that
+   * memory: its caller, or the transaction its `nextval` waits for (`waitForCaller`). */
+  callerHoldings?(): CallerHoldings;
+  /** True if this execution observed or advanced any sequence LSN (`nextval`/`setval`). */
+  usedSequence?(): boolean;
   /** Cancels (see "Cancellation"). Idempotent; a no-op once `delivered` settled. */
   cancel(reason?: unknown): void;
 }
@@ -364,7 +410,7 @@ export interface ExecutionProfile {
  */
 export type { ExecutorCosts } from "../ir/costs.js";
 
-/** Placeholder values until the Phase 2 benches measure them. */
+/** Default relative operator cost weights used by the planner. */
 export const EXECUTOR_COSTS: ExecutorCosts = {
   decodePerValue: 1,
   filterPerRow: 1,

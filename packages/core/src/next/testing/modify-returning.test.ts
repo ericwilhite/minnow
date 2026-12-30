@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_RETURNING_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 
@@ -12,18 +11,15 @@ it.each(seedsFor("next-modify-returning", [0xb5b5, 0xb5b6]))(
   "returns statement rows against PostgreSQL/shipped (seed %i)",
   async (seed) => {
     const core = await new StorageCore(64).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("native RETURNING", MODIFY_RETURNING_REACH);
     const all = async (sql: string, params: ReadonlyArray<string | number | null> = []) => {
       const actual = await core.execute(sql, params);
       const expected = await pg.query(sql, [...params]);
-      const old = await shipped.run({ kind: "sql", sql, params });
       if ("returning" in actual) {
         const rows = oracleRows(actual.returning);
         expect(rows).toEqual(expected.rows);
-        expect(rows).toEqual(old.rows);
         expect(core.spill.bytesInUse).toBe(0);
       }
       return actual;
@@ -75,7 +71,6 @@ it.each(seedsFor("next-modify-returning", [0xb5b5, 0xb5b6]))(
     } finally {
       await core.close();
       await pg.close();
-      await shipped.close();
     }
   },
   60000,

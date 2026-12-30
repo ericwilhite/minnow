@@ -35,7 +35,7 @@ const result = await db.query(
 );
 ```
 
-- Parameters are 1-indexed (`$1`, `$2`, …) and can be reused multiple times in the same query.
+- Parameters are 1-indexed (`$1`, `$2`, …) and can be reused multiple times in the same query. One statement can have up to 65,535, as in PostgreSQL.
 - Accepted parameter values (`Param`): `null`, `boolean`, `number`, `bigint`, `string`, `Date` (converted to UTC microsecond timestamp), `Uint8Array`, and nested arrays of these values.
 - Use `= ANY($1)` to match against an array parameter cleanly.
 
@@ -66,6 +66,35 @@ console.log(res.columns); // [{ name: "order_id", sqlType: "integer", nullable: 
 
 If a query returns two columns with the same name, `res.column(name)` and `res.values(name)` throw `AmbiguousResultColumnError`, while `res.rows()` keeps the last column with that name — alias duplicates with `AS` or read them by position with `res.tuples()` or `res.column(index)`.
 
+### Dates in column views
+
+`rows()`, `tuples()`, and `values()` return dates and timestamps as text. A column view holds the raw numbers instead: a `DATE` is the number of days since `2000-01-01`, and a `TIMESTAMP` or `TIMESTAMPTZ` is the number of microseconds since `2000-01-01T00:00:00Z`. Note that this is not the 1970 epoch of `Date`. Convert the numbers with the helpers from `@minnowdb/core` (also in `@minnowdb/core/client`):
+
+```ts
+import { formatTimestamp, unixMillisFromTimestamp } from "@minnowdb/core";
+
+const orders = await db.query(`SELECT placed_at FROM orders ORDER BY placed_at LIMIT 100`);
+const view = orders.column("placed_at");
+if (view.kind === "timestamp") {
+  for (const value of view.values) {
+    const micros = BigInt(value); // a view holds numbers, or bigints when a value needs them
+    const date = new Date(unixMillisFromTimestamp(micros)); // for a chart axis
+    const text = formatTimestamp(micros, view.zoned); // the text rows() returns
+  }
+}
+```
+
+| Helper                            | Converts                                                                                |
+| --------------------------------- | --------------------------------------------------------------------------------------- |
+| `formatDate(days)`                | Days to `DATE` text.                                                                    |
+| `formatTimestamp(micros, zoned)`  | Microseconds to ISO 8601 text, with a `Z` when `zoned` is `true`.                       |
+| `unixMillisFromTimestamp(micros)` | Microseconds to the milliseconds `new Date()` takes.                                    |
+| `parseDate(text)`                 | `DATE` text to days. Throws `DatetimeSyntaxError` when the text is not a date.          |
+| `parseTimestamp(text)`            | ISO 8601 text in UTC or without a zone to microseconds, or `null` when it does not fit. |
+| `timestampFromDate(date)`         | A `Date` to microseconds.                                                               |
+
+Use the last three to compare a view with a date of your own. In parameters and writes, pass text (or a `Date` for timestamps), not these numbers. Skip `NULL` rows first: their numbers mean nothing, and `view.validity` marks them.
+
 ## Streaming with cursors
 
 When a query might return tens of thousands of rows, iterate frame by frame with `cursor()`:
@@ -84,7 +113,31 @@ for await (const frame of cursor) {
 }
 ```
 
-Breaking out of `for await` closes the cursor automatically on the owner and releases its memory.
+Breaking out of `for await` closes the cursor automatically on the owner and releases its memory. `cursor.close()` does the same. Inside a transaction, closing a cursor early works like PostgreSQL's `CLOSE`: the transaction stays open, so you can run more statements and commit. Cancelling a cursor with an `AbortSignal` is different: inside a transaction, if the cancellation takes effect before the query finishes, it aborts the transaction even if you `break` or call `cursor.close()` right after.
+
+### Writing while a cursor is open
+
+A cursor reads one snapshot, taken when it opens. Outside a transaction, you can write, change the schema, or run a transaction on the same `db` between frames, in as many frames as the cursor has. Those statements run and commit at once, and the cursor keeps returning the rows of its original snapshot:
+
+```ts
+for await (const frame of db.cursor<{ order_id: number }>(
+  `SELECT order_id FROM orders WHERE status = 'pending' ORDER BY order_id`,
+  [],
+  { frameRows: 1000 },
+)) {
+  const ids = frame.rows().map((row) => row.order_id);
+  await db.execute(`UPDATE orders SET status = 'processing' WHERE order_id = ANY($1)`, [ids]);
+}
+```
+
+An open cursor keeps memory while it waits for you to read its next frame. If that leaves too little memory for a write, the write is refused at once with a retryable `MemoryAdmissionError` (`overCap: false`), and the cursor keeps working. Retry the write after reading further or closing the cursor. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
+
+Some cursors keep their session busy until they end:
+
+- **A cursor inside a transaction** (`db.transaction()`, or after `BEGIN`). A transaction runs one statement at a time. Until you read the cursor to its end or close it (`break`, `cursor.close()`), any other statement on the same transaction is refused at once with a `TypeError`, and nothing of it runs. This happens whether the cursor has 4 rows or 100,000, so a loop that works on a small test table works the same on real data. It starts as soon as you open the cursor, even if `BEGIN` has not finished yet. After `BEGIN`, `ROLLBACK` (or `ABORT`) is the only statement that still runs: it runs at once, whatever the cursor's size, and closes the cursor, as PostgreSQL's `ROLLBACK` closes the transaction's cursors. (In `db.transaction()`, throw from the callback to roll back.) Once the transaction ends (`ROLLBACK`, or the idle timeout rolls it back), the cursor no longer holds the session, even if you never closed it. `db.transaction()` closes any cursor you left open before it commits.
+- **A row-locking cursor** (`FOR UPDATE`, `FOR SHARE`) **or a cursor that calls a volatile function** (`random()`, `gen_random_uuid()`), outside a transaction. While such a cursor waits for you to read more rows, any other statement on the same `db` is refused at once with a `TypeError`, and nothing of it runs. If its rows fit in its prefetch window, the statement waits for the cursor to end, then runs.
+
+A cursor cannot call `nextval()`: a cursor is a read, and it fails with SQLSTATE `25006`. To write between frames in these cases, read the cursor to its end first, or run the statement outside that transaction.
 
 ## Prepared statements
 

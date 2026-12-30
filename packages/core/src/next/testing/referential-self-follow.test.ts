@@ -1,8 +1,7 @@
 /** Follow's captured identity is one target, even when later RI entries name its new
- * physical versions. Shipped execution and the original-target contract supply authority. */
+ * physical versions: each row keeps the parent it had (docs, sql/dml.mdx, rekeying). */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_SELF_FOLLOW_REACH } from "../../testing/reach.js";
 import { batch, ints } from "../write/test-support.js";
@@ -19,11 +18,10 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
         fc.integer({ min: 1, max: 20 }),
         async (count, step, published, factor) => {
           reach.beginHistory();
-          const shipped = await currentEngine("memory");
           const shift = 1 + (step % (count - 1)),
             setup = [
-              "CREATE TABLE p(id INT PRIMARY KEY REFERENCES p(id),v INT)",
-              `INSERT INTO p VALUES${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String((i + 1) * factor)})`).join(",")}`,
+              "CREATE TABLE p(id INT PRIMARY KEY,pid INT REFERENCES p(id),v INT)",
+              `INSERT INTO p VALUES${Array.from({ length: count }, (_, i) => `(${String(i + 1)},${String(i + 1)},${String((i + 1) * factor)})`).join(",")}`,
             ],
             f = await referentialFixture(setup, published, null, 64 << 20);
           const seen = new Set<number>(),
@@ -44,11 +42,6 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
               return write(command, table, event, images, id, hooks, signal);
             });
           try {
-            for (const sql of setup) await shipped.run({ kind: "sql", sql });
-            await shipped.run({
-              kind: "sql",
-              sql: `UPDATE p SET id=((id+${String(shift)}-1)%${String(count)})+1`,
-            });
             const input = await f.capture(
               "p",
               Array.from({ length: count }, (_, i) => i),
@@ -57,7 +50,7 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
               await f.update(
                 input.tableId,
                 row.id,
-                batch(ints([((i + shift) % count) + 1]), ints([(i + 1) * factor])),
+                batch(ints([((i + shift) % count) + 1]), ints([i + 1]), ints([(i + 1) * factor])),
                 row.image,
               );
             applying = true;
@@ -65,14 +58,19 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
             applying = false;
             expect(seen.size).toBe(count);
             await f.retire();
-            const result = await f.core.execute("SELECT id,v FROM p ORDER BY id");
+            const result = await f.core.execute("SELECT id,pid,v FROM p ORDER BY id");
             if (!("batches" in result)) throw new Error("rows");
-            const old = await shipped.run({ kind: "sql", sql: "SELECT id,v FROM p ORDER BY id" });
+            // Each row was its own parent, and still is after the rotation.
+            const expectedRows = Array.from({ length: count }, (_, i) => [
+              ((i + shift) % count) + 1,
+              ((i + shift) % count) + 1,
+              (i + 1) * factor,
+            ]).sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
             expect(
               result.batches.flatMap((b) =>
                 Array.from({ length: b.length }, (_, i) => b.columns.map((v) => valueAt(v, i))),
               ),
-            ).toEqual(old.rows?.map((row) => [row.id, row.v]));
+            ).toEqual(expectedRows);
             reach.reach(count === 2 ? "swap" : "rotation");
             reach.reach(published ? "published" : "resident");
             reach.reach("one follow per original target");
@@ -81,7 +79,6 @@ for (const seed of seedsFor("next-native-self-follow", [0xb67d, 0xb67e]))
             applying = false;
             spy.mockRestore();
             await f.close();
-            await shipped.close();
           }
           reach.reach("zero ownership");
         },

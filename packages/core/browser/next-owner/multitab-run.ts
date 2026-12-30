@@ -1,9 +1,10 @@
 /**
  * Page API of the multi-tab lane (browser-tests/next-owner-multitab.spec.ts): opens the
- * real native engine through the internal 1.0 client entry (`connectNativeWorkerClient`), with or
+ * real native engine through the internal 1.0 client entry (`connectWorkerClient`), with or
  * without the port broker, and times what each call waits for.
  */
-import { connectNativeWorkerClient } from "../../dist/next/owner/entries/client.js";
+import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
+import type { ProtocolClientOptions } from "../../dist/next/owner/client.js";
 import type { MinnowDatabaseClient } from "../../dist/next/owner/database-client.js";
 
 type Store = "opfs" | "indexeddb";
@@ -11,6 +12,8 @@ interface State {
   db: MinnowDatabaseClient;
   hosted: number;
   stopped: string[];
+  /** How long the last owner worker took to load its script; null before it started. */
+  scriptMs: number | null;
 }
 let state: State | null = null;
 const pending = new Map<string, Promise<Outcome>>();
@@ -59,7 +62,7 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
       ok: false,
       ms: Math.round(performance.now() - start),
       error: error instanceof Error ? error.name : "Error",
-      message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+      message: (error instanceof Error ? error.message : String(error)).slice(0, 600),
       ...(typeof error === "object" && error !== null && "sqlState" in error
         ? { sqlState: String(error.sqlState) }
         : {}),
@@ -70,17 +73,51 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
   }
 }
 
+/** The broker's script; a string names a build, whose script has a URL of its own. */
+function brokerUrl(build: string | boolean): URL {
+  const url = new URL("./multitab-broker-worker.ts", import.meta.url);
+  if (typeof build === "string") url.searchParams.set("build", build);
+  return url;
+}
+
+/** The median of `count` point reads, one after another (µs). */
+export async function pointReads(count: number): Promise<number> {
+  const taken: number[] = [];
+  const { db } = current();
+  for (let i = 0; i < count; i++) {
+    const start = performance.now();
+    await db.query("SELECT n FROM t WHERE id = 1");
+    taken.push(performance.now() - start);
+  }
+  return Math.round((taken.sort((a, b) => a - b)[count >> 1] ?? 0) * 1_000);
+}
+
 export async function open(
   name: string,
-  options: { store: Store; broker: boolean; settings?: Record<string, unknown> },
+  options: {
+    store: Store;
+    broker: boolean | string;
+    settings?: Record<string, unknown>;
+    /** The version of Minnow, page and worker (default: this build's). */
+    engine?: number;
+    /** The version of the app, which older ones may not share the database with. */
+    appVersion?: number;
+  },
 ): Promise<Outcome & { hosting: boolean }> {
-  const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
-  s.db = connectNativeWorkerClient({
+  const s: State = {
+    db: null as unknown as MinnowDatabaseClient,
+    hosted: 0,
+    stopped: [],
+    scriptMs: null,
+  };
+  const { engine, appVersion } = options;
+  const version: ProtocolClientOptions = engine === undefined ? {} : { engine };
+  s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: options.broker
       ? () =>
-          new SharedWorker(new URL("./multitab-broker-worker.ts", import.meta.url), {
+          new SharedWorker(brokerUrl(options.broker), {
             type: "module",
             name: "minnow-next-multitab-broker",
           }).port
@@ -96,14 +133,20 @@ export async function open(
       s.hosted++;
       const url = new URL("./multitab-worker.ts", import.meta.url);
       url.searchParams.set("store", options.store);
+      const created = performance.now();
+      s.scriptMs = null;
       const worker = new Worker(url, { type: "module" });
       worker.addEventListener("message", (event: MessageEvent) => {
         const data = event.data as { t?: string; reason?: string };
+        // The first thing the owner says is that its script runs.
+        s.scriptMs ??= Math.round(performance.now() - created);
         if (data.t === "minnow:stopped") s.stopped.push(data.reason ?? "?");
       });
       return worker;
     },
-    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...options.settings },
+    settings: { memoryLimitBytes: 256 * 1024 * 1024, ...version, ...options.settings },
+    protocolOptions: version,
+    ...(appVersion === undefined ? {} : { appVersion, minAppVersion: appVersion }),
   });
   state = s;
   const outcome = await timed(async () => {
@@ -115,7 +158,7 @@ export async function open(
 
 export function status() {
   const s = current();
-  return { status: s.db.status, hosted: s.hosted, stopped: s.stopped };
+  return { status: s.db.status, hosted: s.hosted, stopped: s.stopped, scriptMs: s.scriptMs };
 }
 
 export function query(sql: string, params: unknown[] = []): Promise<Outcome> {
@@ -124,6 +167,21 @@ export function query(sql: string, params: unknown[] = []): Promise<Outcome> {
 
 export function execute(sql: string, params: unknown[] = []): Promise<Outcome> {
   return timed(() => current().db.execute(sql, params as never));
+}
+
+/** The database as a later build stores it; no tab may have it open. Returns the roots changed. */
+export async function storeNewerFormat(name: string, store: Store): Promise<number> {
+  const url = new URL("./newer-format-worker.ts", import.meta.url);
+  const worker = new Worker(url, { type: "module" });
+  const answer = new Promise<{ raised?: number; error?: string }>((resolve) => {
+    worker.onmessage = (event: MessageEvent<{ raised?: number; error?: string }>) =>
+      resolve(event.data);
+  });
+  worker.postMessage({ name, store });
+  const { raised, error } = await answer;
+  worker.terminate();
+  if (raised === undefined) throw new Error(error);
+  return raised;
 }
 
 /** Starts a statement without waiting; `settle(key)` reads its outcome. */
@@ -181,6 +239,32 @@ export function release(key: string): void {
   gates.get(key)?.();
 }
 
+/** Compacts the database, then checks its integrity; `rows` holds the report. */
+export function compactAndCheck(): Promise<Outcome> {
+  return timed(async () => {
+    await current().db.compact();
+    const { ok, issues } = await current().db.checkIntegrity();
+    return { rows: [{ ok, issues: JSON.stringify(issues) }] };
+  });
+}
+
+let acknowledged = 0;
+/** Commits `sale`s of one unit each, one transaction after another, until the page goes away. */
+export function startSales(): void {
+  void (async () => {
+    for (let id = 1; ; id++) {
+      await current().db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO sale VALUES ($1)", [id]);
+        await tx.execute("UPDATE stock SET qty = qty - 1");
+        await tx.execute("INSERT INTO line VALUES ($1, $1)", [id]);
+      });
+      acknowledged = id;
+    }
+  })();
+}
+/** The last sale whose commit was acknowledged. */
+export const acknowledgedSales = (): number => acknowledged;
+
 export async function close(): Promise<Outcome> {
   return timed(async () => {
     await current().db.close();
@@ -196,35 +280,64 @@ export async function wipe(name: string): Promise<void> {
 }
 
 /**
- * Records when this page's MessagePorts receive anything (owner replies, `alive`), so a test can
- * read the longest silence a waiting client sees. Install before `open()`.
+ * Records when this page's ports receive anything (owner replies, `alive`, the broker's messages),
+ * so a test can read the longest silence a waiting client sees. A port is a MessagePort, or without
+ * a broker a BroadcastChannel whose frames carry the message. Install before `open()`.
  */
-const heard: number[] = [];
+const heard: Array<{ at: number; t: unknown }> = [];
 export function recordPortMessages(): void {
-  const descriptor = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
+  recordMessages(MessagePort.prototype, (data) => data);
+  recordMessages(BroadcastChannel.prototype, (data) => (data as { message?: unknown }).message);
+}
+
+type Receiver = MessagePort | BroadcastChannel;
+function recordMessages(prototype: Receiver, messageOf: (data: unknown) => unknown): void {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "onmessage");
   // Accessors taken off the prototype and called with an explicit receiver below.
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const get = descriptor?.get as ((this: MessagePort) => unknown) | undefined;
+  const get = descriptor?.get as ((this: Receiver) => unknown) | undefined;
   // eslint-disable-next-line @typescript-eslint/unbound-method
-  const set = descriptor?.set as ((this: MessagePort, value: unknown) => void) | undefined;
+  const set = descriptor?.set as ((this: Receiver, value: unknown) => void) | undefined;
   if (get === undefined || set === undefined) return;
-  Object.defineProperty(MessagePort.prototype, "onmessage", {
+  Object.defineProperty(prototype, "onmessage", {
     configurable: true,
-    get(this: MessagePort) {
+    get(this: Receiver) {
       return get.call(this);
     },
-    set(this: MessagePort, handler: ((event: MessageEvent) => void) | null) {
+    set(this: Receiver, handler: ((event: MessageEvent) => void) | null) {
       set.call(
         this,
         handler === null
           ? null
           : (event: MessageEvent) => {
-              heard.push(performance.now());
+              const message = messageOf(event.data) as { t?: unknown } | null | undefined;
+              if (message !== undefined) heard.push({ at: performance.now(), t: message?.t });
               handler.call(this, event);
             },
       );
     },
   });
+}
+
+/** Forgets the messages recorded so far, so that `wakeMs` reads what comes after. */
+export function forgetPortMessages(): void {
+  heard.length = 0;
+}
+
+/**
+ * How this page waited for a new owner. `wakeMs`: from the broker's `registered` (the owner serves)
+ * to the port to that owner, which the broker sends when this page asks for it again; null if no
+ * `registered` was heard before the port, so nothing woke the page. `unreachable`: the broker said
+ * so first, that a new owner is starting, and the page waits on a timer rather than for the lock.
+ */
+export function wakeUp(): { wakeMs: number | null; unreachable: boolean } {
+  const first = (t: string) => heard.find((message) => message.t === t)?.at ?? Infinity;
+  const port = first("port");
+  const registered = first("registered");
+  return {
+    wakeMs: registered < port && port !== Infinity ? Math.round(port - registered) : null,
+    unreachable: first("unreachable") < port,
+  };
 }
 
 /** Runs `sql` and reports its time and the longest gap between port messages meanwhile. */
@@ -235,14 +348,18 @@ export async function silenceDuring(
   const start = performance.now();
   heard.length = 0;
   const outcome = await query(sql);
-  const times = [start, ...heard.filter((t) => t >= start), performance.now()];
+  const times = [
+    start,
+    ...heard.map((message) => message.at).filter((t) => t >= start),
+    performance.now(),
+  ];
   let maxGapMs = 0;
   for (let i = 1; i < times.length; i++)
     maxGapMs = Math.max(maxGapMs, (times[i] ?? 0) - (times[i - 1] ?? 0));
   return { ...outcome, maxGapMs: Math.round(maxGapMs), startedAt, endedAt: Date.now() };
 }
 
-/** One `SELECT 1 AS one` probe, in epoch milliseconds so another page can compare. `end` null: unsettled. */
+/** One probe, in epoch milliseconds so another page can compare. `end` null: unsettled. */
 export interface Probe {
   start: number;
   end: number | null;
@@ -250,20 +367,24 @@ export interface Probe {
   error?: string;
 }
 
-/** Sends `SELECT 1 AS one` every `everyMs` until `stopProbes`. */
+/** Sends `sql` (its answer: `rows`) every `everyMs` until `stopProbes`. */
 let probing: { stop: boolean; probes: Probe[]; inFlight: Promise<unknown> | null } | null = null;
-export function startProbes(everyMs: number): void {
+export function startProbes(
+  everyMs: number,
+  sql = "SELECT 1 AS one",
+  rows: readonly unknown[] = [{ one: 1 }],
+): void {
   const state: NonNullable<typeof probing> = { stop: false, probes: [], inFlight: null };
   probing = state;
   void (async () => {
     while (!state.stop) {
       const probe: Probe = { start: Date.now(), end: null, ok: false };
       state.probes.push(probe);
-      const running = query("SELECT 1 AS one");
+      const running = query(sql);
       state.inFlight = running;
       const outcome = await running;
       probe.end = Date.now();
-      probe.ok = outcome.ok && JSON.stringify(outcome.rows) === JSON.stringify([{ one: 1 }]);
+      probe.ok = outcome.ok && JSON.stringify(outcome.rows) === JSON.stringify(rows);
       if (!probe.ok)
         probe.error = outcome.ok ? JSON.stringify(outcome.rows) : (outcome.error ?? "error");
       await new Promise((resolve) => setTimeout(resolve, everyMs));
@@ -292,4 +413,38 @@ export function hangOwner(ms: number): void {
 
 export async function locks() {
   return navigator.locks.query();
+}
+
+/** Live queries opened by `openLive`, in order. */
+const lives: Array<ReturnType<MinnowDatabaseClient["liveQuery"]>> = [];
+/** Opens `count` live queries on `sql` in one task: more than one request window at once. */
+export function openLive(count: number, sql: string): void {
+  for (let i = 0; i < count; i++) {
+    const store = current().db.liveQuery(sql);
+    store.subscribe(() => undefined);
+    lives.push(store);
+  }
+}
+
+/**
+ * Waits up to `ms` until every live query's rows are `rows` (as JSON), and counts each status with
+ * its error's message. A live query in another state counts by that state.
+ */
+export async function liveStates(rows: string, ms: number): Promise<Record<string, number>> {
+  const deadline = performance.now() + ms;
+  for (;;) {
+    const states: Record<string, number> = {};
+    for (const store of lives) {
+      const snapshot = store.getSnapshot();
+      const state =
+        snapshot.status === "error"
+          ? `error: ${String(snapshot.error)}`
+          : JSON.stringify(snapshot.rows) === rows
+            ? "current"
+            : snapshot.status;
+      states[state] = (states[state] ?? 0) + 1;
+    }
+    if (states.current === lives.length || performance.now() > deadline) return states;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }

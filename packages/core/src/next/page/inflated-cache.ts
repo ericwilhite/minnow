@@ -1,5 +1,5 @@
 /**
- * The inflated-page cache (ruling R15.5): gzip pages kept inflated (still page-encoded, never
+ * The inflated-page cache: gzip pages kept inflated (still page-encoded, never
  * decoded), so a page inflates once per cache residency instead of once per load. The space's
  * cache holds the stored (gzip) blobs; this one holds what they inflate to, keyed by the same
  * blob. It is a `BlobCache` of bytes (format/blob-cache.ts) and follows its accounting: a pinned

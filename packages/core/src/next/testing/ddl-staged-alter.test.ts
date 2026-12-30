@@ -189,7 +189,8 @@ for (const timing of ["before", "after"] as const)
         ),
         {
           seed,
-          numRuns: 12,
+          // The 12 pinned states, which each seed's reach needs, then 12 drawn ones.
+          numRuns: 24,
           examples: [true, false].flatMap((text) =>
             [true, false].flatMap((missing) =>
               [0, 1, 2].map((position) => [{ text, missing, position, width: 2, fts: text }]),

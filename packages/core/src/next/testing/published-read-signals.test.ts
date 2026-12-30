@@ -1,14 +1,13 @@
 /**
  * A published memtable read cancelled by its caller ends at once with the caller's reason, and its
  * memory with it, whatever its page reader or the caller's other listeners do with the abort
- * event (#84 round 3 review). Law: the pipeline contract (cancellation reaches waits and I/O at
- * once and ends with the caller's reason), main's results, and the lead's rule (no engine
- * listener on a signal code outside the engine also listens on).
+ * event. Law: the pipeline contract (cancellation reaches waits and I/O at once and ends with
+ * the caller's reason; no engine listener on a signal code outside the engine also listens on).
  *
- * - P1: a page reader stopped its read's signal and borrowed through a scoped grant with it while
+ * - A page reader stopped its read's signal and borrowed through a scoped grant with it while
  *   the grant's governor was full: the read stayed pending, 2,623,240 B charged, until another
  *   holder repaid. Its signal was the read's owned signal; it now gets a target of its own.
- * - P2: a caller listener that released the snapshot or closed the memo ended the read with a
+ * - A caller listener that released the snapshot or closed the memo ended the read with a
  *   default AbortError; a reader that failed after the abort replaced the caller's reason.
  *
  * Generated: memo or not, what the reader does (borrows through a blocked scoped grant, waits for
@@ -46,7 +45,7 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
   primitive: fc.boolean(),
 });
 
-/** The review's cases: the blocked loan with and without the memo, and its reason races. */
+/** Pinned cases: the blocked loan with and without the memo, and its reason races. */
 const PINNED: Array<[Case]> = [
   [{ memo: true, reader: "borrow", listener: "stop", primitive: false }],
   [{ memo: false, reader: "borrow", listener: "stop", primitive: false }],

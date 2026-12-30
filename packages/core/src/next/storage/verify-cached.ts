@@ -1,5 +1,5 @@
 /**
- * A test-build guard for the cache's trust in its bytes (review B2-p2e #2). The extent space and
+ * A test-build guard for the cache's trust in its bytes. The extent space and
  * the readers above it treat cached, verified bytes as immutable: a page is validated once per
  * cache residency, and a lease hands out the cache's own arrays. Nothing enforces that in
  * production (it costs a hash per release). With `MINNOW_VERIFY_CACHED_BYTES=1` in the

@@ -1,4 +1,7 @@
-/** Shared decode progress ends before a merge range lends its pages downstream. */
+/**
+ * Shared decode progress ends before a merge range lends its pages downstream. ICU text is the
+ * type compare mode decodes; JSONB and arrays compare as stored.
+ */
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
@@ -9,14 +12,18 @@ import type { Operator } from "./pipeline.js";
 import { Charge, Pool } from "./spill-pool.js";
 import { SemanticStep } from "./semantic-step.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
+const TEXT: PhysicalType = { kind: "text" };
+/** A key compared by its decoded strings, as when an ICU collation's ranks do not fit. */
+const icu = (column: number) => ({
+  column,
+  direction: "asc" as const,
+  nulls: "last" as const,
+  collation: "en-US",
+});
+
 it("merges four charged semantic runs and lends the shared pair to its consumer", async () => {
-  const types: PhysicalType[] = Array.from({ length: 16 }, () => ({ kind: "json", binary: true }));
-  const keys = types.map((_, column) => ({
-    column,
-    direction: "asc" as const,
-    nulls: "last" as const,
-    collation: null,
-  }));
+  const types: PhysicalType[] = Array.from({ length: 16 }, () => TEXT);
+  const keys = types.map((_, column) => icu(column));
   const governor = new Governor(16 << 20),
     spill = new MemorySpillService(),
     signal = new AbortController();
@@ -56,11 +63,18 @@ it("merges four charged semantic runs and lends the shared pair to its consumer"
   };
   const sort = new SortOperator(
     { types, keys, offset: 0, limit: null, withTies: false },
-    { grant, spill, queryId: 517, signal: signal.signal, semanticStep: step },
+    {
+      grant,
+      spill,
+      queryId: 517,
+      signal: signal.signal,
+      semanticStep: step,
+      valueComparison: true,
+    },
     consumer,
   );
   const data = [3, 1, 2, 0].map((n) =>
-    types.map((_, i) => (i === 15 ? String(n) : JSON.stringify("汉".repeat(1365)))),
+    types.map((_, i) => (i === 15 ? String(n) : "汉".repeat(16_000))),
   );
   const pg = new PGlite();
   try {
@@ -68,12 +82,12 @@ it("merges four charged semantic runs and lends the shared pair to its consumer"
     const names = types.map((_, i) => "k" + String(i));
     let param = 0;
     const values = data.map(
-      (row) => "(" + row.map(() => "$" + String(++param) + "::jsonb").join(",") + ")",
+      (row) => "(" + row.map(() => "$" + String(++param) + "::text").join(",") + ")",
     );
     const expected = (
       await pg.query<Record<string, string>>(
         "SELECT " +
-          names.map((n) => n + "::text").join(",") +
+          names.join(",") +
           " FROM(VALUES" +
           values.join(",") +
           ")t(" +
@@ -110,13 +124,8 @@ it("merges four charged semantic runs and lends the shared pair to its consumer"
 }, 60000);
 
 it("retires resident semantic caches before delivery but preserves its admitted minimum", async () => {
-  const types: PhysicalType[] = Array.from({ length: 3 }, () => ({ kind: "json", binary: true }));
-  const keys = types.map((_, column) => ({
-    column,
-    direction: "asc" as const,
-    nulls: "last" as const,
-    collation: null,
-  }));
+  const types: PhysicalType[] = Array.from({ length: 3 }, () => TEXT);
+  const keys = types.map((_, column) => icu(column));
   const governor = new Governor(32 << 20),
     spill = new MemorySpillService();
   const minimum = sortMinimumBytes(types) + (1 << 20);
@@ -146,13 +155,20 @@ it("retires resident semantic caches before delivery but preserves its admitted 
   };
   const sort = new SortOperator(
     { types, keys, offset: 0, limit: null, withTies: false },
-    { grant, spill, queryId: 518, signal: signal.signal, semanticStep: step },
+    {
+      grant,
+      spill,
+      queryId: 518,
+      signal: signal.signal,
+      semanticStep: step,
+      valueComparison: true,
+    },
     consumer,
   );
   try {
     for (const batch of batchesOf(
       types,
-      [3, 1, 2, 0].map((n) => types.map(() => JSON.stringify({ x: "a".repeat(256), n }))),
+      [3, 1, 2, 0].map((n) => types.map(() => "a".repeat(256) + String(n))),
     ))
       if (sort.push(batch) === "blocked") await sort.ready();
     await sort.finish();

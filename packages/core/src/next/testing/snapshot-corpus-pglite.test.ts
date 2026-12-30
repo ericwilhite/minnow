@@ -1,20 +1,17 @@
 /**
- * Every statement of a seeded corpus takes its transaction's snapshot in next/ exactly when it does
+ * Every statement of a seeded corpus takes its transaction's snapshot in Minnow exactly when it does
  * in PostgreSQL, except where PostgreSQL rejects the text before taking one (divergence
  * `syntax-error-snapshot`, testing/divergences.ts).
  *
- * Why: #59 first decided a failed statement's snapshot from token rules meant to tell where
- * PostgreSQL's raw parser rejects text. Neon's review found a dozen rule groups that reject valid
- * PostgreSQL, and a corpus whose space-joined mutations could not show them. The rules are gone
- * (lead ruling 2026-11-23): a statement that lowers decides by its planned kind, and one that
- * fails to lower counts as raw-parsed and decides by its first words (lower/snapshot-rule.ts).
- * This differential compares the decision itself, through the 25001 probe, on both engines, for
- * every statement of the corpus, whatever next/ does with it.
+ * Why: a statement that lowers decides by its planned kind, and one that fails to lower counts as
+ * raw-parsed and decides by its first words (lower/snapshot-rule.ts), rather than trying to mimic
+ * PostgreSQL's raw parser with token rules. This differential compares the decision itself,
+ * through the 25001 probe, on Minnow and PostgreSQL for every statement of the corpus.
  *
  * Law: PostgreSQL 18 (PGlite), extended protocol (`pg.query`, one statement per request, as
- * next/'s requests are). After `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SAVEPOINT s;
+ * Minnow's requests are). After `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SAVEPOINT s;
  * <statement>; ROLLBACK TO s; RELEASE s`, changing the isolation level is refused with 25001
- * exactly when the statement took the snapshot. Where they differ, next/ must have taken one and
+ * exactly when the statement took the snapshot. Where they differ, Minnow must have taken one and
  * PostgreSQL must have rejected the text before its snapshot: its raw parse fails (`SELECT 1/0;\n
  * <statement>` through the simple protocol fails with anything but 22012, since exec_simple_query
  * raw-parses the whole string first), or it holds several statements (42601, "cannot insert
@@ -55,7 +52,7 @@ const SETUP = [
 /**
  * Whether the probe cannot run `sql` inside its own transaction: transaction control that ends
  * or nests it. The test's own reading of the first tokens (grammar-corpus.ts `tokens`), not
- * next/'s: PREPARE TRANSACTION is told from a statement named `transaction` by its third token
+ * Minnow's: PREPARE TRANSACTION is told from a statement named `transaction` by its third token
  * (a string constant), as gram.y does.
  */
 function probeBreaking(sql: string): boolean {
@@ -81,7 +78,7 @@ type Run = (sql: string) => Promise<{ state: string; message: string }>;
 let pg: PGlite;
 let postgres: Run;
 let next: Run;
-/** An extended-protocol Parse of the statement alone (PostgreSQL) and next/'s prepare request. */
+/** An extended-protocol Parse of the statement alone (PostgreSQL) and Minnow's prepare request. */
 let postgresPrepare: Run;
 let nextPrepare: Run;
 let close: () => Promise<void>;
@@ -89,8 +86,9 @@ let statements = 0;
 
 /**
  * PGlite 0.5.5 faults after about 1,470 errors in one instance ("function signature mismatch",
- * then 54001 on every statement): a fresh instance every 100 statements (each probe can raise
- * several), and a probe PGlite faulted in runs again once on a fresh instance.
+ * then 54001 on every statement): restart every 200 statements (a statement's probes raise at
+ * most five errors, so 1,000), and any probe PGlite faults in retries once on a fresh
+ * instance.
  */
 async function freshPostgres(): Promise<void> {
   await pg.close().catch(() => undefined);
@@ -162,7 +160,7 @@ async function postgresRawParses(sql: string): Promise<boolean> {
   }
 }
 
-/** The statements one interaction plan over next/ sends, recorded at the driver. */
+/** The statements one interaction plan over Minnow sends, recorded at the driver. */
 async function simulatorStatements(seed: number): Promise<CorpusSource> {
   const recorded: string[] = [];
   const driver = await createNextDriver({ transactionIdleTimeoutMs: 2000 });
@@ -190,7 +188,7 @@ async function simulatorStatements(seed: number): Promise<CorpusSource> {
     constraints: true,
     schemaChanges: true,
   });
-  // Only the text matters here: a plan an open finding stops still recorded what it sent.
+  // Only the text matters here: an aborted plan still recorded what it sent.
   await runInteractionPlan(plan, recording).catch(() => undefined);
   return { name: "interaction simulator", statements: [...new Set(recorded)] };
 }
@@ -320,7 +318,7 @@ for (const seed of seedsFor("next-snapshot-corpus", [0x6701, 0x6702]))
         reach.reach("transaction control, not probed");
         continue;
       }
-      if (++statements % 100 === 0) await freshPostgres();
+      if (++statements % 200 === 0) await freshPostgres();
       probed++;
       let before: boolean | null = null;
       // Rejected before PostgreSQL's snapshot: several statements, or a raw parse that fails.

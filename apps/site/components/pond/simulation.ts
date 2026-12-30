@@ -55,7 +55,7 @@ export interface Fish {
   wake: number;
 }
 
-export interface Ripple {
+interface Ripple {
   x: number;
   y: number;
   r: number;
@@ -63,7 +63,7 @@ export interface Ripple {
   life: number;
   span: number;
 }
-export interface Bubble {
+interface Bubble {
   x: number;
   y: number;
   r: number;

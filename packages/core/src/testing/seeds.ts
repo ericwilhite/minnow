@@ -19,7 +19,7 @@
  *
  * Set `MINNOW_SEED` to replay one specific seed:
  *
- *     MINNOW_SEED=123456 npx vitest run packages/core/src/engine/sql-conformance.test.ts
+ *     MINNOW_SEED=123456 pnpm exec vitest run packages/core/src/testing/interaction-simulator.test.ts
  */
 import regressions from "../../regression-seeds.json" with { type: "json" };
 
@@ -27,8 +27,8 @@ const registry = regressions as { readonly suites: Record<string, readonly numbe
 
 /**
  * The seeded RNG every generative suite draws from. One implementation, so a seed recorded by one
- * suite replays the same stream anywhere. Published modules cannot import this file — it is
- * excluded from the tarball — so `testing/simulator.ts` carries its own stream-identical copy.
+ * suite replays the same stream anywhere. Browser-bundled `testing/interaction-simulator.ts`
+ * carries a stream-identical copy so it does not import Node/JSON seed files.
  */
 export function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
@@ -68,4 +68,31 @@ export function seedsFor(suite: string, defaults: readonly number[]): number[] {
  */
 export function committedSeeds(suite: string, defaults: readonly number[]): number[] {
   return [...new Set([...defaults, ...(registry.suites[suite] ?? [])])];
+}
+
+/**
+ * Options for a seeded fast-check property that also carries pinned `examples`:
+ * - On the first seed of `seeds`, runs every pinned example once plus `randomRuns` drawn from
+ *   `seed` (`numRuns: examples.length + randomRuns`), so examples never displace or drop random
+ *   draws.
+ * - On later seeds of the same campaign, omits `examples` and draws `randomRuns` from `seed`
+ *   (fast-check draws the identical random stream with or without `examples`).
+ */
+export function seededExamples<T>(
+  seed: number,
+  seeds: readonly number[],
+  randomRuns: number,
+  examples: readonly T[],
+): { readonly seed: number; readonly numRuns: number; readonly examples?: T[] } {
+  if (!Number.isInteger(randomRuns) || randomRuns < 1) {
+    throw new RangeError(`randomRuns must be a positive integer, got ${String(randomRuns)}`);
+  }
+  if (seed === seeds[0]) {
+    return {
+      seed,
+      numRuns: examples.length + randomRuns,
+      examples: [...examples],
+    };
+  }
+  return { seed, numRuns: randomRuns };
 }

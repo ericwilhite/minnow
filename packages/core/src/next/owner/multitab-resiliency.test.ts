@@ -1,8 +1,9 @@
 /**
  * Multi-tab failover, hung-owner recovery, exactly-once DML retention, liveness ordering,
- * and reconnection-storm wakeup tests (Wave 4 Lane 2).
+ * and reconnection-storm wakeup tests.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sleep } from "../async.test-support.js";
 import { Broker } from "./broker.js";
 import { ProtocolClient } from "./client.js";
 import { callResult } from "./client-call.js";
@@ -13,6 +14,8 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   clientLockName,
   hostLockName,
+  ownerAliveLockName,
+  skewChannelName,
   type BrokerMessage,
   type HostContext,
 } from "./election.js";
@@ -25,14 +28,13 @@ import {
   type OwnerMessage,
   type StepDown,
 } from "./protocol.js";
-import { watchLock, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import type { WebLockManager } from "../web-locks.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const pageContext = (): HostContext => ({
   kind: "page",
@@ -268,12 +270,15 @@ function makeMockOwner(
     readonly hung?: { value: boolean };
     readonly onRequest?: (msg: ClientMessage) => void;
     readonly onTerminate?: () => void;
+    /** How long after `terminate()` the browser frees the worker's locks and ports. */
+    readonly releaseDelayMs?: number;
   },
 ) {
   return (init: {
     database: string;
     clientPort: MessagePort;
     brokerPort: MessagePort | null;
+    settings: Record<string, unknown>;
   }): OwnerHandle => {
     const workerLocks = registry.context();
     const ports: MessagePort[] = [];
@@ -331,6 +336,11 @@ function makeMockOwner(
     };
 
     const ready = new Promise<string>((resolve) => {
+      // As a real owner: its own lock first, by which the page knows who takes the host lock.
+      void workerLocks.request(
+        ownerAliveLockName(init.database, init.settings.ownerId as string),
+        () => new Promise<void>(() => undefined),
+      );
       void workerLocks.request(hostLockName(init.database), { steal: true }, () => {
         servePort(init.clientPort);
         if (init.brokerPort !== null) {
@@ -363,11 +373,15 @@ function makeMockOwner(
       if (dead) return;
       dead = true;
       options.onTerminate?.();
-      for (const port of ports) port.close();
-      init.brokerPort?.close();
-      releaseHost();
-      workerLocks.kill();
-      resolveStopped("pagehide");
+      const free = () => {
+        for (const port of ports) port.close();
+        init.brokerPort?.close();
+        releaseHost();
+        workerLocks.kill();
+        resolveStopped("pagehide");
+      };
+      if (options.releaseDelayMs === undefined) free();
+      else setTimeout(free, options.releaseDelayMs);
     };
 
     cleanups.push(terminate);
@@ -385,7 +399,7 @@ function makeMockOwner(
   };
 }
 
-describe("Target 1 (P0): self-hosted hung owner worker is terminated and replaced", () => {
+describe("self-hosted hung owner worker is terminated and replaced", () => {
   it("terminates its own hung hosted worker on SILENT_PROBES_LIMIT, frees hostLock, and recovers both tabs", async () => {
     const registry = new TestLockRegistry();
     const broker = new Broker(registry.context());
@@ -406,6 +420,7 @@ describe("Target 1 (P0): self-hosted hung owner worker is terminated and replace
       database: string;
       clientPort: MessagePort;
       brokerPort: MessagePort | null;
+      settings: Record<string, unknown>;
     }) => {
       spawned++;
       const id = `owner-${String(spawned)}`;
@@ -479,9 +494,98 @@ describe("Target 1 (P0): self-hosted hung owner worker is terminated and replace
   });
 });
 
-describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.5 s", () => {
-  it("at production timings, fails cleanly around 13.5 s with at most 1 dead-owner handshake probe", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+describe("a terminated hung worker that the browser frees late", () => {
+  // Silence is proven after about 1.5 s (pings of 150 ms, backing off), past the 1 s give-up.
+  const timings = { silenceDeadlineMs: 150, handshakeTimeoutMs: 100, unresponsiveAfterMs: 1_000 };
+
+  const twoTabs = async (database: string, releaseDelayMs: number) => {
+    const registry = new TestLockRegistry();
+    const broker = new Broker(registry.context());
+    const openBroker = () => {
+      const ch = new MessageChannel();
+      broker.accept(ch.port1);
+      cleanups.push(() => {
+        ch.port1.close();
+        ch.port2.close();
+      });
+      return ch.port2;
+    };
+    const hung = { value: false };
+    const terminatedAt: number[] = [];
+    let spawned = 0;
+    const startOwner = (init: Parameters<ReturnType<typeof makeMockOwner>>[0]) => {
+      spawned++;
+      return makeMockOwner(registry, {
+        id: `owner-${String(spawned)}`,
+        epoch: spawned,
+        ...(spawned === 1
+          ? { hung, releaseDelayMs, onTerminate: () => terminatedAt.push(Date.now()) }
+          : {}),
+      })(init);
+    };
+    const tab = async (hosts: boolean) => {
+      const client = new ProtocolClient();
+      const connector = new OwnerConnector({
+        database,
+        client,
+        locks: registry.context(),
+        openBroker,
+        startOwner: hosts ? startOwner : null,
+        context: pageContext,
+        ...timings,
+      });
+      cleanups.push(() => connector.close());
+      await connector.start();
+      return client;
+    };
+    const a = await tab(true);
+    const b = await tab(false);
+    expect([a.ownerId, b.ownerId]).toEqual(["owner-1", "owner-1"]);
+    hung.value = true;
+    const outcomes = Promise.all(
+      [a, b].map((client) =>
+        client.query("SELECT 1").then(
+          () => client.ownerId,
+          (error: unknown) => error,
+        ),
+      ),
+    );
+    return { outcomes, terminatedAt, spawned: () => spawned };
+  };
+
+  it("keeps every tab's requests waiting for the successor instead of failing them", async () => {
+    // Freed after more than one whole give-up: WebKit took more than 10 s in some runs.
+    const { outcomes, terminatedAt, spawned } = await twoTabs("freed-late", 1_400);
+    const heard: unknown[] = [];
+    const channel = new BroadcastChannel(skewChannelName("freed-late"));
+    cleanups.push(() => {
+      channel.close();
+    });
+    channel.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
+    expect(await outcomes).toEqual(["owner-2", "owner-2"]);
+    // The words of 1.0.0, which every later build still says.
+    expect(heard).toContainEqual({ t: "terminated", ownerId: "owner-1" });
+    expect(terminatedAt).toHaveLength(1);
+    expect(spawned()).toBe(2);
+  });
+
+  it("still fails every tab's requests two give-ups after the termination when it is never freed", async () => {
+    const { outcomes, terminatedAt } = await twoTabs("never-freed", 30_000);
+    const errors = await outcomes;
+    const waited = Date.now() - (terminatedAt[0] ?? 0);
+    for (const error of errors) expect(error).toBeInstanceOf(OwnerUnreachableError);
+    expect(waited).toBeGreaterThanOrEqual(2 * timings.unresponsiveAfterMs - 50);
+    expect(waited).toBeLessThan(5_000);
+  });
+});
+
+describe("hung remote owner is bounded to 10-15 s instead of ~45.5 s", () => {
+  it.each([
+    ["the wall clock runs on", 0],
+    ["the wall clock is set back an hour", -3_600_000],
+    ["the wall clock is set forward an hour", 3_600_000],
+  ])("fails around 13.5 s after 1 dead-owner handshake while %s", async (_name, jumpMs) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {
       const registry = new TestLockRegistry();
       const ownerCtx = registry.context();
@@ -549,7 +653,7 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
 
       // Remote owner hangs now.
       hung = true;
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       const result = {
         settledAt: null as number | null,
         handshakesAtSettle: null as number | null,
@@ -569,13 +673,15 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
         })
         .promise.catch((error: unknown) => {
           result.caught = error;
-          result.settledAt = Date.now();
+          result.settledAt = performance.now();
           result.handshakesAtSettle = handshakesAfterHang;
           result.brokerConnectsAtSettle = brokerConnects;
         });
 
       // Advance 15_000 ms (the upper bound of the 10-15 s F9 target).
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.setSystemTime(Date.now() + jumpMs);
+      await vi.advanceTimersByTimeAsync(14_000);
       await Promise.race([read, Promise.resolve()]);
 
       expect(result.caught).toBeInstanceOf(OwnerUnreachableError);
@@ -605,7 +711,7 @@ describe("Target 2 (P0): hung remote owner is bounded to 10-15 s instead of ~45.
   });
 });
 
-describe("Target 3 (P1): db.execute() passes mutation: true for exactly-once ledger retention on giveUp()", () => {
+describe("db.execute() passes mutation: true for exactly-once ledger retention on giveUp()", () => {
   it("emits OutcomeUnknownError and retains pending.seq on giveUp() for sent db.execute() DML", async () => {
     const ch = syncChannel();
     let mute = false;
@@ -666,7 +772,7 @@ describe("Target 3 (P1): db.execute() passes mutation: true for exactly-once led
   });
 });
 
-describe("Target 4 (P1): liveness lock is awaited before BEGIN/cursor and actual live flag is sent", () => {
+describe("liveness lock is awaited before BEGIN/cursor and actual live flag is sent", () => {
   it("awaits liveness lock before posting BEGIN/cursor, sends live: true, and frees writer slot immediately on crash", async () => {
     const registry = new TestLockRegistry();
     const broker = new Broker(registry.context());
@@ -807,9 +913,9 @@ describe("Target 4 (P1): liveness lock is awaited before BEGIN/cursor and actual
   });
 });
 
-describe("Target 5 (P1): 3+ tab reconnection storm wakes immediately on registered during settleSkew", () => {
+describe("3+ tab reconnection storm wakes immediately on registered during settleSkew", () => {
   it("wakes waiting tabs immediately when registered arrives during the 200 ms skew window instead of sleeping 1.2 s", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     try {
       const registry = new TestLockRegistry();
       let brokerPort: MessagePort | null = null;
@@ -843,6 +949,13 @@ describe("Target 5 (P1): 3+ tab reconnection storm wakes immediately on register
         return ch.port2;
       };
 
+      // Tab B holds the host lock from before its registration.
+      await new Promise<void>((resolve) => {
+        void registry.context().request(hostLockName("storm-db"), {}, () => {
+          resolve();
+          return new Promise(() => undefined);
+        });
+      });
       const clientC = new ProtocolClient();
       const connC = new OwnerConnector({
         database: "storm-db",

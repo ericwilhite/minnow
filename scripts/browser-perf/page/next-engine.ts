@@ -1,17 +1,16 @@
 /**
- * The `minnow` engine as the 1.0 rebuild: the cutover's client entry (`owner/entries/client`)
- * electing and starting `next-worker.ts`, coordinated through `next-broker.ts` (SharedWorker)
+ * The `minnow` engine: the package's client entry (`owner/entries/client`) electing and starting `next-worker.ts`, coordinated through `next-broker.ts` (SharedWorker)
  * so cross-tab and multi-connection point cells reach the single owner. Loads use native
  * columnar `db.insert(table, { columns })`.
  */
 import {
-  connectNativeWorkerClient,
+  connectWorkerClient,
   type MinnowDatabaseClient,
   type Param,
   type Result,
 } from "../../../packages/core/src/next/owner/entries/client.ts";
 import { deleteDatabase } from "../../../packages/core/src/next/owner/entries/storage/auto.ts";
-import type { WebLockManager } from "../../../packages/core/src/next/owner/web-locks.ts";
+import type { WebLockManager } from "../../../packages/core/src/next/web-locks.ts";
 import { NEXT_MEMORY_LIMIT_BYTES, type MinnowVariant } from "../catalogue.ts";
 import type { OpenRequest } from "../protocol.ts";
 import type { Engine } from "./app.ts";
@@ -47,7 +46,7 @@ function nextResultView(result: Pick<Result, "columns" | "values" | "rowCount">)
 }
 
 export async function openNext(
-  variant: Exclude<MinnowVariant, "legacy">,
+  variant: MinnowVariant,
   request: OpenRequest,
   reportWorkerFault: (message: string) => void,
   watchWorker: (worker: Worker) => void,
@@ -87,7 +86,7 @@ export async function openNext(
 
   try {
     for (let index = 0; index < connections; index++) {
-      const client: MinnowDatabaseClient = connectNativeWorkerClient({
+      const client: MinnowDatabaseClient = connectWorkerClient({
         database: name,
         locks: navigator.locks as unknown as WebLockManager,
         openBroker,

@@ -1,8 +1,8 @@
-/** Snapshot transitions only; B6 owns decoder/facade binding, refresh and subscription lifetime. */
-import type { ByteBudget } from "../storage/extents.js";
-import { MemoryAdmissionError } from "../memory-values.js";
+/** Snapshot transitions only; the live store owns decoder/facade binding, refresh and subscription lifetime. */
+import { reportListenerError } from "../report-error.js";
+import { liveRefusal, type LiveBudget } from "./rows.js";
 
-export type NativeLiveSnapshot<R> =
+export type LiveSnapshot<R> =
   | { readonly status: "loading"; readonly rows: readonly R[] }
   | {
       readonly status: "ready";
@@ -21,28 +21,21 @@ const STATE_BYTES = 512,
 const LOADING = Object.freeze({ status: "loading" as const, rows: Object.freeze([]) });
 
 /** Stable external-store snapshots with one retained state, never a snapshot/event queue. */
-export class NativeLiveState<R> {
+export class LiveState<R> {
   readonly #listeners = new Set<() => void>();
-  #snapshot: NativeLiveSnapshot<R> = LOADING;
+  #snapshot: LiveSnapshot<R> = LOADING;
   #version: number | null = null;
   #closed = false;
-  static create<R>(
-    budget: ByteBudget,
-    onListenerError?: (error: unknown) => void,
-  ): NativeLiveState<R> {
-    if (!budget.allocate(STATE_BYTES))
-      throw new MemoryAdmissionError("live snapshot", STATE_BYTES, 0);
-    return new NativeLiveState<R>(budget, onListenerError);
+  static create<R>(budget: LiveBudget): LiveState<R> {
+    if (!budget.allocate(STATE_BYTES)) throw liveRefusal(budget, "live snapshot", STATE_BYTES);
+    return new LiveState<R>(budget);
   }
-  private constructor(
-    readonly budget: ByteBudget,
-    readonly onListenerError?: (error: unknown) => void,
-  ) {}
-  readonly getSnapshot = (): NativeLiveSnapshot<R> => this.#snapshot;
+  private constructor(readonly budget: LiveBudget) {}
+  readonly getSnapshot = (): LiveSnapshot<R> => this.#snapshot;
   readonly subscribe = (listener: () => void): (() => void) => {
     if (this.#closed) throw new Error("Live state is closed");
     if (!this.budget.allocate(LISTENER_BYTES))
-      throw new MemoryAdmissionError("live listener", LISTENER_BYTES, 0);
+      throw liveRefusal(this.budget, "live listener", LISTENER_BYTES);
     const cell = () => listener();
     this.#listeners.add(cell);
     return () => {
@@ -78,7 +71,7 @@ export class NativeLiveState<R> {
       Object.freeze({ status: "error", rows: this.#snapshot.rows, version: this.#version, error }),
     );
   }
-  #publish(snapshot: NativeLiveSnapshot<R>): void {
+  #publish(snapshot: LiveSnapshot<R>): void {
     this.#snapshot = snapshot;
     // A callback may unsubscribe/re-register. Re-registering cannot extend this turn past its initial registration count.
     const count = this.#listeners.size;
@@ -88,11 +81,7 @@ export class NativeLiveState<R> {
       try {
         listener();
       } catch (error) {
-        try {
-          this.onListenerError?.(error);
-        } catch {
-          /* Consumer isolation. */
-        }
+        reportListenerError(error);
       }
     }
   }

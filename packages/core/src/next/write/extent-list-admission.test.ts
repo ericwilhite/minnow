@@ -1,4 +1,4 @@
-/** R25 review 1: keeper-owned working state is admitted and bounded, including error paths. */
+/** Keeper-owned working state is admitted and bounded, including error paths. */
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";

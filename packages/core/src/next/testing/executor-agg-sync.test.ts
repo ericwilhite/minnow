@@ -1,4 +1,4 @@
-/** R6: an already-cached bounded scalar does not acquire a gratuitous Promise boundary. */
+/** An already-cached bounded scalar does not acquire a gratuitous Promise boundary. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -28,7 +28,7 @@ it.each(seedsFor("next-aggregation-synchronous-minimum", [0xb4a7, 0xb4a8]))(
             const run = (() => {
               try {
                 // Test Promise boundaries independently of host descheduling, like the
-                // existing native-minimum R6 campaign. Production adds no clock starts.
+                // native-minimum campaign. Production adds no clock starts.
                 taskClock.now = () => 0;
                 beginTask();
                 return core.start(prepared, [a, b]);

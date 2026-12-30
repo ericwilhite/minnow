@@ -49,9 +49,7 @@ const TRANSACTION_COMMANDS = {
 } as const;
 
 /**
- * Classifies one compiled statement. TRUNCATE is `TRUNCATE` when compiled under
- * `compileWithDeclaredTypes` (lowering always is); compiled without it, the front end makes it an
- * unfiltered DELETE and keeps no trace of the spelling, so it reports `DELETE`.
+ * Classifies one compiled statement.
  */
 export function classifyStatement(statement: NativeStatement): StatementClass {
   switch (statement.kind) {

@@ -34,7 +34,7 @@
  *   the old charge is returned. That account grows with piece count; temporary pressure unwinds
  *   the provisional writer/leases/output before the owner's cancellable metadata retry waits.
  * - Yields to the event loop (a task, not a microtask) when the shared worker clock is due
- *   (exec/pipeline.ts, ruling R23.5), and stops at a slice boundary when the write path closes.
+ *   (exec/pipeline.ts), and stops at a slice boundary when the write path closes.
  *   Its scratch is owned by the merge (never module-level), so two merges could interleave.
  * - Publishes by root swap under the write path's publish lock (engine.ts), retiring its inputs'
  *   extents; the extent space's two-generation reclaim and the readers' pins keep older views'
@@ -93,6 +93,21 @@ export function mergeWorkingBytes(refs: readonly RunRef[]): number {
   return bytes + (longest > 2048 ? 8 * longest : 0);
 }
 
+/** `mergeWorkingBytes` of `mergeSortedRuns`: each list is one sorted run, one piece open at a time. */
+export function sortedMergeWorkingBytes(lists: ReadonlyArray<readonly RunRef[]>): number {
+  let inputs = 0,
+    longest = 2048;
+  for (const pieces of lists) {
+    let most = 0;
+    for (const ref of pieces) {
+      most = Math.max(most, mergeInputBytes(ref));
+      longest = Math.max(longest, runKeyBytes(ref));
+    }
+    inputs += most;
+  }
+  return MERGE_FIXED_BYTES + inputs + (longest > 2048 ? 8 * longest : 0);
+}
+
 export interface MergePolicy {
   readonly fanIn: number;
   readonly splitBytes: number;
@@ -111,13 +126,31 @@ export const DEFAULT_MERGE_POLICY: MergePolicy = {
 
 /**
  * Sorted runs among `runs[from, to)`, all of one level (see "Levels"): every run but the
- * continuation pieces of a merge output (`RunRef.continues`, review B3-p2b-2 B4). Equal endpoints
+ * continuation pieces of a merge output (`RunRef.continues`). Equal endpoints
  * prove nothing: independent merges of one popular key all have minKey = maxKey.
  */
 export function sortedRuns(runs: readonly RunRef[], from: number, to: number): number {
   let count = 0;
   for (let k = from; k < to; k++) if (need(runs[k]).continues !== true) count += 1;
   return count;
+}
+
+/**
+ * Where `compact()`'s next merge starts in one index's runs (newest first); it ends at the oldest.
+ * Whole sorted runs, at least two of them when there are, and more while they are within `pieces`
+ * runs. A merge that starts inside a sorted run leaves that run's first pieces beside its output, so
+ * an index of more than `pieces` pieces would never become one sorted run.
+ */
+export function compactFrom(runs: readonly RunRef[], pieces: number): number {
+  let from = runs.length,
+    sorted = 0;
+  for (let k = runs.length - 1; k >= 0; k--) {
+    if (need(runs[k]).continues === true) continue;
+    if (sorted >= 2 && runs.length - k > pieces) break;
+    from = k;
+    sorted += 1;
+  }
+  return from;
 }
 
 export interface MergePlan {
@@ -197,7 +230,15 @@ class OwnedCursor implements MergeHead {
     }
   }
   #opened = false;
+  #pendingLoad: Promise<boolean> | null = null;
+  #exhausted = false;
   async load(): Promise<boolean> {
+    if (this.#pendingLoad !== null) {
+      const pending = this.#pendingLoad;
+      this.#pendingLoad = null;
+      return await pending;
+    }
+    if (this.#exhausted) return false;
     if (!this.#opened) {
       await this.#input.open();
       this.#input.pending = false;
@@ -206,6 +247,14 @@ class OwnedCursor implements MergeHead {
     return await this.#input.advance();
   }
   advance(): boolean {
+    if (!this.#opened || this.#exhausted) return false;
+    const next = this.#input.advance();
+    if (next === true) return true;
+    if (next === false) {
+      this.#exhausted = true;
+      return false;
+    }
+    this.#pendingLoad = next;
     return false;
   }
   get bytes(): Uint8Array {
@@ -226,6 +275,9 @@ class OwnedCursor implements MergeHead {
   release(): void {
     if (this.#closed) return;
     this.#closed = true;
+    const pending = this.#pendingLoad;
+    this.#pendingLoad = null;
+    pending?.catch(() => undefined);
     this.#input.close();
     this.budget.free(this.#bytes);
   }
@@ -424,7 +476,7 @@ export interface MergeOutput {
   readonly entriesOut: number;
   readonly cancelled: number;
   readonly bytesWritten: number;
-  /** Task yields taken (R23 slices). */
+  /** Task yields taken (slices). */
   readonly slices: number;
 }
 
@@ -443,6 +495,21 @@ export async function mergeRuns(input: MergeInput): Promise<MergeOutput> {
 export interface SortedMergeInput extends Omit<MergeInput, "readers"> {
   /** Each list is ONE sorted run, continuation pieces in order; borrowed until settlement. */
   readonly runs: ReadonlyArray<readonly RunRef[]>;
+}
+/** `runs` (one index's, newest first) as `mergeSortedRuns` takes them: a list per sorted run. */
+export function sortedRunLists(runs: readonly RunRef[]): RunRef[][] {
+  const lists: RunRef[][] = [];
+  for (const run of runs) {
+    const last = lists[lists.length - 1];
+    if (run.continues === true && last !== undefined) last.push(run);
+    else if (run.continues === true) {
+      // A merge that starts inside a sorted run: its first piece here begins the list.
+      const { continues: _continues, ...first } = run;
+      void _continues;
+      lists.push([first]);
+    } else lists.push([run]);
+  }
+  return lists;
 }
 /** Bounded directory/block work: one current piece per logical input, never resident indexes. */
 class PieceCursor implements MergeHead {
@@ -472,7 +539,7 @@ class PieceCursor implements MergeHead {
     }
   }
   advance(): boolean {
-    return false;
+    return this.#current !== null && this.#current.advance();
   }
   get bytes(): Uint8Array {
     return need(this.#current).bytes;
@@ -526,6 +593,117 @@ export async function mergeSortedRuns(input: SortedMergeInput): Promise<MergeOut
     input.grant.free(control);
   }
 }
+/**
+ * Whether no two of `lists` (each one sorted run, in key order) can hold a common key: their key
+ * ranges do not meet. It says nothing of a key one list holds twice. False for keys stored out of line, whose bounds may be prefixes.
+ */
+export function runsDisjoint(lists: ReadonlyArray<readonly RunRef[]>): boolean {
+  const ranges: Array<{ readonly min: Uint8Array; readonly max: Uint8Array }> = [];
+  for (const pieces of lists) {
+    const first = pieces[0],
+      last = pieces[pieces.length - 1];
+    if (first === undefined || last === undefined) continue;
+    if (pieces.some((run) => (run.encoding ?? 1) !== 1)) return lists.length < 2;
+    ranges.push({ min: first.minKey, max: last.maxKey });
+  }
+  const order = (a: Uint8Array, b: Uint8Array) => compareBytes(a, 0, a.length, b, 0, b.length);
+  ranges.sort((a, b) => order(a.min, b.min));
+  return ranges.every((range, k) => k === 0 || order(need(ranges[k - 1]).max, range.min) < 0);
+}
+
+/**
+ * `runs` (each list is one sorted run) read as one, in (key, row id) order, holding one entry a
+ * run. `advance` moves to the first entry too; `head` is the current one until the next call.
+ */
+export class SortedRuns {
+  readonly #cursors: PieceCursor[] = [];
+  readonly #heap = new Heap();
+  #opened = false;
+  constructor(
+    readonly input: {
+      readonly space: SpaceReader;
+      readonly budget: ByteBudget;
+      readonly runs: ReadonlyArray<readonly RunRef[]>;
+      readonly signal: AbortSignal;
+    },
+  ) {}
+  get head(): Pick<MergeHead, "bytes" | "keyStart" | "keyEnd" | "rowId"> {
+    return need(this.#heap.items[0]);
+  }
+  /** False at the end. */
+  advance(): boolean | Promise<boolean> {
+    const top = this.#heap.items[0];
+    if (!this.#opened) return this.#open();
+    if (top === undefined) return false;
+    if (!top.advance()) return this.#load(top);
+    this.#heap.down();
+    return true;
+  }
+  async #open(): Promise<boolean> {
+    this.#opened = true;
+    const { runs, space, budget, signal } = this.input;
+    for (const [k, pieces] of runs.entries()) {
+      signal.throwIfAborted();
+      const cursor = new PieceCursor(pieces, k, space, budget, signal);
+      this.#cursors.push(cursor);
+      if (await cursor.load()) this.#heap.push(cursor);
+    }
+    return this.#heap.items.length > 0;
+  }
+  async #load(top: MergeHead): Promise<boolean> {
+    this.#heap.pop();
+    if (await top.load()) this.#heap.push(top);
+    return this.#heap.items.length > 0;
+  }
+  close(): void {
+    for (const cursor of this.#cursors) cursor.release();
+  }
+}
+
+/**
+ * The lowest key two entries of `runs` hold (each list is one sorted run), or null: one ordered
+ * pass holding one entry a run. The runs hold no tombstones (an index build's).
+ */
+export async function repeatedKey(input: {
+  readonly space: SpaceReader;
+  readonly budget: ByteBudget;
+  readonly runs: ReadonlyArray<readonly RunRef[]>;
+  /** Called at each slice; it throws to stop the pass. */
+  readonly check: () => void;
+  readonly signal: AbortSignal;
+}): Promise<Uint8Array | null> {
+  const { signal } = input;
+  const entries = new SortedRuns(input);
+  let last: Uint8Array = new Uint8Array(0),
+    length = -1,
+    held = 0;
+  try {
+    for (let read = 1; ; read++) {
+      const next = entries.advance();
+      if (!(next instanceof Promise ? await next : next)) return null;
+      const { bytes, keyStart, keyEnd } = entries.head;
+      if (length >= 0 && compareBytes(last, 0, length, bytes, keyStart, keyEnd) === 0)
+        return last.slice(0, length);
+      length = keyEnd - keyStart;
+      if (length > last.length) {
+        const capacity = Math.max(256, 2 * length);
+        charged(input.budget, capacity);
+        input.budget.free(held);
+        held = capacity;
+        last = new Uint8Array(capacity);
+      }
+      last.set(bytes.subarray(keyStart, keyEnd));
+      if ((read & 255) === 0) {
+        input.check();
+        signal.throwIfAborted();
+        if (taskClock.due()) await yieldTask();
+      }
+    }
+  } finally {
+    entries.close();
+    input.budget.free(held);
+  }
+}
 async function mergeHeads(
   input: Omit<MergeInput, "readers">,
   count: number,
@@ -554,6 +732,9 @@ async function mergeHeads(
   let cancelled = 0;
   let slices = 0;
   const open = (): ExtentBuilder => writer.open(Math.max(64 * 1024, estimate - written + 4096));
+  const checkMerge = () => {
+    if (input.stopped()) throw new MergeAbortedError();
+  };
   let encoder = new RunEncoder(
     (part) => {
       queue.push(part);
@@ -563,6 +744,7 @@ async function mergeHeads(
     false,
     grant,
     overflow ? 2 : 1,
+    true,
   );
   const drain = async (): Promise<void> => {
     if (queue.length === 0) return;
@@ -577,7 +759,7 @@ async function mergeHeads(
     for (const part of parts) encoder.releasePart(part);
   };
   const finishRun = async (): Promise<void> => {
-    const summary = encoder.finish();
+    const summary = await encoder.finishAsync(checkMerge);
     try {
       cancelled += encoder.cancelled;
       encoder.close();
@@ -616,6 +798,11 @@ async function mergeHeads(
   };
   try {
     for (let k = 0; k < count; k++) {
+      if (k > 0 && policy.sliceEntries === null && taskClock.due()) {
+        await yieldTask();
+        slices += 1;
+        if (input.stopped()) throw new MergeAbortedError();
+      }
       signal.throwIfAborted();
       const cursor = make(k, signal);
       cursors.push(cursor);
@@ -638,20 +825,33 @@ async function mergeHeads(
           false,
           grant,
           overflow ? 2 : 1,
+          true,
         );
+        if (policy.sliceEntries === null && taskClock.due()) {
+          await yieldTask();
+          slices += 1;
+          if (input.stopped()) throw new MergeAbortedError();
+          sinceCheck = 0;
+        }
       }
       encoder.add(top.bytes, top.keyStart, top.keyEnd, top.rowId, top.tombstone);
+      if (encoder.hasPendingBloom) {
+        await encoder.drainBloom(checkMerge);
+        slices += 1;
+      }
       entriesIn += 1;
+      let reloaded = false;
       if (top.advance()) heap.down();
       else {
         heap.pop();
+        reloaded = true;
         if (await top.load()) heap.push(top);
       }
       if (queued >= DRAIN_BYTES) await drain();
       sinceCheck += 1;
       const due =
         policy.sliceEntries === null
-          ? sinceCheck >= 256 && taskClock.due()
+          ? (reloaded || sinceCheck >= 256) && taskClock.due()
           : sinceCheck >= policy.sliceEntries;
       if (due) {
         await yieldTask();

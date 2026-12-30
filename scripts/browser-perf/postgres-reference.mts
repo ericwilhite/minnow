@@ -1,8 +1,9 @@
 /** PostgreSQL input and output for the untimed analytics oracle. Never used by measured engines. */
 import { PGlite } from "@electric-sql/pglite";
-import { commerceEntities, generateEntityBatch } from "../../apps/site/bench/benchmark.ts";
-import { STAR_TABLES, analyticsDataset } from "./catalogue.ts";
+import { generateEntityBatch } from "../../apps/site/bench/benchmark.ts";
+import { SMOKE_DATASETS, analyticsDataset } from "./catalogue.ts";
 import { DATASET_COUNTS } from "./dataset-counts.ts";
+import { datasetEntities } from "./entities.ts";
 import { dimensionTables, wideBatch, wideSpec } from "./page/wide-data.ts";
 import { starTypes } from "./star-types.ts";
 
@@ -34,7 +35,7 @@ async function copy(pg: PGlite, table: string, columns: ReadonlyArray<readonly I
 
 export async function openPostgresReference(id: string): Promise<PGlite> {
   const counts = DATASET_COUNTS[id];
-  if ((id !== "W50K" && id !== "S01") || counts === undefined)
+  if (!SMOKE_DATASETS.includes(id) || counts === undefined)
     throw new Error(`${id}: PostgreSQL reference scale not qualified`);
   const dataset = analyticsDataset(id);
 
@@ -79,7 +80,7 @@ export async function openPostgresReference(id: string): Promise<PGlite> {
         ]);
       }
     } else {
-      for (const entity of commerceEntities.filter(({ name }) => STAR_TABLES.includes(name))) {
+      for (const entity of datasetEntities(dataset.kind)) {
         const types = starTypes(entity, dataset.scale);
         const columns = entity.columns.map(({ name }, i) => {
           const type = types[i]?.next;

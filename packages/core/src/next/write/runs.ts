@@ -1,7 +1,7 @@
 /**
  * Persisted key-index runs (format/manifest.ts `RunRef`; access/key-index.ts "Structure"):
  * sorted `(key, rowId, put | tombstone)` entries, written once, read through the extent space's
- * verified cache. Runs carry no seq: a run is visible to every view that pins its root (ruling).
+ * verified cache. Runs carry no seq: a run is visible to every view that pins its root.
  *
  * ## Stored form (one extent per run, parts back to back from its start, every blob ≤ 1 MiB)
  * - **Blocks** of about `BLOCK_BYTES`: `u16 count`, `u16 offsets[count]` (each entry's start in the
@@ -21,8 +21,8 @@
  * The block index holds about 9 bytes per block and the fences each block's first key, so a run of
  * short keys holds tens of thousands of blocks before either passes the blob cap, and one of 2 KiB
  * keys about 500 (about 1,000 entries). A writer splits its output before then: a merge past
- * `SPLIT_BYTES` (merge.ts), a flush, staging or index build past `RUN_SPLIT_BYTES` (`RunBuilder`
- * `splitBytes`); each piece after the first is marked `RunRef.continues`. An encoder past the
+ * `SPLIT_BYTES` (merge.ts), a flush, staging or a part of an index build (index-build.ts) past
+ * `RUN_SPLIT_BYTES` (`RunBuilder` `splitBytes`); each piece after the first is marked `RunRef.continues`. An encoder past the
  * cap still refuses at finish (`RangeError`): no writer reaches it.
  *
  * ## Reading
@@ -43,6 +43,7 @@
  * row was inserted and deleted within the merged layers); a run written to the bottom level also
  * drops the tombstones left (no older put can exist below it).
  */
+import { markMinnowError } from "../../minnow-error.js";
 import { ownedController } from "../signals.js";
 import { DURABLE_CODECS, RUN_CODEC, requireHeader, requireBits } from "../durable-format.js";
 
@@ -71,6 +72,7 @@ import { ByteReader, ByteWriter, charged, copyRange, need, UNCHARGED } from "./b
 import type { BufferAllocator } from "./commit-buffers.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
+import { taskClock, yieldTask } from "../task.js";
 
 export const BLOCK_BYTES = RUN_CODEC.blockBytes;
 
@@ -80,6 +82,9 @@ export const MAX_KEY_BYTES = BLOCK_BYTES / 2;
 /** Inline encoding 1 cannot hold this encoded key. */
 export class IndexKeyTooLongError extends RangeError {
   readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
+  static {
+    markMinnowError(this);
+  }
   constructor(readonly bytes: number) {
     super("An index key is longer than 2 KiB");
     this.name = "IndexKeyTooLongError";
@@ -267,7 +272,7 @@ const entrySize = (keyLength: number): number => 5 + keyLength + 7;
  * Parts are placed back to back from offset 0 of the run's own extent, in emit order: blocks,
  * each partition's Bloom filter after its last block, then the block index, fences and Bloom
  * directory. Scratch (the pending entry, the last key, the block) belongs to the instance: two
- * encoders never share it (R23). Emitted parts never alias scratch; their charge remains with
+ * encoders never share it. Emitted parts never alias scratch; their charge remains with
  * the consumer until append settles. Finished boundary keys stay charged until publication.
  */
 export class RunEncoder {
@@ -287,6 +292,12 @@ export class RunEncoder {
   /** Bloom probes (h1, h2) of the current partition's keys, one pair per distinct key per block. */
   #hashes: Uint32Array;
   #hashCount = 0;
+  readonly #deferBloom: boolean;
+  #pendingBloomOut: Uint8Array | null = null;
+  #pendingBloomHashes: Uint32Array | null = null;
+  #pendingBloomCount = 0;
+  #pendingBloomBits = 0;
+  #pendingBloomAt = 0;
   /** The block being filled: entries, and each entry's start. */
   readonly #block: ByteWriter;
   #offsets: Uint16Array;
@@ -334,9 +345,11 @@ export class RunEncoder {
     readonly borrowKeys = false,
     budget: ByteBudget = UNCHARGED,
     readonly encoding: RunEncoding = 1,
+    deferBloom = false,
   ) {
     this.#emit = emit;
     this.#dropTombstones = dropTombstones;
+    this.#deferBloom = deferBloom;
     readRunEncoding(encoding);
     this.#directDisabled = !borrowKeys || encoding === 2;
     this.#scratch = new RunBuffers(budget);
@@ -363,6 +376,11 @@ export class RunEncoder {
     return this.#entryCount;
   }
 
+  /** Whether a closed Bloom partition is waiting to be encoded in task slices (`drainBloom`). */
+  get hasPendingBloom(): boolean {
+    return this.#pendingBloomOut !== null;
+  }
+
   /** Bytes the block index or the fences would take now (the larger): a run splits past a bound. */
   get indexBytes(): number {
     return Math.max(this.#index.length, this.#fences.length) + 8;
@@ -371,7 +389,7 @@ export class RunEncoder {
   /**
    * Whether the run may end before the entry `(bytes[start … end), rowId)`: true unless it is the
    * pending entry's put or tombstone (they must meet to cancel). A run may end inside a key's
-   * entries (review B3-p2b-1 #3): one popular key with many row ids then spans several runs of one
+   * entries: one popular key with many row ids then spans several runs of one
    * merge, which are probed together (their key ranges share that key).
    */
   canEndBefore(bytes: Uint8Array, start: number, end: number, rowId: number): boolean {
@@ -497,8 +515,14 @@ export class RunEncoder {
         this.#directCount > 0 &&
         (this.#directBytes + entrySize(length) + (this.#directCount + 1) * 2 > BLOCK_BYTES ||
           this.#directCount >= 0xfff0)
-      )
+      ) {
         this.#flushDirectBlock();
+        if (this.#pendingBloomOut !== null) {
+          positions[this.#directCount++] = slot;
+          this.#directBytes += (length < 0x80 ? 1 : 2) + length + 7;
+          return at + 1;
+        }
+      }
       positions[this.#directCount++] = slot;
       this.#directBytes += (length < 0x80 ? 1 : 2) + length + 7;
     }
@@ -527,6 +551,7 @@ export class RunEncoder {
       if (keep !== null && !keep(rowId, tombstone)) continue;
       if (tombstone) this.add(data.arena, start, end, rowId, true, hash, bloomHash);
       else this.addUniqueRange(data.arena, start, end, rowId, hash, bloomHash);
+      if (this.#pendingBloomOut !== null) return at + 1;
     }
     return to;
   }
@@ -561,6 +586,7 @@ export class RunEncoder {
   #flushDirectBlock(): void {
     const count = this.#directCount;
     if (count === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
     const data = need(this.#directData),
       positions = need(this.#directEntries);
     const header = 2 + count * 2;
@@ -828,6 +854,7 @@ export class RunEncoder {
   #closeBlock(): void {
     const count = this.#count;
     if (count === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
     const header = 2 + count * 2;
     const out = this.#output.create(header + this.#block.length);
     const view = new DataView(out.buffer);
@@ -850,6 +877,19 @@ export class RunEncoder {
 
   #closePartition(): void {
     if (this.#blocksInPartition === 0) return;
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
+    if (this.#deferBloom) {
+      const { out, bits } = allocateBloom(this.#hashCount, this.#output);
+      this.#pendingBloomOut = out;
+      this.#pendingBloomHashes = this.#hashes;
+      this.#pendingBloomCount = this.#hashCount;
+      this.#pendingBloomBits = bits;
+      this.#pendingBloomAt = 0;
+      this.#hashes = new Uint32Array(this.#scratch.create(2048 * 4).buffer);
+      this.#blocksInPartition = 0;
+      this.#hashCount = 0;
+      return;
+    }
     const bloom = encodeBloom(this.#hashes, this.#hashCount, this.#output);
     this.#directory.varuint(this.#offset);
     this.#directory.varuint(bloom.length);
@@ -858,6 +898,60 @@ export class RunEncoder {
     this.#partitions += 1;
     this.#blocksInPartition = 0;
     this.#hashCount = 0;
+  }
+
+  #completePendingBloom(): void {
+    const bloom = this.#pendingBloomOut;
+    if (bloom === null) return;
+    const hashes = this.#pendingBloomHashes;
+    this.#pendingBloomOut = null;
+    this.#pendingBloomHashes = null;
+    this.#pendingBloomCount = 0;
+    this.#pendingBloomBits = 0;
+    this.#pendingBloomAt = 0;
+    if (hashes !== null) this.#scratch.release(hashes);
+    this.#directory.varuint(this.#offset);
+    this.#directory.varuint(bloom.length);
+    this.#directory.u32(xxHash32(bloom));
+    this.#put(bloom);
+    this.#partitions += 1;
+  }
+
+  #finishPendingBloomSync(): void {
+    const bloom = this.#pendingBloomOut;
+    const hashes = this.#pendingBloomHashes;
+    if (bloom === null || hashes === null) return;
+    encodeBloomRange(
+      bloom,
+      this.#pendingBloomBits,
+      hashes,
+      this.#pendingBloomAt,
+      this.#pendingBloomCount,
+    );
+    this.#completePendingBloom();
+  }
+
+  /** Encodes any deferred Bloom partition in bounded task-clock slices (2,048 keys per slice). */
+  async drainBloom(check?: () => void): Promise<void> {
+    while (this.#pendingBloomOut !== null && this.#pendingBloomHashes !== null) {
+      const end = Math.min(this.#pendingBloomCount, this.#pendingBloomAt + BLOOM_SLICE_HASHES);
+      encodeBloomRange(
+        this.#pendingBloomOut,
+        this.#pendingBloomBits,
+        this.#pendingBloomHashes,
+        this.#pendingBloomAt,
+        end,
+      );
+      this.#pendingBloomAt = end;
+      if (this.#pendingBloomAt >= this.#pendingBloomCount) {
+        this.#completePendingBloom();
+        return;
+      }
+      if (taskClock.due()) {
+        await yieldTask();
+        check?.();
+      }
+    }
   }
 
   #put(part: Uint8Array): void {
@@ -874,6 +968,31 @@ export class RunEncoder {
     if (this.#hasPending) this.#emitPending();
     this.#closeBlock();
     this.#closePartition();
+    if (this.#pendingBloomOut !== null) this.#finishPendingBloomSync();
+    return this.#finishTail();
+  }
+
+  /** Flushes remaining buffered entries and slices any final Bloom partition onto the task clock
+   * without emitting the tail blobs yet, so `RunBuilder.finishAsync()` can finish through
+   * `RunBuilder.finish()`. */
+  async prepareFinishAsync(check?: () => void): Promise<void> {
+    this.#flushDirectBlock();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    if (this.#hasPending) this.#emitPending();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    this.#closeBlock();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+    this.#closePartition();
+    if (this.#pendingBloomOut !== null) await this.drainBloom(check);
+  }
+
+  /** Async finish that slices any final Bloom partition onto the shared task clock. */
+  async finishAsync(check?: () => void): Promise<RunSummary | null> {
+    await this.prepareFinishAsync(check);
+    return this.#finishTail();
+  }
+
+  #finishTail(): RunSummary | null {
     const minKey = this.#minKey;
     if (this.#entryCount === 0 || minKey === null) return null;
     const index = this.#index.complete(this.#output, this.#blockCount);
@@ -937,6 +1056,14 @@ export class RunEncoder {
     this.#directEntries = null;
     this.#directCount = 0;
     this.#directBytes = 0;
+    if (this.#pendingBloomOut !== null) {
+      this.#output.release(this.#pendingBloomOut);
+      this.#pendingBloomOut = null;
+      this.#pendingBloomHashes = null;
+      this.#pendingBloomCount = 0;
+      this.#pendingBloomBits = 0;
+      this.#pendingBloomAt = 0;
+    }
     if (!this.#finished) this.#output.close();
   }
 }
@@ -974,6 +1101,7 @@ export class RunBuilder {
     readonly budget: ByteBudget = UNCHARGED,
     readonly encoding: RunEncoding = 1,
     readonly splitBytes: number | null = null,
+    readonly deferBloom = false,
   ) {
     this.#encoder = this.#makeEncoder();
   }
@@ -989,8 +1117,17 @@ export class RunBuilder {
       this.borrowKeys,
       this.budget,
       this.encoding,
+      this.deferBloom,
     );
     return encoder;
+  }
+
+  get hasPendingBloom(): boolean {
+    return this.#encoder.hasPendingBloom;
+  }
+
+  drainBloom(check?: () => void): Promise<void> {
+    return this.#encoder.drainBloom(check);
   }
 
   /** Ends the current run before `(bytes[start … end), rowId)` when past the split bound. */
@@ -1063,7 +1200,7 @@ export class RunBuilder {
     while (at < to && this.#encoder.indexBytes <= this.splitBytes) {
       const stop = Math.min(at + SPLIT_BATCH_KEYS, to);
       const reached = this.#encoder.addSingleBatch(data, at, stop, bound, keep);
-      if (reached < stop) return reached;
+      if (reached < stop || this.#encoder.hasPendingBloom) return reached;
       at = stop;
     }
     return at;
@@ -1123,14 +1260,18 @@ export class RunBuilder {
       this.#encoder.close();
     }
   }
-}
 
-/** Encodes sorted keys (byte order; entries per key in row-id order) as a run, or null. */
-export function encodeRun(keys: readonly SortedKey[]): EncodedRun | null {
-  const builder = new RunBuilder();
-  for (const { key, entries } of keys)
-    for (const entry of entries) builder.add(key, entry.rowId, entry.tombstone);
-  return builder.finish();
+  /** Async finish that slices any pending/final Bloom partition onto the shared task clock,
+   * then delegates finalization to `finish()`. */
+  async finishAsync(check?: () => void): Promise<EncodedRun | null> {
+    try {
+      await this.#encoder.prepareFinishAsync(check);
+    } catch (error) {
+      this.#encoder.close();
+      throw error;
+    }
+    return this.finish();
+  }
 }
 
 /** The `RunRef` of an encoded run once `ExtentWriter.write(run.parts)` returned its blobs. */
@@ -1148,12 +1289,13 @@ export function runRef(run: RunSummary, blobs: readonly BlobRef[], level = 0): R
   };
 }
 
-/** One partition's Bloom filter over `count / 2` keys' probe pairs (exported for its test). */
-export function encodeBloom(
-  hashes: Uint32Array,
+/** Hash entries (2 per key) encoded per Bloom task slice (2,048 keys per slice). */
+const BLOOM_SLICE_HASHES = 4096;
+
+function allocateBloom(
   count: number,
   allocator?: BufferAllocator,
-): Uint8Array {
+): { out: Uint8Array; bits: number } {
   const keys = count / 2;
   const bits = Math.max(64, Math.ceil((keys * BLOOM_BITS_PER_KEY) / 8) * 8);
   const out = allocator?.create(5 + bits / 8) ?? new Uint8Array(5 + bits / 8);
@@ -1162,10 +1304,20 @@ export function encodeBloom(
   out[2] = (bits >>> 16) & 0xff;
   out[3] = (bits >>> 24) & 0xff;
   out[4] = BLOOM_HASHES;
+  return { out, bits };
+}
+
+function encodeBloomRange(
+  out: Uint8Array,
+  bits: number,
+  hashes: Uint32Array,
+  from: number,
+  to: number,
+): void {
   // (h1 + p·h2) mod bits, stepped: (h1 mod bits) + p·(h2 mod bits), wrapping at bits. Exactly
   // the same bits (every term is an integer below 2^35), without a double modulo per probe.
   /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
-  for (let k = 0; k < count; k += 2) {
+  for (let k = from; k < to; k += 2) {
     let bit = (hashes[k] as number) % bits;
     const step = (hashes[k + 1] as number) % bits;
     // Seven fixed stored probes, unrolled to remove the inner loop's counter and branch.
@@ -1198,6 +1350,16 @@ export function encodeBloom(
     out[idx] = (out[idx] as number) | (1 << (bit & 7));
   }
   /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+}
+
+/** One partition's Bloom filter over `count / 2` keys' probe pairs (exported for its test). */
+export function encodeBloom(
+  hashes: Uint32Array,
+  count: number,
+  allocator?: BufferAllocator,
+): Uint8Array {
+  const { out, bits } = allocateBloom(count, allocator);
+  encodeBloomRange(out, bits, hashes, 0, count);
   return out;
 }
 
@@ -1228,7 +1390,7 @@ function readRefs(reader: ByteReader, extent: BlobRef["extent"], maximum = Infin
   }));
 }
 
-/** Reads `refs` a few at a time (bounded per read: B1 `MAX_READ_BYTES`), copying the bytes. */
+/** Reads `refs` a few at a time (bounded per read by `MAX_READ_BYTES`), copying the bytes. */
 async function readAll(
   space: SpaceReader,
   refs: readonly BlobRef[],
@@ -1607,6 +1769,24 @@ export class RunReader {
     if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
     const [first, end] = this.#blocksFor(key);
     if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
+    if (end === first + 1) {
+      const ref = need(this.#blocks[first]);
+      const bytes = space.peek(ref);
+      if (bytes !== null) {
+        validateCached(space, ref, bytes);
+        searchBlock(bytes, key, out, true);
+        return;
+      }
+      return space.read([ref], { budget }).then((lease) => {
+        try {
+          const loaded = need(lease.bytes[0]);
+          validateCached(space, ref, loaded);
+          searchBlock(loaded, key, out, true);
+        } finally {
+          lease.release();
+        }
+      });
+    }
     let missing = false;
     const blocks: Array<Uint8Array | null> = [];
     for (let block = first; block < end; block++) {
@@ -1633,6 +1813,67 @@ export class RunReader {
         lease.release();
       }
     });
+  }
+
+  /**
+   * Entries of `key` in this run, in row-id order (appended to `out`), reading at most one block
+   * at a time so peak lease memory stays within one block (~4 KiB) even when a key spans multiple
+   * blocks. Synchronous when all needed blocks are cached.
+   */
+  lookupBounded(
+    space: SpaceReader,
+    key: Uint8Array,
+    out: RunEntry[],
+    budget: ByteBudget,
+    signal: AbortSignal,
+    hash?: number,
+    bloomHash?: number,
+  ): MaybePromise<void> {
+    if ((this.ref.encoding ?? 1) === 2)
+      return this.#lookupOverflow(space, key, out, budget, hash, bloomHash);
+    if (compare(key, this.ref.minKey) < 0 || compare(key, this.ref.maxKey) > 0) return;
+    const [first, end] = this.#blocksFor(key);
+    if (!this.#bloomHas(key, first, end, hash, bloomHash)) return;
+    for (let block = first; block < end; block++) {
+      signal.throwIfAborted();
+      const ref = need(this.#blocks[block]);
+      const peeked = space.peek(ref);
+      if (peeked !== null) {
+        validateCached(space, ref, peeked);
+        searchBlock(peeked, key, out, true);
+      } else {
+        return this.#lookupBoundedAsync(space, key, out, budget, signal, block, end);
+      }
+    }
+  }
+
+  async #lookupBoundedAsync(
+    space: SpaceReader,
+    key: Uint8Array,
+    out: RunEntry[],
+    budget: ByteBudget,
+    signal: AbortSignal,
+    fromBlock: number,
+    endBlock: number,
+  ): Promise<void> {
+    for (let block = fromBlock; block < endBlock; block++) {
+      signal.throwIfAborted();
+      const ref = need(this.#blocks[block]);
+      const peeked = space.peek(ref);
+      if (peeked !== null) {
+        validateCached(space, ref, peeked);
+        searchBlock(peeked, key, out, true);
+        continue;
+      }
+      const lease = await space.read([ref], { budget, signal });
+      try {
+        const bytes = need(lease.bytes[0]);
+        validateCached(space, ref, bytes);
+        searchBlock(bytes, key, out, true);
+      } finally {
+        lease.release();
+      }
+    }
   }
 
   async #lookupOverflow(
@@ -1717,7 +1958,7 @@ export class RunReader {
       }
       try {
         validateCached(space, ref, bytes);
-        if (forEachEntry(bytes, visit, true)) return;
+        if (forEachEntry(bytes, visit, true, block === start ? from : null)) return;
       } finally {
         release?.();
       }
@@ -1731,12 +1972,18 @@ export class RunReader {
     budget: ByteBudget,
     accept: (key: Uint8Array) => -1 | 0 | 1,
     visit: (key: Uint8Array, entry: RunEntry) => void,
+    from: Uint8Array | null = null,
   ): Promise<void> {
-    await this.cursor(space, budget, (key, rowId, tombstone) => {
-      const position = accept(key);
-      if (position === 0) visit(key.slice(), { rowId, tombstone });
-      return position > 0;
-    });
+    await this.cursor(
+      space,
+      budget,
+      (key, rowId, tombstone) => {
+        const position = accept(key);
+        if (position === 0) visit(key.slice(), { rowId, tombstone });
+        return position > 0;
+      },
+      from,
+    );
   }
 
   /** Every block's bytes, copied, in order (merges read whole runs a block at a time). */
@@ -1747,7 +1994,7 @@ export class RunReader {
 
 /**
  * Entry k's key range in a block, written into `located` (no allocation per probe step). Module
- * scratch, allowed by ruling R23 only because every use is inside one synchronous call
+ * scratch, safe only because every use is inside one synchronous call
  * (`searchBlock`, `forEachEntry` and its visitor) that never suspends.
  */
 const located = { keyStart: 0, keyEnd: 0 };
@@ -1852,17 +2099,30 @@ export function blockEntries(
   });
 }
 
-/** Visits a block's entries in order until `visit` returns true; returns whether it stopped. */
+/** Visits a block's entries in order (from the first >= `from`) until `visit` returns true. */
 function forEachEntry(
   block: Uint8Array,
   visit: (key: Uint8Array, rowId: number, tombstone: boolean) => boolean,
   validated = false,
+  from: Uint8Array | null = null,
 ): boolean {
   if (block.length < 2) throw new StoreCorruptionError("Run block is truncated");
   const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
   const count = view.getUint16(0, true);
   if (!validated) validateBlock(block, view, count);
-  for (let k = 0; k < count; k++) {
+  let start = 0;
+  if (from !== null) {
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const { keyStart, keyEnd } = locate(block, view, mid);
+      if (compareBytes(block, keyStart, keyEnd, from, 0, from.length) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    start = lo;
+  }
+  for (let k = start; k < count; k++) {
     const { keyStart, keyEnd } = locate(block, view, k);
     const tombstone = ((block[keyEnd + 6] ?? 0) & 1) === 1;
     if (visit(block.subarray(keyStart, keyEnd), rowIdAt(view, keyEnd), tombstone)) return true;

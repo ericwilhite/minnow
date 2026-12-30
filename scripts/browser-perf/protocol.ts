@@ -48,29 +48,7 @@ export interface OpenResult {
   readonly config: Record<string, unknown>;
 }
 
-export interface QueryRequest {
-  readonly sql: string;
-  readonly ordered: boolean;
-  readonly kind?: "export";
-  readonly check?: "count";
-  readonly reps: number;
-  /** Digest the first run's result (outside its timer). */
-  readonly digest: boolean;
-  readonly timeoutMs: number;
-}
-
-export interface QueryAnswer {
-  readonly rows?: number;
-  readonly columns?: number;
-  readonly hash?: string;
-  readonly dump?: Array<Array<number | string>>;
-}
-
-export interface QueryResult extends QueryAnswer {
-  readonly times: number[];
-}
-
-/** One measured rebuild reply. Its rows are pulled in bounded chunks after the engine timer. */
+/** One measured 1.0 reply. Its rows are pulled in bounded chunks after the engine timer. */
 export interface MeasuredSample {
   readonly timeMs: number;
   readonly rows: number;

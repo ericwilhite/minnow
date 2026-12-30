@@ -1,6 +1,5 @@
 /**
- * Row locators: how late materialization names a row it has not fetched yet (PROPOSAL "Late
- * materialization"; review finding 10).
+ * Row locators: how late materialization names a row it has not fetched yet.
  *
  * ## Representation (frozen)
  * A locator is one f64 slot of a vector whose type is `{ kind: "locator", tableId }`:

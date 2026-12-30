@@ -16,15 +16,18 @@
  * - `write/rows.ts` must settle already-started segment reads and free every workspace/gathered
  *   byte on error so retries start with zero leaked bytes.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ParseBudgetError } from "../format/manifest-codec.js";
 import { Governor, MemoryAdmissionError, type Grant } from "../memory/governor.js";
 import { CancelledError } from "../owner/errors.js";
+import { directoryCacheFor } from "../page/directory-cache.js";
+import { VALUE_PART_BYTES } from "../page/large-value.js";
+import { ChunkReader, PageBudgetError } from "../page/reader.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import { need } from "../write/bytes.js";
 import type { WritePathImpl } from "../write/engine.js";
-import { readIndexedRows, readRowRoots } from "../write/rows.js";
+import { KnownReadBytes, readIndexedRows, readRowRoots, readRows } from "../write/rows.js";
 import {
   autocommit,
   batch,
@@ -352,7 +355,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
     const { harness, governor, path, tableId } = await setupFlushedTable();
     const readerHolds: Grant[] = [];
     // eslint-disable-next-line @typescript-eslint/unbound-method -- rebound below with .call(this)
-    const originalAddIndexDelta = path.addIndexDelta;
+    const originalIndexFill = path.indexFill;
     try {
       const def = need(path.catalog.table(tableId));
       const balCol = need(def.columns[1]).id;
@@ -363,8 +366,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
         // Trigger concurrent read pressure right as `#backfill` starts (after `prepareCatalog`
         // finishes its metadata growth) so `#backfill`'s `readRows` itself hits 0 B free on
         // `shared.budget` with all remaining ordinary capacity held by a concurrent reader.
-        path.addIndexDelta = function (this: WritePathImpl, tid: number, iid: number) {
-          const delta = originalAddIndexDelta.call(this, tid, iid);
+        path.indexFill = function (
+          this: WritePathImpl,
+          ...args: Parameters<typeof originalIndexFill>
+        ) {
+          const fill = originalIndexFill.apply(this, args);
           releaseWriterIdle(path, {
             leaveRowBytes: 0,
             releaseAllIdle: true,
@@ -373,7 +379,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
           readerHolds.push(
             ...fillOrdinaryCapacity(governor, "concurrent reader during index backfill"),
           );
-          return delta;
+          return fill;
         };
 
         const work = Promise.resolve(
@@ -408,7 +414,7 @@ describe("write-path readRows() under concurrent read pressure", () => {
       }
       expect(path.failure).toBeNull();
     } finally {
-      path.addIndexDelta = originalAddIndexDelta;
+      path.indexFill = originalIndexFill;
       closeGrants(readerHolds);
       await harness.close();
     }
@@ -617,6 +623,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
           schemaVersion: realTable.schemaVersion,
           snapshot: realTable.snapshot,
           locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+          // Row 0 is the first segment's only row, row 1 the second's.
+          tableView: {
+            groups: { count: 0 },
+            memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+          },
           segments: [
             {
               kind: "group",
@@ -651,8 +662,9 @@ describe("write-path readRows() under concurrent read pressure", () => {
           0,
         );
 
-        // Release segment 0 so readGroupRows opens ChunkReader, loads pages, and adds to
-        // charges.gathered AFTER segment 1 has already thrown synchronously.
+        // Release segment 0: in 2-pass readColumns, Pass 1 settles segment 0's in-flight root
+        // promise cleanly and unwinds without wasting Pass 2 column page gathers after segment 1
+        // has already thrown synchronously.
         seg0Released = true;
         releaseSeg0();
 
@@ -661,12 +673,9 @@ describe("write-path readRows() under concurrent read pressure", () => {
         expect(outcome.error).toBe(syncRefusal);
         expect(
           allocationsAfterRelease,
-          "segment 0 actually gathered real column pages after segment 1 threw",
-        ).toBeGreaterThan(0);
-        expect(peakHeld).toBeGreaterThan(heldBeforeRelease);
-        expect(held, "all workspace and charges.gathered bytes freed after segment 0 settled").toBe(
-          0,
-        );
+          "2-pass readColumns must not gather column pages after segment 1 already threw",
+        ).toBe(0);
+        expect(held, "all workspace bytes freed after segment 0 root settled").toBe(0);
       } finally {
         pin.release();
       }
@@ -694,6 +703,11 @@ describe("write-path readRows() under concurrent read pressure", () => {
       const syncRefusal = new ParseBudgetError(512);
       const table = {
         locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+        // Row 0 is the first segment's only row, row 1 the second's.
+        tableView: {
+          groups: { count: 0 },
+          memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+        },
         segments: [
           {
             kind: "group",
@@ -731,5 +745,404 @@ describe("write-path readRows() under concurrent read pressure", () => {
       expect(outcome.ok).toBe(false);
       expect(outcome.error).toBe(syncRefusal);
     }
+  });
+
+  it("Pass 1b openTasks settles in-flight cold directory reads when a later cached directory throws PageBudgetError synchronously", async () => {
+    for (const readerFn of ["readRows", "readIndexedRows"] as const) {
+      for (const coldOutcome of ["resolve", "reject"] as const) {
+        const { harness, governor, path, tableId } = await setupFlushedTable();
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => {
+          unhandled.push(reason);
+        };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+          const pin = path.pin();
+          try {
+            const realTable = pin.internalTable(tableId);
+            const seg0 = need(realTable.segments[0]);
+            if (seg0.kind !== "group") throw new Error("expected GroupSegment");
+            const shared = realTable.snapshot.shared;
+            const preloadBudget: ByteBudget = { allocate: () => true, free: () => undefined };
+            const root = await seg0.root(preloadBudget);
+            const dirs = directoryCacheFor(shared.space);
+            expect(dirs).toBeDefined();
+
+            // Pre-warm ONLY the last column (payload, colId 2) in the shared directory cache,
+            // leaving earlier columns (id/bal) cold on disk.
+            const balCol = need(realTable.columns[1]).id;
+            const payloadCol = need(realTable.columns[2]).id;
+            const payloadChunk = need(root.columns.find((c) => c.columnId === payloadCol));
+            const warmReader = await ChunkReader.open(shared.space, payloadChunk, {
+              budget: preloadBudget,
+              ...(dirs === undefined ? {} : { directories: dirs }),
+            });
+            warmReader.close();
+
+            // Gate the cold directory extent read of `bal` (or `id`) so it stays pending while
+            // the cached `payload` ChunkReader.open executes synchronously in the same loop.
+            let releaseCold!: () => void;
+            let coldStarted = false;
+            let coldSettled = false;
+            const coldGate = new Promise<void>((resolve) => {
+              releaseCold = resolve;
+            });
+            const origRead = shared.space.read.bind(shared.space);
+            const readSpy = vi.spyOn(shared.space, "read").mockImplementation((extent, b) => {
+              if (!coldStarted) {
+                coldStarted = true;
+                if (coldOutcome === "reject") {
+                  return coldGate.then(() => {
+                    coldSettled = true;
+                    throw new ReadDeniedError(64);
+                  });
+                }
+                const real = origRead(extent, b);
+                return coldGate.then(() => {
+                  coldSettled = true;
+                  return real;
+                });
+              }
+              return origRead(extent, b);
+            });
+
+            // Budget allows workspace + cold read start, then denies the cached payload directory
+            // charge so ChunkReader.open throws PageBudgetError synchronously inside Pass 1b.
+            let held = 0;
+            let failNextPayloadOpen = false;
+            const budget: ByteBudget = {
+              allocate: (bytes) => {
+                if (failNextPayloadOpen) return false;
+                held += bytes;
+                if (coldStarted) failNextPayloadOpen = true;
+                return true;
+              },
+              free: (bytes) => {
+                held -= bytes;
+              },
+            };
+
+            try {
+              const rowIds = [realTable.rowId(0)];
+              const raw =
+                readerFn === "readRows"
+                  ? readRows(realTable, rowIds, budget, true)
+                  : readIndexedRows(realTable, rowIds, budget, new Set([balCol, payloadCol]));
+              expect(raw).toBeInstanceOf(Promise);
+              const settled = Promise.resolve(raw).then(
+                () => ({ ok: true as const, error: null }),
+                (error: unknown) => ({ ok: false as const, error }),
+              );
+
+              // Must wait until the in-flight cold directory read settles.
+              expect(
+                await within(settled, 40),
+                `${readerFn} (${coldOutcome}) must settle cold directory read before rejecting`,
+              ).toBe(PENDING);
+              expect(coldStarted).toBe(true);
+              expect(coldSettled).toBe(false);
+
+              releaseCold();
+              const outcome = await settled;
+              expect(coldSettled).toBe(true);
+              expect(outcome.ok).toBe(false);
+              expect(outcome.error).toBeInstanceOf(
+                coldOutcome === "reject" ? ReadDeniedError : PageBudgetError,
+              );
+              // Give microtasks a turn to surface any stray unhandled rejections.
+              await new Promise((r) => setTimeout(r, 20));
+              expect(held, `${readerFn} (${coldOutcome}) must leak 0 B`).toBe(0);
+              expect(unhandled, `${readerFn} (${coldOutcome}) zero unhandled rejections`).toEqual(
+                [],
+              );
+            } finally {
+              readSpy.mockRestore();
+            }
+          } finally {
+            pin.release();
+          }
+        } finally {
+          process.off("unhandledRejection", onUnhandled);
+          await harness.close();
+        }
+        expect(governor.usedBytes, "zero governor bytes leaked after close").toBe(0);
+      }
+    }
+  });
+
+  it("Pass 2a headerTasks settles in-flight async header load when a later varlen reader throws synchronously", async () => {
+    const { harness, governor, path, tableId } = await setupFlushedTable();
+    try {
+      const pin = path.pin();
+      try {
+        const realTable = pin.internalTable(tableId);
+        const seg0 = need(realTable.segments[0]);
+        if (seg0.kind !== "group") throw new Error("expected GroupSegment");
+        const shared = realTable.snapshot.shared;
+        const preloadBudget: ByteBudget = { allocate: () => true, free: () => undefined };
+        const root = await seg0.root(preloadBudget);
+        const payloadCol = need(realTable.columns[2]).id;
+        const payloadChunk = need(root.columns.find((c) => c.columnId === payloadCol));
+        const dirs = directoryCacheFor(shared.space);
+        // Pre-warm directory so Pass 1b finishes synchronously, leaving Pass 2a to load headers.
+        const w = await ChunkReader.open(shared.space, payloadChunk, {
+          budget: preloadBudget,
+          ...(dirs === undefined ? {} : { directories: dirs }),
+        });
+        w.close();
+
+        // Build a two-segment synthetic view over the same GroupSegment: segment 0's header load
+        // is async and gated; segment 1's header load throws PageBudgetError synchronously.
+        let releaseHeader!: () => void;
+        let headerSettled = false;
+        const headerGate = new Promise<void>((resolve) => {
+          releaseHeader = resolve;
+        });
+        let loadCall = 0;
+        const syncErr = new PageBudgetError(256);
+        const origLoad = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "load")?.value as
+          | ((this: ChunkReader, pages: readonly number[]) => ReturnType<ChunkReader["load"]>)
+          | undefined;
+        if (origLoad === undefined) throw new Error("expected ChunkReader.prototype.load");
+        const loadSpy = vi.spyOn(ChunkReader.prototype, "load").mockImplementation(function (
+          this: ChunkReader,
+          pages,
+        ) {
+          loadCall++;
+          if (loadCall === 1) {
+            return headerGate.then(() => {
+              headerSettled = true;
+              return origLoad.call(this, pages);
+            });
+          }
+          throw syncErr;
+        });
+
+        let held = 0;
+        const budget: ByteBudget = {
+          allocate: (bytes) => {
+            held += bytes;
+            return true;
+          },
+          free: (bytes) => {
+            held -= bytes;
+          },
+        };
+        const wrappedTable = {
+          columns: realTable.columns,
+          schemaVersion: realTable.schemaVersion,
+          snapshot: realTable.snapshot,
+          locator: (rowId: number) => (rowId === 0 ? 0 : 65_536),
+          // Row 0 is the first segment's only row, row 1 the second's.
+          tableView: {
+            groups: { count: 0 },
+            memtables: [{ firstRowId: 0 }, { firstRowId: 1 }],
+          },
+          segments: [
+            { kind: "group", root: () => root },
+            { kind: "group", root: () => root },
+          ],
+        } as unknown as TableSnapshotImpl;
+
+        try {
+          const raw = readRows(wrappedTable, [0, 1], budget, true);
+          expect(raw).toBeInstanceOf(Promise);
+          const settled = Promise.resolve(raw).then(
+            () => ({ ok: true as const, error: null }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+
+          expect(
+            await within(settled, 40),
+            "Pass 2a must wait for segment 0 header load before rejecting",
+          ).toBe(PENDING);
+          expect(headerSettled).toBe(false);
+
+          releaseHeader();
+          const outcome = await settled;
+          expect(headerSettled).toBe(true);
+          expect(outcome.ok).toBe(false);
+          expect(outcome.error).toBe(syncErr);
+          expect(held, "Pass 2a unwind must leak 0 B").toBe(0);
+        } finally {
+          loadSpy.mockRestore();
+        }
+      } finally {
+        pin.release();
+      }
+    } finally {
+      await harness.close();
+    }
+    expect(governor.usedBytes, "zero governor bytes leaked after close").toBe(0);
+  });
+
+  it("ChunkReader.copyValueInto enforces budget on warm-cache #peek and readRows runs checkKnown before loading headers or copying values", async () => {
+    const harness = new Harness("strict", "memory", 2);
+    const governor = new Governor(32 * MiB);
+    Object.defineProperty(harness, "governor", { value: governor });
+    let path: WritePathImpl = await harness.open();
+    try {
+      let tableId = 0;
+      await autocommit(path, async (s) => {
+        tableId =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(
+                "blobs",
+                [column("id", INT, false), column("payload", TEXT, false)],
+                { primaryKey: [0] },
+              ),
+            })
+          ).id ?? 0;
+      });
+      const halfMiB = 512 * 1024;
+      await autocommit(path, (s) =>
+        s
+          .table(tableId)
+          .insert(batch(ints([1, 2]), texts(["a".repeat(halfMiB), "b".repeat(halfMiB)])), null),
+      );
+      await autocommit(path, (s) =>
+        s.table(tableId).insert(batch(ints([3, 4]), texts(["c", "d"])), null),
+      );
+      await path.quiesce();
+      path = await harness.reopen();
+
+      const pin = path.pin();
+      try {
+        const realTable = pin.internalTable(tableId);
+        const seg0 = need(realTable.segments[0]);
+        if (seg0.kind !== "group") throw new Error("expected GroupSegment");
+        const shared = realTable.snapshot.shared;
+        const unlimited: ByteBudget = { allocate: () => true, free: () => undefined };
+        const root = await seg0.root(unlimited);
+        const payloadCol = need(realTable.columns[1]).id;
+        const payloadChunk = need(root.columns.find((c) => c.columnId === payloadCol));
+
+        // 1. Mutant killer: warm PageCache via copyValueInto, then verify a tight budget fails on
+        //    the warm #peek path with PageBudgetError and leaks 0 B.
+        const warmer = await ChunkReader.open(shared.space, payloadChunk, { budget: unlimited });
+        try {
+          await warmer.load(warmer.pagesForRows(new Int32Array([0])));
+          const sink = new Uint8Array(halfMiB);
+          await warmer.copyValueInto(0, sink, 0);
+        } finally {
+          warmer.close();
+        }
+        let tightHeld = 0;
+        const tightCap = 64 * 1024; // allows directory + inline header, denies 512 KiB part
+        const tightBudget: ByteBudget = {
+          allocate: (bytes) => {
+            if (tightHeld + bytes > tightCap) return false;
+            tightHeld += bytes;
+            return true;
+          },
+          free: (bytes) => {
+            tightHeld -= bytes;
+          },
+        };
+        const tightReader = await ChunkReader.open(shared.space, payloadChunk, {
+          budget: tightBudget,
+        });
+        try {
+          await tightReader.load(tightReader.pagesForRows(new Int32Array([0])));
+          const sink = new Uint8Array(halfMiB);
+          let err: unknown = null;
+          try {
+            await tightReader.copyValueInto(0, sink, 0);
+          } catch (e) {
+            err = e;
+          }
+          expect(err, "warm-cache #peek in copyValueInto must charge budget").toBeInstanceOf(
+            PageBudgetError,
+          );
+        } finally {
+          tightReader.close();
+        }
+        expect(tightHeld, "tightReader close must free all bytes").toBe(0);
+
+        // 2. Mutant killer: Pass 1 checkKnown rejects whole-page large read BEFORE reader.load or
+        //    copyValueInto runs, and multi-row page records exact per-row streamingPart (512 KiB).
+        const loadSpy = vi.spyOn(ChunkReader.prototype, "load");
+        const copySpy = vi.spyOn(ChunkReader.prototype, "copyValueInto");
+        try {
+          const sentinel = new Error("pass1-cap-refusal");
+          const known1 = new KnownReadBytes();
+          let p1Held = 0;
+          const p1Budget: ByteBudget = {
+            allocate: (b) => {
+              p1Held += b;
+              return true;
+            },
+            free: (b) => {
+              p1Held -= b;
+            },
+          };
+          await expect(
+            readRows(
+              realTable,
+              [realTable.rowId(0), realTable.rowId(1)],
+              p1Budget,
+              true,
+              known1,
+              () => {
+                if (known1.total >= 2 * halfMiB) throw sentinel;
+              },
+            ),
+          ).rejects.toBe(sentinel);
+          expect(loadSpy).not.toHaveBeenCalled();
+          expect(copySpy).not.toHaveBeenCalled();
+          expect(p1Held).toBe(0);
+
+          // 3. Mutant killer: Pass 2a checkKnown rejects partial-page read BEFORE copyValueInto
+          //    and records exact 512 KiB streamingPart (not 1 MiB) for a 512 KiB row.
+          loadSpy.mockClear();
+          copySpy.mockClear();
+          const sentinel2 = new Error("pass2a-cap-refusal");
+          const known2 = new KnownReadBytes();
+          let p2Held = 0;
+          const p2Budget: ByteBudget = {
+            allocate: (b) => {
+              p2Held += b;
+              return true;
+            },
+            free: (b) => {
+              p2Held -= b;
+            },
+          };
+          await expect(
+            readRows(realTable, [realTable.rowId(0)], p2Budget, true, known2, () => {
+              if (known2.total >= halfMiB) throw sentinel2;
+            }),
+          ).rejects.toBe(sentinel2);
+          expect(known2.total).toBe(halfMiB + halfMiB); // 512 KiB value + 512 KiB streaming part
+          expect(loadSpy).toHaveBeenCalled();
+          expect(copySpy).not.toHaveBeenCalled();
+          expect(p2Held).toBe(0);
+        } finally {
+          loadSpy.mockRestore();
+          copySpy.mockRestore();
+        }
+      } finally {
+        pin.release();
+      }
+    } finally {
+      await harness.close();
+    }
+    expect(governor.usedBytes, "zero governor bytes leaked after close").toBe(0);
+  });
+
+  it("KnownReadBytes accounts for streamingPart and takes max(readPeak, stagePeak) in totalFor", () => {
+    const known = new KnownReadBytes();
+    known.record(0, 1, 10_000, VALUE_PART_BYTES);
+    expect(known.total).toBe(10_000 + VALUE_PART_BYTES);
+    expect(known.totalFor(new Set())).toBe(10_000 + VALUE_PART_BYTES);
+    expect(known.totalFor(new Set([1]))).toBe(10_000 + VALUE_PART_BYTES);
+
+    const large = new KnownReadBytes();
+    large.record(0, 1, 2 * MiB, VALUE_PART_BYTES);
+    expect(large.total).toBe(2 * MiB + VALUE_PART_BYTES);
+    // Once streamingPart is released and UPDATE stages the unchanged copy: max(3 MiB, 4 MiB) = 4 MiB (not 5 MiB).
+    expect(large.totalFor(new Set([1]))).toBe(4 * MiB);
   });
 });

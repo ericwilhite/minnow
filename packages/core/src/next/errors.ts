@@ -1,14 +1,50 @@
 /**
- * Errors that cross module and track boundaries, defined once so every side (storage acquisition,
+ * Errors that cross module boundaries, defined once so every side (storage acquisition,
  * the owner, the client) throws and recognizes the same class and `code`.
  */
+import { markMinnowError, MinnowError } from "../minnow-error.js";
 
 /** Raised when a persisted durable format header or feature flag is unsupported. */
-export class DurableFormatError extends Error {
-  readonly code = "MINNOW_FORMAT_UNSUPPORTED";
-  constructor(message: string) {
+export class DurableFormatError extends MinnowError {
+  readonly code: string = "MINNOW_FORMAT_UNSUPPORTED";
+  /**
+   * Which build wrote what this one cannot read. A build opens every format released before it, so
+   * it is a newer one, except for a development format (`"older"`), which only that build opens.
+   */
+  readonly writtenBy: "older" | "newer";
+  constructor(message: string, writtenBy: "older" | "newer" = "newer") {
     super(message);
     this.name = "DurableFormatError";
+    this.writtenBy = writtenBy;
+  }
+}
+
+/**
+ * A durable record names an encoding version this build does not read (format/encoding.ts
+ * `requireEncoding`): data from a newer build, never corruption. A `DurableFormatError`, so it is
+ * classified `unsupported-format` and crosses the worker port as itself.
+ */
+export class UnsupportedEncodingError extends DurableFormatError {
+  override readonly code: string = "MINNOW_UNSUPPORTED_ENCODING";
+  constructor(
+    readonly format: string,
+    readonly version: number,
+    readonly supported: readonly number[],
+  ) {
+    super(`Unknown ${format} encoding ${String(version)}; expected ${supported.join(", ")}`);
+    this.name = "UnsupportedEncodingError";
+  }
+}
+
+/**
+ * The catalog requires a feature this build does not understand (access/catalog-capabilities.ts):
+ * a newer build wrote it. A `DurableFormatError`, classified `unsupported-format`.
+ */
+export class UnsupportedCatalogError extends DurableFormatError {
+  override readonly code: string = "MINNOW_CATALOG_UNSUPPORTED";
+  constructor(readonly feature: string) {
+    super(`Unsupported required catalog feature: ${feature}`);
+    this.name = "UnsupportedCatalogError";
   }
 }
 
@@ -17,7 +53,7 @@ export class DurableFormatError extends Error {
  * fence (storage/fence.ts acquisition), or did not answer a client (owner/client protocol). The
  * caller reports it and may retry later.
  */
-export class OwnerUnresponsiveError extends Error {
+export class OwnerUnresponsiveError extends MinnowError {
   readonly code = "MINNOW_OWNER_UNRESPONSIVE";
   constructor(timeoutMs: number) {
     super(`The database owner did not respond within ${String(timeoutMs)} ms`);
@@ -29,7 +65,7 @@ export class OwnerUnresponsiveError extends Error {
  * A request arrived later than the retry window allows (format/ledger.ts `expired`). It was not
  * executed; its original attempt may or may not have committed, and that can no longer be known.
  */
-export class RequestExpiredError extends Error {
+export class RequestExpiredError extends MinnowError {
   readonly code = "MINNOW_REQUEST_EXPIRED";
   constructor(sequence: number, ageMs: number) {
     super(
@@ -47,9 +83,9 @@ export class RequestExpiredError extends Error {
  *   session refuses work until the client sends ROLLBACK and the owner confirms it.
  * - `cursor`, `subscription`, `result`: the owner changed or dropped the client's pins (liveness
  *   lock released, a page restored from bfcache, an abandoned stream). Open it again.
- * One class for every track (ruling R18.1): the owner re-exports it and rehydrates it on the wire.
+ * One class across all layers: the owner re-exports it and rehydrates it on the wire.
  */
-export class SessionLostError extends Error {
+export class SessionLostError extends MinnowError {
   readonly code = "MINNOW_SESSION_LOST";
   readonly lost: "transaction" | "cursor" | "subscription" | "result";
   /** The request's sequence, when one request was refused. */
@@ -84,16 +120,14 @@ export class SessionLostError extends Error {
 }
 
 /**
- * The new core does not support a construct yet (ruling R17.6: one class for lowering and the
- * executor). SQLSTATE 0A000, feature_not_supported. The owner reports it as "not supported by the
- * new core"; the differential harness counts refusals per `construct` instead of treating them as
- * wrong answers.
- * - `stage: "lower"`: lowering refused the statement (lower/errors.ts lists the construct keys).
- * - `stage: "execute"`: the executor's `prepare` (or a kernel) lacks an operator, overload or type.
+ * Raised when a SQL statement uses a construct Minnow does not support (SQLSTATE 0A000,
+ * feature_not_supported).
+ * - `stage: "lower"`: lowering refused the statement.
+ * - `stage: "execute"`: the executor lacks an operator, overload, or type.
  */
-export class UnsupportedPlanError extends Error {
+export class UnsupportedPlanError extends MinnowError {
   readonly code = "MINNOW_UNSUPPORTED_PLAN";
-  readonly sqlState = "0A000";
+  override readonly sqlState = "0A000";
   readonly stage: "lower" | "execute";
   /** A stable key for what is missing (lowering's construct keys; null when not classified). */
   readonly construct: string | null;
@@ -114,7 +148,7 @@ export class UnsupportedPlanError extends Error {
 }
 
 /** A valid durable identity has no successor; replacement must not wrap it. */
-export class DatabaseIdentityExhaustedError extends Error {
+export class DatabaseIdentityExhaustedError extends MinnowError {
   readonly code = "MINNOW_DATABASE_ID_EXHAUSTED";
   constructor() {
     super("Database restore identity is exhausted; create a fresh database");
@@ -123,10 +157,58 @@ export class DatabaseIdentityExhaustedError extends Error {
 }
 
 /** A restore replaces the database, so the old session's outcomes no longer describe it. */
-export class DatabaseReplacedError extends Error {
+export class DatabaseReplacedError extends MinnowError {
   readonly code = "MINNOW_DATABASE_REPLACED";
   constructor() {
     super("The database was replaced from a snapshot. Close this client and open a new client.");
     this.name = "DatabaseReplacedError";
+  }
+}
+
+/** An indexed key value exceeds the index key length limit (PostgreSQL 54000, program_limit_exceeded). */
+export class IndexKeyLimitError extends RangeError {
+  readonly code = "MINNOW_INDEX_KEY_TOO_LONG";
+  readonly sqlState = "54000";
+  static {
+    markMinnowError(this);
+  }
+  constructor(
+    readonly indexId: number,
+    readonly units: number,
+    readonly maximum: number,
+  ) {
+    super(
+      `Index ${String(indexId)} key needs ${String(units)} units; this path permits ${String(maximum)}`,
+    );
+    this.name = "IndexKeyLimitError";
+  }
+}
+
+/**
+ * The browser declined or could not provide eviction protection required by the application.
+ *
+ * This is separate from adapter durability. Strict IndexedDB/OPFS commits protect against torn
+ * or reordered writes; only the browser can protect an entire origin from quota eviction.
+ */
+export class OriginPersistenceRequiredError extends MinnowError {
+  readonly code = "MINNOW_ORIGIN_PERSISTENCE_REQUIRED";
+  override readonly name = "OriginPersistenceRequiredError";
+}
+
+/** Manifest metadata (root, group directory, group root) that cannot be what was written. */
+export class ManifestCorruptionError extends MinnowError {
+  readonly code: string = "MINNOW_MANIFEST_CORRUPT";
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ManifestCorruptionError";
+  }
+}
+
+/** The write-ahead log lost or changed something it had acknowledged. */
+export class LogCorruptionError extends MinnowError {
+  readonly code = "MINNOW_LOG_CORRUPT";
+  constructor(message: string) {
+    super(message);
+    this.name = "LogCorruptionError";
   }
 }

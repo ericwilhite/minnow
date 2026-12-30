@@ -6,6 +6,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, DIRECTORY_CACHE_REACH } from "../../testing/reach.js";
+import { deferred } from "../async.test-support.js";
 import { Governor } from "../memory/governor.js";
 import { DATA_ALIGN, StoreCorruptionError } from "../storage/contract.js";
 import type { BlobRef } from "../storage/extents.js";
@@ -72,13 +73,6 @@ function body(count: number, salt: number, dense: boolean): ChunkDirectory {
     dictionary: null,
     sketch: bytes,
   };
-}
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 }
 it.each(seedsFor("next-directory-cache-identity", [0xb503, 0xb504]))(
   "keeps full identity, hit bounds and charged lifetimes (seed %i)",

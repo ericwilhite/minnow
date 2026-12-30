@@ -1,6 +1,6 @@
 /**
- * An in-memory `CatalogView` (access/catalog.ts) that applies `CatalogChange`s: lowering's
- * tests, and a stand-in for the write path's catalog until that exists (milestone M1). It assigns
+ * An in-memory `CatalogView` (access/catalog.ts) that applies `CatalogChange`s: for
+ * tests, in place of the write path's catalog. It assigns
  * ids as the contract says (never reused) and bumps `version` on every change. It does not
  * validate data (NOT NULL over existing rows, type changes): that is the write path's job.
  */
@@ -150,7 +150,7 @@ export class MemoryCatalog {
     const liveIds = new Set(columns.map((column) => column.id));
     for (const index of keep)
       if (index.columnIds.every((columnId) => liveIds.has(columnId))) indexes.push(index);
-    // R17.7: "self" names the table being defined; "primary" and { unique } name a key of the
+    // "self" names the table being defined; "primary" and { unique } name a key of the
     // parent (this table, or the one `parentTableId` names), as the write path's catalog does.
     const foreignKeys: ForeignKeyDef[] = input.foreignKeys.map((key) => {
       const self = key.parentTableId === "self";

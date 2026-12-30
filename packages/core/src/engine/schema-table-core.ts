@@ -15,7 +15,7 @@ const INT16_MAX = 32_767;
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
 
-export type ColumnStateInput = Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
+type ColumnStateInput = Pick<AnyColumn, "type" | "isNullable" | "isUnique"> &
   Partial<
     Pick<
       AnyColumn,
@@ -156,6 +156,7 @@ export function validateDeclaredColumnValue(
     validateDeclaredTypeValue(definition.declaredTypeName, value, context, label);
     return;
   }
+  if (definition.sqlDomain?.kind === "array" && Array.isArray(value)) return;
   validateLegacyColumnValue(definition, value, context, label);
 }
 

@@ -209,6 +209,35 @@ function moduleSymbol(
 }
 
 /**
+ * The mode of `export { Foo };`, which has no module to look `Foo` up in: follow the local binding.
+ * An `import type` binding is a type; an imported one has the mode its module exports it with; a
+ * local declaration has its own.
+ */
+function localExportMode(
+  checker: ts.TypeChecker,
+  element: ts.ExportSpecifier,
+  cache: Map<ts.SourceFile, Map<string, number>>,
+  active: Set<ts.SourceFile>,
+): number {
+  const local = checker.getExportSpecifierLocalTargetSymbol(element);
+  if (local === undefined) return TYPE_MODE;
+  const declaration = local.declarations?.[0];
+  if (declaration !== undefined && ts.isImportSpecifier(declaration)) {
+    const importDeclaration = declaration.parent.parent.parent;
+    if (declaration.isTypeOnly || importDeclaration.importClause?.isTypeOnly === true) {
+      return TYPE_MODE;
+    }
+    const module = checker.getSymbolAtLocation(importDeclaration.moduleSpecifier);
+    const source = module?.declarations?.find(ts.isSourceFile);
+    const imported = (declaration.propertyName ?? declaration.name).text;
+    const mode =
+      source === undefined ? undefined : exportModes(checker, source, cache, active).get(imported);
+    if (mode !== undefined) return mode;
+  }
+  return inherentMode(checker, local);
+}
+
+/**
  * TypeScript's module symbol flattens `export type *`, losing whether a value declaration is
  * reachable only as a type. Reconstruct that one piece of public syntax through the declaration
  * graph so the snapshot distinguishes `import type` from a runtime import.
@@ -251,10 +280,13 @@ function exportModes(
       } else if (ts.isNamedExports(statement.exportClause)) {
         for (const element of statement.exportClause.elements) {
           const importedName = (element.propertyName ?? element.name).text;
-          const targetSymbol = targetExports.get(importedName);
           const targetMode =
-            targetModes.get(importedName) ??
-            (targetSymbol === undefined ? TYPE_MODE : inherentMode(checker, targetSymbol));
+            statement.moduleSpecifier === undefined
+              ? localExportMode(checker, element, cache, active)
+              : (targetModes.get(importedName) ??
+                (targetExports.has(importedName)
+                  ? inherentMode(checker, targetExports.get(importedName) as ts.Symbol)
+                  : TYPE_MODE));
           add(
             element.name.text,
             statement.isTypeOnly || element.isTypeOnly ? TYPE_MODE : targetMode,
@@ -421,24 +453,52 @@ function printReport(
   }
 }
 
-const entries = publishedEntries();
-const policy = apiPolicy(entries);
-const snapshot = generateSnapshot(entries, policy);
-const generated = `${JSON.stringify(snapshot, null, 2)}\n`;
-printReport(snapshot, entries, policy);
+/** Classifies the exports of a single declaration file (exported for unit tests). */
+export function classifyDeclarationExports(
+  declarationFile: string,
+): Array<{ name: string; kind: ExportKind }> {
+  const entry: PublishedEntry = {
+    packageName: "@test/pkg",
+    subpath: ".",
+    target: { types: declarationFile },
+    declarationFile: path.resolve(declarationFile),
+  };
+  const policy = new Map<string, ApiPolicyEntry>([
+    [
+      entryKey(entry.packageName, entry.subpath),
+      { subpath: ".", audience: "application", description: "test" },
+    ],
+  ]);
+  const snapshot = generateSnapshot([entry], policy);
+  return (snapshot.packages[0]?.entries[0]?.exports ?? []).map(({ name, kind }) => ({
+    name,
+    kind,
+  }));
+}
 
-if (mode === "write") {
-  writeFileSync(snapshotFile, generated);
-  console.log(`Wrote ${path.relative(repoRoot, snapshotFile)}.`);
-} else if (mode === "check") {
-  if (!existsSync(snapshotFile) || readFileSync(snapshotFile, "utf8") !== generated) {
-    console.error(
-      "Published declarations changed. Review compatibility and changelog impact, then run `npm run api:update`.",
-    );
-    process.exitCode = 1;
-  } else {
-    console.log("Published declaration contract matches the checked snapshot.");
+if (
+  process.env.VITEST === undefined ||
+  process.argv.some((arg) => arg.endsWith("api-contract.mts"))
+) {
+  const entries = publishedEntries();
+  const policy = apiPolicy(entries);
+  const snapshot = generateSnapshot(entries, policy);
+  const generated = `${JSON.stringify(snapshot, null, 2)}\n`;
+  printReport(snapshot, entries, policy);
+
+  if (mode === "write") {
+    writeFileSync(snapshotFile, generated);
+    console.log(`Wrote ${path.relative(repoRoot, snapshotFile)}.`);
+  } else if (mode === "check") {
+    if (!existsSync(snapshotFile) || readFileSync(snapshotFile, "utf8") !== generated) {
+      console.error(
+        "Published declarations changed. Review compatibility and changelog impact, then run `pnpm run api:update`.",
+      );
+      process.exitCode = 1;
+    } else {
+      console.log("Published declaration contract matches the checked snapshot.");
+    }
+  } else if (mode !== "report") {
+    throw new Error(`Unknown API contract mode: ${mode}`);
   }
-} else if (mode !== "report") {
-  throw new Error(`Unknown API contract mode: ${mode}`);
 }

@@ -1,11 +1,10 @@
 import { armRequestGate, type RequestKind } from "./next-storage-gate.js";
 import { OPFS_FILE_NAMES } from "../src/next/storage/opfs.js";
 /**
- * Page side of the rebuild core's storage browser suite (browser-tests/next-storage.spec.ts):
+ * Page side of the engine's storage browser suite (browser-tests/next-storage.spec.ts):
  * spawns next-storage-worker.ts workers, kills them mid-publish, and verifies from fresh ones.
  */
-import { column, schema, table } from "../src/index.js";
-import { MinnowDatabaseClient } from "../src/engine/client.js";
+import type { StorageImage } from "./next-storage-legacy.js";
 import type {
   ChaosExpect,
   ChaosInjection,
@@ -237,9 +236,9 @@ export interface KillFailure {
 
 /**
  * How long the page waits for one verification before it reports a stall. Measured: hosted
- * Firefox completes a whole iteration in about 1 s (two CI runs, 2026-11-20); 480 local
- * iterations under 6 parallel Firefoxes and a vitest load took median 1,775 ms, p95 2,944 ms,
- * max 12,393 ms per verification. 30 s is about 2.4 times that maximum.
+ * Firefox completes a whole iteration in about 1 s; 480 local iterations under 6 parallel
+ * Firefoxes and a vitest load took median 1,775 ms, p95 2,944 ms, max 12,393 ms per verification.
+ * 30 s is about 2.4 times that maximum.
  */
 const VERIFY_STALL_MS = 30_000;
 /** How long the stall diagnosis probes each file's sync handle for release (per file). */
@@ -483,43 +482,14 @@ export async function runSpill(): Promise<{ pages: number; inUse: number; after:
   }
 }
 
-export interface BuilderBench {
-  readonly appendMs: number;
-  readonly sealMs: number;
-  readonly publishMs: number;
-  readonly bytes: number;
-}
-
-/** The page format's group-writer pattern: many column builders, page by page (or one by one). */
-export async function runBuilderBench(
-  alternating: boolean,
-  buffered: boolean,
-  columns: number,
-  pagesPerColumn: number,
-  pageBytes: number,
-): Promise<BuilderBench> {
-  const dir = unique("bench");
-  try {
-    return await withWorker((worker) =>
-      worker.call<BuilderBench>({
-        op: "bench-builders",
-        dir,
-        columns,
-        pagesPerColumn,
-        pageBytes,
-        alternating,
-        buffered,
-      }),
-    );
-  } finally {
-    await withWorker((worker) => worker.call({ op: "remove", dir }));
-  }
-}
-
 export interface ChooseResult {
   readonly kind: string | null;
   readonly opfsRefused: string | null;
-  readonly error: { name: string; store?: string; location?: string } | null;
+  readonly error: {
+    readonly name: string;
+    readonly store: string | undefined;
+    readonly location: string | undefined;
+  } | null;
 }
 
 /** What `chooseBackend` picks in a dedicated worker of this page (for `name`, or a fresh one). */
@@ -534,37 +504,20 @@ export async function runIdbDifferential(): Promise<{ real: unknown; simulated: 
   return withWorker((worker) => worker.call({ op: "idb-scenarios" }));
 }
 
-/**
- * The pre-reset engine creates a database (in OPFS or IndexedDB) and writes a row; then
- * `chooseBackend` for the same name must refuse with `LegacyDataError` and create nothing.
- */
-export async function runLegacyDetection(kind: "opfs" | "indexeddb"): Promise<ChooseResult> {
-  const name = `legacy-${kind}-${crypto.randomUUID()}`;
-  const store =
-    kind === "indexeddb" ? { kind: "indexeddb" as const, name } : { kind: "opfs" as const, name };
-  const client = new MinnowDatabaseClient(
-    new Worker(new URL("./legacy-worker.ts", import.meta.url), { type: "module" }),
-    { store },
-  );
-  await client.migrate(schema([table("notes", { id: column.integer().unique() })]));
-  await client.execute("INSERT INTO notes VALUES (1)");
-  await client.close({ terminateWorker: true });
-  return runChoose(name);
+export interface LegacyRefusal {
+  readonly result: ChooseResult;
+  /** All storage of this origin before and after 1.0 tried to open the 0.x database. */
+  readonly before: StorageImage;
+  readonly after: StorageImage;
 }
 
-/** The IndexedDB backend's bulk write and small-commit costs, with and without batching. */
-export async function runIdbBench(
-  batching: boolean,
-  serialize = true,
-): Promise<{ bulkMs: number; commitMs: number }> {
-  const dir = unique("idb-bench");
-  try {
-    return await withWorker((worker) =>
-      worker.call({ op: "bench-idb", dir, batching, store: "indexeddb", serialize }),
-    );
-  } finally {
-    await withWorker((worker) => worker.call({ op: "remove", dir, store: "indexeddb" }));
-  }
+/** Opens a frozen database of the last 0.x release (OPFS layout 13, IndexedDB schema 8). */
+export async function runLegacyRefusal(store: "opfs" | "indexeddb"): Promise<LegacyRefusal> {
+  const response = await fetch(`/packages/core/format-fixtures/legacy-0x/${store}-0x.json`);
+  if (!response.ok) throw new Error(`Cannot fetch ${response.url} (${String(response.status)})`);
+  const fixture: unknown = await response.json();
+  const name = `legacy-${store}-${crypto.randomUUID()}`;
+  return withWorker((worker) => worker.call({ op: "refuse-legacy", store, name, fixture }));
 }
 
 /** The multi-GB run's worker: kept across steps, restarted to reopen as a new process would. */
@@ -601,7 +554,7 @@ export async function runMicrobench(): Promise<Record<string, Record<string, num
   return out;
 }
 
-// ── The storage kill campaign (Gate A; next-storage-chaos.ts) ────────────────────────────────
+// ── The storage kill campaign (next-storage-chaos.ts) ────────────────────────────────────────
 
 /** A request-gated termination, a legacy timer probe, or a separately observed page close. */
 export interface KillPlan {
@@ -648,11 +601,11 @@ export function setChaosBarrierTimeout(ms: number): void {
 }
 
 /**
- * What the page observed of a killed worker (review B1-p2g finding 1). The worker numbers every
- * campaign message and claims its number in shared memory before posting; the page reads the
- * counter just before the kill and receives every message up to it before it judges anything.
- * Messages claimed after that read (while termination takes effect) are an unobserved tail: their
- * operations stay in flight in the expectation, so recovery may find them done or not.
+ * What the page observed of a killed worker. The worker numbers every campaign message and claims
+ * its number in shared memory before posting; the page reads the counter just before the kill and
+ * receives every message up to it before it judges anything. Messages claimed after that read
+ * (while termination takes effect) are an unobserved tail: their operations stay in flight in the
+ * expectation, so recovery may find them done or not.
  */
 export interface Observation {
   /** Claimed prefix at the kill decision (legacy name); every message was received. */
@@ -666,8 +619,8 @@ export interface Observation {
  * `between` (no step in flight), or for the step in flight `before-<step>` (it had its go but had
  * not begun), `in-<step>` (it had begun and not returned, and a platform request was open: an
  * IndexedDB transaction created and not ended, an OPFS call's begin marker posted), `window-<step>` (begun,
- * not returned, but no platform request open: between its requests, or before its first, review
- * B1-p2g finding 2) or `after-<step>` (its storage work had returned; its end was not yet posted).
+ * not returned, but no platform request open: between its requests, or before its first) or `after-<step>`
+ * (its storage work had returned; its end was not yet posted).
  */
 export interface KillLanding {
   readonly landed: string;
@@ -892,7 +845,7 @@ async function terminateObserved(run: ChaosRun, parked = false): Promise<Observa
   return observed ?? observeThrough(run, posted);
 }
 
-/** A workload failure the page observed (review B1-p2f finding 1): the campaign fails on it. */
+/** A workload failure the page observed: the campaign fails on it. */
 function failed(run: ChaosRun): Error | null {
   return run.failure === null
     ? null
@@ -982,10 +935,7 @@ export function chaosKill(plan: KillPlan): Promise<KillLanding | null> {
 
 /** Where a concurrent kill landed: the operations whose storage work it interrupted. */
 export interface ConcurrentLanding {
-  /**
-   * Steps in their windows (began, not returned), sorted: workload windows, not platform requests
-   * (review B1-p2g finding 2).
-   */
+  /** Steps in their windows (began, not returned), sorted: workload windows, not platform requests. */
   readonly inOperation: readonly ChaosStep[];
   /** Steps announced and not done (in operation, or returned and not yet reported done). */
   readonly inFlight: readonly ChaosStep[];
@@ -1059,11 +1009,10 @@ export async function chaosWaitForPageIdle(): Promise<ChaosState> {
 }
 
 /**
- * The page-close boundary (review B1-p2f finding 2): the page stops answering intents, receives
- * every message claimed when the boundary was taken, stops observing and returns;
- * the caller closes the page next. What the worker claims after (it lives until the page closes) is
- * the unobserved tail: the step in flight may have completed (its root is accepted as pending).
- * A failure observed up to here rejects.
+ * The page-close boundary: the page stops answering intents, receives every message claimed when
+ * the boundary was taken, stops observing and returns; the caller closes the page next. What the
+ * worker claims after (it lives until the page closes) is the unobserved tail: the step in flight
+ * may have completed (its root is accepted as pending). A failure observed up to here rejects.
  */
 export async function chaosPageBoundary(): Promise<KillLanding> {
   const run = chaos;
@@ -1092,12 +1041,11 @@ export interface FaultKill {
 }
 
 /**
- * The failure-path regression (review B1-p2g finding 3): the worker posts the `injecting` marker
- * and then, at once, the failure. When the marker arrives the page stops answering intents and
- * spins (processing nothing) until the shared counter shows the failure posted, then kills the
- * worker (terminate) or takes the page boundary (page) the way the campaign does. The failure was
- * posted before the kill but not yet received, so it is reported only through the observation
- * barrier.
+ * Failure-path observation check: the worker posts the `injecting` marker and then, at once, the
+ * failure. When the marker arrives the page stops answering intents and spins (processing nothing)
+ * until the shared counter shows the failure posted, then kills the worker (terminate) or takes
+ * the page boundary (page) the way the campaign does. The failure was posted before the kill but
+ * not yet received, so it is reported only through the observation barrier.
  */
 export function chaosKillAtFault(mode: "terminate" | "page"): Promise<FaultKill> {
   const run = chaos;
@@ -1147,7 +1095,7 @@ export async function chaosEnd(kind: StoreKind, dir: string): Promise<void> {
 }
 
 /**
- * Gate A's reopen at the storage layer (next-storage-reopen.ts): builds a space of `blobs` blobs in
+ * Storage-layer reopen benchmark (next-storage-reopen.ts): builds a space of `blobs` blobs in
  * `layout` once, then reopens it `repeats` times, each in a fresh worker, and returns the build and
  * every timing.
  */

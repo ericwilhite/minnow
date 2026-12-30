@@ -21,7 +21,7 @@ import {
 import { I64, col, sqlLiteral } from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { YIELD_INTERVAL_MS, drive } from "../pipeline.js";
-import { HybridAggregateOperator } from "./hybrid.js";
+import { HYBRID_IO_BYTES, HybridAggregateOperator, LEAST_HYBRID_IO_BYTES } from "./hybrid.js";
 import { HashTape } from "./hash-tape.js";
 import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import { xxHash32 } from "../../hash/xxhash32.js";
@@ -46,6 +46,7 @@ const rel: Extract<Rel, { op: "aggregate" }> = {
     { fn: "count_star", args: [], type: I64, filter: null, distinct: false, orderBy: [] },
     { fn: "sum", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
     { fn: "avg", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
+    { fn: "var_samp", args: [col(1, DBL)], type: DBL, filter: null, distinct: false, orderBy: [] },
   ],
 };
 it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
@@ -57,6 +58,7 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
       "later pass",
       "recursive repartition",
       "bounded job directory",
+      "the least buffers",
       "selected rows",
       "PG exact",
       "all charges returned",
@@ -69,11 +71,11 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
         fc.integer({ min: 4000, max: 6000 }),
         fc.boolean(),
         fc.boolean(),
-        async (groups, reverse, privateHelpers) => {
+        fc.constantFrom(HYBRID_IO_BYTES, LEAST_HYBRID_IO_BYTES),
+        async (groups, reverse, privateHelpers, ioMinimum) => {
           reach.beginHistory();
           const governor = new Governor(32 << 20),
-            hashMinimum = 512 << 10,
-            ioMinimum = 2 << 20;
+            hashMinimum = 512 << 10;
           const grant = await governor.admit({
             label: "hybrid",
             minimumBytes: hashMinimum + ioMinimum,
@@ -172,26 +174,35 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
               ),
               operator,
             );
-            const sql = `SELECT k,count(*)::text n,sum(v)::text s,avg(v)::text a FROM (VALUES ${rows.map((r) => `('${String(r[0])}',${sqlLiteral("float8", Number(r[1]))})`).join(",")}) t(k,v) GROUP BY k`;
-            const expected = await pg.query<{ k: string; n: string; s: string; a: string }>(sql);
+            const sql = `SELECT k,count(*)::text n,sum(v)::text s,avg(v)::text a,var_samp(v)::text d FROM (VALUES ${rows.map((r) => `('${String(r[0])}',${sqlLiteral("float8", Number(r[1]))})`).join(",")}) t(k,v) GROUP BY k`;
+            const expected = await pg.query<Record<"k" | "n" | "s" | "a" | "d", string>>(sql);
             expect(new Map(sink.rows.map((r) => [r[0], Number(r[2])]))).toEqual(
               new Map(expected.rows.map((r) => [r.k, Number(r.s)])),
             );
             expect(sink.rows).toHaveLength(expected.rows.length);
             expect(new Map(sink.rows.map((r) => [r[0], r.slice(1).map(Number)]))).toEqual(
-              new Map(expected.rows.map((r) => [r.k, [Number(r.n), Number(r.s), Number(r.a)]])),
+              new Map(expected.rows.map((r) => [r.k, [r.n, r.s, r.a, r.d].map(Number)])),
             );
-            expect(operator.profile.spilledRows).toBeGreaterThan(0);
+            // A pass holds 2,048 groups. Each of a group's three rows is written again for every
+            // pass that had no room for it.
+            const { spilledRows, collapsed } = operator.profile;
+            if (groups <= 6000)
+              expect(spilledRows).toBe(
+                3 * (Math.max(0, groups - 2048) + Math.max(0, groups - 4096)),
+              );
+            else expect(spilledRows).toBeGreaterThan(0);
             expect(operator.profile.passes).toBeGreaterThan(0);
             if (groups === 10000) expect(operator.profile.maxLevel).toBeGreaterThanOrEqual(2);
             if (operator.profile.maxLevel >= 2) reach.reach("recursive repartition");
-            if (reverse) {
-              expect(operator.profile.collapsed).toBeGreaterThan(0);
-              reach.reach("bounded job directory");
-            }
+            // One pending pass (`reverse`) joins the partitions a later pass still leaves, and
+            // these keys leave two or more of them from 4,099 groups on.
+            if (groups <= 6000) expect(collapsed).toBe(reverse && groups >= 4099 ? 1 : 0);
+            else if (reverse) expect(collapsed).toBeGreaterThan(0);
+            if (collapsed > 0) reach.reach("bounded job directory");
             reach.reach("resident update");
             reach.reach("new group spill");
             reach.reach("later pass");
+            if (ioMinimum === LEAST_HYBRID_IO_BYTES) reach.reach("the least buffers");
             reach.reach("selected rows");
             reach.reach("PG exact");
             reach.reach(privateHelpers ? "native private helper lanes" : "ordinary helper lanes");
@@ -214,10 +225,10 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
         seed,
         numRuns: 6,
         examples: [
-          [10000, false, false],
-          [10000, true, false],
-          [10000, false, true],
-          [10000, true, true],
+          [10000, false, false, HYBRID_IO_BYTES],
+          [10000, true, false, LEAST_HYBRID_IO_BYTES],
+          [10000, false, true, LEAST_HYBRID_IO_BYTES],
+          [10000, true, true, HYBRID_IO_BYTES],
         ],
       },
     );
@@ -227,7 +238,7 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
 );
 
 /**
- * The spilled output loop yields once its slice is due (R23.4; PR #81 review, A-1): over the
+ * The spilled output loop yields once its slice is due: over the
  * in-memory spill service every tape read settles in a microtask, so a loop that checks no deadline
  * emits all its spilled groups in one task whatever its downstream does. The sink's first push
  * Every push of the sink spends a whole slice and queues an immediate; any task yield runs it, so
@@ -235,8 +246,8 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
  */
 /**
  * Its spilled output paces itself: the slice is spent in the downstream push (`push`), or by the
- * decode of an output batch after the tape's directory already paced its page (`decode`: #84 round
- * 2 review, only this one rejects dropping the check before each push).
+ * decode of an output batch after the tape's directory already paced its page (`decode`, which
+ * rejects dropping the deadline check before each push).
  */
 for (const spend of ["push", "decode"] as const)
   it(`its spilled output yields a task once the slice is due (spent in the ${spend})`, async () => {

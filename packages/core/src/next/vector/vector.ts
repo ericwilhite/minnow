@@ -3,7 +3,7 @@
  * uses. The push protocol that moves batches between operators is exec/pipeline.ts.
  *
  * ## Shapes
- * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes (`batchRowsFor`):
+ * - A `Batch` is up to `BATCH_ROWS` rows and about `BATCH_TARGET_BYTES` bytes:
  *   an explicit terminal recycling export may target up to twice that byte budget, bounded by
  *   its result grant and credits. There is one `Vector` per column plus an optional `Selection`
  *   naming the active rows. Rows outside the
@@ -56,27 +56,14 @@
  * 6. Buffers handed to a helper worker are transferred, not shared: the sender gives up the
  *    ArrayBuffer (SharedArrayBuffer is never required).
  */
-import { DURABLE_CODECS } from "../durable-format.js";
+import { VALUE_CODECS } from "../durable-value-format.js";
 import { layoutOf, type Layout, type PhysicalType } from "../types.js";
-import { int128At } from "./int128.js";
+import { int128At, smallInt128 } from "./int128.js";
 
 /** Most rows in a batch: keeps selections in Uint16Array and a narrow column in L1/L2. */
 export const BATCH_ROWS = 2048;
 /** Target bytes of one batch across all its columns; wide rows get fewer rows. */
-export const BATCH_TARGET_BYTES = 1024 * 1024;
-
-/**
- * Rows per batch for rows of about `rowBytes` bytes (all columns, including varlen estimates):
- * at most `BATCH_ROWS`, at most `BATCH_TARGET_BYTES` in total, a multiple of 64 when ≥ 64, and
- * at least 1.
- */
-export function batchRowsFor(rowBytes: number): number {
-  if (!(rowBytes > 0)) return BATCH_ROWS;
-  const rows = Math.floor(BATCH_TARGET_BYTES / rowBytes);
-  if (rows >= BATCH_ROWS) return BATCH_ROWS;
-  if (rows >= 64) return rows - (rows % 64);
-  return Math.max(1, rows);
-}
+export const BATCH_TARGET_BYTES = 1 << 20;
 
 /** A validity bitmap: bit `i % 32` of word `i >>> 5`, set = valid. */
 export type Validity = Uint32Array;
@@ -103,7 +90,7 @@ export interface WideCoefficients {
   readonly values: bigint[];
 }
 
-export const DecimalSpecial = DURABLE_CODECS.decimalSpecialTag;
+export const DecimalSpecial = VALUE_CODECS.decimalSpecialTag;
 
 export type VectorData =
   | { readonly layout: "bool"; readonly values: Uint8Array }
@@ -155,6 +142,19 @@ export function coefficientAt(data: DecimalData, index: number): bigint {
     case "wide":
       return c.values[index] ?? 0n;
   }
+}
+
+/** Coefficient of decimal slot `index` when it is below 2^53, without a bigint; else NaN. */
+export function smallCoefficient(data: DecimalData, index: number): number {
+  const c = data.coefficients;
+  const value =
+    c.repr === "safe"
+      ? (c.values[index] ?? 0)
+      : c.repr === "int128"
+        ? smallInt128(c.limbs, index)
+        : Number(c.values[index] ?? 0n);
+  // A bigint outside the range may round to its edge.
+  return Math.abs(value) < Number.MAX_SAFE_INTEGER ? value : NaN;
 }
 
 /** `DecimalSpecial` of slot `index` (0 finite, 1 NaN, 2 +Infinity, 3 −Infinity). */

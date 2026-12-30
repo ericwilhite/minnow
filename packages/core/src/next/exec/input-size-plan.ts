@@ -12,6 +12,14 @@ export interface InputSizes {
   parameter(slot: number): number;
   source(id: number, column: number, coefficient: number): number | null;
   saved?(id: number, column: number): number | undefined;
+  /** Value width of a column produced by a shared CTE (`cteScan`). */
+  cte?(slot: number, column: number, coefficient: number): number | null;
+  /** The widest value of a client batch's column (an `input` relation). */
+  input?(column: number): number;
+  /** Bounds a call, cast or literal no rule here covers (exec/expansion.ts). */
+  expanded?(expr: ScalarExpr, input: Rel, sizes: InputSizes): number;
+  /** The width to assume for a recursion's values, which have no bound. */
+  readonly recursive?: number;
 }
 const sum = (values: ReadonlyArray<number | null>): number | null =>
   values.some((value) => value === null)
@@ -27,12 +35,98 @@ function maximum(values: ReadonlyArray<number | null>): number | null {
 }
 const variable = (kind: string) =>
   ["text", "bytes", "json", "array", "decimal", "enum"].includes(kind);
+
+interface ColumnTarget {
+  readonly rel: Rel;
+  readonly column: number;
+}
+/** Memoized leaf-forward targets for immutable Rel chains (joins, filters, sorts, pure projections). */
+const forwardCache = new WeakMap<Rel, Array<ColumnTarget | undefined>>();
+
+function resolveForward(rel: Rel, column: number): ColumnTarget {
+  let table = forwardCache.get(rel);
+  const hit = table?.[column];
+  if (hit !== undefined) return hit;
+
+  let cur: Rel = rel;
+  let col = column;
+  let path: Array<{ readonly rel: Rel; readonly col: number }> | null = null;
+  for (;;) {
+    let nextRel: Rel | null = null;
+    let nextCol = col;
+    switch (cur.op) {
+      case "join": {
+        const leftWidth = cur.left.output.length;
+        if (col < leftWidth) {
+          nextRel = cur.left;
+        } else if (col < leftWidth + cur.right.output.length) {
+          nextRel = cur.right;
+          nextCol = col - leftWidth;
+        }
+        break;
+      }
+      case "filter":
+      case "limit":
+      case "sort":
+      case "distinct":
+        nextRel = cur.input;
+        break;
+      case "fts":
+      case "window":
+      case "fetch":
+        if (col < cur.input.output.length) nextRel = cur.input;
+        break;
+      case "project": {
+        const expr = cur.exprs[col];
+        if (expr?.op === "column") {
+          nextRel = cur.input;
+          nextCol = expr.index;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    if (nextRel === null) break;
+    path ??= [];
+    path.push({ rel: cur, col });
+    const nextHit = forwardCache.get(nextRel)?.[nextCol];
+    if (nextHit !== undefined) {
+      cur = nextHit.rel;
+      col = nextHit.column;
+      break;
+    }
+    cur = nextRel;
+    col = nextCol;
+  }
+
+  const target: ColumnTarget = { rel: cur, column: col };
+  if (path !== null) {
+    for (const step of path) {
+      let entries = forwardCache.get(step.rel);
+      if (entries === undefined) {
+        entries = [];
+        forwardCache.set(step.rel, entries);
+      }
+      entries[step.col] = target;
+    }
+  } else {
+    if (table === undefined) {
+      table = [];
+      forwardCache.set(rel, table);
+    }
+    table[column] = target;
+  }
+  return target;
+}
 export function expressionInputBytes(
   expr: ScalarExpr,
   input: Rel,
   sizes: InputSizes,
   coefficient = 1,
 ): number | null {
+  const unknown = (): number | null =>
+    sizes.expanded === undefined ? null : coefficient * sizes.expanded(expr, input, sizes);
   if (!variable(expr.type.kind)) return 16 * coefficient;
   switch (expr.op) {
     case "column":
@@ -42,14 +136,14 @@ export function expressionInputBytes(
     case "literal": {
       if (expr.value.validity && ((expr.value.validity[0] ?? 0) & 1) === 0) return 0;
       const data = expr.value.data;
-      if (data.layout === "decimal" && data.coefficients.repr === "wide") return null;
+      if (data.layout === "decimal" && data.coefficients.repr === "wide") return unknown();
       return (
         coefficient *
         (data.layout === "varlen" ? (data.offsets[1] ?? 0) - (data.offsets[0] ?? 0) : 16)
       );
     }
     case "cast":
-      return castBytes(expr.input, expr.type, input, sizes, coefficient);
+      return castBytes(expr.input, expr.type, input, sizes, coefficient) ?? unknown();
     case "case": {
       const values: Array<number | null> = [];
       let otherwise = true;
@@ -70,7 +164,7 @@ export function expressionInputBytes(
       const first = expr.args[0];
       if (["upper", "lower"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, 3 * coefficient) : 0;
-      if (["nullif", "json_get", "json_get_text"].includes(expr.fn))
+      if (["nullif", "json_get", "json_get_text", "upper_c", "lower_c"].includes(expr.fn))
         return first ? expressionInputBytes(first, input, sizes, coefficient) : 0;
       if (expr.fn === "coalesce") {
         const values: Array<number | null> = [];
@@ -83,7 +177,7 @@ export function expressionInputBytes(
       }
       if (["concat", "textcat"].includes(expr.fn))
         return sum(expr.args.map((arg) => expressionInputBytes(arg, input, sizes, coefficient)));
-      return variable(expr.type.kind) ? null : 16 * coefficient;
+      return unknown();
     }
     default:
       return 16 * coefficient;
@@ -97,8 +191,14 @@ export function columnInputBytes(
 ): number | null {
   const type = rel.output[column]?.type;
   if (type && !variable(type.kind)) return 16 * coefficient;
-  const saved = sizes.saved?.(rel.id, column);
-  if (saved !== undefined) return coefficient * saved;
+  if (sizes.saved === undefined) {
+    const resolved = resolveForward(rel, column);
+    rel = resolved.rel;
+    column = resolved.column;
+  } else {
+    const saved = sizes.saved(rel.id, column);
+    if (saved !== undefined) return coefficient * saved;
+  }
   switch (rel.op) {
     case "scan":
     case "keyLookup":
@@ -156,8 +256,20 @@ export function columnInputBytes(
         : variable(rel.output[column]?.type.kind ?? "")
           ? null
           : 16 * coefficient;
+    case "input":
+      return sizes.input === undefined ? null : coefficient * sizes.input(column);
+    case "cteScan":
+      return sizes.cte === undefined ? null : sizes.cte(rel.slot, column, coefficient);
     case "series":
       return 16 * coefficient;
+    case "recursive":
+    case "workTableScan":
+      return sizes.recursive === undefined ? null : coefficient * sizes.recursive;
+    // A member is a part of its document, and decoding a string never makes it longer.
+    case "jsonRows": {
+      const document = rel.input.output.length - 1;
+      return columnInputBytes(rel.input, Math.min(column, document), sizes, coefficient);
+    }
     default:
       return null;
   }

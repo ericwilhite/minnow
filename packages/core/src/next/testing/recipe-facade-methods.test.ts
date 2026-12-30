@@ -1,9 +1,9 @@
 /**
  * A point read's recipe hands the executor a facade over the table's segments. Every way of reading
  * it (index, `.at`, `.map`, `.values()`, spread) must yield the executor's query-funded group, and
- * reading only the selected tail must build no other wrapper. #82 round 3 review (P2): methods
- * bound to a dense copy built 129 wrappers uncharged, and the iterator returned raw storage groups.
- * Round 4 (P3): an iterator's first step built all 129 wrappers; each index is now built alone.
+ * reading only the selected tail must build no other wrapper (methods bound to a dense copy must
+ * not build 129 wrappers uncharged, and iteration must build each index lazily and yield the
+ * query-funded wrapper rather than raw storage groups).
  * Law: the facade contract in write/view.ts `prepareRead` (array methods and iteration read each
  * index through the caller's facade, lazily).
  */

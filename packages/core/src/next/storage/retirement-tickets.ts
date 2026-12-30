@@ -1,9 +1,11 @@
-/** R8 tickets live on disk. The queue retains immutable A/B snapshots and, when publication
- * already proved it, their disk difference; never a resident retired-offset index. Caller holds the workspace lock before the mutation barrier;
- * all methods use prepaid frames and perform no governor admission or caller wait.
+/** Two-generation reclaim tickets live on disk. The queue retains immutable A/B snapshots and, when
+ * publication already proved it, their disk difference; never a resident retired-offset index.
+ * Caller holds the workspace lock before the mutation barrier; all methods use prepaid frames and
+ * perform no governor admission or caller wait.
  */
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { DATA_ALIGN, StoreCorruptionError, type DataRange } from "./contract.js";
+import { SpaceFailedError } from "../storage-errors.js";
 import { openPairs, mergeExtents } from "./metadata-extents.js";
 import { MetadataJournal } from "./metadata-journal.js";
 import { pairPhase, type MetadataWork } from "./metadata-work.js";
@@ -23,12 +25,45 @@ interface Ticket {
 }
 export class RetirementTickets {
   #head = 0;
+  /** The head ticket's generation, or null when there is no head or it is not known yet. */
+  #headGeneration: number | null = null;
   #tail = 0;
   #waiting = 0;
+  /** The newest committed ticket: the only one whose space may still wait for a publish. */
+  #newest = { generation: -1, bytes: 0 };
   #prepared: Ticket | null = null;
+  /**
+   * Set when a reclaim failed after handing some of the head ticket's ranges to `release`: the
+   * ticket stays at the head, so reclaiming it again would free those ranges twice and count
+   * their bytes out of `waitingBytes` twice. Every later `prepare` and `reclaim` refuses with
+   * `SpaceFailedError` instead; a reopen rebuilds free space from the durable roots.
+   */
+  #partial: { readonly cause: unknown } | null = null;
   constructor(readonly journal: MetadataJournal) {}
+  #usable(): void {
+    if (this.#partial !== null) throw new SpaceFailedError(this.#partial.cause);
+  }
   get waitingBytes(): number {
     return this.#waiting;
+  }
+  /**
+   * The bytes of `waitingBytes` that the publish after `generation` (the current one) makes
+   * eligible. Older tickets have had that publish: they wait only for an older pin.
+   */
+  awaitingPublish(generation: number): number {
+    return this.#newest.generation >= generation ? this.#newest.bytes : 0;
+  }
+  /**
+   * True when `reclaim(generation, oldestPin)` is known, without I/O, to release nothing: there is
+   * no ticket, or the head ticket is not yet eligible (the same test `reclaim` makes before it
+   * does anything; later tickets are of later generations, so none is eligible either). False
+   * when reclaim may have work, or must run to report a failure.
+   */
+  reclaimIdle(generation: number, oldestPin: number | null): boolean {
+    if (this.#partial !== null) return false;
+    if (this.#head === 0) return true;
+    const head = this.#headGeneration;
+    return head !== null && (generation < head + 1 || (oldestPin ?? Infinity) < head);
   }
   /** All fallible ticket I/O is prepared before native root publication. Workspace serialization
    * keeps the provisional tail link invisible to a reclaimer until commit or abort. `difference`,
@@ -43,6 +78,7 @@ export class RetirementTickets {
     difference = 0,
   ): Promise<void> {
     if (this.#prepared !== null) throw new TypeError("A ticket is already prepared");
+    this.#usable();
     if (
       !Number.isSafeInteger(generation) ||
       generation < 0 ||
@@ -109,9 +145,13 @@ export class RetirementTickets {
     if (ticket === null) throw new TypeError("No prepared retirement ticket");
     this.#prepared = null;
     if (ticket.handle === 0) return;
-    if (this.#head === 0) this.#head = ticket.handle;
+    if (this.#head === 0) {
+      this.#head = ticket.handle;
+      this.#headGeneration = ticket.generation;
+    }
     this.#tail = ticket.handle;
     this.#waiting += ticket.bytes;
+    this.#newest = { generation: ticket.generation, bytes: ticket.bytes };
   }
   async abort(): Promise<void> {
     const ticket = this.#prepared;
@@ -172,14 +212,18 @@ export class RetirementTickets {
     io?: MetadataWork,
   ): Promise<void> {
     if (this.#prepared !== null) throw new TypeError("Reclaim during ticket preparation");
+    this.#usable();
     while (this.#head !== 0) {
       const ticket = await this.#read(this.#head);
+      this.#headGeneration = ticket.generation;
       if (generation < ticket.generation + 1 || (oldestPin ?? Infinity) < ticket.generation) return;
       let worklist = 0,
         failed = false;
+      // Set inside the release phase's callback, so an object: read after it in `catch`.
+      const progress = { released: false };
       try {
         // A supplied difference has already been checked against these exact immutable roots
-        // under the publication barrier. Keep their references for R8/audit, but do not rescan
+        // under the publication barrier. Keep their references for reclaim/audit, but do not rescan
         // them at reclaim. Startup tickets still derive the difference here.
         if (ticket.difference !== 0) worklist = ticket.difference;
         else
@@ -214,6 +258,8 @@ export class RetirementTickets {
               }
               if (total + bytes > ticket.bytes)
                 throw new StoreCorruptionError("Retirement worklist exceeds ticket");
+              // From here a failure leaves the head ticket part-released (`#partial`).
+              progress.released = true;
               await release(ranges);
               total += bytes;
               this.#waiting -= bytes;
@@ -231,9 +277,12 @@ export class RetirementTickets {
           await this.journal.release(ticket.handle);
         });
         this.#head = ticket.next;
+        // The next ticket's generation is read when it is reclaimed: unknown until then.
+        this.#headGeneration = null;
         if (this.#head === 0) this.#tail = 0;
       } catch (error) {
         failed = true;
+        if (progress.released) this.#partial = { cause: error };
         throw error;
       } finally {
         if (worklist !== 0 && worklist !== ticket.difference) {
@@ -242,17 +291,20 @@ export class RetirementTickets {
       }
     }
   }
-  /** Audit only: under the same workspace lock, enumerate immutable protected roots into the
-   * audit's own disk union. No queue or root-reference vector escapes this callback.
+  /**
+   * Audit only, under the workspace lock: each waiting ticket, oldest first. `difference` is what
+   * it retired, or 0 where that is not worked out yet.
    */
-  async forEachRoot(visit: (handle: number) => Promise<void>, work?: TaskWork): Promise<void> {
+  async forEachWaiting(
+    visit: (ticket: Pick<Ticket, "before" | "after" | "difference">) => Promise<void>,
+    work?: TaskWork,
+  ): Promise<void> {
     let head = this.#head;
     while (head !== 0) {
       const pending = pauseIfDue(work);
       if (pending !== undefined) await pending;
       const ticket = await this.#read(head);
-      await visit(ticket.before);
-      await visit(ticket.after);
+      await visit(ticket);
       head = ticket.next;
     }
   }

@@ -4,6 +4,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { ExceptOperator, exceptMinimumBytes, exceptKeyLayout } from "./except.js";
 import { INT, TEXT, ArraySource, CollectSink, batchesOf, type Row } from "./join-fixtures.js";
 import { drive } from "./pipeline.js";
+import type { PhysicalType } from "../types.js";
 
 it.each([false, true])("EXCEPT all=%s counts duplicates and NULLs", async (all) => {
   const types = [INT, TEXT];
@@ -77,6 +78,39 @@ it("spills many distinct groups under its admitted cap and cleans every tape", a
     );
     expect(op.profile.spilledBytes).toBeGreaterThan(0);
     expect(op.profile.spillPasses).toBeGreaterThan(0);
+  } finally {
+    op.abort(new Error("test done"));
+    await op.closed;
+    grant.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+  expect(spill.bytesInUse).toBe(0);
+}, 120_000);
+
+it("keeps the first left spelling of equal documents through a spill", async () => {
+  const types: PhysicalType[] = [INT, { kind: "json", binary: true }];
+  const minimum = exceptMinimumBytes(types);
+  const governor = new Governor(Math.max(minimum + (1 << 20), Math.ceil((minimum * 8) / 7)));
+  const spill = new MemorySpillService();
+  const grant = await governor.admit({ label: "except", minimumBytes: minimum, spillable: true });
+  const sink = new CollectSink(11);
+  const op = new ExceptOperator(types, false, { grant, spill, queryId: 9 }, sink);
+  const pad = "x".repeat(256);
+  const row = (i: number, zeros: number): Row => [
+    i,
+    `{"n": ${(i % 7).toFixed(zeros)}, "pad": "${pad}"}`,
+  ];
+  const first = Array.from({ length: 3000 }, (_, i) => row(i, i % 3)),
+    later = Array.from({ length: 3000 }, (_, i) => row(i, (i + 1) % 3));
+  try {
+    await drive(
+      new ArraySource(batchesOf(types, [...first, ...later], { batchRows: 127 })),
+      op.left,
+    );
+    await drive(new ArraySource(batchesOf(types, later.slice(0, 1000))), op.right);
+    await op.closed;
+    expect(op.profile.spilledBytes).toBeGreaterThan(0);
+    expect(sink.rows.sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual(first.slice(1000));
   } finally {
     op.abort(new Error("test done"));
     await op.closed;
@@ -265,8 +299,8 @@ it("keeps unsupported equality types as explicit IR capability refusals", () => 
   for (const types of [
     [],
     Array.from({ length: 32 }, () => INT),
-    [{ kind: "array" as const, element: INT }],
-    [{ kind: "json" as const, binary: true }],
+    // PostgreSQL has no `json = json`; JSONB and arrays have an equality.
+    [{ kind: "json" as const, binary: false }],
     [{ kind: "locator" as const, tableId: 1 }],
     [{ kind: "text" as const, fixed: true as const, maxLength: 3 }],
   ])

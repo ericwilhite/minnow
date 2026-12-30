@@ -357,8 +357,7 @@ export class RegistryCommands {
       let cursor = frame[kind]
         ? (await this.#work(() => this.#row(command, frame[kind]))).next
         : frame.head;
-      // After every wait, the sources (#84 round 3 review, P2: reloading an already verified row
-      // returned success after the abort).
+      // Re-check source signals after every await so an abort stops immediately.
       verify();
       let left = remaining;
       while (left-- > 0) {
@@ -367,7 +366,7 @@ export class RegistryCommands {
         await this.scope.checkpoint();
         verify();
         const item = await this.#work(() => this.#row(command, cursor));
-        // Not one downstream check after an abort (#84 round 3 review, P2).
+        // Stop before any downstream check if a source aborted during the row read.
         verify();
         await check(item.row, combined);
         verify();
@@ -384,10 +383,8 @@ export class RegistryCommands {
     };
     const pending = run()
       .catch((error: unknown) => {
-        // A rejected wait (a checkpoint on the command's root, a read) reports the sources in
-        // their order, as every check after a wait does: an earlier caller's abort is the reason,
-        // not the root's (#84 round 7 review, P2: a checkpoint that rejected on the owner's
-        // signal replaced the caller's reason with `CancelledError`).
+        // On a rejected wait (such as a checkpoint or read), prefer the first aborted source
+        // signal in priority order so an owner-signal cancellation never masks the caller's reason.
         let reason = error;
         try {
           verify();

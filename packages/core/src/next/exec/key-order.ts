@@ -402,6 +402,7 @@ export async function runIndexOrder(
             boundedMemory: true,
             readTable: () => runtime.table(shape.tableId, fetchGrant),
             pages: runtime.readPages(runtime.view.pages),
+            admitAhead: runtime.admitAhead,
           }
         : {}),
       tableId: shape.tableId,
@@ -418,7 +419,6 @@ export async function runIndexOrder(
       targetBytes: admitted?.targetBytes ?? batchTargetFor(runtime.governor.capBytes, 4),
       signal: runtime.signal,
       onPipeline: () => runtime.pipeline(),
-      orderedShortcut: true,
     },
     sink,
   );
@@ -462,6 +462,43 @@ export async function runIndexOrder(
   fetched.pagesRead = fetch.pagesRead;
   restored.spilledBytes = fetch.spilledBytes;
   restored.spillPasses = fetch.spillPasses;
+}
+
+/** `columns` once each, and which of them each output column is; null when none repeats. */
+export function distinctColumns(
+  columns: readonly number[],
+): { readonly columns: readonly number[]; readonly outputs: readonly number[] } | null {
+  const distinct = [...new Set(columns)];
+  return distinct.length === columns.length
+    ? null
+    : { columns: distinct, outputs: columns.map((column) => distinct.indexOf(column)) };
+}
+
+/** Gives `sink` the column at each of `outputs`: a stored column is read once however often SQL names it. */
+export function repeatColumns(sink: Operator, outputs: readonly number[]): Operator {
+  return {
+    push(batch, transfer) {
+      const columns = outputs.map((at) => {
+        const column = batch.columns[at];
+        if (column === undefined) throw new TypeError("missing fetched column");
+        return column;
+      });
+      // Two columns may now share a buffer, so the sink may keep the batch but not detach it.
+      return sink.push(
+        { ...batch, columns },
+        transfer && {
+          release: () => {
+            transfer.release();
+          },
+        },
+      );
+    },
+    ready: () => sink.ready(),
+    finish: () => sink.finish(),
+    abort: (reason) => {
+      sink.abort(reason);
+    },
+  };
 }
 
 /** SQL lowering currently retains a sort. Match only the exact direct PK-order shape;

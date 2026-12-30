@@ -1,4 +1,4 @@
-/** R23.2/.4/.5: resolved spill writes do not restart or yield the worker task. */
+/** Resolved spill writes do not restart or yield the worker task. */
 import { afterAll, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";

@@ -13,7 +13,7 @@ export async function inactiveEnvelopeChild(seeds: readonly number[]): Promise<v
   try {
     await writeFile(
       config,
-      `export default ${JSON.stringify({ test: { pool: "threads", maxWorkers: 1, env: { MINNOW_VERIFY_CACHED_BYTES: "1" }, setupFiles: process.env.MINNOW_FORCE_PACKING === "1" ? [join(root, "scripts/forced-packing.setup.ts")] : [] } })};\n`,
+      `export default ${JSON.stringify({ test: { pool: "threads", maxWorkers: 1, env: { MINNOW_VERIFY_CACHED_BYTES: "1" } } })};\n`,
     );
     await new Promise<void>((resolve, reject) => {
       const child = spawn(

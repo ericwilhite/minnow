@@ -32,7 +32,7 @@ export interface Case {
   readonly sql: string;
   /** Compare only result types (values that are random, or NUMERIC text). */
   readonly typesOnly?: boolean;
-  /** R17.1 render hints of the result columns (lowering's own rule; PostgreSQL has none). */
+  /** Render hints of the result columns (lowering's own rule; PostgreSQL has none). */
   readonly render?: ReadonlyArray<"bigint" | "number" | null>;
 }
 

@@ -15,12 +15,12 @@ afterEach(async () => {
 const source = `
 (async () => {
  const {parentPort,workerData} = await import('node:worker_threads');
- const {installNativeOwnerWorker} = await import(workerData.boot);
+ const {installOwnerWorker} = await import(workerData.boot);
  const {MemoryBackend} = await import(workerData.memory);
  const {FakeLockRegistry} = await import(workerData.locks);
  const backend = new MemoryBackend(), registry = new FakeLockRegistry();
  const scope={onmessage:null,postMessage:status=>parentPort.postMessage(status)};
- const service=installNativeOwnerWorker(scope,()=>backend,{memoryLimitBytes:32<<20},{locks:registry.context()});
+ const service=installOwnerWorker(scope,()=>backend,{memoryLimitBytes:32<<20},{locks:registry.context()});
  parentPort.on('message', async message => {
   try {
    scope.onmessage?.({data:message});

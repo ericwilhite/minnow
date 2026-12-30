@@ -1,5 +1,5 @@
 /**
- * The blob cache's eviction order under one-pass pins (review B2-p2h #2): parsed directories and
+ * The blob cache's eviction order under one-pass pins: parsed directories and
  * inflated pages a one-pass scan reuses. Law (format/blob-cache.ts, ChunkReadOptions.once): a
  * one-pass pin is not a use; while every pin of an entry is one, it keeps its place and its
  * `usedAt`, and an ordinary pin meanwhile counts as usual.
@@ -8,7 +8,7 @@
  * ordinary pins, unpins and evictions; one also receives one-pass pins, held or not. With no
  * one-pass pin outstanding they hold the same entries after every eviction and drain in the same
  * order; and the accounting (evictable bytes, cache charge) agrees. The reader's use of it (a
- * one-pass reader's directory and inflated pins) is in page/review-p2h.test.ts.
+ * one-pass reader's directory and inflated pins) is in `page/one-pass-eviction-order.test.ts`.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
@@ -179,4 +179,90 @@ it("distinguishes distinct fullBlobKey entries sharing one physical address", ()
   cache.unpin(sameAddressDiffChecksum);
   cache.clear();
   expect([memory.used, cache.evictableBytes, cache.entryCount]).toEqual([0, 0, 0]);
+});
+
+/** A model of the order: ids, least recently released first, and how each is pinned. */
+interface Modelled {
+  ordinary: number;
+  once: number;
+}
+it.each(seedsFor("next-blob-cache-order", [11, 0xfade]))(
+  "evicts the entries in the order of their last release (seed %i)",
+  (seed) => {
+    let state = seed >>> 0 || 1;
+    const random = (n: number): number => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return (state >>> 8) % n;
+    };
+    const { cache } = twin();
+    const held = new Map<number, Modelled>();
+    let order: number[] = [];
+    const evicted: number[] = [];
+    const resident = (id: number): boolean => cache.peek(refAt(id)) !== null;
+    for (let step = 0; step < 4000; step++) {
+      const id = random(ENTRIES);
+      const ref = refAt(id);
+      const pins = held.get(id);
+      const op = random(7);
+      if (op < 2) {
+        const once = op === 1;
+        if (cache.pin(ref, { once }) === null) {
+          cache.admit(ref, id, SIZE);
+          held.set(id, { ordinary: 1, once: 0 });
+        } else if (pins !== undefined) {
+          if (once) pins.once++;
+          else pins.ordinary++;
+        }
+        if (!once) order = order.filter((other) => other !== id);
+      } else if (op < 6 && pins !== undefined) {
+        const once = op > 3;
+        if ((once ? pins.once : pins.ordinary) === 0) continue;
+        cache.unpin(ref, { once });
+        if (once) pins.once--;
+        else pins.ordinary--;
+        if (pins.ordinary === 0 && !order.includes(id)) order.push(id);
+      } else if (op === 6) {
+        const free = order.filter((other) => held.get(other)?.once === 0);
+        const count = 1 + random(3);
+        expect(cache.evict(count * SIZE)).toBe(Math.min(count, free.length) * SIZE);
+        for (const gone of free.slice(0, count)) {
+          expect(resident(gone), `step ${String(step)}: ${String(gone)} was the oldest`).toBe(
+            false,
+          );
+          held.delete(gone);
+          order = order.filter((other) => other !== gone);
+          evicted.push(gone);
+        }
+      }
+      expect(cache.entryCount, `step ${String(step)}`).toBe(held.size);
+      expect(cache.oldestUnusedAt === undefined, `step ${String(step)}`).toBe(
+        !order.some((other) => held.get(other)?.once === 0),
+      );
+    }
+    expect(evicted.length).toBeGreaterThan(100);
+  },
+);
+
+it("finds each next entry to evict at a cost that does not grow with those already evicted", () => {
+  const { cache } = twin();
+  const count = 200_000;
+  for (let id = 0; id < count; id++) {
+    const ref: BlobRef = {
+      extent: { offset: 0, length: count * SIZE },
+      offset: id * SIZE,
+      length: SIZE,
+      checksum: id,
+    };
+    cache.admit(ref, id, SIZE);
+    cache.unpin(ref);
+  }
+  // As the governor does it (`#evict`): one entry at a time, across caches. Walking past what is
+  // already gone takes over ten seconds here, and about 30 ms without.
+  const start = performance.now();
+  for (let k = 0; k < count / 2; k++) {
+    if (cache.oldestUnusedAt === undefined) throw new Error("nothing to evict");
+    cache.evict(1);
+  }
+  expect(performance.now() - start).toBeLessThan(3000);
+  expect(cache.entryCount).toBe(count / 2);
 });

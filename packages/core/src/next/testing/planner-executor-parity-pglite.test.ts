@@ -1,5 +1,5 @@
 /**
- * PGlite 18.3 differential tests for Wave 10 Lane 3:
+ * PGlite 18.3 differential tests for planner/executor parity:
  * - GROUPING SETS / ROLLUP / CUBE over non-min-able types (bool, uuid) + wrappers + empty tables
  * - INSERT VALUES / SELECT without explicit column list (fewer values filled with DEFAULT/NULL, 42601 checks)
  * - Runtime values: CURRENT_TIMESTAMP -> TIMESTAMP assignment, RANDOM(), GEN_RANDOM_UUID()
@@ -72,7 +72,7 @@ async function pgSqlState(sql: string): Promise<string> {
   }
 }
 
-describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
+describe("planner and executor 1.0 parity", () => {
   it("matches PGlite on GROUPING SETS over bool/uuid/jsonb, wrappers, empty tables, and explicit MIN(bool) 42883", async () => {
     const db = await openMinnow();
     try {
@@ -288,15 +288,12 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // Non-orderable json in MODE() still raises honest 0A000.
-      expect(
-        await minnowSqlState(
-          db,
-          "SELECT mode() WITHIN GROUP (ORDER BY j) FROM (VALUES ('{}'::json)) t(j)",
-        ),
-      ).toBe("0A000");
+      // PostgreSQL has no ordering operator for json.
+      const unorderable = "SELECT mode() WITHIN GROUP (ORDER BY j) FROM (VALUES ('{}'::json)) t(j)";
+      expect(await pgSqlState(unorderable)).toBe("42883");
+      expect(await minnowSqlState(db, unorderable)).toBe("42883");
 
-      // P3: mode() preserves the first-of-run value spelling (matching PG mode_final).
+      // mode() preserves the first-of-run value spelling (matching PG mode_final).
       const modeSpellings = [
         "SELECT (mode() WITHIN GROUP (ORDER BY v))::text FROM (VALUES (1.0::numeric), (1.00::numeric), (2.0::numeric)) t(v)",
         "SELECT (mode() WITHIN GROUP (ORDER BY v))::text FROM (VALUES (1.00::numeric), (1.0::numeric), (2.0::numeric)) t(v)",
@@ -306,7 +303,7 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
         expect(await queryCells(db, sql), sql).toEqual(await pgCells(sql));
       }
 
-      // P2-1: user-written MIN(... NULLIF(x, x) ...) inside ROLLUP/GROUPING SETS is never unwrapped.
+      // User-written MIN(... NULLIF(x, x) ...) inside ROLLUP/GROUPING SETS is never unwrapped.
       const userMinSql =
         "SELECT region, MIN(COALESCE(NULLIF(amount, amount), amount)) AS m FROM rec_rows GROUP BY ROLLUP(region) ORDER BY region NULLS LAST";
       expect(await queryCells(db, userMinSql)).toEqual(await pgCells(userMinSql));
@@ -317,7 +314,7 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
         ),
       ).toBe("42883");
 
-      // P2-2: volatile left operand in uncorrelated quantified subquery evaluates once per row.
+      // Volatile left operand in uncorrelated quantified subquery evaluates once per row.
       const volAll = await queryCells(
         db,
         "SELECT COUNT(*) FROM generate_series(1, 2000) g(i) WHERE floor(random() * 2) = ALL (SELECT 0::float8)",
@@ -334,7 +331,7 @@ describe("Wave 10 Lane 3: planner and executor 1.0 parity", () => {
       expect(volAnyCount).toBeGreaterThan(850);
       expect(volAnyCount).toBeLessThan(1150);
 
-      // P3: interval quantified subquery is refused with 0A000 (matching min/max executor support).
+      // Interval quantified subquery is refused with 0A000 (matching min/max executor support).
       expect(
         await minnowSqlState(db, "SELECT '1 day'::interval > ALL (SELECT '2 hours'::interval)"),
       ).toBe("0A000");

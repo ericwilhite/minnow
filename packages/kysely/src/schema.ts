@@ -58,6 +58,8 @@ type MinnowJsonTraversalRoot<TValue> = [DeclaredJsonShape<TValue>] extends [neve
   ? TValue
   : DeclaredJsonShape<TValue> | Extract<TValue, null>;
 
+type DecodedTimestamp<TDecoding> = TDecoding extends { readonly timestamp: "Date" } ? Date : string;
+
 type DecodedSelectValue<
   TColumn,
   TDecoding extends MinnowResultDecoding | undefined,
@@ -72,7 +74,7 @@ type DecodedSelectValue<
         : DeclaredJsonShape<ColumnMetadata<TColumn>["select"]>
       : ColumnMetadata<TColumn>["select"]
     : ColumnMetadata<TColumn>["select"] extends Date
-      ? string
+      ? DecodedTimestamp<TDecoding>
       : ColumnMetadata<TColumn>["select"];
 
 type SelectValue<TColumn, TDecoding extends MinnowResultDecoding | undefined> = TColumn extends {
@@ -111,9 +113,11 @@ export type MinnowColumnType<
   TUpdate,
   TOperand,
   TDecoding extends MinnowResultDecoding | undefined = undefined,
+  TInteger = boolean,
 > = ColumnType<TSelect, TInsert, TUpdate> & {
   readonly __minnow_operand__: TOperand;
   readonly __minnow_result_decoding__?: TDecoding;
+  readonly __minnow_integer__?: TInteger;
 };
 
 export type MinnowOperandType<DB, TB extends keyof DB, RE extends StringReference<DB, TB>> =
@@ -175,6 +179,49 @@ type NonNullReferenceValue<DB, TB extends keyof DB, RE> = Exclude<
   null
 >;
 
+/**
+ * Whether a numeric argument is an integer. Integer and floating-point columns both select as
+ * `number`, so only a schema-derived column can say; an expression or a hand-written column
+ * answers `boolean`.
+ */
+type MinnowIntegerArgument<DB, TB extends keyof DB, RE> =
+  RE extends StringReference<DB, TB>
+    ? ExtractTypeFromStringReference<DB, TB, RE> extends {
+        readonly __minnow_operand__: unknown;
+        readonly __minnow_integer__?: infer TInteger;
+      }
+      ? [TInteger] extends [true | undefined]
+        ? true
+        : false
+      : boolean
+    : boolean;
+
+/** SUM keeps integers and floats in their own family; SUM over NUMERIC is NUMERIC. */
+type MinnowSumOutput<DB, TValue> = [TValue] extends [never]
+  ? MinnowExactNumericOutput<DB> | number | bigint
+  : TValue extends number
+    ? number
+    : TValue extends bigint
+      ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
+        ? number
+        : bigint
+      : TValue extends string
+        ? string
+        : MinnowExactNumericOutput<DB> | number | bigint;
+
+/** AVG is NUMERIC over SMALLINT, INTEGER, BIGINT and NUMERIC, and a float over a float. */
+type MinnowAverageOutput<DB, TB extends keyof DB, RE, TValue> = [TValue] extends [never]
+  ? MinnowExactNumericOutput<DB> | number
+  : TValue extends number
+    ? MinnowIntegerArgument<DB, TB, RE> extends infer TInteger
+      ? TInteger extends true
+        ? MinnowExactNumericOutput<DB>
+        : number
+      : never
+    : TValue extends bigint | string
+      ? MinnowExactNumericOutput<DB>
+      : MinnowExactNumericOutput<DB> | number;
+
 type MinnowNumericAggregateOutput<
   DB,
   TB extends keyof DB,
@@ -183,27 +230,9 @@ type MinnowNumericAggregateOutput<
   TKind extends "sum" | "avg",
 > =
   HasMinnowColumns<DB> extends true
-    ? | ([NonNullReferenceValue<DB, TB, RE>] extends [never]
-          ? TKind extends "sum"
-            ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-              ? number
-              : number | string | bigint
-            : number | string
-          : NonNullReferenceValue<DB, TB, RE> extends number
-            ? number
-            : NonNullReferenceValue<DB, TB, RE> extends bigint
-              ? TKind extends "avg"
-                ? number
-                : DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-                  ? number
-                  : bigint
-              : NonNullReferenceValue<DB, TB, RE> extends string
-                ? string
-                : TKind extends "sum"
-                  ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
-                    ? number
-                    : number | string | bigint
-                  : number | string)
+    ? | (TKind extends "sum"
+          ? MinnowSumOutput<DB, NonNullReferenceValue<DB, TB, RE>>
+          : MinnowAverageOutput<DB, TB, RE, NonNullReferenceValue<DB, TB, RE>>)
       | null
     : TPortable;
 
@@ -264,15 +293,26 @@ type MinnowExactNumericScalarFunction = "ROUND" | "ABS" | "FLOOR" | "CEIL" | "MO
 type MinnowArithmeticReady<DB, TB extends keyof DB, RE> =
   RE extends StringReference<DB, TB>
     ? [MinnowOperandType<DB, TB, RE>] extends [never]
-      ? [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number]
+      ? [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number | bigint]
         ? true
         : false
-      : [Exclude<MinnowOperandType<DB, TB, RE>, null>] extends [number]
+      : [Exclude<MinnowOperandType<DB, TB, RE>, null>] extends [number | bigint]
         ? true
         : false
-    : [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number]
+    : [Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null>] extends [number | bigint]
       ? true
       : false;
+
+/**
+ * Whether any argument is a 64-bit integer (`bigint`): ABS and MOD keep the integer type, as in
+ * PostgreSQL, so their result is a `bigint`; ROUND, FLOOR, CEIL, POWER and SQRT compute in
+ * Float64 and return a number.
+ */
+type MinnowBigintArgument<DB, TB extends keyof DB, RE> =
+  bigint extends Exclude<ExtractTypeFromReferenceExpression<DB, TB, RE>, null> ? true : false;
+
+/** The arithmetic functions that keep an integer argument's type. */
+type MinnowIntegerPreservingScalarFunction = "ABS" | "MOD";
 
 /**
  * Whether one argument reference is a schema-derived exact NUMERIC column: its operand brand is
@@ -310,26 +350,26 @@ type MinnowFixedScalarBaseOutput<
           ? MinnowExactNumericOutput<DB>
           : KyselyTypeError<"This arithmetic function needs a float, integer, or exact NUMERIC column argument.">
         : KyselyTypeError<"POWER and SQRT need float or integer arguments; the engine computes them in Float64, so an exact NUMERIC column crossing the SQL boundary as a string is refused. CAST the column to double precision first, or aggregate it with fn.sum/fn.avg.">
-      : number
-    : Uppercase<TName> extends
-          | "LENGTH"
-          | "INSTR"
-          | "EXTRACT"
-          | "OCTET_LENGTH"
-          | "GROUPING"
-          | "NEXTVAL"
-          | "CURRVAL"
-          | "RANDOM"
-      ? number
-      : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
-        ? string
-        : Uppercase<TName> extends "JSON_EXISTS"
-          ? SqlBool
-          : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
-            ? DecodesJson<DB> extends true
-              ? MinnowJsonValue
-              : string
-            : string;
+      : Uppercase<TName> extends MinnowIntegerPreservingScalarFunction
+        ? true extends MinnowBigintArgument<DB, TB, RE>
+          ? bigint
+          : number
+        : number
+    : Uppercase<TName> extends "NEXTVAL" | "CURRVAL"
+      ? // Sequences are 64-bit: the engine returns every value as a `bigint`.
+        bigint
+      : Uppercase<TName> extends
+            "LENGTH" | "INSTR" | "EXTRACT" | "OCTET_LENGTH" | "GROUPING" | "RANDOM"
+        ? number
+        : Uppercase<TName> extends "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "DATE_TRUNC" | "DATE_ADD"
+          ? string
+          : Uppercase<TName> extends "JSON_EXISTS"
+            ? SqlBool
+            : Uppercase<TName> extends "JSON_QUERY" | "JSON_OBJECT" | "JSON_ARRAY"
+              ? DecodesJson<DB> extends true
+                ? MinnowJsonValue
+                : string
+              : string;
 
 type MinnowAlwaysNonNullScalarFunction =
   | "CURRENT_DATE"
@@ -439,32 +479,28 @@ type MinnowCastDataType =
   | "decimal"
   | `decimal(${number}, ${number})`
   | "date"
-  | "datetime"
-  | `datetime(${number})`
-  | "timestamp"
-  | `timestamp(${number})`
-  | "timestamptz"
-  | `timestamptz(${number})`
+  | MinnowCastTimestampType
   | "time"
   | "uuid"
   | "json"
   | "jsonb";
 
+type MinnowCastTimestampType =
+  | "datetime"
+  | `datetime(${number})`
+  | "timestamp"
+  | `timestamp(${number})`
+  | "timestamptz"
+  | `timestamptz(${number})`;
+
 type MinnowCastBaseOutput<TDataType extends MinnowCastDataType> = TDataType extends "boolean"
   ? boolean
-  : TDataType extends "integer" | "smallint" | "bigint" | "real" | "double precision"
-    ? number
-    : TDataType extends "date"
-      ? string
-      : TDataType extends
-            | "datetime"
-            | `datetime(${number})`
-            | "timestamp"
-            | `timestamp(${number})`
-            | "timestamptz"
-            | `timestamptz(${number})`
-        ? string
-        : string;
+  : TDataType extends "bigint"
+    ? // 64-bit integers cross the SQL boundary as `bigint`, never a lossy number.
+      bigint
+    : TDataType extends "integer" | "smallint" | "real" | "double precision"
+      ? number
+      : string;
 
 type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDataType extends
   "json" | "jsonb"
@@ -476,7 +512,9 @@ type MinnowDecodedCastBaseOutput<DB, TDataType extends MinnowCastDataType> = TDa
     ? DatabaseResultDecoding<DB> extends { readonly numeric: "number" }
       ? number
       : string
-    : MinnowCastBaseOutput<TDataType>;
+    : TDataType extends MinnowCastTimestampType
+      ? DecodedTimestamp<DatabaseResultDecoding<DB>>
+      : MinnowCastBaseOutput<TDataType>;
 
 type MinnowCastOutput<DB, TB extends keyof DB, RE, TDataType extends MinnowCastDataType> =
   HasMinnowColumns<DB> extends true
@@ -494,7 +532,8 @@ export type InferKyselyTable<
     InsertValue<TTable["columns"][K]>,
     UpdateValue<TTable["columns"][K]>,
     UpdateValue<TTable["columns"][K]>,
-    TDecoding
+    TDecoding,
+    TTable["columns"][K]["integer"]
   >;
 }>;
 
@@ -508,7 +547,8 @@ export type InferKyselyView<
     never,
     never,
     UpdateValue<TView["columns"][K]>,
-    TDecoding
+    TDecoding,
+    TView["columns"][K]["integer"]
   >;
 }>;
 

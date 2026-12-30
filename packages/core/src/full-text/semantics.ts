@@ -30,7 +30,6 @@ export interface FtsStats {
   totalTokens: number;
   dfByTerm: number[];
 }
-export const FTS_RENDER_VERSION = 1;
 export const FTS_SCORER_VERSION = 1;
 
 export const FTS_TOKENIZER_VERSION = 1;
@@ -91,13 +90,24 @@ function emitRun(tokens: string[], run: string): void {
   }
 }
 
+/**
+ * Raised when a single FTS document cell exceeds `MAX_INDEXED_STRING_CHARACTERS`.
+ * Extends `RangeError` so direct `tokenize()` / `ftsValue()` callers checking `instanceof RangeError`
+ * remain unaffected, while query executors catch only this error so genuine `RangeError`s
+ * (stack overflows, `ExpressionMemoryError`, out-of-range typed-array bugs) are never swallowed.
+ */
+export class FtsValueTooLargeError extends RangeError {
+  constructor(maxCharacters = MAX_INDEXED_STRING_CHARACTERS) {
+    super(`Full-text values cannot exceed ${String(maxCharacters)} characters`);
+    this.name = "FtsValueTooLargeError";
+  }
+}
+
 /** Tokenizes one cell's text: NFKC, locale-independent lowercase, letter/number runs. */
 export function tokenize(text: string): string[] {
   const len = text.length;
   if (len > MAX_INDEXED_STRING_CHARACTERS) {
-    throw new RangeError(
-      `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
-    );
+    throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   }
   // Pure-ASCII fast path: ASCII (< 0x80) is always well-formed UTF-16, invariant under NFKC,
   // never CJK, and its [\p{L}\p{N}] class is exact [0-9A-Za-z]. Any code unit >= 0x80 falls
@@ -208,9 +218,7 @@ export function scanAsciiUtf8Cell(
     for (let p = start; p < end; p++) {
       if ((bytes[p] as number) >= 0x80) return -1;
     }
-    throw new RangeError(
-      `Full-text values cannot exceed ${String(MAX_INDEXED_STRING_CHARACTERS)} characters`,
-    );
+    throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   }
   const firstByteMask = query.firstByteMask;
   const termBytes = query.terms;
@@ -321,20 +329,6 @@ export function validateFtsQuery(query: string): void {
     throw new TypeError(`Full-text queries support at most ${String(MAX_FTS_QUERY_TERMS)} terms`);
 }
 
-/** Bitmask of query terms present in a token list: bit i set means terms[i] matched. */
-export function termsMask(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number {
-  let mask = 0;
-  for (const token of tokens) {
-    for (let index = 0; index < terms.length; index += 1) {
-      const term = terms[index];
-      if (term !== undefined && (mask & (1 << index)) === 0 && termMatches(token, term)) {
-        mask |= 1 << index;
-      }
-    }
-  }
-  return mask;
-}
-
 /** The all-terms-present mask; terms.length is capped at 32 so the shift stays in range. */
 export function fullTermsMask(termCount: number): number {
   return termCount >= 32 ? -1 : (1 << termCount) - 1;
@@ -379,10 +373,7 @@ export function ftsMatchTruth(
  * Per-term frequencies of the query's terms in one token list, aligned with the term order.
  * A document matches when every slot is non-zero.
  */
-export function termFrequencies(
-  tokens: readonly string[],
-  terms: readonly FtsQueryTerm[],
-): number[] {
+function termFrequencies(tokens: readonly string[], terms: readonly FtsQueryTerm[]): number[] {
   const frequencies = new Array<number>(terms.length).fill(0);
   for (const token of tokens) {
     for (let index = 0; index < terms.length; index += 1) {

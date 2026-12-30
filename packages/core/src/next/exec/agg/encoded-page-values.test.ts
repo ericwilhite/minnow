@@ -27,7 +27,16 @@ import { ChunkReader } from "../../page/reader.js";
 import { defined, targetFor, writeGroup } from "../../page/test-support.js";
 import type { PhysicalType } from "../../types.js";
 import { allocateFlat, type FlatVector, type VectorData } from "../../vector/vector.js";
-import { F64, I32, I64, UNCHARGED, col, sqlLiteral, valueAt } from "../kernels/test-support.js";
+import {
+  F64,
+  I32,
+  I64,
+  UNCHARGED,
+  col,
+  decimal,
+  sqlLiteral,
+  valueAt,
+} from "../kernels/test-support.js";
 import { IDENTITY, OutputArena } from "../kernels/vectors.js";
 import type { Operator } from "../pipeline.js";
 import { AggregateOperator } from "./aggregate.js";
@@ -124,8 +133,10 @@ it.each(seedsFor("next-encoded-page-values", [0xb4e3, 0xb4e4]))(
             }),
             sum = accumulatorFor("sum", integer ? I64 : F64, type, UNCHARGED),
             decoded = accumulatorFor("sum", integer ? I64 : F64, type, UNCHARGED),
-            average = integer ? accumulatorFor("avg", F64, type, UNCHARGED) : null,
-            decodedAverage = integer ? accumulatorFor("avg", F64, type, UNCHARGED) : null,
+            average = integer ? accumulatorFor("avg", decimal(null, null), type, UNCHARGED) : null,
+            decodedAverage = integer
+              ? accumulatorFor("avg", decimal(null, null), type, UNCHARGED)
+              : null,
             gids = new Int32Array(2048);
           for (const state of [sum, decoded, average, decodedAverage]) state?.grow(1);
           try {
@@ -587,7 +598,7 @@ it.each(seedsFor("next-encoded-wide32", [0xb4ed, 0xb4ee]))(
 );
 
 /** The safe flag is a decode promise, not permission to hide a corrupt demanded slot.
- * Header parsing deliberately does not inspect these scalar bytes (page/review.test.ts).
+ * Header parsing deliberately does not inspect these scalar bytes (`page/bounds-and-cache-invariants.test.ts`).
  */
 it.each(seedsFor("next-encoded-count-validation", [0xb4ef, 0xb4f0]))(
   "keeps safe-number corruption on the ordinary demanded-slot boundary (seed %i)",

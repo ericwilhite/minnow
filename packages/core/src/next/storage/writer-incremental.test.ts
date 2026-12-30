@@ -1,8 +1,8 @@
 /** Ordinal cuts must read only a bounded overlap plus newly sealed ownership. */
 import fc from "fast-check";
 import { TaskClock } from "../task.js";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
   WRITER_INCREMENTAL_REACH,
@@ -147,9 +147,14 @@ for (const seed of seedsFor("next-writer-incremental", [0xb945, 0xb946]))
       process.env.CI ? 120_000 : 40_000,
     );
 
-for (const seed of seedsFor("next-writer-compact-flush", [0xb947, 0xb948]))
+const compactFlushSeeds = seedsFor("next-writer-compact-flush", [0xb947, 0xb948]);
+const compactFlushReach = createReach("compact writer flush retry", WRITER_FLUSH_CANCEL_REACH);
+afterAll(() => {
+  compactFlushReach.assertReached();
+});
+for (const seed of compactFlushSeeds)
   it(`retries a cancelled compact ownership flush seed ${String(seed)}`, async () => {
-    const reach = createReach("compact writer flush retry", WRITER_FLUSH_CANCEL_REACH);
+    const reach = compactFlushReach;
     await fc.assert(
       fc.asyncProperty(fc.integer({ min: 3, max: 12 }), async (boundary) => {
         reach.beginHistory();
@@ -207,9 +212,8 @@ for (const seed of seedsFor("next-writer-compact-flush", [0xb947, 0xb948]))
         expect(pages.native).toBe(0);
         reach.reach("all cancellation credit returned");
       }),
-      { seed, numRuns: 3, examples: [[3], [8], [12]] },
+      seededExamples(seed, compactFlushSeeds, 3, [[3], [8], [12]]),
     );
-    reach.assertReached();
   });
 
 for (const seed of seedsFor("next-writer-small-cursor", [0xb949, 0xb94a]))

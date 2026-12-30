@@ -5,16 +5,19 @@ import type { PhysicalType } from "../../types.js";
 import type { FlatVector } from "../../vector/vector.js";
 import { SpilledRun, SpillFiles, SpillClosedError } from "../spill-pages.js";
 import { SpillIo } from "../spill-pool.js";
-import { TapeDirectory } from "./hash-tape.js";
+import { TAPE_DIRECTORY_BYTES, TapeDirectory } from "./hash-tape.js";
 
 const BYTES: PhysicalType = { kind: "bytes" };
 const META = 2048;
+/** What a log holds of its pool for its whole life. */
+export const JSON_LOG_BYTES = META + TAPE_DIRECTORY_BYTES;
 export interface JsonBlob {
   readonly head: SpillPageRef | null;
   readonly pages: number;
   readonly maximum: number;
   readonly bytes: number;
 }
+export const EMPTY_BLOB: JsonBlob = { head: null, pages: 0, maximum: 0, bytes: 0 };
 export class JsonBlobs {
   readonly io: SpillIo;
   readonly files: SpillFiles;
@@ -50,7 +53,7 @@ export class JsonBlobs {
     this.#column = { form: "flat", type: BYTES, length: 1, validity: null, data: this.#wireData };
   }
   empty(): JsonBlob {
-    return { head: null, pages: 0, maximum: 0, bytes: 0 };
+    return EMPTY_BLOB;
   }
   #track<T>(work: () => Promise<T>): Promise<T> {
     if (this.#closing) return Promise.reject(new SpillClosedError());

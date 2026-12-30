@@ -26,15 +26,25 @@ What to look for in the plan:
 
 - **Column pruning:** Minnow only decodes the columns referenced by your query. Selecting 3 columns from a 40-column table skips the other 37 columns completely.
 - **Range & segment skipping:** Filters like `placed_at >= ...` or `total > 500` skip stored column groups whose min/max statistics can't match.
-- **Index scans:** Selective equality, `IN` / `= ANY(...)`, range predicates, and index-aligned `ORDER BY ... LIMIT` use primary or secondary indexes directly.
-- **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
-- **Top-N & bounded window fast paths:** `ORDER BY ... LIMIT k` and `ROW_NUMBER() / RANK() / DENSE_RANK() <= k` keep only the top `k` candidates instead of sorting the entire table.
+- **Index scans:** Selective equality, `IN` / `= ANY(...)`, and range predicates use primary or secondary indexes directly. A long list is looked up too, up to about one key per 150 rows of the table; past that, one scan is faster.
+- **Pages by index:** `ORDER BY ... LIMIT` reads its rows from the end of an index on the same columns, after any columns held equal by `WHERE`. Other conditions are tested on the way. When they reject most rows, or the page is a large part of the table, Minnow scans the table instead. When `WHERE` names a common value of another index, the page is still read by the index on the order. `min()` and `max()` of an indexed column read one row.
+- **Pages over joins:** a page of parents with their joined rows, such as `chats LEFT JOIN messages ... ORDER BY chats.updated_at LIMIT 20`, looks the joined rows up for the first parents only. For an inner join, or a filter on the joined table, Minnow tries the page on a few of the first rows, and joins everything only if they do not fill it.
+- **Newest row per key:** `LATERAL (... ORDER BY sent_at DESC LIMIT 1)`, `DISTINCT ON`, `ROW_NUMBER() ... <= 3`, and `max(sent_at)` per key read a few index entries of each key, when an index starts with the key and then the sort column.
+- **Counts by index:** `count(*)` with only an indexed condition, such as `WHERE order_id = 7`, counts index entries and reads no row.
+- **Hash joins & decorrelation:** Joins build hash tables over the smaller side; correlated `EXISTS` / `IN` / scalar / `LATERAL` subqueries are decorrelated into hash semi-joins, anti-joins, or grouped joins whenever possible.
+- **Range and nearest-row joins:** Conditions such as `o.placed_at BETWEEN d.start AND d.end`, and subqueries (`LATERAL` too) that pick the row just before or after a time, sort one side and search it instead of comparing every pair.
+- **`OR` joins:** `ON a.x = b.x OR a.y = b.y` builds a hash table for each equality and looks both up, so it reads only the rows that can match.
+- **Filter pushdown:** A filter on a subquery's `PARTITION BY` or `GROUP BY` column runs before the grouping, and can use an index there.
+- **Shared subqueries:** When a query uses a CTE, a view, or the same subquery more than once, its groups, distinct rows, and windows are computed once. So is a CTE that calls a function such as `RANDOM()` or `NEXTVAL()`, and so are CTEs that read each other so many times that the plan would become very large. Several subqueries in one `WHERE` that compare with columns of joined tables are computed once each. The plan lists what is computed once separately, and each operator that reads it is a `cteScan` with the same `cte=` number.
+- **Top-N & bounded window fast paths:** `ORDER BY ... LIMIT k` keeps only the top `k` candidates instead of sorting the entire table. `ROW_NUMBER()`, `RANK()`, and `DENSE_RANK()` filtered by `<= k` or `= k` track only the top `k` rows per partition (falling back to in-memory sorting when most rows are kept anyway, or bounded external top-`k` sort when partitions exceed the memory cap).
 
 ## Practical tips for fast queries
 
 1. **Select only the columns you need.** Avoid `SELECT *` on wide tables — columnar scans are fastest when decoding narrow projections.
 2. **Use `query()` for reads.** `query()` runs lock-free in parallel alongside autocommit writes and other reads.
 3. **Add indexes for selective filters and sorts.** A composite index like `(customer_id, placed_at DESC)` turns both filtering and `ORDER BY ... LIMIT` into a quick range scan.
+   For "the latest message of each chat", index the chat first and then the time: `(chat_id, sent_at)`.
+   For later pages, prefer `WHERE (placed_at, order_id) < ($1, $2)` with the last row you showed over a large `OFFSET`, which reads every row it skips. The index does not hold rows with a `NULL` in one of its columns, so declare the columns you sort by `NOT NULL`.
 4. **Use `db.prepare()` inside hot loops.** Preparing once skips repeated parsing and planning.
 5. **Use columnar batch writes for bulk imports.** `db.insert(table, rows)` or `ColumnarInput` avoids SQL parsing overhead when loading thousands of rows.
 6. **Use `db.cursor()` for large exports.** Streaming one bounded frame at a time keeps memory flat and the UI responsive.

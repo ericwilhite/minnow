@@ -1,6 +1,6 @@
 /**
- * A statement's holdings report the pins of every live view it made (#71 r6 P2): its statement
- * view, its `current()` view and its `readOwn()` prefix pins, each held object once.
+ * A statement's holdings report the pins of every live view it made: its statement view, its
+ * `current()` view, and its `readOwn()` prefix pins, each held object once.
  *
  * Law (memory/README.md "Holder inventory"; `Snapshot.blockedBytes`: none of what a view keeps
  * from release returns while it stays open): a statement waiting while it holds a view keeps all
@@ -8,6 +8,7 @@
  * never left waiting for its own pin.
  */
 import { expect, it } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { Governor, type WaitingHoldings } from "../memory/governor.js";
 import {
   Harness,
@@ -27,13 +28,6 @@ const M = 1 << 20;
 const pinnedBy = (holdings: WaitingHoldings): number => {
   const set = holdings.pins?.();
   return set === undefined ? 0 : set.space.union([set]);
-};
-const deferred = () => {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 };
 const VIEWS = ["view", "current", "readOwn"] as const;
 

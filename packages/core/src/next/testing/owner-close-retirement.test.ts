@@ -1155,7 +1155,7 @@ it("a connection accepted before an import that ends serves once greeted", async
     expect(await answer(inserted), "the late client's INSERT … RETURNING").toBe("ok");
     expect((await inserted).rows(), "its RETURNING rows").toEqual([[7]]);
     // Its prepared statements too: a drain closes a connection's prepared cache, so one drained
-    // and then let go answers "Prepared statement 1 does not exist" (#93 round 7 review, UDF).
+    // and then let go must not answer "Prepared statement 1 does not exist".
     const prepared = late.prepare("SELECT k FROM t WHERE k = $1");
     expect(await answer(prepared), "the late client's prepare").toBe("ok");
     const executed = late.execute((await prepared).id, [7]);
@@ -1335,10 +1335,10 @@ it.each([
 );
 
 // A client's autocommit INSERT is past its commit point (its log append held) when its connection
-// is dropped; it reconnects and resends the INSERT while an import is reserving or admitted (#93
-// round 7 review, P1). The INSERT commits on its old connection. Main answered the resend
-// "Database replacement is in progress" (`SnapshotHandleError`, nothing took effect): a caller
-// that retried it inserted the row twice. Law: an answer to a write that committed never says
+// is dropped; it reconnects and resends the INSERT while an import is reserving or admitted.
+// The INSERT commits on its old connection. Answering the resend "Database replacement is in
+// progress" (`SnapshotHandleError`, nothing took effect) would let a retrying caller insert the
+// row twice. Law: an answer to a write that committed never says
 // nothing took effect; it says it committed (ok, `CommittedWithoutResultError`) or that its effect
 // is unknown. other: another client imports while the write is held, then the writer reconnects;
 // self: the writer reconnects, then imports; late: the import is admitted before the reconnect;

@@ -3,7 +3,18 @@
  * through release, including a release after the space closes.
  */
 import { ReadDeniedError, type ByteBudget, type CacheMemory } from "./extents.js";
-import type { RootPin } from "./reclaim.js";
+
+export interface RootPin {
+  /** The root generation this pin holds (memory only, starts at 0 on each open). */
+  readonly generation: number;
+  /** Diagnostic label (backpressure reports the oldest pin by it). */
+  readonly label: string;
+  readonly released: boolean;
+  /** Bytes the pin charges while held, when its registry charges pins. */
+  readonly bytes?: number;
+  /** Idempotent. */
+  release(): void;
+}
 export const PIN_HEADER_BYTES = 320;
 /** What a pin with this label charges (`RootPins.pin`). */
 export function pinBytes(label: string): number {
@@ -47,6 +58,7 @@ export class RootPins {
   #generation = 0;
   #closed = false;
   #cacheBytes = 0;
+  #held: number | null = null;
   constructor(
     readonly memory: CacheMemory,
     changed: () => void,
@@ -64,8 +76,11 @@ export class RootPins {
   get pinCount(): number {
     return this.#count;
   }
+  /** The oldest generation that a pin or `hold` keeps. */
   get oldestPinned(): number | null {
-    return this.#head?.generation ?? null;
+    const pinned = this.#head?.generation ?? null;
+    if (this.#held === null) return pinned;
+    return pinned === null ? this.#held : Math.min(pinned, this.#held);
   }
   get oldestPin(): { label: string; ageMs: number } | null {
     const head = this.#head;
@@ -103,6 +118,18 @@ export class RootPins {
     this.#tail = pin;
     this.#count++;
     return pin;
+  }
+  /**
+   * Keeps `generation` until the returned call, for the space's audit: one at a time, so it takes
+   * no memory and cannot be refused. Unlike a pin's, its generation may be before the current one.
+   */
+  hold(generation: number): () => void {
+    if (this.#held !== null) throw new TypeError("A generation is held already");
+    this.#held = generation;
+    return () => {
+      this.#held = null;
+      this.changed();
+    };
   }
   remove(pin: Pin): void {
     if (pin.previous === null) this.#head = pin.next;

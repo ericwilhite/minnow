@@ -34,7 +34,6 @@ import type { PhysicalType } from "../types.js";
 import { valueAt } from "./kernels/test-support.js";
 import { BATCH_ROWS, type Vector } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
-import { StarBuckets } from "./join-star-buckets.js";
 
 function spec(
   kind: HashJoinKind,
@@ -477,22 +476,5 @@ describe("HashJoin fast paths exact semantics", () => {
     const resNull = await runJoin(s, build, probeNull);
     expect(resNull.rows.map((r) => r[1])).toEqual([null, 9.25, 9.25, null, null]);
     expect(resNull.governor.usedBytes).toBe(0);
-  });
-
-  it("StarBuckets.stageValid tracks hasNullValues accurately", () => {
-    const tracker = makeCharge();
-    const b = new StarBuckets(4, 2, 2, tracker.charge);
-    try {
-      expect(b.hasNullValues).toBe(false);
-      expect(b.stageValid(0, 1.25)).toBe(0);
-      expect(b.hasNullValues).toBe(false);
-      expect(b.isNull(0)).toBe(false);
-      expect(b.stage(1, null)).toBe(1);
-      expect(b.hasNullValues).toBe(true);
-      expect(b.isNull(1)).toBe(true);
-    } finally {
-      b.close();
-      expect(tracker.held()).toBe(0);
-    }
   });
 });

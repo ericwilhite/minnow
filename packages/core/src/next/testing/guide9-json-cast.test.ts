@@ -5,20 +5,16 @@ import { beforeAll, afterAll, expect, it } from "vitest";
 import fixture from "./executor-catalogue.json" with { type: "json" };
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { createReach, GUIDE9_JSON_CAST_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-let pg: PGlite, current: MinnowDatabase, core: StorageCore;
+let pg: PGlite, core: StorageCore;
 beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
-  current = new MinnowDatabase(new MemoryBlockStore(), { autoCompact: false, autoCollect: false });
   core = await new StorageCore(32).open();
 }, 60_000);
 afterAll(async () => {
   await core.close();
-  await current.close();
   await pg.close();
 });
 type Scalar = string | number | boolean | null;
@@ -79,7 +75,6 @@ it.each(seedsFor("next-guide9-json-cast", [0xb62b, 0xb62c]))(
               width: shape.form === 0 && shape.value !== null ? String(shape.value) : null,
             },
           ]);
-          expect((await current.query(sql)).rows, sql).toEqual(expected.rows);
           const actual = await core.execute(sql);
           if (!("batches" in actual)) throw new Error("Expected JSON rows");
           expect(oracleRows(actual), sql).toEqual(expected.rows);

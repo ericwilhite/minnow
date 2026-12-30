@@ -54,6 +54,9 @@
  * ## Rules for the transaction at LSN L (applied when its last part is read)
  * - FTS claims apply iff L > both globalLsn and the native FTS checkpoint LSN.
  *   A checkpoint can lead global coverage; replaying rows never claims that FTS delta twice.
+ * - A createIndex with L ≤ globalLsn whose table is checkpointed below L builds the index's
+ *   entries again, from the rows replayed up to it: the rows before it in the log were replayed
+ *   under a catalog that has the index already, and a delete among them names no tombstone for it.
  * - Global effects apply iff L > globalLsn, in order:
  *   - createTable(id): id ≥ nextTableId; the table starts with flushedThroughLsn = L − 1, version 1.
  *   - alterTable(id, v): the table exists and v = version + 1.
@@ -71,6 +74,7 @@
  * - **Coverage:** the log must reach every checkpoint the root claims: the last valid LSN must be
  *   ≥ globalLsn and ≥ every flushedThroughLsn (only a lying flush produces a shorter log).
  */
+import { KEY_FORWARDS_SCHEMA_VERSION, KEY_FORWARDS_TABLE_ID } from "./built-in-tables.js";
 import { LogCorruptionError } from "./log-frame.js";
 
 export interface TableCheckpoint {
@@ -138,6 +142,12 @@ export class Replayer {
     this.#rootSequence = checkpoint.rootSequence ?? 0;
     this.#nextTableId = checkpoint.nextTableId;
     this.#tables = new Map(checkpoint.tables);
+    // Never created by a frame: a root without it says it had no rows then.
+    if (!this.#tables.has(KEY_FORWARDS_TABLE_ID))
+      this.#tables.set(KEY_FORWARDS_TABLE_ID, {
+        flushedThroughLsn: checkpoint.globalLsn,
+        schemaVersion: KEY_FORWARDS_SCHEMA_VERSION,
+      });
     for (const [tableId, table] of checkpoint.tables)
       if (table.staged !== undefined && table.staged.size > 0)
         this.#unclaimed.set(tableId, new Map(table.staged));

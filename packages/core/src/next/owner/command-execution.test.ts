@@ -144,6 +144,9 @@ async function fixture(frames = 3) {
       prepare: async (command, signal) => {
         await following?.(command, signal);
       },
+      wrote: () => undefined,
+      movesPending: () => false,
+      startsGroup: () => Promise.resolve(false),
       close: async () => undefined,
     },
     runReferential: async (...args) => await action(...args),
@@ -509,7 +512,7 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
           .mockImplementation(function (this: AbortSignal, type, listener, options) {
             if (type === "abort") {
               // A composite's listener must be a follower's own (`follower` in signals.ts), not
-              // one per signal from anywhere else (#84 round 9 review, P3).
+              // one per signal from anywhere else.
               if (composites.has(this))
                 expect(new Error().stack).toMatch(/\bfollower \(.*signals\.ts/);
               const held = composites.has(this) ? followers : active;

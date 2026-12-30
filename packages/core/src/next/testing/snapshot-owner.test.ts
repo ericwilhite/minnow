@@ -1,4 +1,4 @@
-/** next/ public snapshot API -> owner -> real native exporter/spool/loader/recovery. */
+/** Public snapshot API -> owner -> real native exporter/spool/loader/recovery. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

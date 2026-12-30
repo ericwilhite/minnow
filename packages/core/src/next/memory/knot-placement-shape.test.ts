@@ -1,5 +1,5 @@
 /**
- * #77 r4 review: the knot cache reads an owner's placement (`retainedIn`) at 0 and at the full
+ * The knot cache reads an owner's placement (`retainedIn`) at 0 and at the full
  * pins only, as it reads the figure. For the figure that is enough by contract (`retained`: "either
  * constant or max(0, A − pinned)"). `retainedIn` states no shape in `pinned`, only that its amounts
  * sum to the figure; the order reads placements at the pins in between, as members leave.

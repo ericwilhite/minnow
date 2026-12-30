@@ -20,7 +20,7 @@ export const DIV = 3;
 
 /**
  * Whether the last loop produced a zero (float underflow candidates): read by the caller right
- * after the loop, in the same synchronous call (R23).
+ * after the loop, in the same synchronous call.
  */
 export let zeroSeen = false;
 

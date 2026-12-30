@@ -242,9 +242,14 @@ for (const seed of seedsFor("next-native-write-owner-step", [0xb70f, 0xb710]))
                 keysGrant = null;
                 observer.release();
                 observer = null;
-                await yieldTask();
-                await yieldTask();
-                expect(attempts).toBeGreaterThan(1);
+                // Invalidation restarts funding on a later task; a loaded runner can need more
+                // than two turns to get there. Wait (bounded) for the retry, never for settling.
+                const isSettled = () => settled;
+                for (let turn = 0; turn < 50 && attempts <= 1 && !isSettled(); turn++)
+                  await yieldTask();
+                expect(attempts, "native metadata invalidation restarts funding").toBeGreaterThan(
+                  1,
+                );
                 expect(settled).toBe(false);
                 reach.reach("native metadata invalidates funding");
               }

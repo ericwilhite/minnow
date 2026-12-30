@@ -8,7 +8,6 @@ export type { FtsStats } from "../full-text/semantics.js";
 import type { SqlDomain } from "../storage/types.js";
 
 export type QueryValue = boolean | number | string | Date | null;
-export type QueryRow = Record<string, QueryValue>;
 /**
  * A value bound to one `?` or `$n` placeholder. An array binds only where PostgreSQL takes an
  * array operand — `expr = ANY($1)`, `expr <> ALL($1)` — and is how one placeholder carries a
@@ -16,21 +15,20 @@ export type QueryRow = Record<string, QueryValue>;
  */
 export type QueryParameter = QueryValue | readonly QueryValue[];
 
-export interface QueryResult {
-  columns: string[];
-  /** Logical SQL domain for each output column, positionally aligned with `columns`. */
-  columnDomains: Array<SqlDomain | null>;
-  rows: QueryRow[];
-}
-
 export type BinaryOperator = "+" | "-" | "*" | "/" | "%" | "||";
 export type ComparisonOperator = "=" | "!=" | "<>" | ">" | ">=" | "<" | "<=";
 export type AggregateName =
   | "COUNT"
   | "SUM"
   | "AVG"
+  | "VAR_POP"
+  | "VAR_SAMP"
+  | "STDDEV_POP"
+  | "STDDEV_SAMP"
   | "MIN"
   | "MAX"
+  | "BOOL_AND"
+  | "BOOL_OR"
   | "JSON_ARRAYAGG"
   | "STRING_AGG"
   /**
@@ -84,6 +82,8 @@ export type ScalarFunctionName =
   | "TO_JSON"
   | "IS_JSON"
   | "MINNOW_ARRAY_AT"
+  /** A cast to an array type, `[operand, element type]`. */
+  | "MINNOW_ARRAY_CAST"
   | "MINNOW_ARRAY_FROM_JSON"
   | "MINNOW_ARRAY_ELEMENT"
   | "ARRAY"
@@ -95,6 +95,10 @@ export type ScalarFunctionName =
   | "MINNOW_TUPLE_KEY"
   /** Parser-produced wrapper carrying one explicit collation through ordering/comparison. */
   | "MINNOW_COLLATE"
+  /** Parser-produced long `a + b - c …` or `a || b || …` as one flat call (query.ts). */
+  | "MINNOW_OPERATOR_CHAIN"
+  /** Optimizer-only: a number a group is joined to a float by, as a float (float-keys.ts). */
+  | "MINNOW_FLOAT_KEY"
   /**
    * Compiler-produced wrapper around a `timestamp without time zone` operand of a text or JSON
    * rendering: renders its Date without the `+00` a `timestamp with time zone` carries. The
@@ -137,6 +141,8 @@ export type ScalarFunctionName =
   | "FORMAT"
   | "REGEXP_REPLACE"
   | "MINNOW_REGEX_MATCH"
+  /** Parser-produced: `[pattern, escape]`, the pattern rewritten to escape with a backslash. */
+  | "MINNOW_LIKE_ESCAPE"
   | "EXP"
   | "LN"
   | "LOG"
@@ -161,13 +167,35 @@ export type ScalarFunctionName =
   | "TO_TIMESTAMP"
   | "MAKE_DATE"
   | "MAKE_TIMESTAMP"
-  | "AGE";
+  /** `date_add(value, interval)` as written; DATE_ADD is the parser's `value ± INTERVAL '…'`. */
+  | "MINNOW_DATE_ADD"
+  | "DATE_SUBTRACT"
+  | "AGE"
+  | "JSON_TYPEOF"
+  | "JSONB_TYPEOF"
+  | "JSON_ARRAY_LENGTH"
+  | "JSONB_ARRAY_LENGTH"
+  | "JSONB_SET"
+  | "CARDINALITY"
+  | "ARRAY_NDIMS"
+  | "ARRAY_LENGTH"
+  | "ARRAY_LOWER"
+  | "ARRAY_UPPER"
+  | "ARRAY_POSITION"
+  | "MINNOW_JSON_PATH"
+  | "MINNOW_JSON_PATH_TEXT"
+  | "MINNOW_JSONB_CONTAINS"
+  | "MINNOW_JSONB_CONTAINED"
+  | "MINNOW_JSONB_EXISTS"
+  | "MINNOW_JSONB_EXISTS_ANY"
+  | "MINNOW_JSONB_EXISTS_ALL"
+  | "MINNOW_JSON_ROWS";
 
-/** PostgreSQL's name of a declared numeric type (engine/query.ts `compileWithDeclaredTypes`). */
+/** PostgreSQL's name of a declared numeric type. */
 export type DeclaredNumericTypeName =
   "smallint" | "integer" | "bigint" | "real" | "double precision";
 
-/** A declared VARCHAR(n) (`fixed` false) or CHAR(n) width (`compileWithDeclaredTypes`). */
+/** A declared VARCHAR(n) (`fixed` false) or CHAR(n) width. */
 export interface DeclaredTextLength {
   length: number;
   fixed: boolean;
@@ -205,9 +233,14 @@ export type Expression =
        * the `+00` a TIMESTAMP constant's text does not carry.
        */
       zoned?: true;
-      /** On a numeric or character CAST target, only under `compileWithDeclaredTypes`. */
+      /** On a numeric or character CAST target. */
       declaredTypeName?: DeclaredNumericTypeName;
       declaredLength?: DeclaredTextLength;
+      /**
+       * On a CAST target: this is a JSON_TABLE cell. Text that the type's input refuses (22xxx) is
+       * NULL (`NULL ON ERROR`), and JSON has the spelling JSONB gives it.
+       */
+      jsonTable?: true;
     }
   /** A `?` or `$n` placeholder; `index` is 0-based. Replaced by a literal at bind time. */
   | { kind: "parameter"; index: number }
@@ -230,6 +263,11 @@ export type Expression =
       kind: "call";
       name: AggregateName | ScalarFunctionName;
       arguments: Expression[];
+      /**
+       * `clock_timestamp()`, which PostgreSQL reads again for each row. Here it is the statement's
+       * time (`CURRENT_TIMESTAMP`), but ADD COLUMN must not give every row one value for it.
+       */
+      advancingClock?: true;
       distinct?: boolean;
       aggregateOrderBy?: Array<{
         expression: Expression;
@@ -338,13 +376,15 @@ export interface SelectItem {
 export interface TableSource {
   table: string;
   alias: string;
-  /** The one-row source of a block with no FROM (next/ only), not a relation of that name. */
+  /** The one-row source of a block with no FROM, not a relation of that name. */
   noFrom?: true;
-  /** The self-reference in a recursive step (next/ only). */
+  /** The self-reference in a recursive step. */
   workTable?: true;
+  /** That reference's column names: those of `t AS x(a, b)`, then the CTE's. */
+  workColumns?: string[];
   derived?: CompiledQuery;
   /**
-   * A set operation of `blocks`. `values` marks the rows of one VALUES list (next/ only), which
+   * A set operation of `blocks`. `values` marks the rows of one VALUES list, which
    * PostgreSQL's messages name VALUES; a UNION of VALUES lists is a UNION.
    */
   union?: { blocks: CompiledQuery[]; ops: SetOperator[]; values?: true };
@@ -352,6 +392,30 @@ export interface TableSource {
   windowed?: { block: CompiledQuery; windows: WindowSpec[] };
   columnAliases?: string[];
   lateral?: true;
+  /** A CTE whose rows every reference reads, computed once. */
+  cte?: SharedCte;
+}
+
+/**
+ * A CTE that calls a volatile function, or whose copies would make the plan too large. PostgreSQL
+ * computes a volatile one once and never inlines it, so a reference is a source of its own, named
+ * by `name`, with no copy of the query: every reference, and every copy of one, holds the same
+ * `body`.
+ */
+export interface SharedCte {
+  /** Unique in the process (engine/minted-names.ts). */
+  readonly name: string;
+  readonly body: CompiledQuery;
+  /** Computed once for the size of its copies (`copyLimits`): it calls no volatile function. */
+  readonly large?: true;
+  /** The rows of a subquery that became a join, not of a WITH: its columns have minted names. */
+  readonly ofJoin?: true;
+  /** The volatile rows that several grouping sets group, not of a WITH: minted names as well. */
+  readonly ofGroups?: true;
+  /** Its WITH stands in no subquery, so there is no outer row it could read. */
+  readonly alone?: true;
+  /** Its WITH stands in a subquery of a subquery. */
+  readonly deep?: true;
 }
 
 export interface JoinPlan extends TableSource {
@@ -413,6 +477,8 @@ export type SetOperator =
   "union" | "union all" | "intersect" | "intersect all" | "except" | "except all";
 
 export interface RecursiveCte {
+  /** Its name in the statement, for messages. */
+  name?: string;
   reference: string;
   base: CompiledQuery;
   step: CompiledQuery;
@@ -424,6 +490,16 @@ export interface RecursiveCte {
    * the definition.
    */
   series?: "integer" | "timestamp";
+  /**
+   * Set when this source is a set-returning JSON function: `base` only names its
+   * columns, and nothing recurses (engine/json-row-sources.ts).
+   */
+  rows?: {
+    binary: boolean;
+    rows: "elements" | "members" | "keys";
+    text: boolean;
+    ordinality: boolean;
+  };
 }
 
 export type PredicateOperator =

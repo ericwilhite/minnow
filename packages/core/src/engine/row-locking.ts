@@ -24,7 +24,7 @@ export function sourceLocksRelation(
     [query.base, ...query.joins].some((inner) =>
       sourceLocksRelation(inner, cteReferences, isNoFrom),
     );
-  if (source.recursive !== undefined) return false;
+  if (source.recursive !== undefined || source.cte !== undefined) return false;
   if (source.derived !== undefined)
     return !cteReferences.has(source.derived) && block(source.derived);
   if (source.union !== undefined) return source.union.blocks.some(block);

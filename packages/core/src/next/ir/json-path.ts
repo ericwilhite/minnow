@@ -4,7 +4,7 @@
  * (`54000`), and valid PostgreSQL jsonpath features not yet implemented (`0A000`).
  */
 
-export const MAX_SQL_JSON_PATH_CHARS = 16_384;
+const MAX_SQL_JSON_PATH_CHARS = 16_384;
 
 export type SqlJsonPathMode = "lax" | "strict";
 

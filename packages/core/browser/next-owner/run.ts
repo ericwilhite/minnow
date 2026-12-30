@@ -4,7 +4,8 @@
  * spec can drive several real tabs.
  */
 import { elapsedMicros } from "./clock.js";
-import { ProtocolClient, type ClientResult } from "../../dist/next/owner/client.js";
+import type { ClientResult } from "../../dist/next/owner/client.js";
+import { ExportClient } from "../../dist/next/testing/export-client.js";
 import {
   OwnerConnector,
   relayPageLifecycle,
@@ -16,12 +17,12 @@ import type { WireValue } from "../../dist/next/owner/protocol.js";
 
 interface Opened {
   readonly name: string;
-  readonly client: ProtocolClient;
+  readonly client: ExportClient;
   readonly connector: OwnerConnector;
   readonly state: {
     superseded: boolean;
     worker: Worker | null;
-    stepDowns: Array<{ stepDownMs: number; reloadSuggested: boolean }>;
+    stepDowns: Array<{ stepDownMs: number; unsettled: boolean }>;
   };
 }
 
@@ -80,7 +81,7 @@ export async function lockCalls(): Promise<{
 export async function open(name: string, options: OpenOptions = {}): Promise<{ hosting: boolean }> {
   const mobile = options.mobile ?? false;
   const state: Opened["state"] = { superseded: false, worker: null, stepDowns: [] };
-  const client = new ProtocolClient(
+  const client = new ExportClient(
     options.protocol === undefined ? {} : { protocol: options.protocol },
   );
   const connector = new OwnerConnector({
@@ -102,12 +103,12 @@ export async function open(name: string, options: OpenOptions = {}): Promise<{ h
           const status = event.data as {
             t: string;
             stepDownMs?: number;
-            reloadSuggested?: boolean;
+            unsettled?: boolean;
           };
           if (status.t === "minnow:stopped")
             state.stepDowns.push({
               stepDownMs: status.stepDownMs ?? -1,
-              reloadSuggested: status.reloadSuggested ?? false,
+              unsettled: status.unsettled ?? false,
             });
         });
         return worker;
@@ -126,7 +127,10 @@ export async function open(name: string, options: OpenOptions = {}): Promise<{ h
       state.superseded = true;
     },
   });
-  if (options.relayLifecycle !== false) relayPageLifecycle(connector, window);
+  if (options.relayLifecycle !== false)
+    relayPageLifecycle((event) => {
+      connector.lifecycle(event);
+    }, window);
   opened = { name, client, connector, state };
   await connector.start();
   return { hosting: connector.hosting };
@@ -185,7 +189,7 @@ export function sendPrepared(key: string, id: number, params: WireValue[] = [], 
 /**
  * Starts a connector that must host `name`, closes it once its owner worker was spawned (before
  * it can report ready), and reports how `start()` settled within 2 s: the error's name, or
- * `hung` (review 2, finding 4, over the real `workerOwner`).
+ * `hung`, over the real `workerOwner`.
  */
 export async function closeBeforeReady(name: string): Promise<string> {
   let spawned: () => void = () => undefined;
@@ -201,7 +205,7 @@ export async function closeBeforeReady(name: string): Promise<string> {
   );
   const connector = new OwnerConnector({
     database: name,
-    client: new ProtocolClient(),
+    client: new ExportClient(),
     locks: countedLocks,
     openBroker: null,
     startOwner: start,
@@ -376,7 +380,7 @@ export async function brokerRoundTrips(
 }
 
 /**
- * R22.1's measurement: round trips to the broker carrying `bytes` of payload in four buffers,
+ * Measures round trips to the broker carrying `bytes` of payload in four buffers,
  * transferred and cloned, p50 µs per size. The smallest size where transferring wins is the
  * engine's crossover; `TRANSFER_MIN_BYTES` should sit near it.
  */

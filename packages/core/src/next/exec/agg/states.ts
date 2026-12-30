@@ -28,8 +28,8 @@
  *   22003, row by row as float8pl checks it (a later ±∞ in the same group does not hide it).
  * - MIN / MAX: a tie takes the newer value, as PostgreSQL's transition functions do, so the
  *   result's display (1.5 or 1.50, 0 or −0) matches.
- * - AVG of integers and floats is float64 (DECISIONS.md C11): the exact sum divided by the count.
- *   AVG of NUMERIC is NUMERIC: sum / count with PostgreSQL's division scale (decimal-div.ts).
+ * - AVG of integers and NUMERIC is NUMERIC: exact sum / count with PostgreSQL's division scale.
+ *   AVG of floats is float64.
  */
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
@@ -38,17 +38,21 @@ import {
   type GroupAggregateRecord,
 } from "../../page/group-aggregate.js";
 import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
+import { enumRank, enumRankOrNone } from "../../keys/key-encoding.js";
 import { compareBytes } from "../../vector/varlen.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import {
   BATCH_ROWS as IMPORTED_BATCH_ROWS,
   type FlatVector,
   type Int64Values,
+  type Selection,
   type Validity,
   type Vector,
 } from "../../vector/vector.js";
 import { CardinalityError, NumericOutOfRangeError, UnsupportedPlanError } from "../errors.js";
-import { numericDivide } from "../kernels/decimal-div.js";
+import type { VarianceFn } from "../../ir/ir.js";
+import { integerAverages, numericDivide } from "../kernels/decimal-div.js";
+import { notALabel } from "../kernels/enum.js";
 import {
   SCRATCH,
   addTo,
@@ -61,7 +65,6 @@ import {
   setNumber,
   storeInt64,
   toBigInt,
-  toDouble,
 } from "../kernels/limbs.js";
 import {
   POW10,
@@ -72,10 +75,11 @@ import {
   type DecimalData,
 } from "../kernels/numeric.js";
 import { IDENTITY as IMPORTED_IDENTITY, flatOf } from "../kernels/vectors.js";
+import { float8Variance } from "../window-float.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
 import { GroupValues } from "./values.js";
-import { arrayGrowth, payloadBytes } from "./growth.js";
+import { arrayGrowth, copiedPayloadBytes } from "./growth.js";
 import type { StateRow, StateReader } from "./state-row.js";
 import type { RankColumn } from "./group-top-n.js";
 
@@ -138,7 +142,13 @@ export interface Accumulator {
   addGroupSummary?(record: GroupAggregateRecord): void;
   grow(groups: number): void;
   /** New buffer/variable-state allocation peak before the next batch. */
-  growthBytes?(groups: number, vector: Vector | null, rows: number): number;
+  growthBytes?(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight?: boolean,
+  ): number;
   update(
     vector: Vector | null,
     gids: Int32Array,
@@ -179,26 +189,6 @@ export interface Accumulator {
   addFused?(total: number, count: number): void;
   /** Internal PG transition diagnostics; AVG only. */
   floatTransition?(group: number): readonly [number, number, number];
-  /** Restore exact finite numeric transition fields; no merging or recomputation. */
-  restoreNumberPrefix?(
-    state: Float64Array,
-    stride: number,
-    valueOffset: number,
-    countOffset: number,
-    groups: number,
-    squareOffset?: number,
-  ): void;
-  /** Restore a certified exact-int32 prefix into a fresh ordinary accumulator.
-   * Its sums are exact integers within ±2^52; counts are exact and masks matched.
-   * Internal packed-state promotion only; never combines float transition states.
-   */
-  restoreIntegerPrefix?(
-    state: Float64Array,
-    stride: number,
-    valueOffset: number,
-    countOffset: number,
-    groups: number,
-  ): void;
 }
 
 /** The f64 part of an exact sum stays within ±LIMIT so every addition of a value ≤ LIMIT is exact. */
@@ -238,7 +228,7 @@ function slotAt(reader: Reader, row: number): number {
 /**
  * Row-indexed f64 scratch: one batch's number values converted by `rowValues`. Module-level and
  * used only within one synchronous `update` (16 KiB, not charged per operator): never live
- * across a suspension point (R23).
+ * across a suspension point.
  */
 const ROW_VALUES = new Float64Array(BATCH_ROWS);
 
@@ -457,18 +447,6 @@ class CountAccumulator implements Accumulator {
       }
     }
   }
-  /** Restore the exact counts from a packed integer prefix. */
-  restoreIntegerPrefix(
-    state: Float64Array,
-    stride: number,
-    valueOffset: number,
-    _countOffset: number,
-    groups: number,
-  ): void {
-    this.grow(groups);
-    for (let g = 0; g < groups; g++) this.#counts[g] = state[g * stride + valueOffset] ?? 0;
-  }
-
   /** Borrow COUNT(*) state only for a synchronous, independent float SUM update. */
   updateWithSum(
     sum: FloatSumAccumulator,
@@ -565,9 +543,9 @@ class CountAccumulator implements Accumulator {
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     return true;
   }
-  /** Counts as plain numbers (AVG reads them). */
-  count(g: number): number {
-    return this.#counts[g] ?? 0;
+  /** Counts as plain numbers (AVG reads them). Borrowed: a growth replaces the array. */
+  get counts(): Float64Array {
+    return this.#counts;
   }
   outputBytes(_from: number, count: number): number {
     return 8 * count;
@@ -614,8 +592,8 @@ const SLOT_BYTES = 8;
 
 /**
  * Per-group exact sum: an f64 part within ±LIMIT, plus a 128-bit limb carry, plus an exact BigInt
- * offset for whatever does not fit 128 bits (created at the first such group, charged at
- * `HUGE_BYTES` per group). A carry addition that overflows leaves the wrapped value in the carry
+ * offset for whatever does not fit 128 bits (its array is made for the first such group, and each
+ * offset charges its own size). A carry addition that overflows leaves the wrapped value in the carry
  * and moves ±2^128 into the offset (both operands had that sign), so the offset is touched once per
  * overflow, never per row; only inputs already past 128 bits add to it directly.
  */
@@ -637,6 +615,7 @@ class ExactSums {
       if (word !== 0) carried = true;
     }
     if (carried) this.carried++;
+    this.#seeCarry(group);
     this.bound = Math.max(this.bound, Math.abs(this.sums[group] ?? 0));
     const wide = row.integer();
     if (wide !== 0n) this.#setOffset(group, wide);
@@ -658,6 +637,8 @@ class ExactSums {
   bound = 0;
   /** Groups whose carry is nonzero (so emit can pick the safe tier quickly). */
   carried = 0;
+  /** The top word of the largest |carry| so far, as `magnitude` reads it. */
+  #top = 0;
   /** The offsets past 128 bits, or null while every total fits the carry. */
   wide: bigint[] | null = null;
   /** Per group: the `bigintBytes` charged for its offset (0 while it is 0n). */
@@ -728,6 +709,22 @@ class ExactSums {
       this.#setOffset(g, offset + ((t[at * 4 + 3] ?? 0) >>> 31 === 1 ? -TWO128 : TWO128));
     }
     this.carried += 1;
+    this.#seeCarry(g);
+  }
+  #seeCarry(g: number): void {
+    const word = (this.carry[4 * g + 3] ?? 0) | 0,
+      size = word < 0 ? ~word : word;
+    if (size > this.#top) this.#top = size;
+  }
+  /** No |total| of a group is past this while no offset exists. */
+  get magnitude(): number {
+    return LIMIT + (this.carried === 0 ? 0 : (this.#top + 1) * 2 ** 96);
+  }
+  /** What the offset arrays take when the first offset is made, for `groups` groups. */
+  offsetArrayBytes(groups: number): number {
+    if (this.wide !== null) return 0;
+    const { length } = this.sums;
+    return (8 + SLOT_BYTES) * (groups <= length ? length : grownCapacity(length, groups));
   }
   /** Adds an exact value of any size (an input past 128 bits) to group g. */
   addBig(g: number, value: bigint): void {
@@ -791,6 +788,13 @@ class ExactSums {
       (this.wide?.[g] ?? 0n)
     );
   }
+  /** Replaces group g's sum, which has no offset, with limb slot `at` of `t`. */
+  setLimbs(g: number, t: Uint32Array, at: number): void {
+    this.sums[g] = 0;
+    this.carry.set(t.subarray(4 * at, 4 * at + 4), 4 * g);
+    this.carried += 1;
+    this.#seeCarry(g);
+  }
   /** Replaces group g's sum with `value` (exact, any size). */
   set(g: number, value: bigint): void {
     this.sums[g] = 0;
@@ -803,6 +807,7 @@ class ExactSums {
       this.#setOffset(g, value - low);
     }
     this.carried += 1;
+    this.#seeCarry(g);
   }
   close(): void {
     this.#memory.close();
@@ -1072,7 +1077,7 @@ class IntegerSumAccumulator implements Accumulator {
   constructor(
     readonly type: PhysicalType,
     charge: ByteCharge,
-    /** AVG: also count, and emit sum / count as float64. */
+    /** AVG: also count, and emit sum / count as NUMERIC. */
     readonly average: boolean,
   ) {
     this.#sums = new ExactSums(charge);
@@ -1081,24 +1086,6 @@ class IntegerSumAccumulator implements Accumulator {
   grow(groups: number): void {
     this.#sums.grow(groups);
     this.#counts?.grow(groups);
-  }
-  restoreIntegerPrefix(
-    state: Float64Array,
-    stride: number,
-    valueOffset: number,
-    countOffset: number,
-    groups: number,
-  ): void {
-    this.grow(groups);
-    let bound = 0;
-    for (let g = 0; g < groups; g++) {
-      const sum = state[g * stride + valueOffset] ?? 0;
-      this.#sums.sums[g] = sum;
-      this.#sums.has[g] = (state[g * stride + countOffset] ?? 0) > 0 ? 1 : 0;
-      bound = Math.max(bound, Math.abs(sum));
-    }
-    this.#sums.bound = bound;
-    this.#counts?.restoreIntegerPrefix(state, stride, countOffset, countOffset, groups);
   }
   update(
     vector: Vector | null,
@@ -1165,20 +1152,16 @@ class IntegerSumAccumulator implements Accumulator {
     const validity = validityFrom(sums.has, from, count);
     if (average) {
       if (this.#counts === null) throw new TypeError("AVG from a SUM-only state");
-      const out = new Float64Array(count);
-      for (let k = 0; k < count; k++) {
-        const g = from + k;
-        if (sums.has[g] !== 1) continue;
-        const total = sums.total(g, SCRATCH, 4) ? toDouble(SCRATCH, 4) : Number(sums.big(g));
-        out[k] = total / this.#counts.count(g);
-      }
-      return {
-        form: "flat",
-        type: type,
-        length: count,
+      return integerAverages(
+        type,
+        sums.sums,
+        sums.carried === 0 && sums.wide === null ? null : (g) => sums.big(g),
+        this.#counts.counts,
+        sums.has,
         validity,
-        data: { layout: "f64", values: out },
-      };
+        from,
+        count,
+      );
     }
     // SUM(int2/int4) is int64; SUM(int8) is NUMERIC(·, 0) (exact past 2^63).
     const decimal = type.kind === "decimal";
@@ -1940,6 +1923,9 @@ export function updateGroupedTriple(
   return first.updateWithSumAndSafeAvg(second, third, middle, right, gids, rows, count);
 }
 
+/** The state of a SUM whose total passed the type's range (`FloatSumAccumulator.overflowIsNull`). */
+const OVERFLOWED = 2;
+
 class FloatSumAccumulator implements Accumulator {
   // Existing dense/gather decode differs for a writer-unreachable -0 width0 base. Preserve
   // that route rather than choosing a new value sign in an execution-only optimization.
@@ -1992,6 +1978,7 @@ class FloatSumAccumulator implements Accumulator {
   pageKernel(type: PhysicalType, entry: PageEntry): EncodedPageKernel<Accumulator> | null {
     const kind = entry.encoding & ~PageEncoding.gzip;
     return !this.average &&
+      !this.overflowIsNull &&
       type.kind === "float64" &&
       (kind === PageEncoding.constant ||
         kind === PageEncoding.plain ||
@@ -2039,6 +2026,12 @@ class FloatSumAccumulator implements Accumulator {
     charge: ByteCharge,
     readonly average: boolean,
     readonly safeAverage = false,
+    /**
+     * An overflow makes the group NULL (ir.ts `AggregateCall.overflow`): `#has` is then
+     * `OVERFLOWED` or the count is negative, and a total that is not finite keeps the fast loops
+     * away from the group.
+     */
+    readonly overflowIsNull = false,
   ) {
     this.#memory = new Charged(charge);
   }
@@ -2064,26 +2057,6 @@ class FloatSumAccumulator implements Accumulator {
   }
   floatTransition(group: number): readonly [number, number, number] {
     return [this.#counts[group] ?? 0, this.#sums[group] ?? 0, this.#squares[group] ?? 0];
-  }
-  restoreNumberPrefix(
-    state: Float64Array,
-    stride: number,
-    value: number,
-    count: number,
-    groups: number,
-    square?: number,
-  ): void {
-    this.grow(groups);
-    for (let g = 0; g < groups; g++) {
-      const at = g * stride,
-        n = state[at + count] ?? 0;
-      this.#sums[g] = n === 0 && !this.average ? -0 : (state[at + value] ?? 0);
-      if (this.average) {
-        this.#counts[g] = n;
-        if (!this.safeAverage)
-          this.#squares[g] = square === undefined ? 0 : (state[at + square] ?? 0);
-      } else this.#has[g] = n > 0 ? 1 : 0;
-    }
   }
   update(
     vector: Vector | null,
@@ -2358,6 +2331,7 @@ class FloatSumAccumulator implements Accumulator {
       const g = scalar ? 0 : (gids[i] ?? 0);
       const v = values[i] ?? 0;
       const before = counts[g] ?? 0;
+      if (before < 0) continue;
       const n = before + 1;
       const old = sums[g] ?? 0;
       const sum = old + v;
@@ -2368,8 +2342,13 @@ class FloatSumAccumulator implements Accumulator {
         // Rare (a non-finite state), so the branch predicts.
         if (sum - sum !== 0 || sxx - sxx !== 0) {
           if (sum === Infinity || sum === -Infinity || sxx === Infinity || sxx === -Infinity) {
-            if (old !== Infinity && old !== -Infinity && v !== Infinity && v !== -Infinity)
-              throw new NumericOutOfRangeError("value out of range: overflow");
+            if (old !== Infinity && old !== -Infinity && v !== Infinity && v !== -Infinity) {
+              if (!this.overflowIsNull)
+                throw new NumericOutOfRangeError("value out of range: overflow");
+              sums[g] = NaN;
+              counts[g] = -1;
+              continue;
+            }
             sxx = NaN;
           }
         }
@@ -2408,11 +2387,19 @@ class FloatSumAccumulator implements Accumulator {
         old !== -Infinity &&
         v !== Infinity &&
         v !== -Infinity
-      )
-        throw new NumericOutOfRangeError("value out of range: overflow");
+      ) {
+        if (!this.overflowIsNull) throw new NumericOutOfRangeError("value out of range: overflow");
+        has[g] = OVERFLOWED;
+      }
       sums[g] = sum;
-      has[g] = 1;
+      if (has[g] !== OVERFLOWED) has[g] = 1;
     }
+  }
+  /** SUM: which of `count` groups have a total. */
+  #present(from: number, count: number): Uint8Array {
+    return this.#has
+      .subarray(from, from + count)
+      .map((state) => (state === OVERFLOWED ? 0 : state));
   }
   outputBytes(_from: number, count: number): number {
     return validityBytes(count) + 8 * count;
@@ -2420,7 +2407,9 @@ class FloatSumAccumulator implements Accumulator {
   emit(from: number, count: number): FlatVector {
     const validity = this.average
       ? validityFromCounts(this.#counts, from, count)
-      : validityFrom(this.#has, from, count);
+      : this.overflowIsNull
+        ? validityFrom(this.#present(from, count), 0, count)
+        : validityFrom(this.#has, from, count);
     if (this.type.kind === "float32") {
       const out = Float32Array.from(this.#sums.subarray(from, from + count));
       return {
@@ -2461,7 +2450,7 @@ class FloatSumAccumulator implements Accumulator {
       const has = this.#has;
       for (let k = 0; k < count; k++) {
         const g = ids[k] ?? 0;
-        present[k] = has[g] ?? 0;
+        present[k] = has[g] === OVERFLOWED ? 0 : (has[g] ?? 0);
         out[k] = sums[g] ?? -0;
       }
     }
@@ -2484,11 +2473,53 @@ class FloatSumAccumulator implements Accumulator {
     };
   }
   rankColumn(): RankColumn | null {
-    if (this.average || this.type.kind !== "float64") return null;
+    if (this.average || this.type.kind !== "float64" || this.overflowIsNull) return null;
     return { kind: "f64", values: this.#sums, has: this.#has };
+  }
+  /** float8_accum's final for a variance or deviation of `group`, or null for too few values. */
+  protected variance(group: number, fn: VarianceFn): number | null {
+    return float8Variance(fn, Math.max(0, this.#counts[group] ?? 0), this.#squares[group] ?? 0);
   }
   close(): void {
     this.#memory.close();
+  }
+}
+
+/**
+ * VAR_* and STDDEV_* of REAL and DOUBLE PRECISION: AVG's float8_accum state (Youngs–Cramer),
+ * with PostgreSQL's finals over its sum of squared deviations.
+ */
+class FloatVarianceAccumulator extends FloatSumAccumulator {
+  constructor(
+    type: PhysicalType,
+    charge: ByteCharge,
+    readonly fn: VarianceFn,
+    overflowIsNull = false,
+  ) {
+    super(type, charge, true, false, overflowIsNull);
+  }
+  override emit(from: number, count: number): FlatVector {
+    return this.#finals(count, (k) => from + k);
+  }
+  override emitAt(ids: Int32Array): FlatVector {
+    return this.#finals(ids.length, (k) => ids[k] ?? 0);
+  }
+  #finals(count: number, group: (row: number) => number): FlatVector {
+    const present = new Uint8Array(count);
+    const values = new Float64Array(count);
+    for (let k = 0; k < count; k++) {
+      const value = this.variance(group(k), this.fn);
+      if (value === null) continue;
+      present[k] = 1;
+      values[k] = value;
+    }
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity: validityFrom(present, 0, count),
+      data: { layout: "f64", values },
+    };
   }
 }
 
@@ -2506,6 +2537,13 @@ const SCALE_MIXED = -1;
 /** Batch-local grouped NUMERIC folding: every integer partial is below 2^51. */
 const FIXED_GROUPS = 1024;
 const FIXED_COEFFICIENT = 1e12;
+
+/** Coefficients under it, added up as numbers with their rounding, fit 128 bits with their sign. */
+const CARRY_LIMIT = 2 ** 126;
+/** PostgreSQL's largest NUMERIC has 147,455 digits: 61,229 bytes, and the count's bits. */
+const LARGEST_SUM_BYTES = 64 * 1024;
+/** What a coefficient grows by, at most, when its scale is raised by `digits`. */
+const scaleBytes = (digits: number): number => 8 + Math.ceil(0.4153 * digits);
 
 class DecimalSumAccumulator implements Accumulator {
   static readonly #checkPage: EncodedPageCheck = (view) =>
@@ -2606,11 +2644,11 @@ class DecimalSumAccumulator implements Accumulator {
     }
     if (this.#scale === scale) return 0;
     if (this.#scale >= 0) {
-      this.#scales[0] = this.#scale;
+      this.#setScale(0, this.#scale);
       this.#scale = SCALE_MIXED;
     }
     if ((this.#sums.has[0] ?? 0) === 0) {
-      this.#scales[0] = scale;
+      this.#setScale(0, scale);
       return 0;
     }
     const current = this.#scales[0] ?? 0;
@@ -2649,25 +2687,104 @@ class DecimalSumAccumulator implements Accumulator {
   restore(group: number, row: StateReader): void {
     this.grow(group + 1);
     this.#sums.restore(group, row);
-    this.#scales[group] = row.number();
+    this.#setScale(group, row.number());
     this.#flags[group] = row.number();
     this.#counts[group] = row.number();
     this.#scale = SCALE_MIXED;
   }
 
-  growthBytes(groups: number): number {
-    // PG's maximum coefficient plus count bits fits 62KiB. A pending scale alignment
-    // can first promote each group to the wide tier; include its fields and coefficient.
-    // The fixed scratch is precharged separately before arithmetic/size inspection.
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+  ): number {
     return (
       this.#sums.growthBytes(groups) +
       arrayGrowth(this.#flags.length, groups, 11) +
       (grownCapacity(this.#flags.length, groups) <= FIXED_GROUPS && groups > this.#flags.length
         ? arrayGrowth(this.#partials.length, groups, 18)
         : 0) +
-      16 * Math.max(groups, this.#sums.sums.length) +
-      64 * 1024 * groups
+      this.#offsetGrowth(groups, vector, rows, selection)
     );
+  }
+  /**
+   * What the sums past 128 bits may take after a batch. None are made while the batch's values,
+   * aligned and added to the largest sum so far, stay within them. Past that a group takes at most
+   * what its values take aligned, and what its sum gains when its own scale is raised.
+   */
+  #offsetGrowth(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+  ): number {
+    const reader = vector === null ? null : readerOf(vector);
+    if (reader?.empty === true || rows <= 0) return 0;
+    const sums = this.#sums,
+      touched = Math.min(rows, groups),
+      most = touched * LARGEST_SUM_BYTES + sums.offsetArrayBytes(groups),
+      declared = this.#precision === null ? Infinity : 10 ** this.#precision;
+    // An argument that is computed later has only its type, and its values can be of any form.
+    if (reader === null) return most;
+    const data = reader.flat.data as DecimalData,
+      coefficients = data.coefficients,
+      active = selection?.rows ?? null;
+    let least = data.scale ?? Infinity,
+      scale = data.scale ?? 0;
+    if (data.scale === null)
+      for (let k = 0; k < rows; k++) {
+        const i = active === null ? k : (active[k] ?? 0);
+        if (!validAt(reader.validity, i)) continue;
+        const slot = slotAt(reader, i);
+        if (specialAt(data, slot) !== 0) continue;
+        const s = scaleAt(data, slot);
+        if (s < least) least = s;
+        if (s > scale) scale = s;
+      }
+    if (least === Infinity) return 0;
+    const to = Math.max(scale, this.#mostScale);
+    if (coefficients.repr !== "wide" && sums.wide === null) {
+      const largest = Math.min(
+        coefficients.repr === "safe" ? 2 ** 53 : 2 ** (coefficients.repr === "int64" ? 63 : 127),
+        declared,
+      );
+      if (this.#aligned(to) + rows * largest * 10 ** (to - least) < CARRY_LIMIT) return 0;
+    }
+    let bytes = 0;
+    if (coefficients.repr !== "wide") bytes = rows * (16 + scaleBytes(to - least));
+    else
+      for (let k = 0; k < rows; k++) {
+        const i = active === null ? k : (active[k] ?? 0);
+        if (!validAt(reader.validity, i)) continue;
+        const slot = slotAt(reader, i);
+        bytes +=
+          bigintBytes(coefficients.values[slot] ?? 0n) + scaleBytes(to - scaleAt(data, slot));
+      }
+    // A carry that overflows makes the least offset, and a sum of many values has two bytes more.
+    const raised = scaleBytes(Math.max(0, to - this.#leastScale));
+    return Math.min(
+      most,
+      bytes + touched * (bigintBytes(TWO128) + 16 + raised) + sums.offsetArrayBytes(groups),
+    );
+  }
+  /** No |sum| is past this once every group has the scale `to`, while no offset exists. */
+  #aligned(to: number): number {
+    return this.#scale === SCALE_NONE
+      ? 0
+      : this.#sums.magnitude * 10 ** Math.max(0, to - this.#leastScale);
+  }
+  /** The scales of the groups so far, which one that all share is not in `#scales` for. */
+  get #leastScale(): number {
+    return this.#scale >= 0 ? this.#scale : this.#least;
+  }
+  get #mostScale(): number {
+    return this.#scale >= 0 ? this.#scale : this.#most;
+  }
+  #setScale(g: number, scale: number): void {
+    this.#scales[g] = scale;
+    if (scale < this.#least) this.#least = scale;
+    if (scale > this.#most) this.#most = scale;
   }
 
   readonly #memory: Charged;
@@ -2681,6 +2798,8 @@ class DecimalSumAccumulator implements Accumulator {
   #batchCounts: Uint16Array = new Uint16Array(0);
   /** The scale every group with a value has, or SCALE_NONE / SCALE_MIXED. */
   #scale = SCALE_NONE;
+  #least = Infinity;
+  #most = 0;
   /** |coefficient| < 10^precision, accounting for a negative declared scale stored at scale 0. */
   readonly #precision: number | null;
   constructor(
@@ -2949,7 +3068,7 @@ class DecimalSumAccumulator implements Accumulator {
     const validity = reader.validity;
     if (this.#scale >= 0) {
       // Groups so far share one scale; per-group scales start from it.
-      for (let g = 0; g < this.#flags.length; g++) scales[g] = this.#scale;
+      for (let g = 0; g < this.#flags.length; g++) this.#setScale(g, this.#scale);
     }
     this.#scale = SCALE_MIXED;
     for (let k = 0; k < count; k++) {
@@ -2965,7 +3084,7 @@ class DecimalSumAccumulator implements Accumulator {
       }
       const s = scaleAt(data, slot);
       if ((sums.has[g] ?? 0) === 0) {
-        scales[g] = s;
+        this.#setScale(g, s);
         sums.has[g] = 1;
       } else if (s > (scales[g] ?? 0)) this.#rescale(g, s);
       flags[g] = (flags[g] ?? 0) | HAS;
@@ -2994,13 +3113,9 @@ class DecimalSumAccumulator implements Accumulator {
   #rescale(g: number, scale: number): void {
     const sums = this.#sums;
     const d = scale - (this.#scales[g] ?? 0);
-    if (sums.total(g, SCRATCH, 2) && scaleUp(SCRATCH, 2, d)) {
-      sums.sums[g] = 0;
-      sums.carry.set(SCRATCH.subarray(8, 12), g * 4);
-      sums.carried += 1;
-      if (sums.wide !== null) sums.wide[g] = 0n;
-    } else sums.set(g, sums.big(g) * 10n ** BigInt(d));
-    this.#scales[g] = scale;
+    if (sums.total(g, SCRATCH, 2) && scaleUp(SCRATCH, 2, d)) sums.setLimbs(g, SCRATCH, 2);
+    else sums.set(g, sums.big(g) * 10n ** BigInt(d));
+    this.#setScale(g, scale);
   }
   outputBytes(from: number, count: number): number {
     // Scales, specials, presence and limbs per group; then the BigInts the output holds: every
@@ -3229,6 +3344,21 @@ function compareWords(ah: number, al: number, bh: number, bl: number): number {
 
 const TWO32 = 4294967296;
 
+/** The order MIN/MAX compare byte values in: an enum's labels as declared, anything else by byte. */
+function orderBytes(
+  type: PhysicalType,
+  a: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  b: Uint8Array,
+  bStart: number,
+  bEnd: number,
+): number {
+  return type.kind === "enum"
+    ? Math.sign(enumRank(type, a, aStart, aEnd) - enumRank(type, b, bStart, bEnd))
+    : compareBytes(a, aStart, aEnd, b, bStart, bEnd);
+}
+
 /**
  * −1, 0, 1 for stored entry g against slot `slot` of `flat` (same type). NaN is greatest. int64
  * compares 32-bit words and NUMERIC aligns scales in 128-bit limbs: no BigInt per row, except for
@@ -3290,7 +3420,8 @@ function compareToStored(values: GroupValues, g: number, flat: FlatVector, slot:
       return a < b ? -1 : a > b ? 1 : 0;
     }
     case "varlen":
-      return compareBytes(
+      return orderBytes(
+        flat.type,
         values.byteArena,
         values.start(g),
         values.end(g),
@@ -3328,8 +3459,8 @@ function entryBytes(flat: FlatVector): Uint8Array {
 }
 
 /**
- * A dictionary's entries ranked by value (`compareBytes`, the order MIN/MAX compare text, bytea
- * and uuid in): `rank[code]`, equal entries sharing a rank, and `byRank[r]` one code of each.
+ * A dictionary's entries ranked by value (`orderBytes`, the order MIN/MAX compare text, bytea,
+ * uuid and enums in): `rank[code]`, equal entries sharing a rank, and `byRank[r]` one code of each.
  * Codes are first-seen order (page/dictionary.ts), never value order, so they are only ranked.
  */
 interface Ranking {
@@ -3340,17 +3471,30 @@ interface Ranking {
    * current batch's own entries).
    */
   readonly flat: WeakRef<FlatVector>;
+  /** −1: an enum's dictionary holds text that is no label, in rows a filter left out. */
   readonly rank: Int32Array;
   readonly byRank: Int32Array;
   readonly ranks: number;
+  readonly unlabelled: boolean;
 }
+
+/** Whether one of the rows of `vector` has a value. */
+function hasValue(vector: Vector, rows: Uint16Array, count: number): boolean {
+  const { validity, empty } = readerOf(vector);
+  if (empty || count === 0) return false;
+  if (validity === null) return true;
+  for (let k = 0; k < count; k++) if (validAt(validity, rows[k] ?? 0)) return true;
+  return false;
+}
+
+const NO_BYTES = new Uint8Array(0);
 
 /**
  * MIN / MAX over any comparable type: the best value per group in `GroupValues`, compared with
  * the stored one per row (`compareToStored`). Ties take the new value, as PostgreSQL's
  * float8smaller / numeric_larger… do (MIN(1.5, 1.50) is 1.50; MIN(0, −0) is −0).
  *
- * Text, bytea and uuid batches whose dictionary is small for the batch (at most a quarter of its
+ * Text, bytea, uuid and enum batches whose dictionary is small for the batch (at most a quarter of its
  * rows) compare ranks instead of bytes: the dictionary is ranked by value once (`Ranking`), each
  * row compares its entry's rank with its group's best, and only a better row stores its bytes.
  * A group's best from another dictionary or a plain batch gets its position among this
@@ -3363,20 +3507,32 @@ class MinMaxAccumulator implements Accumulator {
   save(group: number, row: StateRow): void {
     row.number(this.#has[group] ?? 0);
     row.number(this.#numeric[group] ?? NaN);
-    row.value(this.#values.outputBytes(null, group, 1), () => this.#values.emit(group, 1));
+    row.value(this.outputBytes(group, 1), () => this.emit(group, 1));
   }
   restore(group: number, row: StateReader): void {
     this.grow(group + 1);
-    this.#has[group] = row.number();
+    const has = row.number();
     const numeric = row.number();
+    const value = row.value();
+    if (this.#waiting && has === 0) return;
+    this.#start();
+    this.#has[group] = has;
     if (this.#numeric.length > group) this.#numeric[group] = numeric;
-    this.#values.set(group, row.value(), row.row);
+    this.#values.set(group, value, row.row);
     if (this.#positionEpoch.length > group) this.#positionEpoch[group] = 0;
     this.#decimalScaleState = 2;
   }
 
-  growthBytes(groups: number, vector: Vector | null): number {
-    const payload = vector === null ? 0 : payloadBytes(vector);
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
+    if (this.#waiting && vector !== null && readerOf(vector).empty) return 0;
+    const payload =
+      vector === null ? 0 : copiedPayloadBytes(vector, rows, groups, selection, false);
     const dictionary = vector?.form === "dictionary" ? vector.dictionary.length : 0;
     return (
       arrayGrowth(this.#has.length, groups, this.#bytes ? 13 : 9) +
@@ -3385,12 +3541,15 @@ class MinMaxAccumulator implements Accumulator {
       groups > this.#has.length
         ? arrayGrowth(this.#winners.length, groups, 4)
         : 0) +
-      this.#values.growthBytes(groups, payload) +
+      this.#values.growthBytes(groups, payload, tight) +
       32 * dictionary +
       8 * BATCH_ROWS
     );
   }
 
+  /** TEXT and the like: no value yet, so there are only `#groups` groups and no state of them. */
+  #waiting: boolean;
+  #groups = 0;
   readonly #values: GroupValues;
   readonly #memory: Charged;
   #has: Uint8Array = new Uint8Array(0);
@@ -3419,19 +3578,25 @@ class MinMaxAccumulator implements Accumulator {
     charge: ByteCharge,
     readonly batchDictionary = false,
   ) {
-    if (
-      type.kind === "enum" ||
-      type.kind === "json" ||
-      type.kind === "array" ||
-      type.kind === "interval"
-    )
+    if (type.kind === "json" || type.kind === "array" || type.kind === "interval")
       throw new UnsupportedPlanError(`MIN/MAX over ${type.kind}`, { construct: "aggregate" });
     this.#values = new GroupValues(type, charge);
     this.#memory = new Charged(charge);
     const layout = layoutOf(type);
     this.#bytes = layout === "varlen" || layout === "fixed16";
+    this.#waiting = layout === "varlen";
+  }
+  /** Makes the state of the groups, for the first value. */
+  #start(): void {
+    if (!this.#waiting) return;
+    this.#waiting = false;
+    this.grow(this.#groups);
   }
   grow(groups: number): void {
+    if (this.#waiting) {
+      this.#groups = Math.max(this.#groups, groups);
+      return;
+    }
     if (groups > this.#has.length) {
       const capacity = grownCapacity(this.#has.length, groups);
       this.#has = this.#memory.uint8(this.#has, capacity);
@@ -3455,35 +3620,6 @@ class MinMaxAccumulator implements Accumulator {
     };
     while (this.#values.length < groups) this.#values.append(nothing, 0);
   }
-  restoreNumberPrefix(
-    state: Float64Array,
-    stride: number,
-    value: number,
-    count: number,
-    groups: number,
-  ): void {
-    this.grow(groups);
-    // One charged native scratch cell, bounded by the packed plan's 1024-group prefix.
-    const values = this.#memory.make(Float64Array, 1);
-    try {
-      const vector: FlatVector = {
-        form: "flat",
-        type: this.type,
-        length: 1,
-        validity: null,
-        data: { layout: "int64", values: { repr: "safe", values } },
-      };
-      for (let g = 0; g < groups; g++)
-        if ((state[g * stride + count] ?? 0) > 0) {
-          values[0] = state[g * stride + value] ?? 0;
-          this.#values.set(g, vector, 0);
-          this.#numeric[g] = values[0];
-          this.#has[g] = 1;
-        }
-    } finally {
-      this.#memory.give(values.byteLength);
-    }
-  }
   update(
     vector: Vector | null,
     gids: Int32Array,
@@ -3492,6 +3628,10 @@ class MinMaxAccumulator implements Accumulator {
     scalar: boolean,
   ): void {
     if (vector === null) return;
+    if (this.#waiting) {
+      if (!hasValue(vector, rows, count)) return;
+      this.#start();
+    }
     if (
       this.#bytes &&
       vector.form === "dictionary" &&
@@ -3499,6 +3639,7 @@ class MinMaxAccumulator implements Accumulator {
       4 * vector.dictionary.length <= count
     ) {
       const ranking = this.#rankingOf(vector);
+      if (ranking.unlabelled) this.#refuseUnlabelled(vector, ranking, rows, count);
       if (this.batchDictionary) this.#updateBatchRanked(vector, ranking, gids, rows, count, scalar);
       else this.#updateRanked(vector, ranking, gids, rows, count, scalar);
       return;
@@ -3651,15 +3792,23 @@ class MinMaxAccumulator implements Accumulator {
     const known = this.#ranking;
     if (
       known !== null &&
-      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary)
+      (known.dictionaryId === vector.dictionaryId || known.flat.deref() === vector.dictionary) &&
+      // It may have grown under the same id.
+      known.rank.length === vector.dictionary.length
     )
       return known;
     const flat = vector.dictionary;
     const size = flat.length;
     const bytes = entryBytes(flat);
-    const order = Array.from({ length: size }, (_, code) => code);
+    const { type } = this;
+    const order = Array.from({ length: size }, (_, code) => code).filter(
+      (code) =>
+        type.kind !== "enum" ||
+        enumRankOrNone(type, bytes, entryStart(flat, code), entryEnd(flat, code)) >= 0,
+    );
     const compare = (a: number, b: number): number =>
-      compareBytes(
+      orderBytes(
+        this.type,
         bytes,
         entryStart(flat, a),
         entryEnd(flat, a),
@@ -3672,8 +3821,10 @@ class MinMaxAccumulator implements Accumulator {
     const charged = 8 * size;
     const rank = this.#memory.make(Int32Array, size);
     const byRank = this.#memory.make(Int32Array, size);
+    const unlabelled = order.length < size;
+    if (unlabelled) rank.fill(-1);
     let ranks = 0;
-    for (let k = 0; k < size; k++) {
+    for (let k = 0; k < order.length; k++) {
       const code = order[k] ?? 0;
       if (k === 0 || compare(order[k - 1] ?? 0, code) !== 0) byRank[ranks++] = code;
       rank[code] = ranks - 1;
@@ -3687,8 +3838,25 @@ class MinMaxAccumulator implements Accumulator {
       rank,
       byRank,
       ranks,
+      unlabelled,
     };
     return this.#ranking;
+  }
+
+  /** Text that is no label of the enum is an error for a row that is read. */
+  #refuseUnlabelled(
+    { codes, validity, dictionary }: Vector & { form: "dictionary" },
+    { rank }: Ranking,
+    rows: Uint16Array,
+    count: number,
+  ): void {
+    if (this.type.kind !== "enum") return;
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const entry = codes[row] ?? 0;
+      if ((rank[entry] ?? 0) < 0) throw notALabel(this.type, dictionary, entry);
+    }
   }
 
   /**
@@ -3707,7 +3875,8 @@ class MinMaxAccumulator implements Accumulator {
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       const code = ranking.byRank[mid] ?? 0;
-      const c = compareBytes(
+      const c = orderBytes(
+        this.type,
         bytes,
         entryStart(flat, code),
         entryEnd(flat, code),
@@ -3720,7 +3889,8 @@ class MinMaxAccumulator implements Accumulator {
     }
     if (lo < ranking.ranks) {
       const code = ranking.byRank[lo] ?? 0;
-      const c = compareBytes(
+      const c = orderBytes(
+        this.type,
         bytes,
         entryStart(flat, code),
         entryEnd(flat, code),
@@ -3870,10 +4040,19 @@ class MinMaxAccumulator implements Accumulator {
   }
 
   outputBytes(from: number, count: number): number {
-    return this.#values.outputBytes(null, from, count);
+    return this.#waiting
+      ? validityBytes(count) + 4 * (count + 1)
+      : this.#values.outputBytes(null, from, count);
   }
   emit(from: number, count: number): FlatVector {
-    return this.#values.emit(from, count);
+    if (!this.#waiting) return this.#values.emit(from, count);
+    return {
+      form: "flat",
+      type: this.type,
+      length: count,
+      validity: new Uint32Array((count + 31) >>> 5),
+      data: { layout: "varlen", bytes: NO_BYTES, offsets: new Int32Array(count + 1) },
+    };
   }
   close(): void {
     this.#values.close();
@@ -3962,19 +4141,6 @@ class NumberMinMaxAccumulator implements Accumulator {
     const capacity = grownCapacity(this.#best.length, groups);
     this.#best = this.#memory.float64(this.#best, capacity);
     this.#has = this.#memory.uint8(this.#has, capacity);
-  }
-  restoreNumberPrefix(
-    state: Float64Array,
-    stride: number,
-    value: number,
-    count: number,
-    groups: number,
-  ): void {
-    this.grow(groups);
-    for (let g = 0; g < groups; g++) {
-      this.#best[g] = state[g * stride + value] ?? 0;
-      this.#has[g] = (state[g * stride + count] ?? 0) > 0 ? 1 : 0;
-    }
   }
   update(
     vector: Vector | null,
@@ -4169,10 +4335,16 @@ class SingleValueAccumulator implements Accumulator {
     this.#values.set(group, row.value(), row.row);
   }
 
-  growthBytes(groups: number, vector: Vector | null): number {
+  growthBytes(
+    groups: number,
+    vector: Vector | null,
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
+    const payload = vector === null ? 0 : copiedPayloadBytes(vector, rows, groups, selection, true);
     return (
-      arrayGrowth(this.#seen.length, groups, 1) +
-      this.#values.growthBytes(groups, vector === null ? 0 : payloadBytes(vector))
+      arrayGrowth(this.#seen.length, groups, 1) + this.#values.growthBytes(groups, payload, tight)
     );
   }
 
@@ -4231,7 +4403,11 @@ export function accumulatorFor(
   type: PhysicalType,
   input: PhysicalType | null,
   charge: ByteCharge,
-  options: { readonly batchDictionaryMinMax?: boolean; readonly safeAverage?: boolean } = {},
+  options: {
+    readonly batchDictionaryMinMax?: boolean;
+    readonly safeAverage?: boolean;
+    readonly overflowIsNull?: boolean;
+  } = {},
 ): Accumulator {
   switch (fn) {
     case "count_star":
@@ -4250,10 +4426,16 @@ export function accumulatorFor(
           charge,
           average,
           average && kind === "float64" && options.safeAverage === true,
+          options.overflowIsNull,
         );
       if (kind === "decimal") return new DecimalSumAccumulator(type, input, charge, average);
       throw new UnsupportedPlanError(`${fn} over ${String(kind)}`, { construct: "aggregate" });
     }
+    case "var_pop":
+    case "var_samp":
+    case "stddev_pop":
+    case "stddev_samp":
+      return new FloatVarianceAccumulator(type, charge, fn, options.overflowIsNull);
     case "min":
     case "max":
       return layoutOf(type) === "i32" || layoutOf(type) === "f32" || layoutOf(type) === "f64"

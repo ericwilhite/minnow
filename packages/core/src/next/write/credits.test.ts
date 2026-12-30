@@ -225,4 +225,21 @@ for (const seed of seedsFor("next-write-native-credit-cancel", [0xb3c2]))
     );
   });
 
+it("counts as staying what a reclaim leaves: a refused attempt's metadata too", async () => {
+  const governor = new Governor(4 * 1024 * KiB);
+  const credits = await WriteCredits.open(governor, minimum);
+  // An attempt was refused and funded with 200 KiB, and has not settled.
+  let funded = 200 * KiB;
+  credits.bindWorkingMinimum(() => ({ metadata: funded }));
+  expect(credits.metadata.tryGrow(236 * KiB)).toBe(true);
+  const others = credits.retainedWhileOpen() - funded;
+  credits.reclaimMetadata();
+  expect(credits.metadata.held).toBe(funded);
+  funded = 0;
+  expect(credits.retainedWhileOpen()).toBe(others);
+  credits.reclaimMetadata();
+  expect(credits.metadata.held).toBe(0);
+  credits.close();
+});
+
 it("reaches native write credit states", () => reach.assertReached());

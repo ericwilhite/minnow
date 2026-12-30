@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { bigintBytes } from "../memory/governor.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import { MemorySpillFile, MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
@@ -13,11 +14,13 @@ import type { FlatVector, VectorData } from "../vector/vector.js";
 import { defined } from "./join-fixtures.js";
 import {
   PageWriter,
+  SharedSpillFile,
   SpillClosedError,
   SpillFiles,
   SpilledRun,
   decodePage,
   pageHeader,
+  wideDecimalSlotBytes,
 } from "./spill-pages.js";
 
 const FREE = { allocate: () => true, free: () => undefined };
@@ -295,7 +298,7 @@ describe("spill pages", () => {
     expect(() => decodeOrThrow(broken, [{ kind: "text" }])).toThrow(SpillCorruptionError);
   });
 
-  it("decodes into views of the page, charging only what must be copied (review B7-p2a #4)", () => {
+  it("decodes into views of the page, charging only what must be copied", () => {
     let charged = 0;
     let limit = Infinity;
     const charge = {
@@ -401,8 +404,8 @@ function gate(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-describe("spill close failures are counted per file (review B7-p2b-2 #1)", () => {
-  it("one failed close is reported once when closeAll and release overlap (review probe)", async () => {
+describe("spill close failures are counted per file", () => {
+  it("one failed close is reported once when closeAll and release overlap", async () => {
     const files = new SpillFiles(new MemorySpillService(), 1, FREE);
     const run = new SpilledRun();
     await files.append(run, new Uint8Array(8), 1);
@@ -435,7 +438,7 @@ describe("spill close failures are counted per file (review B7-p2b-2 #1)", () =>
   });
 });
 
-describe("spill file lifecycle (review B7-p2a-2 #1)", () => {
+describe("spill file lifecycle", () => {
   it("closeAll waits for a late-created file's close", async () => {
     const service = new MemorySpillService();
     const create = gate();
@@ -523,7 +526,7 @@ describe("spill file lifecycle (review B7-p2a-2 #1)", () => {
   });
 });
 
-describe("spill decoding charges (review B7-p2a-2 #2, #3)", () => {
+describe("spill decoding charges", () => {
   const wide = (value: bigint): FlatVector => ({
     form: "flat",
     type: { kind: "decimal", precision: null, scale: 0 },
@@ -641,5 +644,137 @@ describe("spill decoding charges (review B7-p2a-2 #2, #3)", () => {
     }
     writer.close();
     cleanWriter.close();
+  });
+});
+
+describe("runs that share one spill file", () => {
+  /** A service whose files count their seals and closes. */
+  function counted() {
+    const service = new MemorySpillService();
+    const log = { created: 0, sealed: 0, closed: 0 };
+    return {
+      log,
+      service: {
+        get bytesInUse() {
+          return service.bytesInUse;
+        },
+        sweep: () => service.sweep(),
+        create: async (queryId: number) => {
+          const file = await service.create(queryId);
+          log.created++;
+          const close = file.close.bind(file);
+          file.close = async () => {
+            log.closed++;
+            await close();
+          };
+          (file as { seal?: () => Promise<void> }).seal = async () => {
+            log.sealed++;
+          };
+          return file;
+        },
+      },
+    };
+  }
+
+  for (const seed of SEEDS)
+    it(`returns the space when the last run is released, in any order (seed ${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      for (let round = 0; round < 20; round++) {
+        const { log, service } = counted();
+        const files = new SpillFiles(service, 1, FREE);
+        const shared = new SharedSpillFile();
+        const runs = Array.from(
+          { length: 2 + Math.floor(random() * 6) },
+          () => new SpilledRun(null, shared),
+        );
+        for (let i = 0; i < 20; i++) {
+          const run = defined(runs[i < runs.length ? i : Math.floor(random() * runs.length)]);
+          await files.append(run, Uint8Array.of(i, runs.indexOf(run)), 1);
+        }
+        expect(log.created).toBe(1);
+        await files.seal(shared);
+        expect(log.sealed).toBe(1);
+        const left = [...runs];
+        while (left.length > 0) {
+          // Every run still held reads its own pages back.
+          for (const run of left)
+            for (const page of run.pages)
+              expect((await defined(run.file).read(page))[1]).toBe(runs.indexOf(run));
+          expect(log.closed).toBe(0);
+          const [run] = left.splice(Math.floor(random() * left.length), 1);
+          await files.release(defined(run));
+          await files.release(defined(run)); // A second release changes nothing.
+        }
+        expect(log.closed).toBe(1);
+        expect(shared.file).toBeNull();
+        // A later run opens a new file; closeAll closes it once, whoever still holds it.
+        for (let i = 0; i < 2; i++)
+          await files.append(new SpilledRun(null, shared), new Uint8Array(8), 1);
+        expect(log.created).toBe(2);
+        await files.closeAll();
+        expect(log.closed).toBe(2);
+        expect(service.bytesInUse).toBe(0);
+      }
+    });
+
+  it("sealAll seals every open file and skips a closed one", async () => {
+    const { log, service } = counted();
+    const files = new SpillFiles(service, 1, FREE);
+    const own = new SpilledRun();
+    const other = new SpilledRun(null, new SharedSpillFile());
+    await files.append(own, new Uint8Array(8), 1);
+    await files.append(other, new Uint8Array(8), 1);
+    await files.sealAll();
+    expect(log.sealed).toBe(2);
+    await files.release(own);
+    await files.sealAll();
+    expect(log.sealed).toBe(3);
+    await files.closeAll();
+  });
+
+  it("wideDecimalSlotBytes rounds up 64-bit limbs and matches decodePage charges against bigintBytes", () => {
+    // Exact limb-rounding boundaries (kills Math.floor(byteLength / 8) undercharging).
+    expect(wideDecimalSlotBytes(0)).toBe(24);
+    expect(wideDecimalSlotBytes(1)).toBe(24);
+    expect(wideDecimalSlotBytes(8)).toBe(24);
+    expect(wideDecimalSlotBytes(9)).toBe(32);
+    expect(wideDecimalSlotBytes(16)).toBe(32);
+    expect(wideDecimalSlotBytes(17)).toBe(40);
+    expect(wideDecimalSlotBytes(24)).toBe(40);
+    expect(wideDecimalSlotBytes(25)).toBe(48);
+
+    // Every wide BigInt from 1 to 64 magnitude bytes charges at least `bigintBytes(v)` on decode
+    // and matches `PageWriter.lastWideBytes` identically.
+    const values: bigint[] = [0n];
+    for (let bytes = 1; bytes <= 64; bytes++) {
+      const mag = (1n << BigInt(bytes * 8 - 2)) + 3n;
+      values.push(mag, -mag);
+    }
+    const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
+    const col: FlatVector = {
+      form: "flat",
+      type,
+      length: values.length,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales: new Uint16Array(values.length),
+        coefficients: { repr: "wide", values },
+        specials: null,
+      },
+    };
+    const writer = new PageWriter(FREE, 16 * 1024);
+    const page = writer.encode(
+      { queryId: 1, run: 0, partition: 0, sequence: 0 },
+      [col],
+      values.length,
+    );
+    expect(page).not.toBeNull();
+    const decoded = decodeOrThrow(defined(page), [type]);
+    expect(decoded.charged).toBe(writer.lastWideBytes);
+    let minBigintSum = 0;
+    for (const v of values) minBigintSum += bigintBytes(v);
+    expect(decoded.charged).toBeGreaterThanOrEqual(minBigintSum);
   });
 });

@@ -4,30 +4,25 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_ROW_RULES_REACH, ROOT_RULE_ORDER_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 it.each(seedsFor("next-modify-row-rules", [0xb5c1, 0xb5c2]))(
   "binds generated/CHECK rules through root completion (seed %i)",
   async (seed) => {
     const core = await new StorageCore(32).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("root row rules", MODIFY_ROW_RULES_REACH);
     const bag = (rows: readonly unknown[] | undefined) =>
       [...(rows ?? [])].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     const all = async (sql: string, params: readonly number[] = [], nativeSql = sql) => {
       const actual = await core.execute(nativeSql, params),
-        expected = await pg.query(sql, [...params]),
-        old = await shipped.run({ kind: "sql", sql, params });
+        expected = await pg.query(sql, [...params]);
       if ("returning" in actual) {
         expect(bag(oracleRows(actual.returning))).toEqual(bag(expected.rows));
-        expect(bag(oracleRows(actual.returning))).toEqual(bag(old.rows));
       }
       if (actual.kind === "rows" && "batches" in actual) {
         expect(oracleRows(actual)).toEqual(expected.rows);
-        expect(oracleRows(actual)).toEqual(old.rows);
       }
       expect(core.spill.bytesInUse).toBe(0);
     };
@@ -104,12 +99,6 @@ it.each(seedsFor("next-modify-row-rules", [0xb5c1, 0xb5c2]))(
             await expect(
               pg.query("UPDATE ruled SET v=-1 WHERE id%2=0 RETURNING id,v"),
             ).rejects.toMatchObject({ code: "23514" });
-            await expect(
-              shipped.run({
-                kind: "sql",
-                sql: "UPDATE ruled SET v=-1 WHERE id%2=0 RETURNING id,v",
-              }),
-            ).rejects.toThrow();
             const after = await core.execute("SELECT * FROM ruled ORDER BY id");
             if (
               before.kind !== "rows" ||
@@ -128,7 +117,6 @@ it.each(seedsFor("next-modify-row-rules", [0xb5c1, 0xb5c2]))(
     } finally {
       await core.close();
       await pg.close();
-      await shipped.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);
   },

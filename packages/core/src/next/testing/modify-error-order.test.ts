@@ -4,7 +4,6 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { currentEngine } from "../../testing/differential-current.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
@@ -32,24 +31,12 @@ async function state(run: () => Promise<unknown>): Promise<string | null> {
     if (!(error instanceof Error)) throw error;
     if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
     if ("code" in error && typeof error.code === "string") return error.code;
-    // Shipped errors predate native SQLSTATE classes; retain their independent outcome.
-    if (/CHECK .*failed/.test(error.message)) return "23514";
-    if (error.message.includes("cannot be null")) return "23502";
-    if (/division by zero/i.test(error.message)) return "22012";
     throw error;
   }
 }
-async function setup(
-  core: StorageCore,
-  pg: PGlite,
-  shipped: Awaited<ReturnType<typeof currentEngine>>,
-  kind: Kind,
-  count: number,
-  check = true,
-) {
+async function setup(core: StorageCore, pg: PGlite, kind: Kind, count: number, check = true) {
   const all = async (sql: string) => {
     await pg.exec(sql);
-    await shipped.run({ kind: "sql", sql });
     await core.execute(sql);
   };
   await all("DROP TABLE IF EXISTS dml_error");
@@ -66,7 +53,6 @@ async function setup(
     if (actual.kind !== "rows" || !("batches" in actual)) throw new Error("Expected rows");
     const expected = (await pg.query(sql)).rows;
     expect(oracleRows(actual)).toEqual(expected);
-    expect((await shipped.run({ kind: "sql", sql })).rows).toEqual(expected);
     expect(core.spill.bytesInUse).toBe(0);
   };
 }
@@ -78,8 +64,7 @@ it.each(seedsFor("next-modify-source-error-order", [0xb5f5, 0xb5f6]))(
   async (seed) => {
     const reach = createReach("DML source error order", MODIFY_SOURCE_ERROR_ORDER_REACH),
       core = await new StorageCore(256).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -92,7 +77,7 @@ it.each(seedsFor("next-modify-source-error-order", [0xb5f5, 0xb5f6]))(
             reach.beginHistory();
             const bad = prefix + gap,
               count = bad + 1,
-              compare = await setup(core, pg, shipped, kind, count);
+              compare = await setup(core, pg, kind, count);
             const value = `CASE WHEN ${rule === "none" ? "FALSE" : `id=${String(prefix)}`} THEN ${rule === "null" ? "NULL" : "100"} WHEN id=${String(bad)} THEN 100/(id-id) ELSE -100 END`;
             const source = `SELECT k,CASE WHEN ${rule === "null" ? `k=${String(prefix)}` : "FALSE"} THEN NULL ELSE 100/x END FROM (VALUES ${Array.from({ length: count }, (_, i) => `(${String(i)},${String(i === bad ? 0 : i === prefix && rule === "check" ? 1 : -1)})`).join(",")})input(k,x)`;
             const sql =
@@ -101,13 +86,6 @@ it.each(seedsFor("next-modify-source-error-order", [0xb5f5, 0xb5f6]))(
             const expected = rule === "check" ? "23514" : rule === "null" ? "23502" : "22012";
             expect(await state(() => pg.exec(sql))).toBe(expected);
             expect(await state(() => core.execute(sql))).toBe(expected);
-            // Shipped's nullable arithmetic and batch-wide constraints can choose a
-            // different error. It independently proves refusal/rollback, not PG identity.
-            const oldState = await state(() => shipped.run({ kind: "sql", sql }));
-            // Existing shipped DO NOTHING skips every conflicting proposal before row rules;
-            // its nullable arithmetic also makes the later division a skipped NULL proposal.
-            if (kind === "nothing") expect(oldState).toBeNull();
-            else expect(oldState).not.toBeNull();
             await compare();
             reach.reach(kind);
             reach.reach(rule);
@@ -131,7 +109,6 @@ it.each(seedsFor("next-modify-source-error-order", [0xb5f5, 0xb5f6]))(
       reach.assertReached();
     } finally {
       await core.close();
-      await shipped.close();
       await pg.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);
@@ -143,8 +120,7 @@ it.each(seedsFor("next-modify-returning-error-order", [0xb5f7]))(
   async (seed) => {
     const reach = createReach("DML RETURNING error order", MODIFY_RETURNING_ERROR_ORDER_REACH),
       core = await new StorageCore(256).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(
@@ -157,7 +133,7 @@ it.each(seedsFor("next-modify-returning-error-order", [0xb5f7]))(
             const kind = form,
               bad = prefix + gap,
               count = bad + 1,
-              compare = await setup(core, pg, shipped, kind, count, check);
+              compare = await setup(core, pg, kind, count, check);
             const invalid = check ? "1" : "NULL";
             const value = `CASE WHEN id=${String(prefix)} THEN -1 WHEN id=${String(bad)} THEN ${invalid} ELSE -2 END`;
             const sql =
@@ -168,11 +144,6 @@ it.each(seedsFor("next-modify-returning-error-order", [0xb5f7]))(
                     `SELECT k,CASE WHEN k=${String(prefix)} THEN -1 WHEN k=${String(bad)} THEN ${invalid} ELSE -2 END FROM (VALUES ${Array.from({ length: count }, (_, i) => `(${String(i)})`).join(",")})input(k)`,
                   )) + " RETURNING 100/(a+1) AS r";
             expect(await state(() => pg.exec(sql))).toBe("22012");
-            // Authority cutover: shipped validates the full write batch before RETURNING and
-            // raises the later CHECK. Preserve that evidence; native follows PG row order.
-            expect(await state(() => shipped.run({ kind: "sql", sql }))).toBe(
-              check ? "23514" : "23502",
-            );
             expect(await state(() => core.execute(sql))).toBe("22012");
             await compare();
             reach.reach(kind);
@@ -199,7 +170,6 @@ it.each(seedsFor("next-modify-returning-error-order", [0xb5f7]))(
       reach.assertReached();
     } finally {
       await core.close();
-      await shipped.close();
       await pg.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);

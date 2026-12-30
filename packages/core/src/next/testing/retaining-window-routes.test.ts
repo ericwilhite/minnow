@@ -6,11 +6,11 @@ import { seedsFor } from "../../testing/seeds.js";
 import { createReach, RETAINING_WINDOW_ROUTE_REACH } from "../../testing/reach.js";
 import { WindowOperator } from "../exec/window.js";
 import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 const reach = createReach("retaining window routes", RETAINING_WINDOW_ROUTE_REACH);
 let core: StorageCore, pg: PGlite;
 beforeAll(async () => {
-  core = await new StorageCore().open();
+  core = await spooledCore().open();
   pg = new PGlite();
   await pg.waitReady;
   const ddl = "CREATE TABLE t(k INTEGER,p INTEGER,v DOUBLE PRECISION,j TEXT)";

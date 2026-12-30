@@ -1,9 +1,9 @@
 /**
  * A read-only transaction keeps its snapshot pinned, but not the table views its finished point
- * reads were handed. #82 round 3 review: the snapshot kept every handed-out table view until its
- * release, so a transaction's views (and what they hold) grew with every read. Law: the snapshot's
- * borrow contract in access/snapshot.ts (a pin costs O(1) owner heap; release ends the borrows of
- * the table snapshots taken from it), so at most 2 handed-out views stay alive after collections.
+ * reads were handed (keeping every handed-out table view until snapshot release would grow with
+ * every read). Law: the snapshot's borrow contract in access/snapshot.ts (a pin costs O(1) owner
+ * heap; release ends the borrows of the table snapshots taken from it), so at most 2 handed-out
+ * views stay alive after collections.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { setFlagsFromString } from "node:v8";
@@ -19,10 +19,14 @@ it.each(["stored", "resident"])(
   async (mode) => {
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
+    // A view a finished read's own turns still reach is not kept by the snapshot: collected again
+    // after more turns, up to a bound that a kept view outlives (a loaded machine left 4 once).
     const settle = async () => {
-      await new Promise((resolve) => setImmediate(resolve));
-      gc();
-      gc();
+      for (let round = 0; round < 20; round++) {
+        await new Promise((resolve) => setTimeout(resolve, round));
+        gc();
+        if (alive() <= 2) return;
+      }
     };
     const owner = await publicOwner({ capBytes: 32 << 20 });
     const db = new MinnowDatabaseClient(owner.client, {

@@ -6,7 +6,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import type { Result } from "../owner/api.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { positionalToNumbered } from "../../testing/oracle.js";
-import { heavyTestTimeout } from "../../engine/storage-test-helpers.js";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 
 vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
 
@@ -243,7 +243,7 @@ describe("PostgreSQL feature profile", () => {
     expect(compatibleMutations.length).toBeGreaterThan(10);
     expect(failures).toEqual([]);
   });
-  it("accepts the one nondeterministic compatible read in both engines", async () => {
+  it("accepts the one nondeterministic compatible read in Minnow and PostgreSQL", async () => {
     const feature = features.find(({ id }) => id === "aggregate.any-value");
     expect(feature).toBeDefined();
     const sql = feature?.example ?? "";

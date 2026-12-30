@@ -1,12 +1,12 @@
 /**
  * The scalar functions and operators of the IR: every `call.fn` lowering may emit, with its
- * overloads (additive, ruling R17.5). Lowering resolves a SQL call against this table
+ * overloads. Lowering resolves a SQL call against this table
  * (PostgreSQL's func_select_candidate: lower/coerce.ts `resolveFunction`) and emits the chosen
  * overload's argument types exactly, inserting `cast` nodes. The executor implements a kernel per
  * overload and refuses any other (`UnsupportedPlanError`, stage "execute"). The table is data so
- * both sides read one list; growing it is additive. Ruling R19: this file is the one authority for
- * names, overloads, casts (implicit and explicit), strictness, volatility and preferred types;
- * the executor binds kernels to its entries.
+ * both sides read one list; this file is the single authority for names, overloads, casts
+ * (implicit and explicit), strictness, volatility and preferred types, and the executor binds
+ * kernels to its entries.
  *
  * ## Semantics shared by every entry
  * - **Strict** unless listed in `NON_STRICT_FUNCTIONS`: any NULL argument gives NULL, without
@@ -25,14 +25,14 @@
  * - Comparison, boolean logic, NULL tests, CASE, IN lists and LIKE are IR nodes, not calls.
  *   `compare` and `inList` take operands of one base type (lowering casts to the common type);
  *   type modifiers may differ and are ignored: a VARCHAR(2) column compares with a `text`
- *   constant by value, never by truncating the constant (review B6-p2a finding 1), and
+ *   constant by value, never by truncating the constant, and
  *   NUMERIC(10, 2) with unconstrained NUMERIC by value. A `keyLookup` or `indexRange` key may
  *   likewise differ from its column only in modifiers. So no comparison overloads are listed.
  *
  * ## Casts (`cast` nodes)
  * Exactly the pairs `explicitCastAllowed` accepts; any other explicit CAST is 42846 at lowering
  * (`CAST(true AS date)`, `CAST(1 AS date)`, `CAST(1::int8 AS bool)`, as PostgreSQL). Semantics
- * are PostgreSQL's (review finding 9):
+ * are PostgreSQL's:
  * - float4/float8 → integer rounds to nearest, **ties to even** (`rint`: 2.5 → 2, 3.5 → 4,
  *   −2.5 → −2); numeric → integer and numeric → numeric(p, s) round half away from zero
  *   (2.5 → 3); out of range is 22003; text is parsed by the type's input function (22P02);
@@ -165,10 +165,30 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   // Operators: `+ - * / %`, unary `-`, and `||`.
   json_get: sig("j,t>j|j,i4>j|jb,t>jb|jb,i4>jb"),
   json_get_text: sig("j,t>t|j,i4>t|jb,t>t|jb,i4>t"),
-  add: [...arithBase, ...sig("d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|tm,iv>tm|iv,iv>iv")],
+  // `#>`, `#>>`, `@>`, `?`, `?|`, `?&`, `||` and `-` over JSON. A list ("any" here) is text[].
+  json_extract_path: sig("j,a>j|jb,a>jb"),
+  json_extract_path_text: sig("j,a>t|jb,a>t"),
+  jsonb_contains: sig("jb,jb>b"),
+  jsonb_exists: sig("jb,t>b"),
+  jsonb_exists_any: sig("jb,a>b"),
+  jsonb_exists_all: sig("jb,a>b"),
+  jsonb_concat: sig("jb,jb>jb"),
+  jsonb_delete: sig("jb,t>jb|jb,i4>jb"),
+  jsonb_delete_keys: sig("jb,a>jb"),
+  jsonb_set: sig("jb,a,jb,b>jb"),
+  json_typeof: sig("j>t"),
+  jsonb_typeof: sig("jb>t"),
+  json_array_length: sig("j>i4"),
+  jsonb_array_length: sig("jb>i4"),
+  add: [
+    ...arithBase,
+    ...sig(
+      "d,i4>d|i4,d>d|d,iv>ts|ts,iv>ts|tz,iv>tz|iv,d>ts|iv,ts>ts|iv,tz>tz|tm,iv>tm|iv,tm>tm|iv,iv>iv",
+    ),
+  ],
   sub: [
     ...arithBase,
-    ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,tm>iv|iv,iv>iv"),
+    ...sig("d,d>i4|d,i4>d|d,iv>ts|ts,ts>iv|tz,tz>iv|ts,iv>ts|tz,iv>tz|tm,iv>tm|tm,tm>iv|iv,iv>iv"),
   ],
   mul: [...arithBase, ...sig("iv,f8>iv|f8,iv>iv")],
   /** Integer division truncates toward zero (PostgreSQL's int `/`). */
@@ -182,6 +202,13 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   array_prepend: sig("a,T>T", { arrayArgument: 1 }),
   array_construct: sig("T>A", { variadic: true }),
   array_at: sig("T,i4>E"),
+  // `any` is the array, and array_position's element: lower/array-functions.ts checks them.
+  cardinality: sig("a>i4"),
+  array_ndims: sig("a>i4"),
+  array_length: sig("a,i4>i4"),
+  array_lower: sig("a,i4>i4"),
+  array_upper: sig("a,i4>i4"),
+  array_position: sig("a,a>i4|a,a,i4>i4"),
   array_any: sig("a,a,t>b|a,a,t,t>b"),
   array_all: sig("a,a,t>b|a,a,t,t>b"),
 
@@ -214,9 +241,19 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   gcd: fnSame(["int4", "int8", "numeric"], 2),
   lcm: fnSame(["int4", "int8", "numeric"], 2),
 
+  /** Internal: a variance aggregate's final over count(x), sum(x) and sum(x²), all numeric. */
+  numeric_var_pop: sig("n,n,n>n"),
+  numeric_var_samp: sig("n,n,n>n"),
+  numeric_stddev_pop: sig("n,n,n>n"),
+  numeric_stddev_samp: sig("n,n,n>n"),
+
   // String functions.
   lower: text1,
   upper: text1,
+  /** The case functions under collation "C": only ASCII letters have a case. */
+  lower_c: text1,
+  upper_c: text1,
+  initcap_c: text1,
   /** Characters (code points), not bytes. */
   length: sig("t>i4"),
   octet_length: sig("t>i4"),
@@ -244,6 +281,7 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   ascii: sig("t>i4"),
   chr: sig("i4>t"),
   to_hex: sig("i4>t|i8>t"),
+  like_escape: sig("t,t>t"),
   quote_literal: text1,
   quote_ident: text1,
   num_nonnulls: sig("a>i4", { variadic: true }),
@@ -261,6 +299,11 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   nullif: sig("T,T>T"),
   greatest: sig("T>T", { variadic: true }),
   least: sig("T>T", { variadic: true }),
+
+  // Errors as values (see `KEEP_VALUE`).
+  keep_value: sig("T>T"),
+  keep_error: sig("a>t"),
+  raise_kept: sig("T,t>T"),
 
   // Date and time. The unit or field is a text constant, as in PostgreSQL.
   date_trunc: sig("t,ts>ts|t,tz>tz|t,iv>iv"),
@@ -287,6 +330,18 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
 };
 
 /**
+ * What a plan does with the error of a row it computes before it knows whether the statement needs
+ * the row: `keep_value(x)` is x, or NULL where x raises; `keep_error(x)` is that error as text, or
+ * NULL; `raise_kept(x, error)` is x, and raises the error where there is one. Lowering alone makes
+ * the calls (lower/kept-errors.ts).
+ */
+export const KEEP_VALUE = "keep_value";
+export const KEEP_ERROR = "keep_error";
+export const RAISE_KEPT = "raise_kept";
+/** Stands between the code, SQLSTATE and message of an error's text. */
+export const KEPT_ERROR_SEPARATOR = "\u0000";
+
+/**
  * Functions that see NULL arguments: `coalesce` (first non-null), `greatest` / `least` (ignore
  * nulls; NULL only when every argument is), `nullif` (NULL first argument gives NULL; NULL
  * second gives the first). `nullif`'s result type is PostgreSQL's: the left operand type of the
@@ -300,6 +355,7 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "array_append",
   "array_prepend",
   "array_construct",
+  "array_position",
   "array_any",
   "array_all",
   "json_record",
@@ -319,6 +375,25 @@ export const NON_STRICT_FUNCTIONS: ReadonlySet<string> = new Set([
   "format",
   "num_nonnulls",
   "num_nulls",
+  KEEP_VALUE,
+  KEEP_ERROR,
+  RAISE_KEPT,
+]);
+
+/**
+ * A long chain of operators as one flat call: the first argument is a text literal with the
+ * functions to apply, separated by commas, and the rest are their operands. Each step takes the
+ * value so far as its left operand and returns the type of the whole call. Lowering alone makes it
+ * (lower/chains.ts), so it has no signature here.
+ */
+export const LEFT_FOLD = "left_fold";
+/** The functions a `LEFT_FOLD` may apply. */
+export const LEFT_FOLD_FUNCTIONS: ReadonlySet<string> = new Set([
+  "add",
+  "sub",
+  "mul",
+  "div",
+  "mod",
 ]);
 
 /** Evaluated once per row in input order; the plan is `volatile`. */
@@ -326,6 +401,19 @@ export const VOLATILE_FUNCTIONS: ReadonlySet<string> = new Set([
   "nextval",
   "random",
   "gen_random_uuid",
+]);
+
+/**
+ * Calls an optimization must keep as written, once each and in place: the volatile functions, and
+ * those that read or set a sequence or the clock.
+ */
+export const VOLATILE_OR_SEQUENCE_FUNCTIONS: ReadonlySet<string> = new Set([
+  ...VOLATILE_FUNCTIONS,
+  "currval",
+  "lastval",
+  "setval",
+  "clock_timestamp",
+  "timeofday",
 ]);
 
 /**
@@ -348,7 +436,7 @@ export const IMPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]
 const NUMERIC_TYPES: readonly SqlType[] = ["int2", "int4", "int8", "float4", "float8", "numeric"];
 
 /** Explicit casts beyond numeric ↔ numeric and anything ↔ text (`pg_cast` among these types). */
-export const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
+const EXPLICIT_CASTS: Readonly<Partial<Record<SqlType, readonly SqlType[]>>> = {
   bool: ["int4"],
   int4: ["bool"],
   date: ["timestamp", "timestamptz"],
@@ -478,7 +566,7 @@ export interface AggregateOverload {
   readonly within?: AggregateArg;
   /**
    * The result: a SQL type, T, an array of T, or an exact physical type where the IR fixes a
-   * modifier (`sum(int8)` is numeric with scale 0, R17.2).
+   * modifier (`sum(int8)` is numeric with scale 0).
    */
   readonly result: SqlType | "T" | "T[]" | PhysicalType;
 }
@@ -495,11 +583,16 @@ const MIN_MAX_TYPES: readonly SqlType[] = [
   "bytea",
 ];
 
+const FLOAT_VARIANCE: readonly AggregateOverload[] = [
+  { args: ["float4"], result: "float8" },
+  { args: ["float8"], result: "float8" },
+];
+
 /**
- * Every aggregate the IR names, with its overloads (ruling R19: the one authority, read by
- * lowering's typing and by the plan checker). PostgreSQL's signatures, except where a ruling
- * fixes Minnow's: `avg` of integers and floats is double precision (C11), and `sum(int8)` is
- * numeric with scale 0 (R17.2). There are no `min` / `max` over bool, json, jsonb or uuid, as
+ * Every aggregate the IR names, with its overloads (the single authority read by
+ * lowering's typing and by the plan checker). As in PostgreSQL, `avg` of integers is numeric,
+ * `avg` of floats is double precision, and `sum(int8)` is numeric with scale 0. There are no
+ * `min` / `max` over bool, json, jsonb or uuid, as
  * in PostgreSQL (42883).
  */
 export const AGGREGATES: Readonly<Record<AggregateFn, readonly AggregateOverload[]>> = {
@@ -515,13 +608,19 @@ export const AGGREGATES: Readonly<Record<AggregateFn, readonly AggregateOverload
     { args: ["interval"], result: "interval" },
   ],
   avg: [
-    ...(["int2", "int4", "int8", "float4", "float8"] as const).map((type) => ({
-      args: [type],
-      result: "float8" as const,
-    })),
+    { args: ["int2"], result: "numeric" },
+    { args: ["int4"], result: "numeric" },
+    { args: ["int8"], result: "numeric" },
+    { args: ["float4"], result: "float8" },
+    { args: ["float8"], result: "float8" },
     { args: ["numeric"], result: "numeric" },
     { args: ["interval"], result: "interval" },
   ],
+  // Over floats only: lowering builds the integer and numeric forms from exact sums.
+  var_pop: FLOAT_VARIANCE,
+  var_samp: FLOAT_VARIANCE,
+  stddev_pop: FLOAT_VARIANCE,
+  stddev_samp: FLOAT_VARIANCE,
   min: [
     ...MIN_MAX_TYPES.map((type) => ({ args: [type], result: type })),
     { args: ["anyenum"], result: "T" },

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { MinnowDatabase } from "./database.js";
-import { LocalPort } from "./local-port.js";
+import { LocalPort } from "./local-channel.js";
 
 /**
  * A prepared statement's executions send `knownColumnsVersion` once the client holds its output

@@ -1,7 +1,7 @@
 /**
  * `scaledFloat` pages (page/format.ts, format/manifest.ts `PageEncoding.scaledFloat`): float64
  * values that are exact decimals stored as frame-of-reference integers over 10^e, the rest
- * patched with their own 8 bytes. Law (the lead's ruling for codec A): every f64 decodes
+ * patched with their own 8 bytes. Law: every f64 decodes
  * bit-identically — −0, NaN payloads, ±Infinity, subnormals, and values that look decimal but are
  * not exactly representable included; a page that cannot be both smaller and exact stays plain.
  *
@@ -74,8 +74,8 @@ describe.each(SEEDS)("scaledFloat pages round-trip every float64 bit for bit (se
         fc.constantFrom(0, 0.01, 0.04, 0.3),
         fc.integer({ min: 0, max: SCALED_FLOAT_MAX_EXPONENT }),
         fc.constantFrom(1, 10, 300, 70_000, 2 ** 31, 2 ** 40),
-        // Offsets around zero, and at the positive and negative safe-integer bounds (review
-        // B2-p2i #1): a page's integers then sit within its width of 2^53.
+        // Offsets around zero, and at the positive and negative safe-integer bounds: a page's
+        // integers then sit within its width of 2^53.
         fc.oneof(
           fc.integer({ min: -1_000_000, max: 1_000_000 }),
           fc.constantFrom(
@@ -89,7 +89,7 @@ describe.each(SEEDS)("scaledFloat pages round-trip every float64 bit for bit (se
           ),
         ),
         fc.array(fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), { minLength: 8, maxLength: 8 }),
-        // A boundary cell (review B2-p2i-2 #3): the sign of the bound, the delta width the
+        // A boundary cell: the sign of the bound, the delta width the
         // spread aims at, and the exponent band; it overrides the offset, spread, exponent and
         // noise above. Its reach is read back from the stored header.
         fc.option(
@@ -332,8 +332,7 @@ describe.each(RAW_SEEDS)(
           fc.constantFrom("constant", "nan payloads", "random", "decimal with patches"),
           fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
           fc.boolean(),
-          // The writer's input: a flat lane, or a constant or dictionary vector it expands
-          // (review B2-p2i-2 #2).
+          // The writer's input: a flat lane, or a constant or dictionary vector it expands.
           fc.constantFrom("flat", "flat", "constant vector", "dictionary vector"),
           async (rows, mode, pick, withNulls, shape) => {
             rawReach.beginHistory();

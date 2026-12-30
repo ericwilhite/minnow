@@ -12,17 +12,17 @@
  * sibling release this package was built against and a ceiling at the next shared major, so npm
  * refuses an incompatible engine version on its own.
  *
- *   npm run version:check                      verify the workspace agrees with itself
- *   npm run version:set -- minor @minnowdb/core  move one package inside the shared major
- *   npm run version:set -- 0.1.1 @minnowdb/kysely
- *   npm run version:set -- major               move every package to the next major, together
+ *   pnpm run version:check                      verify the workspace agrees with itself
+ *   pnpm run version:set -- minor @minnowdb/core  move one package inside the shared major
+ *   pnpm run version:set -- 0.1.1 @minnowdb/kysely
+ *   pnpm run version:set -- major               move every package to the next major, together
  *
  * The private packages — the repository root and the docs site — mirror `@minnowdb/core`, which
  * is the version the site documents.
  *
- * None of this describes the data the engine writes. The on-disk encoding carries its own
- * `BLOCK_FORMAT_VERSION`, which moves on its own schedule and is what the fixtures in
- * packages/core/format-fixtures/ are keyed to.
+ * None of this describes the data the engine writes. Stored formats carry their own versions
+ * (`DURABLE_FORMATS` in packages/core/src/next/durable-format.ts), which move on their own
+ * schedule; the frozen fixtures in packages/core/format-fixtures/ are keyed to those.
  */
 import { assertR6ReleaseReady } from "./lib/r6-acceptance.mts";
 import {
@@ -39,6 +39,7 @@ import { fileURLToPath } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const versionsFile = path.join(repoRoot, "apps/site/public/versions.json");
 const changelogFile = path.join(repoRoot, "apps/site/content/docs/changelog.mdx");
+const engineOrderFile = path.join(repoRoot, "packages/core/src/next/owner/engine-version.ts");
 const siteSpecFile = path.join(repoRoot, "apps/site/tests/site.spec.ts");
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "peerDependencies"] as const;
@@ -120,6 +121,16 @@ function docsLabel(version: string): string {
 function docsArchivePath(version: string): string {
   const parsed = parseVersion(version);
   return parsed === undefined ? `/${version}/` : `/v${String(parsed.major)}/`;
+}
+
+const ENGINE_ORDER = /^(export const ENGINE_VERSION = )([\d_]+)(;)$/m;
+
+/** The engine's place in the order of builds (owner/engine-version.ts); a pre-release has its release's. */
+function engineOrder(version: string): number {
+  const { major, minor, patch } = parseVersion(version) ?? { major: 0, minor: 0, patch: 0 };
+  if (minor > 999 || patch > 999)
+    throw new Error(`${version}: ENGINE_VERSION has room for minor and patch versions up to 999`);
+  return major * 1_000_000 + minor * 1_000 + patch;
 }
 
 function readManifest(file: string): Manifest {
@@ -232,6 +243,16 @@ function check(): number {
         );
       }
     }
+  }
+
+  // Open tabs of two builds decide by this number which of them runs the database.
+  if (engineVersion !== undefined) {
+    const found = ENGINE_ORDER.exec(readFileSync(engineOrderFile, "utf8"))?.[2] ?? "missing";
+    const expected = engineOrder(engineVersion);
+    if (Number(found.replaceAll("_", "")) !== expected)
+      problems.push(
+        `${path.relative(repoRoot, engineOrderFile)}: ENGINE_VERSION is ${found}, and ${ENGINE}@${engineVersion} is ${String(expected)}`,
+      );
   }
 
   for (const entry of packages) {
@@ -481,6 +502,15 @@ function set(argument: string, packageName: string | undefined): number {
   const previous = list.current;
   list.current = { version: engineVersion, label: docsLabel(engineVersion), path: "/" };
   writeFileSync(versionsFile, `${JSON.stringify(list, null, 2)}\n`);
+
+  writeFileSync(
+    engineOrderFile,
+    readFileSync(engineOrderFile, "utf8").replace(
+      ENGINE_ORDER,
+      (_match, before: string, _old: string, after: string) =>
+        `${before}${engineOrder(engineVersion).toLocaleString("en-US").replaceAll(",", "_")}${after}`,
+    ),
+  );
 
   // pnpm install --frozen-lockfile fails outright when the lockfile disagrees with a manifest, so
   // the lockfile is part of the version bump rather than something to remember afterwards.

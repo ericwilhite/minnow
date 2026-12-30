@@ -23,6 +23,8 @@ import { RegistryFragments, REGISTRY_FRAGMENT_BYTES } from "./registry-fragments
 import { RegistryImages, REGISTRY_IMAGE_BYTES } from "./registry-images.js";
 import { RegistryCommands, registryCommandBytes } from "./registry-commands.js";
 import { RegistryTargets, REGISTRY_TARGET_BYTES } from "./registry-targets.js";
+import { bodyMeetsMoves } from "./moving-references.js";
+import { ownWrites } from "./row-trigger-hooks.js";
 import { RegistryFollowing, registryFollowingBytes } from "./registry-following.js";
 import { NativePrefixImages, nativePrefixImageBytes } from "./prefix-images.js";
 import { NativeChildInputs, NATIVE_CHILD_INPUT_BYTES } from "./child-inputs.js";
@@ -32,6 +34,7 @@ import {
   type NativeDefaultSource,
 } from "./native-defaults.js";
 import { NativeCommandChecks, commandCheckMinimumBytes } from "./command-checks.js";
+import { NativeKeyMoves } from "./native-key-moves.js";
 import { NativeRows, nativeRowMinimumBytes, type NativeRowScope } from "./native-rows.js";
 import { NativeReferentialChecks, NATIVE_REFERENTIAL_CHECK_BYTES } from "./referential-checks.js";
 import {
@@ -39,7 +42,6 @@ import {
   nativeReferentialMinimumBytes,
 } from "./referential-mutations.js";
 import { NativeCommandExecution, nativeCommandExecutionBytes } from "./command-execution.js";
-import { NativeFollowUnique, nativeFollowUniqueBytes } from "./follow-unique.js";
 import {
   nativeBodyProgramMinimumBytes,
   NativeBodyPrograms,
@@ -54,6 +56,7 @@ export interface NativeRootFunding {
   prepareMetadata(bytes: number, signal: AbortSignal): Promise<void>;
   prepareSource(bytes: number, signal: AbortSignal): Promise<void>;
   prepareRules: NativeRowScope["prepareRules"];
+  readonly moreRuleRoom?: NativeRowScope["moreRuleRoom"];
   releaseIdleStep(): void;
   /** The root's last native step, before its statement ends: returns idle credit, then lets the
    * writer fund the statement-end work (FTS) beside the root's remaining bytes. A funding port
@@ -134,7 +137,6 @@ export function nativeCommandRootSetupBytes(scope: NativeRootPreparation): numbe
     nativeRowMinimumBytes(columns, scope.frames, scope.rowEvents) +
     nativeReferentialMinimumBytes(catalog, scope.frames) +
     nativeCommandExecutionBytes(scope.frames) +
-    nativeFollowUniqueBytes(scope.frames) +
     programBytes +
     nativeBodyHostBytes(columns, scope.frames) +
     poolBytes(scope);
@@ -312,6 +314,8 @@ export class NativeCommandRoot {
           rootId: scope.rootId,
           frames: scope.frames,
           catalog,
+          writes: (tableId) => scope.tables.some(({ table }) => table.id === tableId),
+          meetsMoves: () => this.#bodyMeetsMoves(),
           commands,
           directory,
           targets,
@@ -360,12 +364,22 @@ export class NativeCommandRoot {
           clock: scope.clock,
           charge,
           signal,
+          sequences: scope.execution.sequences,
+          sequenceSession: scope.execution.sequenceSession,
           prepare: (n, s) => this.scope.funding.prepareMetadata(n, s),
         }),
         (v) => v.close(),
       ),
       restrictions = this.#own(
-        new NativeReferentialChecks({ catalog, commands, targets, checks, charge, signal }),
+        new NativeReferentialChecks({
+          catalog,
+          commands,
+          targets,
+          checks,
+          following,
+          charge,
+          signal,
+        }),
         (v) => v.close(),
       );
     this.#images = images;
@@ -397,9 +411,17 @@ export class NativeCommandRoot {
       closeRoot: () => this.#shutdownCommands(),
     });
     this.#primary = this.#own(primary, (v) => v.close());
+    const keyMoves = new NativeKeyMoves({
+      statement: scope.statement,
+      primary,
+      images,
+      releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
+    });
     const rows = this.#own(
         new NativeRows({
           statement: scope.statement,
+          keyMoves,
+          following,
           primary,
           commands,
           images,
@@ -413,6 +435,7 @@ export class NativeCommandRoot {
           releaseIdleStep: () => this.scope.funding.releaseIdleStep(),
           prepareRules: (table, images, phase, signal) =>
             this.scope.funding.prepareRules(table, images, phase, signal),
+          moreRuleRoom: scope.funding.moreRuleRoom,
         }),
         (v) => v.close(),
       ),
@@ -437,21 +460,6 @@ export class NativeCommandRoot {
         }),
         (v) => v.close(),
       ),
-      followUnique = this.#own(
-        new NativeFollowUnique({
-          rootId: scope.rootId,
-          frames: scope.frames,
-          catalog,
-          directory,
-          following,
-          targets,
-          checks,
-          charge,
-          signal,
-          checkpoint: () => this.#checkpoint(),
-        }),
-        (v) => v.close(),
-      ),
       execution = this.#own(
         new NativeCommandExecution({
           catalog,
@@ -459,11 +467,13 @@ export class NativeCommandRoot {
           images,
           checks,
           following,
-          followUnique,
           frames: scope.frames,
           charge,
           signal,
           abortRoot: (r) => this.#abort(r),
+          beforeRetire: async (command) => {
+            if (command.id === this.#controller?.root.id) await keyMoves.finish(command);
+          },
           runReferential: (e, h, s) => actions.run(e, h, s),
         }),
         (v) => v.close(),
@@ -494,6 +504,8 @@ export class NativeCommandRoot {
         prefix,
         rows,
         targets,
+        checks,
+        passedKeys: (tableId, deletes) => following.passedKeys(tableId, deletes),
         charge,
         signal,
         abortRoot: (r) => this.#abort(r),
@@ -526,6 +538,16 @@ export class NativeCommandRoot {
       (v) => v.close(),
     );
     this.#check();
+  }
+  #bodyMeetsMoves(): boolean {
+    const { catalog, root, triggers } = this.scope;
+    if (root.root.op !== "modify") return false;
+    const runners = triggers.flatMap(({ bodies }) => bodies);
+    return bodyMeetsMoves(
+      catalog,
+      ownWrites(root.root),
+      (body) => runners.find((runner) => runner.body === body)?.plan ?? null,
+    );
   }
   async #checkpoint() {
     this.signal.throwIfAborted();

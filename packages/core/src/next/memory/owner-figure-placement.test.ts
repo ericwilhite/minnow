@@ -1,21 +1,20 @@
 /**
- * Where an owner's figure lies among its grants (#71 r10 review P1 3, P2): the figure says how
+ * Where an owner's figure lies among its grants: the figure says how
  * much of an owner's grants stays, not which of them hold it.
  *
- * Law (GOVERNOR-WAIT-POLICY point 5; `LentHoldings.retained`; lead ruling 2026-11-30: a bound may
+ * Law (GOVERNOR-WAIT-POLICY point 5; `LentHoldings.retained`: a bound may
  * refuse early, never leave a request waiting for room that cannot come back): a statement's
  * bound is never above what can come back. So an owner's figure counts beside the grants the
  * statement keeps itself, as far as the owner's other grants can hold it; and two owners are two
  * whatever grants they share, so neither's figure stands for the other's.
  *
  * Where the statement keeps the very account the figure lies in, no figure alone can say so: the
- * owner places it (`LentHoldings.retainedIn`, lead ruling of 2026-12-01 on #71 r12), and the bound
+ * owner places it (`LentHoldings.retainedIn`), and the bound
  * is exact. An owner that does not, where the placement is ambiguous, is refused in test builds
- * (`OwnerPlacementRequiredError`, memory/README.md); no SQL path keeps its writer's account (the
- * r10 review's SQL survey).
+ * (`OwnerPlacementRequiredError`, memory/README.md); no SQL path keeps its writer's account.
  *
- * The review's witnesses, through the governor API (no pins): the minimal wait, the generated
- * placements (the review's `partial-owner` property, seeded by `seedsFor`), and two owners sharing a
+ * Witnesses through the governor API (no pins): the minimal wait, generated
+ * placements (seeded by `seedsFor`), and two owners sharing a
  * zero-byte grant listed first or last.
  */
 import fc from "fast-check";
@@ -253,7 +252,7 @@ for (const commonFirst of [false, true])
     expect(atQuiescence).toBe("53200");
   });
 
-// P2 (#71 r10 review): an owner's grant list read live (the engine's writer's) that throws faults
+// An owner's grant list read live (the engine's writer's) that throws faults
 // only the request that lends it, typed, and never escapes through an unrelated release.
 it("refuses only the request whose lent owner's grants throw", async () => {
   const g = new Governor(20 * M),

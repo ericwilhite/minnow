@@ -5,7 +5,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import type { TableInput } from "../access/catalog.js";
-import { ForeignKeyViolationError, NotNullViolationError } from "../access/modify.js";
+import { NotNullViolationError, RestrictViolationError } from "../access/modify.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import type { WritePathImpl } from "./engine.js";
 import {
@@ -141,7 +141,7 @@ describe("foreign-key actions", () => {
     const [one] = await locate(path, p, [1]);
     await expect(
       autocommit(path, (s) => s.table(p).delete(batch(locators([one ?? 0], p)), null)),
-    ).rejects.toThrow(ForeignKeyViolationError);
+    ).rejects.toThrow(RestrictViolationError);
     const id = path.catalog.table(p)?.columns[0]?.id ?? 0;
     await autocommit(path, (s) =>
       s.table(p, { assigned: [id] }).update(batch(locators([one ?? 0], p), ints([7])), null),
@@ -184,7 +184,7 @@ describe("foreign-key actions", () => {
     await harness.close();
   });
 
-  describe("cycles end, as PostgreSQL's (review B3-p2a-2 follow-up: can the action loop hang?)", () => {
+  describe("cycles end, as PostgreSQL's", () => {
     // The loop ends because each round consumes one parent check, and new checks come only from a
     // live row deleted or a referenced key changed. A row is changed at most once per statement
     // by the actions (onRepeat "first"), and deleted rows are not live. Each case here would

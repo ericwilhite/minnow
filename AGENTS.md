@@ -29,8 +29,7 @@
   Test interruption/power loss and retry at every conversion publication step, corruption
   refusal, concurrent openers, and older-writer refusal after upgrade. Manual export/import
   is not an acceptable upgrade path for a supported version. A format bump without this
-  regression coverage is unfinished. Existing 0.x compatibility tests remain for the 0.x engine;
-  they do not imply a 0.x-to-1.0 converter.
+  regression coverage is unfinished.
 - A fix in an area a generated suite owns (the interaction simulator, the live, index, FTS and
   compaction oracles, the SQLite/PGlite diffs, the fast-check properties) carries this evidence
   in its commit message:
@@ -130,17 +129,17 @@ The places that make claims of this kind:
 
 - **`apps/site/content/docs/reference/agents.mdx`** — its rules block is published as
   `/agent-rules.md` and pasted into other people's repositories, where it long outlives this
-  release. It states the environment ("needs IndexedDB and `CompressionStream`", "no Node build"),
+  release. It states the environment (Web Locks, IndexedDB/OPFS, no Node build),
   the API shape, and the SQL forms to avoid.
 - **`apps/site/content/docs/installation.mdx`** — the entry-point table and "Where it runs".
-- **`apps/site/content/docs/storage/`** — what each block store costs and guarantees.
+- **`apps/site/content/docs/storage/`** — what each storage backend costs and guarantees.
 - **`README.md`** — the feature list, including sizes and the comparisons around them.
 - **Package `README.md` files** — the one-paragraph summary of what each package is.
 
-Adding an OPFS block store, for one example, is never one file: the agent rules say the engine
-needs IndexedDB, installation says "Anything with IndexedDB and `CompressionStream`", the storage
-guide lists the adapters, the README says blocks live on IndexedDB, and the rules tell a model to
-reach for `MemoryBlockStore` in tests. Every one of them is then wrong, and no test says so.
+Adding a storage backend, for one example, is never one file: the agent rules list the backends,
+installation lists the storage subpaths, the storage guide documents their guarantees, the README
+summarizes where durable data lives, and the rules tell a model to reach for `MemoryBackend` in
+tests. Every one of them goes stale together, and no test says so.
 
 What the suites do and do not cover:
 
@@ -149,11 +148,11 @@ What the suites do and do not cover:
   Node and in all three real browsers over IndexedDB and OPFS (`sqllogictest.spec.ts`), and the
   interaction-plan simulator (`testing/interaction-simulator.ts`) checks the SQL surface against
   a shadow model in Node and across real tabs (`interaction.spec.ts`); a seed that fails belongs
-  in `regression-seeds.json` and its reduction in `simulator-regressions.test.ts`. The console's TypeScript snippets are both
+  in `regression-seeds.json`. The console's TypeScript snippets are both
   typechecked against the published declarations and executed (`snippets.test.ts`) — that suite
   also proves the whole editor pipeline offline, so a broken `paths` map or a declaration the
-  resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix is a
-  fixture the engine is tested against, so that page cannot drift. `generate-llms.mjs` fails the
+  resolver cannot follow fails in Vitest rather than in a browser. The SQL feature matrix's examples are a
+  fixture the engine is tested against; its notes are prose that no test reads. `generate-llms.mjs` fails the
   build on a component it cannot render as markdown, and `pnpm run version:check` fails on a
   version claim that no longer matches the manifests or changelog.
 - **Not covered.** Every sentence of prose, every capability claim, every number in the README,

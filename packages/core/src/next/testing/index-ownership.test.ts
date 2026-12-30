@@ -63,7 +63,7 @@ it("refuses a direct index that claims a constraint's role", async () => {
 
 /**
  * Replay applies a logged drop of a constraint's index: the refusal is the live request's
- * (`Catalog.change`), and a writer may log such a drop (#111's DROP COLUMN does, from an ALTER's
+ * (`Catalog.change`), and a writer may log such a drop (as DROP COLUMN does from an ALTER's
  * plan), so the log must reopen with the index gone and the rows it no longer guards kept. The log
  * is made as that writer makes it: the catalog logs the drop without the request's check.
  */

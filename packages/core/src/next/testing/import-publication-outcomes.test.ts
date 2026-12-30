@@ -1,18 +1,18 @@
 /**
- * What a snapshot import answers when its reopen ends early, by how far publication got (#71 r9
- * review: P1 1, P1 2, P1 3, and the P2s on an acknowledged publish and a cancel before any publish).
+ * What a snapshot import answers when its reopen ends early, by how far publication got.
  * Both store adapters; each case ends with a fresh open that reads which database is live.
  *
- * Law (lead rulings 2026-11-30; memory/README.md "Holder inventory"; storage/contract.ts guarantee
+ * Law (memory/README.md "Holder inventory"; storage/contract.ts guarantee
  * 1, a resolved publish is durable): the answer is decided from how far publication got, never from
  * a bare storage error when the outcome is unknown or published:
  * - never attempted: the old database stands; the caller's reason when it cancelled, read from
  *   nothing (no slot read without its funding);
- * - acknowledged: durable; the typed 53200 saying the snapshot was published when the owner cannot
- *   reopen, even if a redundant slot read would fail;
+ * - acknowledged: durable; `ImportPublishedError` (40003) when the owner cannot reopen,
+ *   even if a redundant slot read would fail;
  * - attempted, its acknowledgement lost: the root slots decide; when they cannot be read,
  *   `ImportOutcomeUnknownError` (40003) with the storage error as `cause`; when the reopen fails
- *   with a storage fault and the slots show the publish, the typed 53200 with that fault as `cause`
+ *   with a storage fault and the slots show the publish, `ImportPublishedError` with that fault as
+ *   `cause`
  *   (a bare storage error always means the old database stands).
  * And the import's own funding never blocks it: the publication check is owner work beside what
  * the import keeps (it never queues behind an admission waiting for the import's grants), and the
@@ -35,7 +35,7 @@ import {
   wrapSessions,
 } from "./import-outcome-support.js";
 
-// P1 1: the publish's reply is lost (after or without a durable write), and the slots cannot be
+// Publish reply lost (after or without a durable write) and slots unreadable until reconnect,
 // read until reconnect, so the reopen fails too: unknown, with the storage error as its cause.
 for (const store of STORES)
   for (const wrote of [false, true])
@@ -71,13 +71,13 @@ for (const store of STORES)
         expect(seen.attempted).toBe(true);
         expect(seen.failedReads).toBeGreaterThan(0);
         if (result === "ok") throw new Error("the import succeeded");
-        expect(result.sqlState).toBe("40003");
-        // What prevented the decision, even when the reopen failed too (#71 r10 review).
+        expect(result).toMatchObject({ name: "ImportOutcomeUnknownError", sqlState: "40003" });
+        // What prevented the decision, even when the reopen failed too.
         expect((result.cause as Error | undefined)?.message).toContain("slots unavailable");
       });
 
-// P1 1, the other half: the slots can be read, but the reopen fails with a storage fault. Published,
-// the typed 53200 with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
+// Slots are readable, but the reopen fails with a storage fault. Published,
+// `ImportPublishedError` with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
 // publish's fault as cause and the reopen's beside it (the old database stands).
 for (const store of STORES)
   for (const wrote of [false, true])
@@ -112,13 +112,12 @@ for (const store of STORES)
       expect(seen.faulted, "the reopen read a slot").toBe(true);
       if (result === "ok") throw new Error("the import succeeded");
       if (wrote) {
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
         expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       } else {
         // Attempted, and the store shows nothing published: typed, the fault that stopped the
-        // publish its cause (lead ruling 2026-12-01, #71 r11 review P2), the reopen's beside it
-        // (#71 r12 review P3: the reopen's took the cause's place).
+        // publish is its cause, with the reopen's error beside it rather than replacing the cause.
         expect(result.name).toBe("ImportNotPublishedError");
         expect(result.sqlState).toBe("58030");
         expect((result.cause as Error | undefined)?.message).toBe("the publish reply was lost");
@@ -128,7 +127,7 @@ for (const store of STORES)
       }
     });
 
-// P1 2: an ordinary admission waits for nearly all the memory the import holds; the 90 B check
+// An ordinary admission waits for nearly all the memory the import holds; the 90 B check
 // must not queue behind it (neither could ever go). A watchdog withdraws the competitor after
 // 250 ms: the check must be served before it fires.
 for (const store of STORES)
@@ -176,7 +175,7 @@ for (const store of STORES)
       expect(seen.watchdog, "the check waited for the watchdog").toBe(false);
     });
 
-// P1 3: beside another owner's lifetime holding, the load asks one byte more than its bound with
+// Beside another owner's lifetime holding, the load asks one byte more than its bound with
 // the check counted: refused at once (53200), never left waiting for the watchdog.
 for (const store of STORES)
   for (const cap of [26, 64])
@@ -205,7 +204,7 @@ for (const store of STORES)
         seen.filler?.close();
       };
       g.admit = async (options: AdmitOptions) => {
-        if (options.label === "native owner startup") release();
+        if (options.label === "owner startup") release();
         const grant = await single(options);
         if (options.label === "snapshot publication check") seen.check = grant;
         return grant;
@@ -251,8 +250,8 @@ for (const store of STORES)
       expect(result.sqlState).toBe("53200");
     });
 
-// P2: the publish resolved (durable), then the reopen cannot fit and a redundant slot read would
-// fail: the typed 53200 saying the snapshot was published, cancelled or not.
+// Publish resolved (durable), then reopen cannot fit and a redundant slot read would
+// fail: `ImportPublishedError`, cancelled or not.
 for (const store of STORES)
   for (const cap of [22, 64])
     for (const cancel of [false, true])
@@ -269,7 +268,7 @@ for (const store of STORES)
         } = {
           acknowledged: false,
         };
-        // The check's grants: released on the acknowledgement (lead ruling 2026-11-30).
+        // The check's grants: released on the acknowledgement.
         const checks: Grant[] = [];
         // Read again at the cleanup's first scratch truncate after the acknowledgement: the
         // reserve is gone by then, not only by the reopen.
@@ -307,7 +306,7 @@ for (const store of STORES)
         const stop = new AbortController();
         const admit = g.admit.bind(g);
         g.admit = async (options: AdmitOptions) => {
-          if (seen.acknowledged && options.label === "native owner startup") {
+          if (seen.acknowledged && options.label === "owner startup") {
             seen.checkAtReopen ??= checks.reduce((sum, grant) => sum + grant.held, 0);
             const available = g.capBytes - g.reserveBytes - g.usedBytes;
             const filler = await admit({
@@ -331,13 +330,13 @@ for (const store of STORES)
         await owner.close();
         expect(await freshRows(backend, cap)).toEqual([[1]]);
         if (result === "ok") throw new Error("the import succeeded");
-        expect(result.sqlState).toBe("53200");
+        expect(result).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
         expect(result.message).toMatch(/published/);
         expect(seen.checkAtReopen, "the reserve, released on the acknowledgement").toBe(0);
         expect(seen.checkAtCleanup, "the reserve, released before the cleanup").toBe(0);
       });
 
-// P2: cancelled before any publish (at the check's admission, or as the first slot read fails),
+// Cancelled before any publish (at the check's admission, or as the first slot read fails),
 // with the reopen blocked: the caller's reason, nothing published, the old database live.
 for (const store of STORES)
   for (const cap of [22, 64])
@@ -376,7 +375,7 @@ for (const store of STORES)
         g.admit = async (options: AdmitOptions) => {
           if (options.label === "snapshot publication check" && stage === "check admission")
             await abortAndSettle(stop, reason);
-          if (options.label === "native owner startup")
+          if (options.label === "owner startup")
             seen.filler = await admit({
               label: "finite holder",
               minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes - MIB,
@@ -394,7 +393,7 @@ for (const store of STORES)
         expect(result).toBe(reason);
       });
 
-// P2: cancelled at the check's admission, with a physically allocated buffer holding the rest of
+// Cancelled at the check's admission, with a physically allocated buffer holding the rest of
 // the cap: no slot is read (nothing was published), so nothing is read outside the cap.
 for (const store of STORES)
   it(`reads no slot without its funding after a cancel before any publish (${store})`, async () => {
@@ -447,7 +446,7 @@ for (const store of STORES)
         seen.capture = true;
         await abortAndSettle(stop, reason);
       }
-      if (options.label === "native owner startup") {
+      if (options.label === "owner startup") {
         const [filler] = await g.admitGroup({
           label: "other",
           includesProgress: true,
@@ -477,7 +476,7 @@ for (const store of STORES)
     expect(seen.reads, "slot reads after a pre-publish cancellation").toBe(0);
   }, 180_000);
 
-// P2 (lead ruling 2026-11-30, torn slot): the slot an interrupted publish tore has no decoded root
+// Torn slot: the slot an interrupted publish tore has no decoded root
 // to size from; the check reserves the most a slot holds (`ROOT_SLOT_MAX_BYTES`) for every slot
 // read: the baseline before the load, and the deciding read after a lost acknowledgement. Every
 // read happens while the check holds at least what it returns.
@@ -538,9 +537,9 @@ for (const store of STORES)
     const admit = g.admit.bind(g);
     g.admit = async (options: AdmitOptions) => {
       // The reopen finds no room: its outcome is decided from the slots.
-      if (seen.published && options.label === "native owner startup")
+      if (seen.published && options.label === "owner startup")
         lifetime.atReopen ??= checks.reduce((sum, grant) => sum + grant.held, 0);
-      if (seen.published && options.label === "native owner startup" && seen.filler === undefined) {
+      if (seen.published && options.label === "owner startup" && seen.filler === undefined) {
         const filler = await admit({
           label: "independent owner",
           minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes - 1024,
@@ -577,7 +576,7 @@ for (const store of STORES)
     expect(lifetime).toEqual({ atLoad: 0, atReopen: 0 });
   });
 
-// Lead ruling 2026-11-30: the reserve is charged beside the import's funding, so an import whose
+// The reserve is charged beside the import's funding, so an import whose
 // cap cannot hold it there is refused before it starts, typed, and the old database stays.
 for (const store of STORES)
   it(`refuses an import whose cap cannot hold the check's reserve, up front (${store})`, async () => {

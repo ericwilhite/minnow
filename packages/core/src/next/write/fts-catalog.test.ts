@@ -149,7 +149,7 @@ for (const seed of seedsFor("next-fts-catalog", [0xb81b, 0xb81c]))
             ],
             [100, Uint8Array.of(9), 0],
           ]);
-          // Lead's extension policy: inspection may read, but cannot rewrite future fields.
+          // Extension policy: inspection may read, but cannot rewrite future fields.
           const inspected = decodeCatalogRecord("fts", extended, "read") as FtsDef;
           expect(inspected).toMatchObject(def);
           expect(() => decodeCatalogRecord("fts", extended)).toThrow(

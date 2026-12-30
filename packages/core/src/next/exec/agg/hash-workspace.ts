@@ -25,6 +25,7 @@ export class HashWorkspace implements ByteCharge {
   // Consumption transfers this charge to real buffers without charging twice.
   #reserved = 0;
   #closed = false;
+  #keeping = false;
   constructor(
     readonly grant: Grant,
     minimum: number,
@@ -52,7 +53,16 @@ export class HashWorkspace implements ByteCharge {
   }
   free(bytes: number): void {
     if (bytes > this.used) throw new RangeError("Hash release exceeds materialized buffers");
-    this.grant.free(bytes);
+    if (this.#keeping) this.#reserved += bytes;
+    else this.grant.free(bytes);
+  }
+  /**
+   * From here on freed bytes stay funded for the next transition. The finished groups go out one
+   * batch at a time, and between two a cursor may wait for its caller: bytes given back there could
+   * go to another statement, and the next batch has no boundary at which to ask for more.
+   */
+  keepFunded(): void {
+    this.#keeping = true;
   }
   #releaseUnused(): void {
     if (this.#reserved > 0) this.grant.free(this.#reserved);

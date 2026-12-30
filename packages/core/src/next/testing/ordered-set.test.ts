@@ -1,14 +1,11 @@
-/** PostgreSQL is the law; queries run through the real storage/executor and the shipped engine. */
+/** PostgreSQL is the law; queries run through the real storage/executor. */
 import type { PhysicalType } from "../types.js";
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { createReach, ORDERED_SET_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
-import { ORDERED_SET_CURRENT_REAL_AUTHORITY, ORDERED_SET_LEGACY_BIGINT } from "./divergences.js";
 import { oracleRows } from "./differential-adapter.js";
 import { batchesOf } from "../exec/join-fixtures.js";
 let pg: PGlite;
@@ -91,17 +88,12 @@ interface Shape {
 }
 async function check(shape: Shape, reach: ReturnType<typeof createReach<string>>): Promise<void> {
   const core = await new StorageCore(16).open();
-  const current = new MinnowDatabase(new MemoryBlockStore(), {
-    autoCompact: false,
-    autoCollect: false,
-  });
   try {
     const type = present(TYPES[shape.type]);
     const fraction = present(FRACTIONS[shape.fraction]);
     const ddl = `CREATE TABLE ordered_data (id integer PRIMARY KEY, g integer, x ${type})`;
     await pg.exec(`DROP TABLE IF EXISTS ordered_data;${ddl}`);
     await core.execute(ddl);
-    await current.execute(ddl);
     const rows = shape.rows.map(([g, x], index) => ({
       id: index,
       g,
@@ -109,7 +101,6 @@ async function check(shape: Shape, reach: ReturnType<typeof createReach<string>>
     }));
     if (rows.length) {
       await core.writeBatch("insertBatch", "ordered_data", rows);
-      await current.insertBatch("ordered_data", rows);
       await pg.query(
         `INSERT INTO ordered_data VALUES ${rows.map((_, k) => `($${String(3 * k + 1)},$${String(3 * k + 2)},$${String(3 * k + 3)})`).join(",")}`,
         rows.flatMap((r) => [r.id, r.g, r.x]),
@@ -123,7 +114,6 @@ async function check(shape: Shape, reach: ReturnType<typeof createReach<string>>
     } catch (error) {
       expect((error as { code: string }).code).toBe("22003");
       await expect(core.execute(sql, [fraction])).rejects.toMatchObject({ sqlState: "22003" });
-      await expect(current.query(sql, { params: [fraction] })).rejects.toBeInstanceOf(RangeError);
       reach.reach("range error");
       return;
     }
@@ -133,10 +123,6 @@ async function check(shape: Shape, reach: ReturnType<typeof createReach<string>>
     expect(actual.columns.map((c) => oid(c.type))).toEqual(oids);
     expect(decimalText(oracleRows(actual), oids)).toEqual(decimalText(expected.rows, oids));
     expect(canonical(oracleRows(actual), oids), sql).toEqual(canonical(expected.rows, oids, true));
-    expect(
-      canonical((await current.query(sql, { params: [fraction] })).rows, oids),
-      sql + " shipped",
-    ).toEqual(canonical(expected.rows, oids, true));
     const counts = new Map<number | null, Map<number, number>>();
     for (const [g, x] of shape.rows) {
       if (x === null) continue;
@@ -156,7 +142,6 @@ async function check(shape: Shape, reach: ReturnType<typeof createReach<string>>
     reach.reach("percentile_disc");
     reach.reach("mode");
   } finally {
-    await current.close();
     await core.close();
     expect(core.spill.bytesInUse).toBe(0);
   }
@@ -231,15 +216,10 @@ it.each(seedsFor("next-ordered-set", [0xb601, 0xb602]))(
 it("keeps ordered discrete values exact past 2^53 and across wide numeric tiers", async () => {
   for (const type of ["bigint", "numeric"]) {
     const core = await new StorageCore().open();
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
     try {
       const ddl = `CREATE TABLE precise_ordered(id integer PRIMARY KEY,x ${type})`;
       await pg.exec(`DROP TABLE IF EXISTS precise_ordered;${ddl}`);
       await core.execute(ddl);
-      await current.execute(ddl);
       const values =
         type === "bigint"
           ? ["9007199254740993", "9007199254740994", "9007199254740995", "9007199254740995"]
@@ -251,19 +231,6 @@ it("keeps ordered discrete values exact past 2^53 and across wide numeric tiers"
             ];
       const sqlInsert = `INSERT INTO precise_ordered VALUES ${values.map((x, i) => `(${String(i)},${x})`).join(",")}`;
       await pg.exec(sqlInsert);
-      if (type === "bigint") {
-        let refusal: unknown;
-        try {
-          await current.execute(sqlInsert);
-        } catch (error) {
-          refusal = error;
-        }
-        expect(ORDERED_SET_LEGACY_BIGINT.matches(ddl, values.map(BigInt), refusal)).toBe(true);
-        expect(ORDERED_SET_LEGACY_BIGINT.matches(ddl, [1n], refusal)).toBe(false);
-        expect(
-          ORDERED_SET_LEGACY_BIGINT.matches(ddl, values.map(BigInt), new TypeError("unrelated")),
-        ).toBe(false);
-      } else await current.execute(sqlInsert);
       if (type === "bigint") {
         const table = core.harness.path.catalog.tableByName("precise_ordered");
         if (table === undefined) throw new Error("Missing exact integer table");
@@ -288,31 +255,19 @@ it("keeps ordered discrete values exact past 2^53 and across wide numeric tiers"
       expect(result.columns.map((c) => oid(c.type))).toEqual(oids);
       expect(decimalText(oracleRows(result), oids)).toEqual(decimalText(expected.rows, oids));
       expect(canonical(oracleRows(result), oids)).toEqual(canonical(expected.rows, oids, true));
-      if (type !== "bigint")
-        expect(canonical((await current.query(sql)).rows, oids)).toEqual(
-          canonical(expected.rows, oids, true),
-        );
     } finally {
-      await current.close();
       await core.close();
       expect(core.spill.bytesInUse).toBe(0);
     }
   }
 }, 120_000);
 
-it("compares REAL ordered sets with PG float32, and legacy with its registered FLOAT8 witness", async () => {
+it("compares REAL ordered sets with PG float32", async () => {
   const core = await new StorageCore().open();
-  const current = new MinnowDatabase(new MemoryBlockStore(), {
-    autoCompact: false,
-    autoCollect: false,
-  });
   try {
     const ddl = "CREATE TABLE real_ordered(id integer PRIMARY KEY,x real)";
-    await pg.exec(
-      `DROP TABLE IF EXISTS real_ordered;DROP TABLE IF EXISTS ordered_real_source;${ddl};CREATE TABLE ordered_real_source(id integer PRIMARY KEY,x double precision)`,
-    );
+    await pg.exec(`DROP TABLE IF EXISTS real_ordered;${ddl}`);
     await core.execute(ddl);
-    await current.execute(ddl);
     const rows = [
       { id: 1, x: 0.1 },
       { id: 2, x: 0.2 },
@@ -320,10 +275,7 @@ it("compares REAL ordered sets with PG float32, and legacy with its registered F
       { id: 4, x: 0.3 },
     ];
     await core.writeBatch("insertBatch", "real_ordered", rows);
-    await current.insertBatch("real_ordered", rows);
-    await pg.exec(
-      "INSERT INTO real_ordered VALUES(1,0.1),(2,0.2),(3,0.2),(4,0.3);INSERT INTO ordered_real_source VALUES(1,0.1),(2,0.2),(3,0.2),(4,0.3)",
-    );
+    await pg.exec("INSERT INTO real_ordered VALUES(1,0.1),(2,0.2),(3,0.2),(4,0.3)");
     const sql =
       "SELECT percentile_cont(0.5) WITHIN GROUP(ORDER BY x) AS c,percentile_disc(0.5) WITHIN GROUP(ORDER BY x) AS d,mode() WITHIN GROUP(ORDER BY x) AS m FROM real_ordered";
     const expected = await pg.query<Record<string, unknown>>(sql);
@@ -341,13 +293,7 @@ it("compares REAL ordered sets with PG float32, and legacy with its registered F
         true,
       ),
     );
-    const witness = await pg.query<Record<string, unknown>>(
-      sql.replace("FROM real_ordered", `FROM ${ORDERED_SET_CURRENT_REAL_AUTHORITY.table}`),
-    );
-    expect((await current.query(sql)).rows).toEqual(witness.rows);
-    expect(expected.rows).not.toEqual(witness.rows);
   } finally {
-    await current.close();
     await core.close();
     expect(core.spill.bytesInUse).toBe(0);
   }

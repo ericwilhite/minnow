@@ -12,7 +12,7 @@ import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
-/** The old row adapter's DatabaseRow type excludes bigint. Use exact native
+/** The row adapter's DatabaseRow excludes bigint. Writes exact
  * vectors through the ordinary writer; every temporary input buffer is charged. */
 async function insertExact(core: StorageCore, rows: ReadonlyArray<Record<string, ParameterValue>>) {
   const table = core.harness.path.catalog.tableByName("events_wide");

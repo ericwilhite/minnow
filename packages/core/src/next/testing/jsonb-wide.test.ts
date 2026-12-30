@@ -13,11 +13,11 @@ import { MemorySpillFile } from "../spill/memory-spill.js";
 import type { Execution } from "../exec/executor.js";
 import { jsonbByteProgress, jsonbWideDeadline } from "./jsonb-wide-deadline.test.fixture.js";
 import { texts } from "../exec/kernels/test-support.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let core: StorageCore, pg: PGlite;
 beforeAll(async () => {
-  core = await new StorageCore().open();
+  core = await spooledCore().open();
   pg = new PGlite();
   await pg.waitReady;
   await core.execute("CREATE TABLE jsonb_dummy(id INTEGER PRIMARY KEY)");
@@ -55,7 +55,9 @@ it.each(seedsFor("next-jsonb-wide", [0xb688, 0xb689]))(
           expect(valueBytes).toBeGreaterThan(65536);
           reach.reach("multiple payload fragments");
           const sql =
-            `SELECT '{"n":"small"}'::jsonb ->> $1::text AS j` + (stored ? " FROM jsonb_dummy" : "");
+            // Through text: a jsonb constant is read while it is lowered, and leaves no cast.
+            `SELECT '{"n":"small"}'::text::jsonb ->> $1::text AS j` +
+            (stored ? " FROM jsonb_dummy" : "");
           const lowered = core.lowerer.lower(sql, core.context());
           if (lowered.kind !== "query" || lowered.plan.root.op !== "project")
             throw new Error("Expected JSONB projection");

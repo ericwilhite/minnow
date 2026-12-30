@@ -16,7 +16,6 @@ const TEST_ONLY = new Set([
   "format/catalog-test-support.ts",
   "storage/conformance.ts",
   "storage/kit.ts",
-  "storage/extents.examples.ts",
   "storage/idb-scenarios.ts",
   "spill/chaos-workload.ts",
   "page/test-support.ts",
@@ -24,8 +23,6 @@ const TEST_ONLY = new Set([
   "write/directory-fixture-files.ts",
   "write/directory-compat-api.ts",
   "write/directory-frozen.ts",
-  "write/directory-current.test-support.ts",
-  "write/directory-tails-test-support.ts",
 ]);
 function productionFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -33,9 +30,7 @@ function productionFiles(dir: string): string[] {
       name = relative(NEXT, path);
     if (name === "testing") return [];
     if (entry.isDirectory()) return productionFiles(path);
-    return entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !TEST_ONLY.has(name)
-      ? [path]
-      : [];
+    return /(?<!\.test|\.test-support)\.ts$/.test(entry.name) && !TEST_ONLY.has(name) ? [path] : [];
   });
 }
 function* parents(node: ts.Node): Generator<ts.Node> {
@@ -205,11 +200,15 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["groupRoot"],
   },
-  "write/snapshot-load.ts:NativeTable.flush:this.writer.write -> ExtentWriter.write": {
+  "write/snapshot-table.ts:SnapshotTable.#endGroup:this.writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["groupRoot"],
+  },
+  "write/snapshot-table.ts:SnapshotTable.#flushPage:this.writer.write -> ExtentWriter.write": {
     count: 1,
     kinds: ["groupPage"],
   },
-  "write/snapshot-load.ts:NativeTable.finish:this.writer.write -> ExtentWriter.write": {
+  "write/snapshot-table.ts:SnapshotTable.finish:this.writer.write -> ExtentWriter.write": {
     count: 2,
     kinds: ["groupIndex", "tableStatistics"],
   },
@@ -324,6 +323,22 @@ export const DURABLE_EMISSIONS: Readonly<
     count: 1,
     kinds: ["catalogPage", "catalog"],
   },
+  "write/compact.ts:finishActiveGroup:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["groupRoot"],
+  },
+  "write/compact.ts:relocateTailGroup:writer.write -> ExtentWriter.write": {
+    count: 2,
+    kinds: ["groupRoot", "deletionBitmap"],
+  },
+  "write/engine.ts:WritePathImpl.#compactTablePass:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["tableStatistics"],
+  },
+  "write/engine.ts:WritePathImpl.#relocateTailMetadata:writer.write -> ExtentWriter.write": {
+    count: 1,
+    kinds: ["tableStatistics"],
+  },
   "write/engine.ts:WritePathImpl.#writeFlushBatch:writer.write -> ExtentWriter.write": {
     count: 2,
     kinds: ["groupRoot", "tableStatistics"],
@@ -335,6 +350,15 @@ export const DURABLE_EMISSIONS: Readonly<
   "write/engine.ts:WritePathImpl.#writeBitmap:writer.write -> ExtentWriter.write": {
     count: 1,
     kinds: ["deletionBitmap"],
+  },
+  // Filler that asks whether a full store has room again: released at once, and never read.
+  "write/engine.ts:WritePathImpl.probeStorage:this.#session.writeData -> StoreSession.writeData": {
+    count: 1,
+    kinds: [],
+  },
+  "write/log.ts:LogAppender.recover:this.#session.appendLog -> StoreSession.appendLog": {
+    count: 1,
+    kinds: LOG,
   },
   "write/log.ts:LogAppender.appendStream:this.#session.appendLog -> StoreSession.appendLog": {
     count: 1,

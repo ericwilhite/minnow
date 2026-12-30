@@ -1,4 +1,4 @@
-/** R25 storage startup lane. Real manifest/group codecs, one extent per group, batched publications.
+/** Storage startup lane. Real manifest/group codecs, one extent per group, batched publications.
  * Empty-column groups isolate metadata startup from data page I/O. This is not write-path/log replay.
  */
 import { writeCatalogStorage } from "../src/next/write/catalog-storage.js";

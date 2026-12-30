@@ -5,6 +5,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITE_RANGE_DIRECTORY_STATES } from "../../testing/reach.js";
 import { inKeyRange, type KeyRange } from "../access/key-index.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
+import { StoreCorruptionError } from "../storage/contract.js";
 import { need } from "./bytes.js";
 import { Harness } from "./test-support.js";
 import { RunBuilder, runRef, PARTITION_BLOCKS } from "./runs.js";
@@ -106,3 +107,64 @@ for (const seed of seedsFor("next-write-stream-directory", [0xb3ce]))
     );
   }, 120_000);
 it("reaches reverse-directory states", () => reach.assertReached());
+
+it("refuses a run whose directories have different numbers of blocks, read or cached", async () => {
+  const h = new Harness("strict", "memory");
+  await h.open();
+  const writer = h.space.beginWrite("mismatched directories");
+  const keyOf = (i: number) => {
+    const key = new Uint8Array(64).fill(0x42);
+    new DataView(key.buffer).setUint32(0, i, false);
+    return key;
+  };
+  const runOf = async (count: number) => {
+    const builder = new RunBuilder();
+    for (let i = 0; i < count; i++) builder.add(keyOf(i), i + 1, false);
+    const encoded = need(builder.finish());
+    return runRef(encoded, (await writer.write(encoded.parts)).blobs);
+  };
+  try {
+    const short = await runOf(200),
+      long = await runOf(2000);
+    for (const ref of [
+      { ...long, entries: short.entries },
+      { ...long, fences: short.fences },
+    ])
+      for (const direction of [1, -1])
+        for (const state of ["read", "cached"]) {
+          const resident = rangeRunBytes(ref, direction);
+          const grant = await h.governor.admit({
+            label: "mismatched directories",
+            minimumBytes: resident + 2 * MAX_BLOB_BYTES + 128 * 1024,
+            spillable: false,
+          });
+          const input = new RunRangeInput(
+            h.space,
+            grant,
+            ref,
+            {
+              lower: { kind: "atLeast", key: keyOf(50) },
+              upper: { kind: "through", key: keyOf(50) },
+            },
+            direction,
+            Infinity,
+            new AbortController().signal,
+          );
+          try {
+            const opened = (async () => {
+              await input.open();
+            })();
+            await expect(opened, `${state} ${String(direction)}`).rejects.toThrow(
+              StoreCorruptionError,
+            );
+          } finally {
+            input.close();
+            grant.close();
+          }
+        }
+  } finally {
+    await writer.abort();
+    await h.close();
+  }
+  expect(h.governor.usedBytes).toBe(0);
+});

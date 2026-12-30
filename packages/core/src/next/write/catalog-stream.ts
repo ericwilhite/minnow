@@ -44,7 +44,7 @@ interface Metadata {
   requiredFeatures: readonly number[];
   sections: ReadonlyArray<{ kind: number; count: number }>;
 }
-const sections = [
+export const CATALOG_SECTIONS = [
   ["table", "tables"],
   ["sequence", "sequences"],
   ["view", "views"],
@@ -88,7 +88,10 @@ function readHeader(input: ByteReader, magic: number): void {
 }
 function metadata(data: CatalogStreamData): Metadata {
   requireWritableCatalog(data);
-  const content = sections.map(([kind, key]) => ({ kind: kinds[kind], count: data[key].length }));
+  const content = CATALOG_SECTIONS.map(([kind, key]) => ({
+    kind: kinds[kind],
+    count: data[key].length,
+  }));
   return {
     version: data.version,
     counters: data.counters,
@@ -127,13 +130,13 @@ export function* catalogStream(
     first.close();
   }
   yield* ownedRecord("catalog", metadata(data), allocator);
-  for (const [kind, key] of sections)
+  for (const [kind, key] of CATALOG_SECTIONS)
     for (const record of data[key]) yield* ownedRecord(kind, record, allocator);
 }
 /** Measure without allocating encoded record buffers or a whole-catalog string. */
 export function catalogStreamByteLength(data: CatalogStreamData): number {
   let size = HEADER_BYTES + catalogRecordSize("catalog", metadata(data));
-  for (const [kind, key] of sections)
+  for (const [kind, key] of CATALOG_SECTIONS)
     for (const record of data[key]) {
       const n = catalogRecordSize(kind, record);
       check(n <= CATALOG_RECORD_BYTES, "Catalog record exceeds its4MiB limit");
@@ -174,8 +177,8 @@ function checkMetadata(value: unknown): Metadata {
     )
   )
     throw new UnsupportedCatalogError(`features ${meta.requiredFeatures.join(",")}`);
-  check(meta.sections.length === sections.length, "Catalog section set is incomplete");
-  for (const [i, [kind]] of sections.entries())
+  check(meta.sections.length === CATALOG_SECTIONS.length, "Catalog section set is incomplete");
+  for (const [i, [kind]] of CATALOG_SECTIONS.entries())
     check(meta.sections[i]?.kind === kinds[kind], "Duplicate/out-of-order catalog section");
   for (const { section: kind, id: feature } of CATALOG_REQUIRED_FEATURES) {
     const present = (meta.sections.find((s) => s.kind === kind)?.count ?? 0) > 0;
@@ -201,7 +204,7 @@ export function decodeCatalogStream(
     fts: [],
     triggers: [],
   };
-  for (const [i, [kind, key]] of sections.entries()) {
+  for (const [i, [kind, key]] of CATALOG_SECTIONS.entries()) {
     const count = meta.sections[i]?.count;
     check(
       count !== undefined && count <= Math.floor((input.bytes.length - input.offset) / 3),
@@ -361,7 +364,7 @@ export async function decodeCatalogParts(
       fts: [],
       triggers: [],
     };
-    for (const [i, [kind, key]] of sections.entries()) {
+    for (const [i, [kind, key]] of CATALOG_SECTIONS.entries()) {
       const count = meta.sections[i]?.count;
       check(count !== undefined, "Missing catalog section");
       for (let j = 0; j < count; j++) {

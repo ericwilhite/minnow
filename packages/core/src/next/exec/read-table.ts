@@ -1,4 +1,4 @@
-/** Query-scoped group roots close with the scan, without changing B3's snapshot implementation. */
+/** Query-scoped group roots close with the scan, without changing the snapshot implementation. */
 import type { GroupSegment, Segment, TableSnapshot } from "../access/snapshot.js";
 import type { ByteBudget, SpaceReader } from "../access/space.js";
 import { PREPARE_GROUP, type PreparedGroup, type QueryRoots } from "../page/query-roots.js";
@@ -29,8 +29,8 @@ export function readTable(
   let last = -1,
     cached: Segment | undefined;
   // Each segment read alone when the view builds them one at a time (`segmentAt`): a point read
-  // builds only the wrapper it reads (#82 round 5 review, P2: a stored point read built every
-  // wrapper through the table's list). Otherwise the table's list, as before.
+  // builds only the wrapper it reads rather than every wrapper in `table.segments`. Otherwise fall
+  // back to the table's list.
   const lookup =
     table.segmentAt === undefined
       ? (index: number) => table.segments[index]

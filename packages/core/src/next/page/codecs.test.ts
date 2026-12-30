@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { dataAddress } from "./reader.js";
 import { describe, expect, it } from "vitest";
+import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { PageEncoding } from "../format/manifest.js";
 import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
@@ -562,7 +563,9 @@ describe.each(SEEDS)("page codecs round-trip every value (seed %i)", (seed) => {
   });
 
   it("reached every page shape (runs last)", () => {
-    expect(REACH.filter((name) => !reached.has(name))).toEqual([]);
+    const reach = createReach<string>("page shapes", REACH);
+    reach.recordHistory(reached);
+    reach.assertReached();
   });
 });
 
@@ -712,6 +715,31 @@ describe("page writer contract", () => {
         1,
       ),
     ).rejects.toBeInstanceOf(RangeError);
+  });
+
+  it("stores every coefficient of at most 128 bits, in the bigint form too", async () => {
+    const type: PhysicalType = { kind: "decimal", precision: null, scale: null };
+    const space = new MemoryExtentSpace();
+    const writer = new GroupWriter({
+      columns: [{ columnId: 1, type }],
+      writer: space.beginWrite("test"),
+    });
+    const coefficients = [2n ** 127n - 1n, -(2n ** 127n), 2n ** 63n, -1n, 0n];
+    const values = coefficients.map((coefficient) => ({ coefficient, special: 0 }));
+    const vector = vectorOf(
+      type,
+      values.map(({ special }) => ({ coefficient: 0n, special })),
+      { scale: 2 },
+    );
+    const wide = {
+      ...vector,
+      data: { ...vector.data, coefficients: { repr: "wide", values: coefficients } },
+    } as typeof vector;
+    await writer.append([wide], values.length);
+    const group = await writer.finish();
+    expect(await readChunk(space, defined(group.columns[0]))).toEqual(
+      values.map((value) => ({ ...value, scale: 2 })),
+    );
   });
 
   it("stores a uniform-scale batch of an unconstrained NUMERIC as one page scale", async () => {
@@ -1063,7 +1091,7 @@ describe("the 1 MiB blob cap", () => {
   });
 
   it("stores a value over the blob cap out of line, and refuses one over MAX_VALUE_BYTES with a typed error", async () => {
-    // Ruling R15.4: values up to 64 MiB are stored out of line in ≤ 1 MiB parts (large-value.ts).
+    // Values up to 64 MiB are stored out of line in ≤ 1 MiB parts (large-value.ts).
     const over = noise(MAX_BLOB_BYTES + 1, 4);
     const { space, group } = await writeGroup([{ type: { kind: "bytes" }, values: [over] }]);
     const read = await readChunk(space, defined(group.columns[0]));

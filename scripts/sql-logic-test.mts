@@ -1,7 +1,7 @@
 /**
  * Native SQLLogicTest runner for Minnow.
  *
- * Each file gets an empty MemoryBlockStore, and both parsing and execution stream one record at a
+ * Each file gets an empty MemoryBackend, and both parsing and execution stream one record at a
  * time. A 100 MB upstream file therefore does not become a 100 MB source string plus an equally
  * large parsed tree. The first failure stops the run and prints a directly replayable command.
  */

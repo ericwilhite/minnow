@@ -1,5 +1,5 @@
 /**
- * Regression test for P1-1: LIKE dictionary fast path must honor `dictionary.validity !== null`
+ * LIKE dictionary fast path must honor `dictionary.validity !== null`
  * (NULL dictionary slots must evaluate to NULL, never false/true) across dense, selected,
  * negated, prefix/contains, ILIKE, and SIMILAR TO modes.
  */
@@ -52,7 +52,7 @@ function evalLike(
   return indices.map((i) => valueAt(out, i) as boolean | null);
 }
 
-describe("LIKE dictionary validity handling (P1-1)", () => {
+describe("LIKE dictionary validity handling", () => {
   it("propagates NULL for NULL dictionary entries in LIKE / NOT LIKE (dense and selected)", () => {
     const vec = makeDictWithNullEntry();
     // Dense (rows === null)

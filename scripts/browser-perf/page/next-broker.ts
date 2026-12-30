@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
-import { installNativeBroker } from "../../../packages/core/src/next/owner/entries/broker.ts";
+import { installBroker } from "../../../packages/core/src/next/owner/entries/broker.ts";
 import type { LockQuery } from "../../../packages/core/src/next/owner/broker.ts";
 
-installNativeBroker(
+installBroker(
   self as unknown as { onconnect: ((event: MessageEvent) => void) | null },
   navigator.locks as unknown as LockQuery,
 );

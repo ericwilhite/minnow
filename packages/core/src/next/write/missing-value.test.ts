@@ -1,8 +1,8 @@
 /**
  * A NULL scalar is shared per physical type, and lives no longer than what uses it: a type that is
  * its kind alone is shared for the module's life (a fixed, small set); a parameterized type's
- * scalar lives with its type object (#70 round 11 review, P2: a global map keyed by the whole
- * type kept one scalar per VARCHAR length after the databases using them closed).
+ * scalar lives with its type object (a global map keyed by the whole type would retain one
+ * scalar per VARCHAR length after the databases using them closed).
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access for the lifetime check.
 import { setFlagsFromString } from "node:v8";
@@ -55,8 +55,8 @@ it("a parameterized type's NULL scalar lives with its type object", async () => 
 });
 
 it("integer columns of one width share a NULL scalar, whatever their type objects", () => {
-  // #70 round 12 review, P2: recovered INT columns each had their own `{ kind, bits }` object, so
-  // an index build over 1,024 unused INT columns made one scalar per column (596,624 B).
+  // Recovered INT columns each have their own `{ kind, bits }` object; keying by width avoids
+  // allocating one scalar per unused INT column during an index build.
   const first = missingScalar(column({ kind: "int32", bits: 32 }));
   const again = missingScalar(column({ kind: "int32", bits: 32 }));
   expect(again, "another INT column's type object").toBe(first);

@@ -1,5 +1,6 @@
 /** Pressure-only stable restoration. Saved fields/membership precede suffix rows;
  * one group is resident, no partial aggregate result is ever combined. */
+import { noRoom } from "../errors.js";
 import { MAX_BLOB_BYTES } from "../../access/space.js";
 import type { Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
@@ -10,6 +11,7 @@ import type { CompileContext } from "../kernels/compile.js";
 import { nullConstant, rowsIn, countIn, slotOf } from "../kernels/vectors.js";
 import { afterYield, yieldTask, YIELD_INTERVAL_MS, type Operator } from "../pipeline.js";
 import { Slice } from "../slices.js";
+import { ROW_BATCH_BYTES, RowOutput } from "../row-batch.js";
 import { keysEqual, type SortColumn } from "../sort-keys.js";
 import { SortOperator, sortMinimumBytes } from "../sort.js";
 import { PageWriter, decodePage } from "../spill-pages.js";
@@ -24,7 +26,8 @@ import type { SpillService } from "../../spill/contract.js";
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 const NUMBER: PhysicalType = { kind: "float64" },
   BYTES: PhysicalType = { kind: "bytes" };
-const ownMinimum = (input: readonly PhysicalType[]) => (1 << 20) + 2048 * input.length;
+const ownMinimum = (input: readonly PhysicalType[]) =>
+  (1 << 20) + ROW_BATCH_BYTES + 2048 * input.length;
 const records = (input: readonly PhysicalType[]) => [...input, NUMBER, NUMBER, NUMBER, BYTES];
 const valueTypes = (rel: AggregateRel, call: number): readonly PhysicalType[] => {
   const arg = rel.aggregates[call]?.args[0];
@@ -76,6 +79,7 @@ export class RestoredAggregateOperator {
   readonly #pages: PageWriter;
   readonly #io: SpillIo;
   readonly #keys: ColumnStore;
+  readonly #output: RowOutput;
   readonly #keyTypes: readonly PhysicalType[];
   readonly #keyOrder: readonly SortColumn[];
   readonly #sort: SortOperator;
@@ -168,6 +172,11 @@ export class RestoredAggregateOperator {
       this.#calls.push(new ExternalCall(call, this, slot, saved));
       slot += 1 + (externalCallDistinct(call) ? (call.fn === "count" ? 1 : 2) : 0);
     }
+    this.#output = new RowOutput(
+      rel.output.map(({ type }) => type),
+      this.#pool,
+      downstream,
+    );
     const sorted: Operator = {
       push: (batch) => {
         this.#pending = this.#groups(batch);
@@ -176,6 +185,7 @@ export class RestoredAggregateOperator {
       ready: () => this.#pending ?? Promise.resolve(),
       finish: async () => {
         if (this.#started) await this.#emit(false);
+        await this.#output.flush();
         await downstream.finish();
       },
       abort: (reason) => this.abort(reason),
@@ -340,7 +350,12 @@ export class RestoredAggregateOperator {
                   1,
                 );
               }
-              if (!encoded) throw new Error("Saved fields exceeded restoration step");
+              if (!encoded)
+                throw noRoom(
+                  "aggregate",
+                  this.#pages.growthFor(payload, 1),
+                  "a saved group's page",
+                );
               this.#payload = {
                 ...this.#payload,
                 data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -365,7 +380,7 @@ export class RestoredAggregateOperator {
               );
               try {
                 if (this.#pool.withStep(() => tmp.append(record.columns, null, r, 1)) !== 1)
-                  throw new Error("Saved member row exceeded restoration step");
+                  throw noRoom("aggregate", tmp.appendNeed(record.columns, r), "a saved row");
                 const singleCols = tmp.vectors();
                 for (let i = 0; i < this.rel.groupBy.length; i++) {
                   const input = this.rel.groupBy[i],
@@ -387,7 +402,12 @@ export class RestoredAggregateOperator {
                     1,
                   );
                 }
-                if (!encoded) throw new Error("Saved fields exceeded restoration step");
+                if (!encoded)
+                  throw noRoom(
+                    "aggregate",
+                    this.#pages.growthFor(payload, 1),
+                    "a saved group's page",
+                  );
                 this.#payload = {
                   ...this.#payload,
                   data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -431,7 +451,8 @@ export class RestoredAggregateOperator {
             1,
           );
         }
-        if (!encoded) throw new Error("Saved fields exceeded restoration step");
+        if (!encoded)
+          throw noRoom("aggregate", this.#pages.growthFor(payload, 1), "a saved group's page");
         this.#payload = {
           ...this.#payload,
           data: { layout: "varlen", offsets: this.#offsets, bytes: encoded },
@@ -498,7 +519,7 @@ export class RestoredAggregateOperator {
         true,
       );
     if (this.#pool.withStep(() => this.#keys.append(keys, null, row, 1)) !== 1)
-      throw new Error("Restored key exceeded its admitted step");
+      throw noRoom("aggregate", need, "a saved group's key");
     if (this.#sharedStep) this.#pool.trimStep();
   }
   #number(vector: Vector | undefined, row: number): number {
@@ -582,7 +603,7 @@ export class RestoredAggregateOperator {
         await this.#pool.need(decoded.needed, this.#own, this.shared.signal, true);
         decoded = decodePage(bytes, types, this.#pool);
       }
-      if ("needed" in decoded) throw new Error("Saved fields exceeded decode admission");
+      if ("needed" in decoded) throw noRoom("aggregate", decoded.needed, "a saved group's values");
       try {
         if (tag === 0)
           for (let i = 0; i < this.#calls.length; i++) {
@@ -611,8 +632,7 @@ export class RestoredAggregateOperator {
     this.check();
     const columns: Vector[] = this.rel.groupBy.length ? [...this.#keys.vectors()] : [];
     for (const transition of this.#calls) columns.push(await transition.emit());
-    if (this.downstream.push({ length: 1, columns, selection: null }) === "blocked")
-      await this.downstream.ready();
+    await this.#output.push(columns);
     this.profile.groups++;
     this.check();
     if (restart) for (const transition of this.#calls) transition.restart();
@@ -653,6 +673,7 @@ export class RestoredAggregateOperator {
       await this.#pending?.catch(() => undefined);
       const results = await Promise.allSettled(this.#calls.map((c) => c.close()));
       this.#keys.close();
+      this.#output.close();
       this.#pages.close();
       this.#pool.free(384 * 1024 + 512 * this.context.input.length + 8 * BATCH_ROWS + 4096);
       this.#pool.close();

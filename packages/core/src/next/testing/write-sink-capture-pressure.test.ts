@@ -1,4 +1,4 @@
-/** R25: internal preparation is not an external observer attempt or failure. */
+/** Internal extent-list preparation is not an external observer attempt or failure. */
 import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

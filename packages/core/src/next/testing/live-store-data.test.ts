@@ -3,7 +3,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, LIVE_STORE_DATA_REACH } from "../../testing/reach.js";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { MetadataClient } from "./live-store-result.test-support.js";
 for (const seed of seedsFor("next-live-store-data", [8908, 8909]))
   it(`admits only stable decoder data fields seed=${String(seed)}`, async () => {
@@ -54,7 +54,7 @@ for (const seed of seedsFor("next-live-store-data", [8908, 8909]))
             row.payload = new Set([new Uint8Array(new ArrayBuffer(4 * 1048576), 0, 1)]);
           else if (shape === "shared") row.payload = new Uint8Array(new SharedArrayBuffer(8));
           else row.payload = Uint8Array.of(id);
-          const store = new NativeLiveStore(client, "SELECT id", [], {
+          const store = new LiveStore(client, "SELECT id", [], {
             memoryBytes: 65536,
             ...(keyed ? { key: "id" as const } : {}),
             decode: () => [row],
@@ -81,7 +81,7 @@ for (const seed of seedsFor("next-live-store-data", [8908, 8909]))
             client.close();
           }
           expect(store.usedBytes).toBe(0);
-          expect(NativeLiveStore.clientUsedBytes(client)).toBe(0);
+          expect(LiveStore.clientUsedBytes(client)).toBe(0);
           reach.reach("zero charge");
         },
       ),

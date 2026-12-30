@@ -235,10 +235,9 @@ export async function stepHistory(history: JsonHistory, pg: PGlite, data: StepCa
     const cells = labels.map((label, k) =>
       Array.from({ length: rows }, (_, row) => {
         const suffix = k === keys - 1 && !data.payload ? String(row % 3) : "same";
-        const doc =
-          row % 2
-            ? `{"s":${JSON.stringify(label + suffix)},"n":1.00}`
-            : `{"n":1,"s":${JSON.stringify(label + suffix)}}`;
+        // `insertVectors` stores these bytes as they are, so they are what a JSONB column can
+        // hold (exec/kernels/jsonb-canonical.ts): only a fraction's zeros differ between equals.
+        const doc = `{"n": ${row % 2 ? "1.00" : "1"}, "s": ${JSON.stringify(label + suffix)}}`;
         return {
           bytes:
             data.nullKey && k === 0

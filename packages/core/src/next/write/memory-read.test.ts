@@ -1,4 +1,4 @@
-/** B4's bounded provider contract: one logical prefix survives publication without new outputs. */
+/** Bounded provider contract: one logical prefix survives publication without new outputs. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -32,9 +32,10 @@ import {
   tableInput,
   texts,
 } from "./test-support.js";
-import { ChunkReader } from "../page/reader.js";
+import { ChunkReader, PageBudgetError } from "../page/reader.js";
 import { bigintBytes } from "../memory/governor.js";
 import { beginTask, taskClock } from "../exec/pipeline.js";
+import { MemoryReads, type MemoryReadSource } from "./memory-read.js";
 
 const MiB = 1024 * 1024;
 const reach = createReach("bounded memory reads", MEMORY_READ_BOUND_STATES);
@@ -1496,7 +1497,7 @@ for (const seed of seedsFor("next-bounded-memory-destination", [0xb04e]))
                       start + capacity === s.n ? null : capacity < hint.rowCount ? "need" : "full",
                     );
                     if (wide && maxRows === 1 && start === 0) {
-                      // Review P2: an int128 coefficient fits a prepared one-slot wide output.
+                      // An int128 coefficient fits a prepared one-slot wide output.
                       expect(result.reason).toBe("full");
                       expect(values(out.flat)).toEqual([expected[0]]);
                       reach.reach(
@@ -1549,3 +1550,339 @@ for (const seed of seedsFor("next-bounded-memory-destination", [0xb04e]))
   }, 120000);
 
 it("reaches all bounded provider dimensions", () => reach.assertReached());
+
+it("matches #summarySync and #summary exactly across types, retention, missing columns, and tight budgets", async () => {
+  const h = new Harness();
+  await h.open();
+  let snapshot: Snapshot | null = null;
+  try {
+    let tableId = 0;
+    const cols = kinds.map((k, idx) =>
+      column(
+        `c${String(idx)}`,
+        k === "array"
+          ? { kind: "array", element: INT }
+          : k === "json"
+            ? { kind: "json", binary: false }
+            : k === "decimal"
+              ? { kind: "decimal", precision: null, scale: null }
+              : { kind: k },
+      ),
+    );
+    await autocommit(h.path, async (s) => {
+      tableId =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("all_types", [column("id", INT, false), ...cols]),
+          })
+        ).id ?? 0;
+    });
+    const vectors = kinds.map((k) => input(k, 10, 12, true));
+    await autocommit(h.path, (s) =>
+      s
+        .table(tableId)
+        .insert(batch(ints(Array.from({ length: 10 }, (_, k) => k)), ...vectors), null),
+    );
+    // Add a schema-only column after insert so `missing` is also exercised.
+    const beforeAlter = h.path.pin();
+    const origCols = (() => {
+      try {
+        const snap = beforeAlter.table(tableId, { budget: new Budget() });
+        if (snap instanceof Promise) throw new Error("unexpected async table");
+        return snap.columns.map((c) => ({ ...column(c.name, c.type, c.nullable), id: c.id }));
+      } finally {
+        beforeAlter.release();
+      }
+    })();
+    await autocommit(h.path, (s) =>
+      s.changeCatalog({
+        kind: "alterTable",
+        tableId,
+        table: tableInput("all_types", [
+          ...origCols,
+          { ...column("added_text", { kind: "text" }), missing: texts(["fallback"]) },
+        ]),
+      }),
+    );
+    snapshot = h.path.pin();
+    const tbl = snapshot.table(tableId, { budget: new Budget() });
+    if (tbl instanceof Promise) throw new Error("unexpected async table");
+    const seg = tbl.segments.find((s) => s.kind === "memory");
+    if (seg?.kind !== "memory" || seg.readSummary === undefined)
+      throw new Error("missing memory segment summary");
+    const readSummary = seg.readSummary.bind(seg);
+    const allIds = tbl.columns.map((c) => c.id);
+    const firstId = allIds[0];
+    const secondId = allIds[1];
+    const lastId = allIds[allIds.length - 1];
+    if (firstId === undefined || secondId === undefined || lastId === undefined)
+      throw new Error("expected columns");
+
+    // Compare synchronous fast path (fresh taskClock) against #during/#summary (forced via due taskClock).
+    for (const colIds of [allIds, [firstId, secondId], [lastId]]) {
+      const syncBudget = new Budget();
+      const asyncBudget = new Budget();
+      const req = { columns: colIds, chunk: 0, rows: 10 };
+
+      const notDueSpy = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      let syncResult;
+      try {
+        syncResult = readSummary(req, {
+          budget: syncBudget,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        notDueSpy.mockRestore();
+      }
+      expect(syncResult instanceof Promise).toBe(false);
+      const syncSummary = await syncResult;
+
+      // Force taskClock.due() so #summarySync returns null and falls through to #during -> #summary.
+      const dueSpy = vi.spyOn(taskClock, "due").mockReturnValue(true);
+      let asyncSummary;
+      try {
+        asyncSummary = await readSummary(req, {
+          budget: asyncBudget,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        dueSpy.mockRestore();
+      }
+
+      expect(syncSummary).toEqual(asyncSummary);
+      expect(Object.isFrozen(syncSummary)).toBe(true);
+      expect(syncBudget.peak).toBe(asyncBudget.peak);
+      expect(syncBudget.used).toBe(0);
+      expect(asyncBudget.used).toBe(0);
+
+      // Budget 1 byte below peak must throw PageBudgetError identically on both paths.
+      const tightNotDue = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      try {
+        const tightSync = new Budget(syncBudget.peak - 1);
+        expect(() =>
+          readSummary(req, {
+            budget: tightSync,
+            pages: h.space,
+            signal: new AbortController().signal,
+          }),
+        ).toThrow(PageBudgetError);
+        expect(tightSync.used).toBe(0);
+
+        // Budget below 1024 must throw PageBudgetError identically.
+        const tinySync = new Budget(512);
+        expect(() =>
+          readSummary(req, {
+            budget: tinySync,
+            pages: h.space,
+            signal: new AbortController().signal,
+          }),
+        ).toThrow(PageBudgetError);
+        expect(tinySync.used).toBe(0);
+      } finally {
+        tightNotDue.mockRestore();
+      }
+    }
+
+    // Duplicate column must throw RangeError on sync path.
+    const dupNotDue = vi.spyOn(taskClock, "due").mockReturnValue(false);
+    try {
+      expect(() =>
+        readSummary(
+          { columns: [firstId, firstId], chunk: 0, rows: 10 },
+          { budget: new Budget(), pages: h.space, signal: new AbortController().signal },
+        ),
+      ).toThrow(RangeError);
+    } finally {
+      dupNotDue.mockRestore();
+    }
+
+    // Retained vs unretained parity via direct MemoryReads source.
+    const textColDef = tbl.columns.find((c) => c.type.kind === "text");
+    const decColDef = tbl.columns.find((c) => c.type.kind === "decimal");
+    if (textColDef === undefined || decColDef === undefined)
+      throw new Error("missing text/decimal columns");
+    for (const isRetained of [true, false]) {
+      const textVec = input("text", 4, 8, false);
+      const decVec = input("decimal", 4, 0, true);
+      let watchCalls = 0;
+      const src: MemoryReadSource = {
+        rowCount: 4,
+        column: (id) =>
+          id === textColDef.id ? textColDef : id === decColDef.id ? decColDef : undefined,
+        resident: (id) => (id === textColDef.id ? textVec : id === decColDef.id ? decVec : null),
+        publishedRoot: () => {
+          throw new Error("unexpected publishedRoot");
+        },
+        summary: (id) => (id === textColDef.id ? { max: 12, sum: 40 } : null),
+        retained: () => isRetained,
+        check: () => undefined,
+        watch: () => {
+          watchCalls++;
+          return () => undefined;
+        },
+      };
+      const reads = new MemoryReads(src);
+      const syncB = new Budget();
+      const asyncB = new Budget();
+      const req = { columns: [textColDef.id, decColDef.id], chunk: 0, rows: 4 };
+      const notDueSpy = vi.spyOn(taskClock, "due").mockReturnValue(false);
+      let syncOut;
+      try {
+        syncOut = reads.summary(req, {
+          budget: syncB,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        notDueSpy.mockRestore();
+      }
+      expect(syncOut instanceof Promise).toBe(false);
+      expect(watchCalls).toBe(0);
+      const dueSpy = vi.spyOn(taskClock, "due").mockReturnValue(true);
+      let asyncOut;
+      try {
+        asyncOut = await reads.summary(req, {
+          budget: asyncB,
+          pages: h.space,
+          signal: new AbortController().signal,
+        });
+      } finally {
+        dueSpy.mockRestore();
+      }
+      expect(watchCalls).toBe(1);
+      expect(syncOut).toEqual(asyncOut);
+      expect(syncB.peak).toBe(asyncB.peak);
+      expect(syncB.used).toBe(0);
+    }
+  } finally {
+    snapshot?.release();
+    await h.close();
+  }
+});
+
+it("keeps MemorySegment.sizingIdentity stable across unrelated writes and invalidates on table mutations", async () => {
+  const h = new Harness();
+  await h.open();
+  try {
+    let t1 = 0;
+    let t2 = 0;
+    await autocommit(h.path, async (s) => {
+      t1 =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t1", [column("id", INT, false), column("v", { kind: "text" })]),
+          })
+        ).id ?? 0;
+      t2 =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t2", [column("id", INT, false), column("n", INT)]),
+          })
+        ).id ?? 0;
+    });
+    await autocommit(h.path, (s) =>
+      s.table(t1).insert(batch(ints([1, 2, 3]), texts(["a", "b", "c"])), null),
+    );
+    await autocommit(h.path, (s) => s.table(t2).insert(batch(ints([1]), ints([10])), null));
+
+    const identityOf = (tableId: number) => {
+      const snap = h.path.pin();
+      try {
+        const tbl = snap.table(tableId, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        const seg = tbl.segments.find((s) => s.kind === "memory");
+        if (seg?.kind !== "memory") return null;
+        return seg.sizingIdentity?.() ?? null;
+      } finally {
+        snap.release();
+      }
+    };
+
+    const id1 = identityOf(t1);
+    expect(id1).not.toBeNull();
+
+    // Unrelated write to t2 leaves t1's sizingIdentity identical.
+    await autocommit(h.path, (s) => s.table(t2).insert(batch(ints([2]), ints([20])), null));
+    expect(identityOf(t1)).toEqual(id1);
+
+    // Insert into t1 advances epoch.
+    await autocommit(h.path, (s) => s.table(t1).insert(batch(ints([4]), texts(["d"])), null));
+    const id2 = identityOf(t1);
+    expect(id2).not.toBeNull();
+    expect(id2?.id).toBe(id1?.id);
+    expect(id2?.epoch).toBeGreaterThan(id1?.epoch ?? -1);
+
+    // Rolled-back insert into t1 advances epoch on append AND again on truncate.
+    const tx = await h.path.begin();
+    const st = tx.statement({ rules });
+    await st.table(t1).insert(batch(ints([5]), texts(["rolled-back-wide".repeat(100)])), null);
+    const idDuringTx = identityOf(t1);
+    expect(idDuringTx?.epoch).toBeGreaterThan(id2?.epoch ?? -1);
+    st.rollback();
+    tx.rollback();
+    const id3 = identityOf(t1);
+    expect(id3?.epoch).toBeGreaterThan(idDuringTx?.epoch ?? -1);
+
+    // Rolled-back ALTER TABLE followed by another ALTER TABLE with the same schemaVersion and
+    // column id produces a distinct schema identity (immutable TableDef identity).
+    const snapBeforeAlter = h.path.pin();
+    const colsBefore = (() => {
+      try {
+        const tbl = snapBeforeAlter.table(t1, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        return tbl.columns.map((c) => ({ ...column(c.name, c.type, c.nullable), id: c.id }));
+      } finally {
+        snapBeforeAlter.release();
+      }
+    })();
+    const txDdl = await h.path.begin();
+    const stDdl = txDdl.statement({ rules });
+    await stDdl.changeCatalog({
+      kind: "alterTable",
+      tableId: t1,
+      table: tableInput("t1", [...colsBefore, column("extra", { kind: "text" })]),
+    });
+    await stDdl.end();
+    const stRead = txDdl.statement({ rules });
+    const idRolledBackAlter = (() => {
+      try {
+        const tbl = stRead.view.table(t1, { budget: new Budget() });
+        if (tbl instanceof Promise) throw new Error("unexpected async table");
+        const seg = tbl.segments.find((s) => s.kind === "memory");
+        return seg?.kind === "memory" ? (seg.sizingIdentity?.() ?? null) : null;
+      } finally {
+        stRead.rollback();
+      }
+    })();
+    txDdl.rollback();
+    expect(idRolledBackAlter).not.toBeNull();
+    expect(idRolledBackAlter?.schema).not.toBe(id3?.schema);
+
+    await autocommit(h.path, (s) =>
+      s.changeCatalog({
+        kind: "alterTable",
+        tableId: t1,
+        table: tableInput("t1", [...colsBefore, column("extra", INT)]),
+      }),
+    );
+    const id4 = identityOf(t1);
+    expect(id4?.schema).not.toBe(id3?.schema);
+    expect(id4?.schema).not.toBe(idRolledBackAlter?.schema);
+
+    // TRUNCATE creates a new memtable with a distinct id.
+    await autocommit(h.path, (s) => s.changeCatalog({ kind: "truncateTable", tableId: t1 }));
+    await autocommit(h.path, (s) =>
+      s.table(t1).insert(batch(ints([1]), texts(["fresh"]), ints([1])), null),
+    );
+    const id5 = identityOf(t1);
+    expect(id5).not.toBeNull();
+    expect(id5?.id).not.toBe(id4?.id);
+  } finally {
+    await h.close();
+  }
+});

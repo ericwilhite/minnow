@@ -16,16 +16,16 @@ Start with `@minnowdb/core`. Add companion packages only when you need them:
 | `@minnowdb/export`   | Streaming CSV and NDJSON `ReadableStream` exporters over query cursors.                                   |
 
 ```bash
-npm install @minnowdb/core@beta
+npm install @minnowdb/core
 ```
 
-Add optional packages as needed:
+Add optional packages as needed (each companion package declares `@minnowdb/core` as a peer dependency, so install `@minnowdb/core` alongside it):
 
 ```bash
-npm install @minnowdb/kysely@beta kysely
-npm install @minnowdb/react@beta
-npm install @minnowdb/devtools@beta
-npm install @minnowdb/export@beta
+npm install @minnowdb/core @minnowdb/kysely kysely
+npm install @minnowdb/core @minnowdb/react
+npm install @minnowdb/core @minnowdb/devtools
+npm install @minnowdb/core @minnowdb/export
 ```
 
 ## Browser requirements
@@ -38,12 +38,11 @@ Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 
 Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
 
-<Callout title="Minnow 1.0 beta & stored format">
-  Minnow 1.0 is currently in beta (`1.0.0-beta.3`, published under the npm `@beta` tag while
-  `latest` stays on `0.x`). Opening a 0.x database name with 1.0 refuses immediately with
-  `LegacyDataError` (`MINNOW_LEGACY_DATA`) without touching your 0.x data. During the 1.0 beta, the
-  stored format may still change between beta builds; automatic on-open upgrades lock in starting
-  with `1.0.0` GA. See [Support & versioning](/docs/reference/versioning).
+<Callout title="Upgrading to 1.0">
+  Minnow 1.0 starts a new stored format. It does not open databases written by 0.x or by the 1.0
+  betas: it refuses them with `LegacyDataError` or `DurableFormatError` and leaves their data
+  unchanged. From `1.0.0` on, later releases upgrade your databases automatically when they open.
+  See [Stored-data upgrade guarantee](/docs/reference/versioning#stored-data-upgrade-guarantee).
 </Callout>
 
 ## Standard browser setup (recommended)
@@ -55,13 +54,16 @@ In a browser app, keep the database engine in a dedicated worker and let a light
 ```ts
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
-  async (database) => (await chooseBackend(database, globalThis)).backend,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
+  // Forward `options`: it carries settings such as `indexeddb: { durability: "relaxed" }`
+  // from the client to the IndexedDB fallback.
+  async (database, options) =>
+    (await chooseBackend(database, globalThis, undefined, options)).backend,
   {},
   { locks: navigator.locks },
 );
@@ -70,17 +72,17 @@ installNativeOwnerWorker(
 **2. Create your multi-tab broker (`minnow-broker.ts`):**
 
 ```ts
-import { installNativeBroker } from "@minnowdb/core/broker";
+import { installBroker } from "@minnowdb/core/broker";
 
-installNativeBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
+installBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
 ```
 
 **3. Connect from your app:**
 
 ```ts
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 
-export const db = connectNativeWorkerClient({
+export const db = connectWorkerClient({
   database: "my-app",
   locks: navigator.locks,
   createOwnerWorker: () =>
@@ -99,7 +101,9 @@ export const db = connectNativeWorkerClient({
 await db.ready();
 ```
 
-If your app only ever needs a single tab or runs inside an isolated test, you can skip the broker (`openBroker: null`) or open an in-memory database directly:
+This setup also works in Safari, where Minnow does not use the SharedWorker, and in browsers that have none, such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+
+In a test, you can open an in-memory database directly:
 
 ```ts
 import { MinnowDatabase } from "@minnowdb/core";

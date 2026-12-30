@@ -402,7 +402,7 @@ it("gives back everything when the memo closes while a read is in flight", async
   }
 });
 
-// ── Review of #62 (Gemini Neon, 7012263e) ─────────────────────────────────────────────────────
+// ── Published text memtable memoization ───────────────────────────────────────────────────────
 
 /** A published memtable of `rows` rows of `(id, v TEXT)` with `width`-byte values, pinned. */
 async function publishedText(rows: number, width: number) {

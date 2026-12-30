@@ -103,7 +103,10 @@ for (const seed of seedsFor("next-query-index-pressure", [47805, 47806]))
                       grants: [
                         {
                           label: "competitor",
-                          minimumBytes: governor.capBytes - governor.usedBytes,
+                          // Consume evictable cache room alongside free room so compact fast-point
+                          // minima (~148 KiB) must genuinely wait for the competing holder.
+                          minimumBytes:
+                            governor.capBytes - governor.usedBytes + governor.evictableCacheBytes,
                           spillable: false,
                         },
                       ],
@@ -132,6 +135,14 @@ for (const seed of seedsFor("next-query-index-pressure", [47805, 47806]))
                         controller.abort(new Error("cancel queued query"));
                         reach.reach("cancel");
                       } else reach.reach("grant after wait");
+                    } catch (err) {
+                      void pending.then(
+                        (leaked) => {
+                          for (const g of leaked) g.close();
+                        },
+                        () => undefined,
+                      );
+                      throw err;
                     } finally {
                       blocker?.close();
                       blocker = undefined;

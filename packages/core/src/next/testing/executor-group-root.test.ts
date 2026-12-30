@@ -1,4 +1,4 @@
-/** Stored scan metadata belongs to its step; the executor does not install B3 snapshot holds. */
+/** Stored scan metadata belongs to its step; the executor does not install write-path snapshot holds. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";

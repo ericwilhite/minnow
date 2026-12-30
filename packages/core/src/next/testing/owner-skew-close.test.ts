@@ -1,4 +1,4 @@
-/** P3: close owns and cancels skew discovery's timer and channel, not only its outer race. */
+/** Close owns and cancels skew discovery's timer and channel, not only its outer race. */
 import { expect, it, vi } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector } from "../owner/connector.js";

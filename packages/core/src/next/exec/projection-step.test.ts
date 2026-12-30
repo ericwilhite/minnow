@@ -233,7 +233,15 @@ it.each(seedsFor("projection-split", [0xb7b3, 0xb7b4]))(
   60000,
 );
 
-/** Selectors copy opaque array encodings; they never parse or normalize their elements. */
+/** The rows a history reads: all four, some that need both sources, or two that need only one. */
+const ARRAY_STEP_ROWS = { dense: null, sparse: [0, 1, 3], "one source": [1, 3] } as const;
+type ArrayStepRows = keyof typeof ARRAY_STEP_ROWS;
+
+/**
+ * Selectors copy opaque array encodings; they never parse or normalize their elements. Rows from
+ * two sources go on one at a time when their payload has no room. Rows that all come from one
+ * source need no payload: they go on together, on that source's own bytes.
+ */
 it.each(seedsFor("projection-array-step", [47117, 47118]))(
   "borrows serialized array selectors under competing credit seed%i",
   async (seed) => {
@@ -241,10 +249,10 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 80000 }),
-        fc.boolean(),
+        fc.constantFrom<ArrayStepRows>("dense", "sparse", "one source"),
         fc.boolean(),
         fc.integer({ min: -8, max: 8 }),
-        async (width, sparse, coalesce, lower) => {
+        async (width, selected, coalesce, lower) => {
           reach.beginHistory();
           const type = { kind: "array", element: TEXT } as const;
           const encoded = (tag: string) =>
@@ -280,10 +288,15 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
               data: { layout: "varlen", bytes, offsets },
             };
           };
+          const rightVector = vector(right);
+          const rightBytes =
+            rightVector.data.layout === "varlen" ? rightVector.data.bytes : undefined;
+          const selection = ARRAY_STEP_ROWS[selected];
+          const oneSource = selected === "one source";
           const batch: Batch = {
             length: 4,
-            columns: [numbers(BOOL, [1, 0, 1, 0]), vector(left), vector(right)],
-            selection: sparse ? { rows: Uint16Array.of(1, 3), count: 2 } : null,
+            columns: [numbers(BOOL, [1, 0, 1, 0]), vector(left), rightVector],
+            selection: selection && { rows: Uint16Array.from(selection), count: selection.length },
           };
           const expr: ScalarExpr = coalesce
             ? { op: "call", fn: "coalesce", type, args: [col(1, type), col(2, type)] }
@@ -354,16 +367,23 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
                 push: (output) => {
                   const v = output.columns[0];
                   if (!v) throw new Error("Missing selected array");
-                  expect(output.selection?.count ?? output.length).toBe(1);
-                  const row = output.selection?.rows[0] ?? 0;
-                  const flat = flatOf(v),
-                    slot = slotIndex(v, row);
+                  const count = output.selection?.count ?? output.length;
+                  expect(count).toBe(oneSource ? 2 : 1);
+                  const flat = flatOf(v);
                   if (flat.data.layout !== "varlen") throw new Error("Missing array encoding");
-                  actual.push(
-                    isValidSlot(v, row)
-                      ? flat.data.bytes.slice(flat.data.offsets[slot], flat.data.offsets[slot + 1])
-                      : null,
-                  );
+                  if (oneSource) expect(flat.data.bytes).toBe(rightBytes);
+                  for (let i = 0; i < count; i++) {
+                    const row = output.selection?.rows[i] ?? i,
+                      slot = slotIndex(v, row);
+                    actual.push(
+                      isValidSlot(v, row)
+                        ? flat.data.bytes.slice(
+                            flat.data.offsets[slot],
+                            flat.data.offsets[slot + 1],
+                          )
+                        : null,
+                    );
+                  }
                   return "ready";
                 },
                 ready: () => Promise.resolve(),
@@ -377,9 +397,11 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
             expect(
               competitor.allocate(governor.capBytes - governor.reserveBytes - governor.usedBytes),
             ).toBe(true);
-            expect(operator.push(batch, { release: () => released++ })).toBe("blocked");
+            expect(operator.push(batch, { release: () => released++ })).toBe(
+              oneSource ? "ready" : "blocked",
+            );
             await operator.ready();
-            const rows = sparse ? [1, 3] : [0, 1, 2, 3];
+            const rows = selection ?? [0, 1, 2, 3];
             const expected = rows.map((row) => left[row] ?? right[row]);
             expect(actual.length).toBe(expected.length);
             expect(
@@ -395,7 +417,7 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
             expect(released).toBe(1);
             expect(grant.allocated).toBe(fixed);
             reach.reach(coalesce ? "COALESCE" : "CASE");
-            reach.reach(sparse ? "sparse" : "dense");
+            reach.reach(selected);
             reach.reach("exact encoding");
             reach.reach("no payload allocation");
             if (lower !== 1) reach.reach("nondefault bounds");
@@ -415,8 +437,10 @@ it.each(seedsFor("projection-array-step", [47117, 47118]))(
         numRuns: 12,
         endOnFailure: true,
         examples: [
-          [80000, false, false, -1],
-          [80000, true, true, 2],
+          [80000, "dense", false, -1],
+          [80000, "sparse", true, 2],
+          [80000, "one source", true, 2],
+          [80000, "one source", false, 3],
         ],
       },
     );

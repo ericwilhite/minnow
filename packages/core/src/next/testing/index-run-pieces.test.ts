@@ -1,6 +1,5 @@
 /**
- * Index runs written in continuation pieces (write/runs.ts): piece-level correctness, from the
- * independent review of #80.
+ * Index runs written in continuation pieces (write/runs.ts): piece-level correctness.
  *
  * 1. A rollback to a savepoint truncates a staged memtable whose run of wide keys was written in
  *    pieces, and the truncated rows hold the lowest keys: the first piece filters to nothing

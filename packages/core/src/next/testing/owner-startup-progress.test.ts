@@ -3,19 +3,21 @@
  * `ConnectorStatus`; OPFS_OWNER_OPEN_UNREACHABLE). Recovery of a large database reports progress
  * as it goes, so a slow recovery opens instead of being torn down as a startup that stopped.
  *
- * The store: 240 committed single-row transactions left in the log by a power loss, recovered
- * through the shipped worker path (`workerOwner` over `installNativeOwnerWorker`, its throttled
- * `minnow:progress` posts included) over a session whose log reads each take
- * 4 ms. Recovery then runs past ten times the connector's 150 ms no-progress bound while each
- * frame takes a few milliseconds; the open must connect and see every row.
+ * The store: committed single-row transactions left in the log by a power loss, recovered through
+ * the shipped worker path (`workerOwner` over `installOwnerWorker`, its throttled
+ * `minnow:progress` posts included) over a session whose log reads are each slow, but well within
+ * the connector's no-progress bound. Recovery then runs past several bounds while it reports
+ * progress; the open must connect and see every row.
  */
 import { expect, it } from "vitest";
+import { sleep, until } from "../async.test-support.js";
 import { onProgress, yieldTask } from "../task.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerConnector, workerOwner } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { STEP_DOWN_BOUND_MS } from "../owner/election.js";
 import type { OwnerHostCommand, OwnerHostStatus } from "../owner/host.js";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "../owner/native-worker.js";
+import { installOwnerWorker, type OwnerWorkerScope } from "../owner/native-worker.js";
 import type { StoreSession } from "../storage/contract.js";
 import type { SimDisk } from "../storage/sim-disk.js";
 import {
@@ -27,24 +29,18 @@ import {
   ints,
   powerLossImage,
   tableInput,
+  TEXT,
+  texts,
 } from "../write/test-support.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
-const COMMITS = 240;
-const BOUND_MS = 150;
-const READ_DELAY_MS = 4;
+const COMMITS = 40;
+const PAYLOAD_BYTES = 400_000;
+const BOUND_MS = 500;
+/** Far below the bound, so a pause of a busy machine is not taken for a startup that stopped. */
+const READ_DELAY_MS = 150;
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(condition: () => boolean, ms: number): Promise<void> {
-  const end = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > end) throw new Error("condition not reached");
-    await sleep(5);
-  }
-}
-
-/** A crashed store whose log holds COMMITS committed single-row transactions. */
+/** A crashed store whose log spans ~16 MiB across COMMITS committed transactions (multiple 1 MiB recovery windows). */
 async function crashedStore() {
   const writer = new Harness("strict", "sim", undefined, undefined, { logRecycleBytes: 1 << 30 });
   const path = await writer.open();
@@ -52,12 +48,13 @@ async function crashedStore() {
   await autocommit(path, async (s) => {
     const created = await s.changeCatalog({
       kind: "createTable",
-      table: tableInput("t", [column("id", INT)], { primaryKey: null }),
+      table: tableInput("t", [column("id", INT), column("pad", TEXT)], { primaryKey: null }),
     });
     table = created.id ?? -1;
   });
+  const pad = "p".repeat(PAYLOAD_BYTES);
   for (let id = 0; id < COMMITS; id++)
-    await autocommit(path, (s) => s.table(table).insert(batch(ints([id])), null));
+    await autocommit(path, (s) => s.table(table).insert(batch(ints([id]), texts([pad])), null));
   const image = powerLossImage(writer.disk);
   await writer.close();
   return image;
@@ -85,13 +82,13 @@ async function openSlowly(image: SimDisk, hangAt = Infinity) {
 
   const registry = new FakeLockRegistry();
   const phases: Array<{ at: number; phase: string }> = [];
-  const services: Array<ReturnType<typeof installNativeOwnerWorker>> = [];
-  // The shipped path: `workerOwner` over a worker running `installNativeOwnerWorker`, with
+  const services: Array<ReturnType<typeof installOwnerWorker>> = [];
+  // The shipped path: `workerOwner` over a worker running `installOwnerWorker`, with
   // structured-clone delivery in later microtasks, as worker-bundles.test.ts does.
   const startOwner = workerOwner(
     () => {
       let listener: ((event: { data: OwnerHostStatus }) => void) | null = null;
-      const scope: NativeWorkerScope = {
+      const scope: OwnerWorkerScope = {
         onmessage: null,
         postMessage: (data) => {
           if (data.t === "minnow:progress") phases.push({ at: Date.now(), phase: data.phase });
@@ -99,7 +96,7 @@ async function openSlowly(image: SimDisk, hangAt = Infinity) {
         },
       };
       services.push(
-        installNativeOwnerWorker(
+        installOwnerWorker(
           scope,
           () => backend,
           { memoryLimitBytes: 64 << 20 },
@@ -177,8 +174,8 @@ it("a recovery that runs far past the no-progress bound opens with every row", a
   try {
     expect(outcome).toBeNull();
     expect(connector.status).toBe("connected");
-    expect(elapsed, "recovery ran far past the no-progress bound").toBeGreaterThan(10 * BOUND_MS);
-    expect(counts.logReads, "recovery read the log frame by frame").toBeGreaterThan(COMMITS);
+    expect(elapsed, "recovery ran far past the no-progress bound").toBeGreaterThan(3 * BOUND_MS);
+    expect(counts.logReads, "recovery read the log in multiple windows").toBeGreaterThanOrEqual(12);
     const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
     expect(
       (await db.query("SELECT count(*), sum(id) FROM t")).tuples().map((row) => row.map(Number)),
@@ -192,7 +189,7 @@ it("a recovery that runs far past the no-progress bound opens with every row", a
 }, 120_000);
 
 it("a recovery that stops part way is still torn down after one silent bound", async () => {
-  const hangAt = COMMITS; // about half way through the log's frames
+  const hangAt = 8; // about half way through the 1 MiB recovery windows
   const { outcome, connector, phases, counts, close } = await openSlowly(
     await crashedStore(),
     hangAt,
@@ -201,7 +198,7 @@ it("a recovery that stops part way is still torn down after one silent bound", a
     expect(counts.logReads, "recovery reached the hanging read").toBe(hangAt);
     expect(outcome?.name).toBe("OwnerUnreachableError");
     expect(outcome?.message).toMatch(
-      /this page's database owner made no startup progress within 150 ms \(last: opening the database\)/,
+      /this page's database owner made no startup progress within 500 ms \(last: opening the database\)/,
     );
     expect(connector.status).toBe("unreachable");
     // It ran past the bound while it progressed, and ended one bound after the last report.
@@ -210,7 +207,7 @@ it("a recovery that stops part way is still torn down after one silent bound", a
     // The stuck owner was told to step down; `workerOwner` terminates a worker that does not
     // settle within STEP_DOWN_BOUND_MS, which frees its locks.
     expect(counts.stepDowns).toBe(1);
-    await until(() => counts.terminated === 1, 5_000);
+    await until(() => counts.terminated === 1, STEP_DOWN_BOUND_MS + 1_000);
   } finally {
     await close();
   }

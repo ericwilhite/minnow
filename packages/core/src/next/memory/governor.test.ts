@@ -22,9 +22,8 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 };
 
-/** A signal that counts its live abort listeners. */
-/** A caller's signal, and the listeners the engine keeps on it: on its owned signal, where the
- * engine listens (next/signals.ts; #84 round 3 review: never on the caller's own). */
+/** A caller's signal, and the count of live listeners the engine keeps on it: on its owned signal,
+ * where the engine listens, never on the caller's own (next/signals.ts). */
 function countingSignal() {
   const controller = new AbortController();
   let live = 0;
@@ -66,7 +65,7 @@ describe("memory governor: admission and progress", () => {
     expect(governor.peakBytes).toBeLessThanOrEqual(governor.capBytes);
   });
 
-  it("a queued admission never blocks an admitted pipeline's progress (review probe)", async () => {
+  it("a queued admission never blocks an admitted pipeline's progress", async () => {
     const governor = new Governor(16 * MiB);
     const a = await governor.admit({ label: "A", minimumBytes: 2 * MiB, spillable: true });
     expect(a.tryGrow(12 * MiB)).toBe(true);
@@ -119,7 +118,7 @@ describe("memory governor: admission and progress", () => {
   });
 });
 
-describe("synchronous admission (ruling R14, ported from rebuild/exec 3ad7c99)", () => {
+describe("synchronous admission", () => {
   it("tryAdmit admits synchronously when it fits and never jumps a queue", async () => {
     const governor = new Governor(16 * MiB);
     const usable = 16 * MiB - governor.reserveBytes;
@@ -205,8 +204,8 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
   });
 
   it("keeps no unregistered cache once it holds nothing", async () => {
-    // #82 round 3 review: every query's root cache stayed in the governor's table after it
-    // unregistered, and with it the query's preparation governor, for the governor's life.
+    // A query's root cache left in the governor's table after it unregisters would keep the query's
+    // preparation governor alive for the governor's life.
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
     const governor = new Governor(16 * MiB);
@@ -253,7 +252,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     expect(governor.usedBytes).toBeLessThanOrEqual(16 * MiB - governor.reserveBytes);
   });
 
-  it("evicts several caches oldest entry first; one without times first; a stuck one is skipped (review B2-p2a #2)", () => {
+  it("evicts several caches oldest entry first; one without times first; a stuck one is skipped", () => {
     const governor = new Governor(16 * MiB);
     const order: string[] = [];
     /** A cache of `entries` 1 MiB entries, last used at the given times (oldest first). */
@@ -298,7 +297,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     grant?.close();
   });
 
-  it("charges each request once when the cache releases synchronously (review probe)", async () => {
+  it("charges each request once when the cache releases synchronously", async () => {
     const governor = new Governor(16 * MiB);
     let cached = 14 * MiB;
     const cache: EvictableCache = {
@@ -338,7 +337,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("makes a closed grant inert and rejects its queued loan (review probe)", async () => {
+  it("makes a closed grant inert and rejects its queued loan", async () => {
     const governor = new Governor(16 * MiB);
     const closed = await governor.admit({ label: "closed", minimumBytes: MiB, spillable: true });
     closed.close();
@@ -382,7 +381,7 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
 });
 
 describe("suballocation inside admitted minimums (rule 4)", () => {
-  it("a non-spillable grant builds varlen buffers from its minimum, then a loan (review probe)", async () => {
+  it("a non-spillable grant builds varlen buffers from its minimum, then a loan", async () => {
     const governor = new Governor(16 * MiB);
     const scan = await governor.admit({ label: "scan", minimumBytes: 64 * 1024, spillable: false });
     const builder = new VarlenBuilder(64, scan, 32 * 1024, 1024);
@@ -402,7 +401,7 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("a spillable grant charges growth overlap once, not twice (review probe)", async () => {
+  it("a spillable grant charges growth overlap once, not twice", async () => {
     const governor = new Governor(16 * MiB);
     const grant = await governor.admit({ label: "concat", minimumBytes: 8192, spillable: true });
     const builder = new VarlenBuilder(64, grant, 1 << 16, 1024);
@@ -418,7 +417,7 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
   });
 });
 
-describe("loan races (review A1-3 finding 3)", () => {
+describe("loan races", () => {
   const ticks = async (count: number) => {
     for (let i = 0; i < count; i++) await Promise.resolve();
   };
@@ -436,7 +435,7 @@ describe("loan races (review A1-3 finding 3)", () => {
   }
 
   it.each([0, 1, 2, 3, 5, 8])(
-    "close %i microtasks after a served borrow returns the loan (review probe)",
+    "close %i microtasks after a served borrow returns the loan",
     async (delay) => {
       const governor = new Governor(16 * MiB);
       const a = await governor.admit({ label: "A", minimumBytes: 14 * MiB, spillable: true });
@@ -478,7 +477,7 @@ describe("loan races (review A1-3 finding 3)", () => {
     }
   });
 
-  it("repay validates before it mutates, so a refused repay can be retried (review probe)", async () => {
+  it("repay validates before it mutates, so a refused repay can be retried", async () => {
     const governor = new Governor(16 * MiB);
     const c = await governor.admit({ label: "C", minimumBytes: 14 * MiB, spillable: true });
     const loan = await c.borrow(2 * MiB);
@@ -496,7 +495,26 @@ describe("loan races (review A1-3 finding 3)", () => {
     await reserveIntact(governor);
   });
 
-  it("loan-backed bytes leave only through repay (review A1-4 probe)", async () => {
+  it("asks a step's memory back after its task, also while its loan is in use", async () => {
+    const governor = new Governor(16 * MiB);
+    const rest = await governor.admit({ label: "rest", minimumBytes: 13 * MiB, spillable: false });
+    const step = await governor.admit({ label: "step", minimumBytes: 0, spillable: true });
+    expect(await step.reclaimRoom?.(4096, undefined, true)).toBe(true);
+    expect(step.allocate(4096)).toBe(true);
+    const waiting = governor.admit({ label: "waiting", minimumBytes: 2 * MiB, spillable: false });
+    const loan = await step.borrow(1024);
+    expect(step.allocate(1024)).toBe(true);
+    // An error thrown by the timer would be uncaught, and fail the run.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    step.free(1024);
+    loan.repay();
+    rest.close();
+    (await waiting).close();
+    step.close();
+    await reserveIntact(governor);
+  });
+
+  it("loan-backed bytes leave only through repay", async () => {
     const governor = new Governor(16 * MiB);
     const a = await governor.admit({ label: "a", minimumBytes: 14 * MiB, spillable: true });
     const loan = await a.borrow(2 * MiB);
@@ -531,9 +549,11 @@ describe("loan races (review A1-3 finding 3)", () => {
       "releaseRefused",
       "repaid",
       "repayRefused",
+      "releaseNothingBesideLoan",
+      "keptForStepBesideLoan",
       "chargeRefused",
     ] as const;
-    // Each state must be entered in at least 6 of the 60 histories (observed: 7–60).
+    // Each state must be entered in at least 6 of the 90 histories.
     const reach = createReach("governor interleavings", states, { minimum: 6 });
     const cancelled = new Error("cancelled");
     const done = new Error("done");
@@ -542,7 +562,7 @@ describe("loan races (review A1-3 finding 3)", () => {
       new Promise<void>((resolve) => {
         setTimeout(resolve, 0);
       });
-    for (let seed = 1; seed <= 60; seed++) {
+    for (let seed = 1; seed <= 90; seed++) {
       reach.beginHistory();
       let state = seed;
       const random = () => {
@@ -577,6 +597,7 @@ describe("loan races (review A1-3 finding 3)", () => {
       let queuedAdmissions = 0;
       const aborts: AbortController[] = [];
       const pending: Array<Promise<unknown>> = [];
+      const kept: Live[] = [];
       const releasable = (live: Live) => live.grant.held - live.grant.allocated - live.grant.loaned;
       const check = (step: string) => {
         // Exact accounting: every charged byte is a delivered grant's or the cache's.
@@ -694,7 +715,9 @@ describe("loan races (review A1-3 finding 3)", () => {
           }
         } else if (roll < 0.62) {
           const before = { held: live.grant.held, used: governor.usedBytes };
-          if (amount > releasable(live)) {
+          // Nothing can always be returned, also while the loan's bytes are in use.
+          if (amount === 0 && releasable(live) < 0) reach.reach("releaseNothingBesideLoan");
+          if (amount > Math.max(0, releasable(live))) {
             expect(() => {
               live.grant.release(amount);
             }).toThrow(LoanBackedReleaseError);
@@ -720,6 +743,13 @@ describe("loan races (review A1-3 finding 3)", () => {
           target.loan = null;
           target.grant.close();
           grants.splice(grants.indexOf(target), 1);
+        } else {
+          // A step keeps its memory until its task ends. Prefer one that holds a loan, and let it
+          // use all it has.
+          const target = pick(grants.filter((entry) => entry.loan !== null)) ?? live;
+          target.grant.keepForStep?.();
+          target.grant.allocate(target.grant.held - target.grant.allocated);
+          kept.push(target);
         }
       };
       for (let step = 0; step < 80; step++) {
@@ -731,6 +761,14 @@ describe("loan races (review A1-3 finding 3)", () => {
           await ticks(Math.floor(random() * 4));
         }
         await quiesce();
+        if (kept.length > 0) {
+          if (queuedAdmissions > 0 && kept.some((live) => !live.closed && releasable(live) < 0))
+            reach.reach("keptForStepBesideLoan");
+          kept.length = 0;
+          // What was asked of the grants meanwhile is asked again now.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          await quiesce();
+        }
         if (queuedAdmissions > 0) reach.reach("admissionQueued");
         if (governor.loanedBytes > 0) reach.reach("stepWithLoan");
         check(`seed ${String(seed)} step ${String(step)}`);

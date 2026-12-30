@@ -1,5 +1,5 @@
 /**
- * R25 (access/write-path.ts PublishDelta): released extents leave root reachability in the
+ * access/write-path.ts PublishDelta: released extents leave root reachability in the
  * same publication. A held index build may retain a dropped table under an older catalog;
  * that table must not keep staging whose rollback this publication retires.
  */

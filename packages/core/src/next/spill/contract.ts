@@ -7,7 +7,7 @@
  *   spill write is flushed for durability.
  * - The space is the backend's long-lived scratch space (`StorageBackend.scratch`, a
  *   `ScratchSpace`): OPFS's `spill` file, its sync handle opened at acquisition with the store's
- *   files; IndexedDB's dedicated `spill` object store (lead ruling R8), epoch-checked in every
+ *   files; IndexedDB's dedicated `spill` object store, epoch-checked in every
  *   transaction. Nothing is created or deleted per query: browsers do not return quota on truncate
  *   (Chromium, WebKit), so space is reused inside it. At startup, after the write path has
  *   recovered (format/manifest.ts "Startup order"), the whole space is free
@@ -30,7 +30,7 @@
  *             data buffers (int128 limbs, wide decimals as length-prefixed two's complement),
  *             varlen offsets and bytes, display scales and specials, each 8-byte aligned
  *   Pages are uncompressed (spill is bandwidth-bound and short-lived). The codec belongs to the
- *   executor track and must round-trip every `VectorData` variant exactly, locators included.
+ *   executor and must round-trip every `VectorData` variant exactly, locators included.
  * - Implementations batch small appends into large sequential writes (≥256 KiB). The batching
  *   buffer is charged to the `budget` given to `create` (the writing operator's grant); when the
  *   budget refuses it, appends write each page directly, so operators need no additional workspace beyond the
@@ -39,7 +39,7 @@
  *   buffer; `read` borrows verified bytes that the caller accounts for but must not mutate or detach.
  *
  * ## Implementations
- * - The scratch service (storage track, phase 2: `spill/scratch-spill.ts`), for OPFS and
+ * - The scratch service (`spill/scratch-spill.ts`), for OPFS and
  *   IndexedDB alike: paged ownership and sorted/coalesced free ranges over the backend's
  *   `ScratchSpace`. Each `SpillFile` holds scalar chain coordinates; it extends its last extent when
  *   the space after it is free, so a run is written and read back sequentially
@@ -57,6 +57,7 @@
  *   close every file the query opened; a query is restarted, never resumed.
  * - Only the engine owner touches spill space. Helpers receive page bytes by transfer.
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { ByteBudget } from "../storage/extents.js";
 
 export interface SpillPageRef {
@@ -77,6 +78,12 @@ export interface SpillFile {
   /** Reads and verifies the page into a caller-owned, caller-charged `target` of `ref.length`
    * bytes. The caller may mutate or detach the target after the read settles. */
   readInto(ref: SpillPageRef, target: Uint8Array): Promise<void>;
+  /**
+   * The writer is done: writes what is batched and returns the batch buffer to the budget. A file
+   * kept for reading otherwise holds up to 256 KiB of its operator's memory. A later append
+   * still works, unbatched. Absent where a file has no buffer.
+   */
+  seal?(): Promise<void>;
   /** Frees the file's extents for reuse. Idempotent. */
   close(): Promise<void>;
 }
@@ -90,7 +97,7 @@ export interface SpillService {
   readonly bytesInUse: number;
 }
 
-export class SpillCorruptionError extends Error {
+export class SpillCorruptionError extends MinnowError {
   readonly code = "MINNOW_SPILL_CORRUPT";
   constructor(message: string) {
     super(message);
@@ -100,5 +107,8 @@ export class SpillCorruptionError extends Error {
 
 /** Defined once in next/storage-errors.ts (re-exported via storage/contract.ts to satisfy layer rules). */
 export { SpillQuotaError } from "../storage/contract.js";
+
+/** What a file's write batch holds when its budget has the room (see "Files and pages"). */
+export const SPILL_BATCH_BYTES = 256 * 1024;
 
 export const SPILL_PAGE_MAGIC = 0x50534e4d; // "MNSP"

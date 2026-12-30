@@ -72,28 +72,6 @@ export const simpleWrite: fc.Arbitrary<Write> = fc.oneof(
   },
 );
 
-export const write: fc.Arbitrary<Write> = fc.oneof(
-  { weight: 12, arbitrary: simpleWrite },
-  {
-    weight: 2,
-    arbitrary: fc.record({
-      kind: fc.constant("transaction" as const),
-      writes: fc.array(simpleWrite, { minLength: 1, maxLength: 3 }),
-      commit: fc.boolean(),
-    }),
-  },
-  { weight: 3, arbitrary: fc.record({ kind: fc.constant("other" as const), write: simpleWrite }) },
-  {
-    weight: 1,
-    arbitrary: fc.record({
-      kind: fc.constant("compact" as const),
-      table: fc.constantFrom("a" as const, "b" as const),
-    }),
-  },
-  { weight: 1, arbitrary: fc.constant({ kind: "collect" as const }) },
-  { weight: 1, arbitrary: fc.constant({ kind: "index" as const }) },
-);
-
 function literal(value: number | null): string {
   return value === null ? "NULL" : String(value);
 }

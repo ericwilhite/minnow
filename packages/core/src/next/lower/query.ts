@@ -15,17 +15,24 @@ import {
   rewriteSource,
 } from "../../engine/json-call-sources.js";
 import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
-import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
+import type {
+  AggregateCall,
+  AggregateFn,
+  Bound,
+  Rel,
+  ScalarExpr,
+  SortKey,
+  VarianceFn,
+} from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import {
   discardedExistsOf,
-  hasC11NumericCast,
+  isOfExists,
   hasExplicitSourceAlias,
   isAggregateCall,
   hasDeferredDistinctOrderError,
   isAnonymousExpressionItem,
-  isC11NumericCast,
   isNonOutputOrderColumn,
   isResolvedOrderTarget,
   isSyntheticDistinctSource,
@@ -33,19 +40,20 @@ import {
   orderVisibleOriginalAlias,
   parseQuantified,
   renamedOrderTargetsOf,
-  stripC11NumericCasts,
 } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
+  ambiguousCall,
   canImplicitlyCast,
   canonicalizeRelForOrder,
   coerce,
-  isC11LoweredCast,
+  noSuchCall,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  requireKeyType,
   sameOrderExpression,
   settle,
   unfoldedScalarExpr,
@@ -58,10 +66,32 @@ import {
   lowerPredicate,
   lowerExpression,
   lowerJsonValue,
-  type Collated,
   type Scope,
 } from "./expressions.js";
+import {
+  collatable,
+  collatingOf,
+  collationFields,
+  joinCollations,
+  keyCollation,
+  NO_COLLATION,
+  sortCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
+import {
+  addSums,
+  exactVariance,
+  exactVarianceInput,
+  signed,
+  square,
+  varianceOf,
+} from "./variance.js";
+import { aggregateOrder, inputSort, sameExpression, type InputOrder } from "./aggregate-order.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
+import { isPreparedQuery, prepareNestedQuery } from "./frontend.js";
+import { ownSpellings } from "./key-spelling.js";
+import { arrayTest, rowsForExists } from "./quantified.js";
 import {
   andOf,
   at,
@@ -83,6 +113,11 @@ export {
   type RelColumn,
 } from "./plan.js";
 
+/** PostgreSQL's refusal of an aggregate over arguments that no overload takes. */
+function noAggregate(name: string, args: readonly Typed[]): PlanningError {
+  return noSuchCall({ kind: "function", name }, args);
+}
+
 /** A front-end aggregate call as an IR aggregate over the pre-aggregation projection. */
 interface AggregateDraft {
   readonly fn: AggregateFn;
@@ -100,37 +135,23 @@ interface AggregateDraft {
   readonly varchar?: true;
   readonly filter?: Typed;
   readonly json?: AggregateCall["json"];
+  /** The order the input is fed in, for an aggregate that does not order its own. */
+  readonly inputOrder?: InputOrder;
+  /** sum(x²) for a variance over the argument x: all rows, or one sign's (DISTINCT). */
+  readonly squares?: "all" | "negative" | "other";
 }
 
 const INT8: PhysicalType = { kind: "int64" };
 
-/** Exact structural identity after coercion (including privately normalized
- * temporal casts). No evaluation or reassociation: ORDER BY may reuse its
- * argument slot just as PostgreSQL's aggregate target list does. */
-function sameExpression(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (
-      !ArrayBuffer.isView(a) ||
-      !ArrayBuffer.isView(b) ||
-      a.constructor !== b.constructor ||
-      a.byteLength !== b.byteLength
-    )
-      return false;
-    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
-      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = Object.entries(a),
-    y = Object.entries(b);
-  return (
-    x.length === y.length &&
-    x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
-    )
+/** The collation of an aggregate's result: its arguments', or an ordered set's column's. */
+function draftCollation(draft: AggregateDraft): Collating {
+  if (!collatable(draft.type)) return NO_COLLATION;
+  const inputs =
+    draft.fn === "percentile_disc" || draft.fn === "mode"
+      ? draft.orderBy.map((order) => order.typed)
+      : draft.args;
+  return collationFields(
+    inputs.reduce<Collating>((all, input) => joinCollations(all, collatingOf(input)), NO_COLLATION),
   );
 }
 
@@ -221,14 +242,37 @@ function aggregateDraft(
         nullable: false,
         big: false,
       };
+    const counted = settleArg(first);
+    const order = aggregateOrder(expression, "count", counted, scope, state);
+    if (distinct) requireKeyType(counted.expr.type, "equality");
     return {
       fn: "count",
-      args: [settleArg(first)],
+      args: [counted],
       distinct,
-      orderBy: [],
       type: INT8,
       nullable: false,
       big: false,
+      ...order,
+    };
+  }
+  if (name === "BOOL_AND" || name === "BOOL_OR") {
+    const fn = name === "BOOL_AND" ? "bool_and" : "bool_or";
+    if (first === undefined) throw new PlanningError(`${fn} needs an argument`, "42601");
+    const raw = lowerExpression(first, scope, state);
+    const arg =
+      raw.pending !== undefined
+        ? coerce(raw, { kind: "bool" }, "implicit", builder.parameters)
+        : raw;
+    const result = aggregateResult(fn, [arg.expr.type]);
+    if (result === null) throw noAggregate(fn, [arg]);
+    return {
+      fn,
+      args: [arg],
+      distinct,
+      type: result,
+      nullable: true,
+      big: false,
+      ...aggregateOrder(expression, fn, arg, scope, state),
     };
   }
   if (name === "PERCENTILE_CONT" || name === "PERCENTILE_DISC" || name === "MODE") {
@@ -244,9 +288,13 @@ function aggregateDraft(
       if (value.expr.type.kind === "interval")
         throw unsupported("aggregate", "interval percentile_cont");
       if (input.pending === undefined && !canImplicitlyCast(input.expr.type, { kind: "float64" }))
-        throw new PlanningError("function percentile_cont does not exist for these types", "42883");
+        throw noAggregate(fn, [
+          ...expression.arguments.slice(1, 2).map((arg) => lowerExpression(arg, scope, state)),
+          input,
+        ]);
       value = coerce(input, { kind: "float64" }, "implicit", builder.parameters);
     } else value = settle(input, builder.parameters);
+    sortCollation(value);
     const args: Typed[] = [];
     if (fn !== "mode") {
       const fraction = expression.arguments[1];
@@ -259,7 +307,7 @@ function aggregateDraft(
         rawFraction.pending === undefined &&
         !canImplicitlyCast(rawFraction.expr.type, { kind: "float64" })
       )
-        throw new PlanningError(`function ${fn} does not exist for these types`, "42883");
+        throw noAggregate(fn, [rawFraction, input]);
       const direct = coerce(rawFraction, { kind: "float64" }, "implicit", builder.parameters);
       // Direct arguments are evaluated once per group, not over the input projection.
       // Correlated/group-key direct arguments require a group scope, which is not wired yet.
@@ -275,8 +323,7 @@ function aggregateDraft(
       args.map((arg) => arg.expr.type),
       value.expr.type,
     );
-    if (result === null)
-      throw new PlanningError(`function ${fn} does not exist for these types`, "42883");
+    if (result === null) throw noAggregate(fn, [...args, value]);
     return {
       fn,
       args,
@@ -296,7 +343,8 @@ function aggregateDraft(
   }
   if (first === undefined)
     throw new PlanningError(`${name.toLowerCase()} needs an argument`, "42601");
-  const settled = settleArg(first);
+  const written = lowerExpression(first, scope, state);
+  const settled = settle(written, builder.parameters);
   // An argument no overload takes as is casts implicitly to the one that does (sum(time) is
   // sum(interval), as PostgreSQL resolves it).
   const resolved =
@@ -308,35 +356,39 @@ function aggregateDraft(
       ? settled
       : coerce(settled, resolved, "implicit", builder.parameters);
   const type = arg.expr.type;
+  const ordered = (fn: string) => aggregateOrder(expression, fn, arg, scope, state);
+  // An untyped argument could be any of their types: none is the better match.
+  const noTotal = (fn: "sum" | "avg") =>
+    written.pending !== undefined && settled.expr.type.kind === "text"
+      ? ambiguousCall({ kind: "function", name: fn }, [written])
+      : noAggregate(fn, [settled]);
   switch (name) {
     case "SUM": {
-      // ir/functions.ts AGGREGATES (R19) types every aggregate.
+      // ir/functions.ts AGGREGATES types every aggregate.
       const result = aggregateResult("sum", [type]);
-      if (result === null)
-        throw new PlanningError(`function sum(${type.kind}) does not exist`, "42883");
-      // D2 / R17.2: SUM(int8) is exact and renders bigint; SUM(int2/int4) renders number.
+      if (result === null) throw noTotal("sum");
+      // SUM(int8) is exact and renders bigint; SUM(int2/int4) renders number.
       return {
         fn: "sum",
         args: [arg],
         distinct,
-        orderBy: [],
         type: result,
         nullable: true,
         big: type.kind === "int64",
+        ...ordered("sum"),
       };
     }
     case "AVG": {
       const result = aggregateResult("avg", [type]);
-      if (result === null)
-        throw new PlanningError(`function avg(${type.kind}) does not exist`, "42883");
+      if (result === null) throw noTotal("avg");
       return {
         fn: "avg",
         args: [arg],
         distinct,
-        orderBy: [],
         type: result,
         nullable: true,
         big: false,
+        ...ordered("avg"),
       };
     }
     case "MIN":
@@ -345,8 +397,7 @@ function aggregateDraft(
       // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). Numeric drops its
       // typmod (numeric(p,s) -> numeric) and varchar resolves to min/max(text).
       const result = aggregateResult(fn, [type]);
-      if (result === null)
-        throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
+      if (result === null) throw noAggregate(fn, [settled]);
       const outType: PhysicalType =
         type.kind === "decimal" || (type.kind === "text" && type.fixed !== true)
           ? result
@@ -357,23 +408,25 @@ function aggregateDraft(
         fn,
         args: [arg],
         distinct,
-        orderBy: [],
         type: outType,
         nullable: true,
         big: arg.big,
+        ...ordered(fn),
       };
     }
     case "STRING_AGG": {
       const [, separator] = expression.arguments;
       if (separator === undefined) throw new PlanningError("string_agg needs a delimiter", "42601");
       const text: PhysicalType = type.kind === "bytes" ? type : { kind: "text" };
+      const between = lowerExpression(separator, scope, state);
+      if (
+        [arg, between].some(
+          (typed) => typed.pending === undefined && !canImplicitlyCast(typed.expr.type, text),
+        )
+      )
+        throw noAggregate("string_agg", [written, between]);
       const value = coerce(arg, text, "implicit", builder.parameters);
-      const delimiter = coerce(
-        lowerExpression(separator, scope, state),
-        text,
-        "implicit",
-        builder.parameters,
-      );
+      const delimiter = coerce(between, text, "implicit", builder.parameters);
       const orderBy = (expression.aggregateOrderBy ?? []).map((order) => ({
         typed: settleArg(order.expression),
         argument: expression.arguments
@@ -413,8 +466,8 @@ function aggregateDraft(
   }
 }
 
-/** The shared front end preserves ARRAY_AGG as its legacy JSON adapter. Recover
- * the original typed aggregate here, without changing the shipped parser/engine. */
+/** The front end spells ARRAY_AGG as a JSON aggregate inside `MINNOW_ARRAY_FROM_JSON`; this
+ * recovers the typed aggregate. */
 function arrayAggregate(expression: Expression): Extract<Expression, { kind: "call" }> | null {
   if (expression.kind !== "call" || expression.name !== "MINNOW_ARRAY_FROM_JSON") return null;
   const call = expression.arguments[0],
@@ -544,8 +597,6 @@ function rejectOuterOnlyAggregate(draft: AggregateDraft, builder: PlanBuilder): 
 class Grouping {
   readonly keys: Typed[] = [];
   readonly #keyIdentities = new Map<string, number>();
-  /** Stripped identities (with synthetic C11 AVG(int)->numeric casts removed) to group key index. */
-  readonly #strippedKeyIdentities = new Map<string, number>();
   /** Source column positions of keys that are plain columns. */
   readonly #keyColumns = new Map<number, number>();
   readonly aggregates: AggregateDraft[] = [];
@@ -554,41 +605,34 @@ class Grouping {
     [];
 
   constructor(
-    groupBy: readonly Expression[],
+    { groupBy, select }: Pick<CompiledQuery, "groupBy" | "select">,
     readonly source: Scope,
     readonly builder: PlanBuilder,
   ) {
+    // A key that a subquery rewrite added has a minted name. PostgreSQL has no such key: the
+    // comparison the rewrite stands for names the missing operator.
+    const added = new Set(
+      select.flatMap((item) =>
+        isMinted(item.alias) ? [encodeQueryIdentity(item.expression)] : [],
+      ),
+    );
     for (const expression of groupBy) {
       const identity = encodeQueryIdentity(expression);
       if (this.#keyIdentities.has(identity)) continue;
-      const stripped = stripC11NumericCasts(expression);
-      const strippedIdentity = stripped === expression ? identity : encodeQueryIdentity(stripped);
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
+      if (!added.has(identity)) keyCollation(typed.expr.type, collatingOf(typed), "equality");
       const existingPosition = this.keys.findIndex((prev) =>
         sameOrderExpression(prev.expr, typed.expr),
       );
       if (existingPosition !== -1) {
         this.#keyIdentities.set(identity, existingPosition);
-        if (!this.#strippedKeyIdentities.has(strippedIdentity)) {
-          this.#strippedKeyIdentities.set(strippedIdentity, existingPosition);
-        }
         continue;
       }
       const position = this.keys.length;
       this.keys.push(typed);
       this.#keyIdentities.set(identity, position);
-      if (!this.#strippedKeyIdentities.has(strippedIdentity)) {
-        this.#strippedKeyIdentities.set(strippedIdentity, position);
-      }
       if (typed.expr.op === "column" && !this.#keyColumns.has(typed.expr.index)) {
         this.#keyColumns.set(typed.expr.index, position);
-      } else if (
-        typed.expr.op === "cast" &&
-        isC11NumericCast(expression) &&
-        typed.expr.input.op === "column" &&
-        !this.#keyColumns.has(typed.expr.input.index)
-      ) {
-        this.#keyColumns.set(typed.expr.input.index, position);
       }
     }
   }
@@ -615,6 +659,80 @@ class Grouping {
       nullable: draft.nullable,
       big: draft.big,
       ...(draft.varchar ? { varchar: true as const } : {}),
+      ...draftCollation(draft),
+    };
+  }
+
+  #add(identity: string, draft: AggregateDraft): void {
+    rejectOuterOnlyAggregate(draft, this.builder);
+    for (const { typed } of draft.orderBy) requireKeyType(typed.expr.type, "ordering");
+    if (draft.distinct)
+      for (const arg of draft.args) keyCollation(arg.expr.type, collatingOf(arg), "equality");
+    this.#aggregateIdentities.set(identity, this.aggregates.length);
+    this.aggregates.push(draft);
+  }
+
+  /** A variance: one aggregate over floats, or PostgreSQL's NUMERIC final over exact sums. */
+  #variance(fn: VarianceFn, expression: Extract<Expression, { kind: "call" }>): Typed {
+    const [first] = expression.arguments;
+    if (first === undefined || first.kind === "wildcard" || expression.arguments.length !== 1)
+      throw new PlanningError(`function ${fn} takes one argument`, "42883");
+    const distinct = expression.distinct === true;
+    // One key for every form of the same argument: their sums are shared.
+    const key = `variance ${String(distinct)} ${encodeQueryIdentity(first)} ${encodeQueryIdentity(expression.aggregateOrderBy ?? [])}`;
+    const place = (part: string): Typed | undefined => {
+      const position = this.#aggregateIdentities.get(`${key} ${part}`);
+      return position === undefined ? undefined : this.#aggregateColumn(position);
+    };
+    const own = place(fn);
+    if (own !== undefined) return own;
+    if (place("count") === undefined) {
+      const raw = lowerExpression(first, this.source, this.builder.state);
+      // An untyped literal or parameter takes float8, the preferred overload.
+      const arg =
+        raw.pending === undefined
+          ? raw
+          : coerce(raw, { kind: "float64" }, "implicit", this.builder.parameters);
+      const type = arg.expr.type;
+      const draft = {
+        args: [arg],
+        distinct,
+        big: false,
+        ...aggregateOrder(expression, fn, arg, this.source, this.builder.state),
+      };
+      if (!exactVarianceInput(type)) {
+        const result = aggregateResult(fn, [type]);
+        if (result === null) throw noAggregate(fn, [raw]);
+        this.#add(`${key} ${fn}`, { ...draft, fn, type: result, nullable: true });
+        return this.#variance(fn, expression);
+      }
+      this.#add(`${key} count`, { ...draft, fn: "count", type: INT8, nullable: false });
+      const total = aggregateResult("sum", [type]);
+      if (total === null) throw new PlanningError(`function sum(${type.kind}) vanished`, "XX000");
+      this.#add(`${key} sum`, { ...draft, fn: "sum", type: total, nullable: true });
+      for (const squares of distinct ? (["negative", "other"] as const) : (["all"] as const))
+        this.#add(`${key} ${squares}`, {
+          ...draft,
+          fn: "sum",
+          type: { kind: "decimal", precision: null, scale: null },
+          nullable: true,
+          squares,
+        });
+    }
+    const part = (name: string): ScalarExpr => {
+      const typed = place(name);
+      if (typed === undefined) throw new PlanningError("variance sum vanished", "XX000");
+      return typed.expr;
+    };
+    return {
+      expr: exactVariance(
+        fn,
+        part("count"),
+        part("sum"),
+        distinct ? addSums(part("negative"), part("other")) : part("all"),
+      ),
+      nullable: true,
+      big: false,
     };
   }
 
@@ -626,6 +744,7 @@ class Grouping {
       nullable: key.nullable,
       big: key.big,
       ...(key.varchar ? { varchar: true as const } : {}),
+      ...collationFields(collatingOf(key)),
     };
   }
 
@@ -635,17 +754,9 @@ class Grouping {
       const identity = encodeQueryIdentity(expression);
       const key = this.#keyIdentities.get(identity);
       if (key !== undefined) return this.#keyColumn(key);
-      // Match expressions differing only by a synthetic C11 AVG(int)->numeric cast (e.g.
-      // `SELECT a.id ... GROUP BY id`, `SELECT id + 1 ... GROUP BY a.id + 1`, `FULL JOIN COALESCE`).
-      // Skip bare top-level C11 casts so `SELECT id / 2 ... GROUP BY a.id` still recurses to
-      // `a.id` and preserves the numeric cast.
-      if (!isC11NumericCast(expression)) {
-        const stripped = stripC11NumericCasts(expression);
-        const strippedKey = this.#strippedKeyIdentities.get(
-          stripped === expression ? identity : encodeQueryIdentity(stripped),
-        );
-        if (strippedKey !== undefined) return this.#keyColumn(strippedKey);
-      }
+      const variance = expression.kind === "call" ? varianceOf(expression.name) : undefined;
+      if (variance !== undefined && expression.kind === "call")
+        return this.#variance(variance, expression);
       const array = arrayAggregate(expression);
       if (!isAggregateCall(expression) && array === null) return undefined;
       let position = this.#aggregateIdentities.get(identity);
@@ -658,9 +769,7 @@ class Grouping {
               this.source,
               this.builder,
             );
-        rejectOuterOnlyAggregate(draft, this.builder);
-        this.aggregates.push(draft);
-        this.#aggregateIdentities.set(identity, position);
+        this.#add(identity, draft);
       }
       return this.#aggregateColumn(position);
     };
@@ -765,7 +874,11 @@ class Grouping {
       nullable: key.nullable,
       big: key.big,
     }));
+    // One slot for an argument several aggregates share, so a volatile one is evaluated once.
+    const slots = new Map<ScalarExpr, ScalarExpr>();
     const argumentColumn = (typed: Typed): ScalarExpr => {
+      const shared = slots.get(typed.expr);
+      if (shared !== undefined) return shared;
       const index = exprs.length;
       exprs.push(remap(typed.expr));
       projected.push({
@@ -774,9 +887,11 @@ class Grouping {
         nullable: typed.nullable,
         big: typed.big,
       });
-      return column(index, typed.expr.type);
+      const slot = column(index, typed.expr.type);
+      slots.set(typed.expr, slot);
+      return slot;
     };
-    const calls: AggregateCall[] = this.aggregates.map((draft) => {
+    const drafted: AggregateCall[] = this.aggregates.map((draft) => {
       const args = draft.args.map((arg) =>
         draft.fn === "percentile_cont" || draft.fn === "percentile_disc" || draft.fn === "mode"
           ? arg.expr
@@ -811,19 +926,69 @@ class Grouping {
                 : argumentColumn(filteredArgument(order.typed, draft.filter)),
             direction: order.direction,
             nulls: order.nulls,
-            collation: null,
+            collation: sortCollation(order.typed),
           };
         }),
         type: draft.type,
       };
     });
-    const pre: Rel = {
+    const sort = inputSort(
+      this.aggregates.map((draft) => draft.inputOrder),
+      (typed) => {
+        // Aggregates ordered by the same expression share its column, and so one sort.
+        if (!this.builder.state.volatile)
+          for (const [expr, slot] of slots) if (sameExpression(expr, typed.expr)) return slot;
+        return argumentColumn(typed);
+      },
+    );
+    let pre: Rel = {
       op: "project",
       id: this.builder.id(),
       input,
       exprs,
       output: outputColumns(projected),
     };
+    if (sort !== null)
+      pre = {
+        op: "sort",
+        id: this.builder.id(),
+        input: pre,
+        keys: sort,
+        limit: null,
+        offset: null,
+        withTies: false,
+        output: pre.output,
+      };
+    // A variance's squares read the argument's slot, in a projection of their own.
+    const squared: ScalarExpr[] = [];
+    const derive = (expr: ScalarExpr): ScalarExpr =>
+      column(exprs.length + squared.push(expr) - 1, expr.type);
+    const calls = drafted.map((call, index): AggregateCall => {
+      const squares = this.aggregates[index]?.squares;
+      const [value] = call.args;
+      if (squares === undefined || value === undefined) return call;
+      return {
+        ...call,
+        args: [derive(square(value))],
+        filter: squares === "all" ? null : derive(signed(value, squares === "negative")),
+      };
+    });
+    if (squared.length > 0)
+      pre = {
+        op: "project",
+        id: this.builder.id(),
+        input: pre,
+        exprs: [...exprs.map((expr, index) => column(index, expr.type)), ...squared],
+        output: outputColumns([
+          ...projected,
+          ...squared.map((expr, index) => ({
+            name: mint("argument", exprs.length + index + 1),
+            type: expr.type,
+            nullable: true,
+            big: false,
+          })),
+        ]),
+      };
     const columns: RelColumn[] = [
       ...projected.slice(0, this.keys.length),
       ...this.aggregates.map((draft, index) => ({
@@ -833,7 +998,7 @@ class Grouping {
         big: draft.big,
       })),
     ];
-    const rel: Rel = {
+    const grouped: Extract<Rel, { op: "aggregate" }> = {
       op: "aggregate",
       id: this.builder.id(),
       input: pre,
@@ -842,7 +1007,7 @@ class Grouping {
       aggregates: calls,
       output: outputColumns(columns),
     };
-    return { rel, columns };
+    return { rel: ownSpellings(grouped, this.keys.length, this.builder), columns };
   }
 }
 
@@ -860,8 +1025,9 @@ function boundOf(
 
 /**
  * Subqueries in scopes that cannot attach an `apply` (HAVING, grouped select lists, DML
- * values): an uncorrelated scalar subquery or EXISTS becomes an init plan; a correlated one, or
- * IN / ANY / ALL there, is refused until it can be attached (`correlatedSubquery`).
+ * values, an outer join's ON): an uncorrelated scalar subquery or EXISTS becomes an init plan, and
+ * so do the values of an uncorrelated IN / ANY / ALL (lower/quantified.ts). A correlated one, or a
+ * row test, is refused there (`correlatedSubquery`).
  */
 export function installSubqueries(builder: PlanBuilder): void {
   builder.state.subquery = (request, scope) => {
@@ -889,11 +1055,17 @@ export function installSubqueries(builder: PlanBuilder): void {
         },
       },
     );
-    if (request.kind === "quantified")
-      throw unsupported("correlatedSubquery", "IN / ANY / ALL over a subquery here");
-    const inner = lowerBlock(request.block, builder, uncorrelated);
+    if (request.kind === "rows")
+      throw unsupported("correlatedSubquery", "a row IN / ANY / ALL over a subquery here");
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, scope);
+    const inner = lowerBlock(block, builder, uncorrelated);
+    if (request.kind === "quantified") return arrayTest(request, inner, builder);
     const init =
-      request.kind === "scalar" ? builder.initPlan(inner) : builder.existsInitPlan(inner);
+      request.kind === "scalar"
+        ? builder.initPlan(inner)
+        : builder.existsInitPlan(rowsForExists(inner.rel, block, builder));
     rememberOrderOrigin(init.expr, {
       __subquery: request.kind,
       rel: canonicalizeRelForOrder(inner.rel, new Map()),
@@ -917,10 +1089,10 @@ function firstUnionSelect(block: CompiledQuery | undefined): CompiledQuery["sele
 }
 
 /** `*` and `alias.*` select items expanded over the FROM clause's columns. */
-function expandWildcards(
+export function expandWildcards(
   select: CompiledQuery["select"],
   from: FromClause,
-  block: CompiledQuery,
+  block: Pick<CompiledQuery, "base" | "joins">,
 ): CompiledQuery["select"] {
   if (!select.some((item) => item.expression.kind === "wildcard")) return select;
   const sources = [block.base, ...block.joins];
@@ -997,6 +1169,7 @@ export function validateDiscardedExists(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     if (builder.catalogDeclarations !== undefined) {
       child.catalogDeclarations = builder.catalogDeclarations;
     }
@@ -1068,7 +1241,9 @@ export function lowerBlock(
   const prevSawDecorrelated = state.sawDecorrelated ?? false;
   state.sawDecorrelated = false;
   try {
-    return lowerBlockBody(block, builder, outer, options);
+    const lowered = lowerBlockBody(block, builder, outer, options);
+    if (isOfExists(block)) builder.selected.add(lowered.rel.id);
+    return lowered;
   } finally {
     state.sawDecorrelated = prevSawDecorrelated;
   }
@@ -1192,7 +1367,7 @@ function lowerBlockBody(
   if (diagnostic && grouped) {
     // PostgreSQL resolves these expressions before analyzing group keys or checking whether
     // columns are grouped. Resolve their types without assigning real aggregate slots yet.
-    const scope = new Grouping([], source, builder).scope(true);
+    const scope = new Grouping({ groupBy: [], select: [] }, source, builder).scope(true);
     for (const item of select) lowerJsonValue(item.expression, scope, state);
     where = lowerWhere();
     lowerHaving(scope);
@@ -1210,181 +1385,14 @@ function lowerBlockBody(
       if (!isOutputTarget) lowerExpression(expression, scope, state);
     }
   }
-  const containsC11LoweredCast = (expr: unknown): boolean => {
-    if (expr === null || typeof expr !== "object") return false;
-    if (Array.isArray(expr)) return expr.some(containsC11LoweredCast);
-    if (!("op" in expr) || typeof (expr as { readonly op?: unknown }).op !== "string") {
-      return Object.values(expr).some(containsC11LoweredCast);
-    }
-    const se = expr as ScalarExpr;
-    if (se.op === "cast" && isC11LoweredCast(se)) return true;
-    const tag = orderCastTagOf(se);
-    if (tag?.inner !== undefined && containsC11LoweredCast(tag.inner)) return true;
-    const origin = orderOriginOf(se);
-    if (origin !== undefined && containsC11LoweredCast(origin)) return true;
-    switch (se.op) {
-      case "cast":
-        return containsC11LoweredCast(se.input);
-      case "call":
-      case "and":
-      case "or":
-        return se.args.some(containsC11LoweredCast);
-      case "not":
-      case "isNull":
-        return containsC11LoweredCast(se.arg);
-      case "compare":
-      case "distinctFrom":
-        return containsC11LoweredCast(se.left) || containsC11LoweredCast(se.right);
-      case "inList":
-        return containsC11LoweredCast(se.arg) || se.list.some(containsC11LoweredCast);
-      case "like":
-        return containsC11LoweredCast(se.arg) || containsC11LoweredCast(se.pattern);
-      case "case":
-        return (
-          se.branches.some(
-            (b) => containsC11LoweredCast(b.when) || containsC11LoweredCast(b.then),
-          ) ||
-          (se.otherwise !== null && containsC11LoweredCast(se.otherwise))
-        );
-      default:
-        return false;
-    }
-  };
-  const normalizeC11Type = (type: PhysicalType): PhysicalType =>
-    type.kind === "decimal" && type.precision === null && type.scale === null
-      ? { kind: "float64" }
-      : type;
-  const normalizeOrderOriginForC11 = (origin: unknown): unknown => {
-    if (origin === null || typeof origin !== "object") return origin;
-    if (Array.isArray(origin)) {
-      const mapped = origin.map(normalizeOrderOriginForC11);
-      return mapped.every((item, i) => item === origin[i]) ? origin : mapped;
-    }
-    if ("op" in origin && typeof (origin as { readonly op?: unknown }).op === "string") {
-      return normalizeForC11OrderCompare(origin as ScalarExpr);
-    }
-    let changed = false;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(origin)) {
-      const next = normalizeOrderOriginForC11(v);
-      if (next !== v) changed = true;
-      out[k] = next;
-    }
-    return changed ? out : origin;
-  };
-  const normalizeForC11OrderCompare = (expr: ScalarExpr): ScalarExpr => {
-    const unfolded = unfoldedScalarExpr(expr);
-    if (unfolded !== expr) return normalizeForC11OrderCompare(unfolded);
-    const origin = orderOriginOf(expr);
-    if (origin !== undefined && typeof origin === "object" && origin !== null && "op" in origin) {
-      return normalizeForC11OrderCompare(origin as ScalarExpr);
-    }
-    const attachMeta = (out: ScalarExpr): ScalarExpr => {
-      const tag = orderCastTagOf(expr);
-      const nextTagInner =
-        tag?.inner === undefined ? undefined : normalizeForC11OrderCompare(tag.inner);
-      const nextOrig = origin === undefined ? undefined : normalizeOrderOriginForC11(origin);
-      if (out === expr && nextTagInner === tag?.inner && nextOrig === origin) return out;
-      const tagged = out === expr ? { ...out } : out;
-      if (tag !== undefined) rememberOrderCastTag(tagged, tag.tag, nextTagInner);
-      if (nextOrig !== undefined) rememberOrderOrigin(tagged, nextOrig);
-      return tagged;
-    };
-    if (expr.op === "cast") {
-      if (isC11LoweredCast(expr)) return normalizeForC11OrderCompare(expr.input);
-      if (
-        expr.implicit === true &&
-        ((expr.type.kind === "decimal" &&
-          expr.type.precision === null &&
-          expr.type.scale === null) ||
-          expr.type.kind === "float64")
-      ) {
-        return normalizeForC11OrderCompare(expr.input);
-      }
-      const input = normalizeForC11OrderCompare(expr.input);
-      return attachMeta(input === expr.input ? expr : { ...expr, input });
-    }
-    switch (expr.op) {
-      case "column": {
-        const type = normalizeC11Type(expr.type);
-        return attachMeta(type === expr.type ? expr : { ...expr, type });
-      }
-      case "call": {
-        const args = expr.args.map(normalizeForC11OrderCompare);
-        const type = normalizeC11Type(expr.type);
-        return attachMeta(
-          type === expr.type && args.every((arg, i) => arg === expr.args[i])
-            ? expr
-            : { ...expr, args, type },
-        );
-      }
-      case "and":
-      case "or": {
-        const args = expr.args.map(normalizeForC11OrderCompare);
-        return attachMeta(args.every((arg, i) => arg === expr.args[i]) ? expr : { ...expr, args });
-      }
-      case "not":
-      case "isNull": {
-        const arg = normalizeForC11OrderCompare(expr.arg);
-        return attachMeta(arg === expr.arg ? expr : { ...expr, arg });
-      }
-      case "compare":
-      case "distinctFrom": {
-        const left = normalizeForC11OrderCompare(expr.left);
-        const right = normalizeForC11OrderCompare(expr.right);
-        return attachMeta(
-          left === expr.left && right === expr.right ? expr : { ...expr, left, right },
-        );
-      }
-      case "inList": {
-        const arg = normalizeForC11OrderCompare(expr.arg);
-        const list = expr.list.map(normalizeForC11OrderCompare);
-        return attachMeta(
-          arg === expr.arg && list.every((item, i) => item === expr.list[i])
-            ? expr
-            : { ...expr, arg, list },
-        );
-      }
-      case "like": {
-        const arg = normalizeForC11OrderCompare(expr.arg);
-        const pattern = normalizeForC11OrderCompare(expr.pattern);
-        return attachMeta(
-          arg === expr.arg && pattern === expr.pattern ? expr : { ...expr, arg, pattern },
-        );
-      }
-      case "case": {
-        let changed = false;
-        const branches = expr.branches.map((b) => {
-          const when = normalizeForC11OrderCompare(b.when);
-          const then = normalizeForC11OrderCompare(b.then);
-          if (when !== b.when || then !== b.then) changed = true;
-          return when === b.when && then === b.then ? b : { when, then };
-        });
-        const otherwise =
-          expr.otherwise === null ? null : normalizeForC11OrderCompare(expr.otherwise);
-        const type = normalizeC11Type(expr.type);
-        if (otherwise !== expr.otherwise || type !== expr.type) changed = true;
-        return attachMeta(changed ? { ...expr, branches, otherwise, type } : expr);
-      }
-      default:
-        return attachMeta(expr);
-    }
-  };
   const compareOrderExprList = (
     exprs: ReadonlyArray<ScalarExpr | undefined>,
     resolver?: (expr: Expression) => unknown,
   ): boolean => {
     const first = exprs[0];
-    if (first === undefined) return false;
-    if (exprs.every((cur) => cur !== undefined && sameOrderExpression(first, cur, resolver))) {
-      return true;
-    }
-    if (!exprs.some((cur) => cur !== undefined && containsC11LoweredCast(cur))) return false;
-    const firstNorm = normalizeForC11OrderCompare(first);
-    return exprs.every(
-      (cur) =>
-        cur !== undefined &&
-        sameOrderExpression(firstNorm, normalizeForC11OrderCompare(cur), resolver),
+    return (
+      first !== undefined &&
+      exprs.every((cur) => cur !== undefined && sameOrderExpression(first, cur, resolver))
     );
   };
   const syntheticDistinctOrderExprs = isSyntheticDistinctSource(block.base)
@@ -1408,7 +1416,7 @@ function lowerBlockBody(
         continue;
       }
       const snap = builder.parameters.snapshot();
-      const preScope = new Grouping([], source, builder).scope(true);
+      const preScope = new Grouping({ groupBy: [], select: [] }, source, builder).scope(true);
       let allSame: boolean;
       try {
         const unstrippedTargets = targetIndices.map((idx) => {
@@ -1417,28 +1425,6 @@ function lowerBlockBody(
           return settle(lowerJsonValue(item.expression, preScope, state), builder.parameters).expr;
         });
         allSame = compareOrderExprList(unstrippedTargets);
-        if (
-          !allSame &&
-          targetIndices.some((idx) => {
-            const item = idx === undefined ? undefined : select[idx];
-            return item !== undefined && hasC11NumericCast(item.expression);
-          })
-        ) {
-          builder.parameters.restore(snap);
-          try {
-            const strippedTargets = targetIndices.map((idx) => {
-              const item = idx === undefined ? undefined : select[idx];
-              if (item === undefined) return undefined;
-              return settle(
-                lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
-                builder.parameters,
-              ).expr;
-            });
-            allSame = compareOrderExprList(strippedTargets);
-          } catch {
-            allSame = false;
-          }
-        }
       } finally {
         builder.parameters.restore(snap);
       }
@@ -1447,7 +1433,7 @@ function lowerBlockBody(
       }
     }
   }
-  const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
+  const grouping = grouped ? new Grouping(block, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
   const groupingSetScope: Scope = {
     ...outputScope,
@@ -1485,7 +1471,7 @@ function lowerBlockBody(
   if (hasDeferredDistinctOrderError(block)) {
     throw new PlanningError(
       "SELECT DISTINCT orders by selected columns or output aliases only",
-      "42601",
+      "42P10",
     );
   }
   const settleItem = (typed: Collated): { readonly unknown: boolean; readonly item: Collated } => {
@@ -1533,6 +1519,7 @@ function lowerBlockBody(
       window: undefined,
     };
     const child = new PlanBuilder(builder.catalog, childState, builder.statistics, builder.costs);
+    child.ctes = builder.ctes;
     for (const [name, wt] of builder.workTables) child.workTables.set(name, wt);
     const boundOuter = new Map<string, { readonly slot: number; readonly typed: Typed }>();
     const slotToOuter = new Map<number, ScalarExpr>();
@@ -1607,7 +1594,12 @@ function lowerBlockBody(
         };
         canonical = origExpr.negated ? { __not: core } : core;
       } else if (origExpr.kind === "condition" && origExpr.right.kind === "subquery") {
-        const left = lowerExpression(origExpr.left, source, childState);
+        // `(a, b) IN (…)` tests a row: its fields are lowered one by one.
+        const tested = (value: Expression) => ({
+          __pendingOuter: lowerExpression(value, source, childState).expr,
+        });
+        const { left } = origExpr;
+        const test = left.kind === "list" ? left.items.map(tested) : tested(left);
         const inner = lowerBlock(origExpr.right.block, child, resolver);
         const q = parseQuantified(origExpr.operator);
         const cmp =
@@ -1627,7 +1619,7 @@ function lowerBlockBody(
           rel: canonicalizeRelForOrder(inner.rel, slotToOuter),
           orderMeta: canonicalizeRelForOrder(inner.orderMeta ?? inner.orderExprs, slotToOuter),
           labels: inner.columns.map((c) => c.label ?? c.name),
-          test: { __pendingOuter: left.expr },
+          test,
           cmp,
           quantifier,
         };
@@ -1664,31 +1656,7 @@ function lowerBlockBody(
     const loweredTargets = targetIndices.map((idx) =>
       idx !== -1 ? ensureSelectLowered(idx)?.expr : undefined,
     );
-    if (compareOrderExprList(loweredTargets, resolveDecorrelated)) return true;
-    const anyC11 = targetIndices.some((idx) => {
-      const item = idx !== -1 ? select[idx] : undefined;
-      return item !== undefined && hasC11NumericCast(item.expression);
-    });
-    if (!anyC11) return false;
-    const snap = builder.parameters.snapshot();
-    const preScope = grouped ? new Grouping([], source, builder).scope(true) : source;
-    let ok: boolean;
-    try {
-      const strippedTargets = targetIndices.map((idx) => {
-        const item = idx !== -1 ? select[idx] : undefined;
-        if (item === undefined) return undefined;
-        return settle(
-          lowerJsonValue(stripC11NumericCasts(item.expression), preScope, state),
-          builder.parameters,
-        ).expr;
-      });
-      ok = compareOrderExprList(strippedTargets, resolveDecorrelated);
-    } catch {
-      ok = false;
-    } finally {
-      builder.parameters.restore(snap);
-    }
-    return ok;
+    return compareOrderExprList(loweredTargets, resolveDecorrelated);
   };
   for (const entry of block.orderBy) {
     const expression = entry.expression;
@@ -1740,11 +1708,8 @@ function lowerBlockBody(
     }
     let collation: string | null;
     if (position === -1) {
-      const typed = settle(
-        lowerExpression(expression, outputScope, state),
-        builder.parameters,
-      ) as Collated;
-      collation = typed.collation ?? null;
+      const typed = settle(lowerExpression(expression, outputScope, state), builder.parameters);
+      collation = sortCollation(typed);
       const identity = encodeQueryIdentity(expression);
       const existing = select.findIndex(
         (item) => encodeQueryIdentity(item.expression) === identity,
@@ -1767,7 +1732,8 @@ function lowerBlockBody(
         hidden.push(typed);
       }
     } else {
-      collation = items[position]?.collation ?? null;
+      const item = items[position];
+      collation = item === undefined ? null : sortCollation(item);
       // If this ORDER BY entry targets a synthetic minted `order` hidden item whose lowered
       // expression matches an earlier visible select item (e.g. `SELECT id ... ORDER BY id::int`),
       // reuse the visible select item so the redundant minted `order` column can be pruned.
@@ -1780,8 +1746,8 @@ function lowerBlockBody(
           const lowered = items[i];
           if (
             lowered !== undefined &&
-            (lowered.collation ?? null) === collation &&
-            sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated)
+            sameOrderExpression(lowered.expr, curExpr, resolveDecorrelated) &&
+            sortCollation(lowered) === collation
           ) {
             position = i;
             break;
@@ -1845,13 +1811,12 @@ function lowerBlockBody(
     if (resolved === undefined) throw new PlanningError("select item vanished", "XX000");
     return resolved;
   });
-  // Unknown-typed constants and parameters a set operation still resolves.
+  // Unknown-typed constants and parameters a set operation or an INSERT's columns still resolve.
+  // Sorting by a constant settles it as text (PostgreSQL's addTargetToSortList).
   const pending = keptIndices.map((index) => {
     const typed = raw[index];
-    return typed !== undefined &&
-      (typed.pending?.kind === "null" || typed.pending?.kind === "text" || unknown[index] === true)
-      ? typed
-      : undefined;
+    const kind = usedOrderPositions.has(index) ? undefined : typed?.pending?.kind;
+    return kind === "null" || kind === "text" || unknown[index] === true ? typed : undefined;
   });
 
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
@@ -1969,7 +1934,7 @@ function lowerBlockBody(
     big: item.big,
     ...(item.varchar ? { varchar: true as const } : {}),
     ...(item.record ? { record: true as const } : {}),
-    ...(item.collation === undefined ? {} : { collation: item.collation }),
+    ...collationFields(collatingOf(item)),
   }));
   current = {
     rel: {

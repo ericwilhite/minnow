@@ -10,7 +10,7 @@ export interface ReplayColumnMapping<S = unknown> {
   readonly indexPositions: Int32Array;
   /** The caller's per-version step descriptors (write/engine.ts `#replayStepTables`), or null
    * until it builds them. Charged with the entry (`stepBytes`) and dropped with it, so they live
-   * no longer than their charge: a catalog change, pressure or close (#70 round 16 review, P2). */
+   * no longer than their charge: a catalog change, pressure or close. */
   steps: S | null;
 }
 interface Entry<S> extends ReplayColumnMapping<S> {
@@ -32,7 +32,7 @@ const BASE = 256;
  * positions map and the invalid-index set, five step tables with their closures and the table
  * copy they share, and the coarse table's arrays (write/step-charge.ts `coarseTable`). V8 (Node 26)
  * retains about 2.3 KiB of objects for a one-column table and 30 bytes a column more
- * (testing/replay-marks-heap.test.ts; #70 round 17 gate, P3-2: a 2,048-byte base left one to four
+ * (testing/replay-marks-heap.test.ts; a 2,048-byte base left one to four
  * columns up to 300 bytes short).
  */
 export function stepBytes(def: TableDef): number {

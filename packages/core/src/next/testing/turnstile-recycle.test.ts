@@ -1,5 +1,5 @@
 /**
- * The writer turnstile after a log recycle (#77 r3 review P1, the reviewer's test).
+ * The writer turnstile after a log recycle.
  *
  * Law (governor.ts `turnstile` doc; memory/README.md "Admission order (R*)"): the turnstile opens
  * "when the writer goes idle and the request still cannot be served (the writer's turns are not
@@ -90,10 +90,9 @@ it("a recycle that held the slot last: the idle writer must not keep a new write
 });
 
 it("a writer cancelled at the turnstile under a caller's stopping listener ends at once", async () => {
-  // #84 round 8 review, P3: the turnstile listens on the caller's owned signal
-  // (next/signals.ts `ownedSignal`), not on the caller's signal itself, as main did. A caller's
-  // listener added first that stops the abort event's propagation then cannot keep a cancelled
-  // writer at the closed turnstile (main: it stayed there, `turnstileWaiters` 1).
+  // The turnstile listens on the caller's owned signal (next/signals.ts `ownedSignal`), not on
+  // the caller's signal itself, so an earlier listener that stops propagation cannot keep a
+  // cancelled writer at the closed turnstile.
   const governor = new Governor(64 * MiB);
   const h = new Harness("strict", "memory");
   Object.defineProperty(h, "governor", { value: governor });

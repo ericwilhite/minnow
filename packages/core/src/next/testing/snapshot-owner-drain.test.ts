@@ -36,6 +36,9 @@ for (const seed of seedsFor("next-snapshot-owner-drain", [0xb2f1, 0xb2f2]))
               const archive = await from.exportSnapshot();
               await into.query("CREATE TABLE t (v INT)");
               await into.query("INSERT INTO t VALUES ($1)", [-value]);
+              // More than one chunk, so the export is still running once its reader has the first.
+              await into.query("CREATE TABLE pad (s TEXT)");
+              await into.query("INSERT INTO pad VALUES ($1)", ["x".repeat(1 << 20)]);
               const operations = target.current.engine.snapshots;
               if (operations === undefined) throw new Error("Missing native snapshot operations");
               const nativeExport = operations.export.bind(operations),

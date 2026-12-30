@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, SORT_PROGRESS_LOANS_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import {
@@ -20,13 +21,6 @@ import {
 import { drive, type Operator } from "./pipeline.js";
 import { SortOperator, GroupTopKOperator, sortMinimumBytes } from "./sort.js";
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 const reach = createReach("sort legacy progress", SORT_PROGRESS_LOANS_REACH);
 let pg: PGlite;
 beforeAll(async () => {

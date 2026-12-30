@@ -102,18 +102,24 @@ it("checks equality capabilities even under LIMIT 0", async () => {
     name: "PlanningError",
     sqlState: "42883",
   });
-  for (const sql of [
-    "SELECT 'a'::char(3) AS v EXCEPT SELECT 'a '::char(3)",
-    "SELECT NULL::jsonb AS v EXCEPT SELECT NULL::jsonb",
-  ]) {
-    expect((await pg.query(sql)).rows).toBeDefined();
+  const padded = "SELECT 'a'::char(3) AS v EXCEPT SELECT 'a '::char(3)";
+  expect((await pg.query(padded)).rows).toBeDefined();
+  for (const sql of [padded, `SELECT * FROM (${padded}) q LIMIT 0`])
     await expect(core.execute(sql), sql).rejects.toMatchObject({
       name: "UnsupportedPlanError",
       sqlState: "0A000",
     });
-    await expect(core.execute(`SELECT * FROM (${sql}) q LIMIT 0`)).rejects.toMatchObject({
-      name: "UnsupportedPlanError",
-      sqlState: "0A000",
-    });
+  // JSONB and arrays have an equality.
+  for (const [left, right] of [
+    ["NULL::jsonb", "NULL::jsonb"],
+    [`'{"a": 1.0, "b": 2}'::jsonb`, `'{"b": 2, "a": 1}'::jsonb`],
+    ["'1.50'::jsonb", "'\"1.5\"'::jsonb"],
+    ["ARRAY[1.50]", "ARRAY[1.5]"],
+    ["ARRAY[1, NULL]", "ARRAY[1]"],
+  ]) {
+    const sql = `SELECT count(*)::text AS n, max(v::text) AS v FROM (SELECT ${left ?? ""} AS v EXCEPT SELECT ${right ?? ""}) q`;
+    const result = await core.execute(sql);
+    if (!("batches" in result)) throw new Error("Expected rows");
+    expect(oracleRows(result), sql).toEqual((await pg.query(sql)).rows);
   }
 });

@@ -22,7 +22,7 @@ export interface RowDetailDeps {
 }
 
 /** The value written out in full — JSON re-indented where it parses, dates as instants. */
-export function detailText(value: QueryValue): string {
+function detailText(value: QueryValue): string {
   const raw: unknown = value;
   if (raw === null || raw === undefined) return "NULL";
   if (raw instanceof Date)

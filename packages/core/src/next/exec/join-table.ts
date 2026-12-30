@@ -1,7 +1,7 @@
 /**
- * The hash join's table over the rows of a `ColumnStore` (track B7).
+ * The hash join's table over the rows of a `ColumnStore`.
  *
- * ## Shapes (chosen at build from the exact build size, design-joins-agg-spill.md "Tables")
+ * ## Shapes (chosen at build from the exact build size)
  * - **Direct**: one integer key column (or a null-free double column of certified safe integers)
  *   whose values span at most
  *   `max(1,024, 4 × rows)` (and ≤ 2^26) values: `heads[key − min]`. No hashing, one read.
@@ -242,6 +242,8 @@ function insertDirectI32Linked(
 }
 /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
 
+const EMPTY_SLOT_SCRATCH = new Int32Array(0);
+
 export class JoinTable {
   readonly kind: "direct" | "words" | "bytes";
   readonly rows: number;
@@ -297,6 +299,7 @@ export class JoinTable {
   #resumeSlot = -1;
   #resumeMatchedHead = 0;
   #syncMatched = 0;
+  /** First slots of the keys being inserted. Lookups keep theirs in the heads they fill. */
   readonly #slotScratch: Int32Array;
 
   private constructor(
@@ -307,6 +310,7 @@ export class JoinTable {
     level: number,
     charge: ByteCharge,
     scratchRows: number,
+    slotScratch?: Int32Array,
   ) {
     this.kind = kind;
     this.rows = store.rows;
@@ -315,7 +319,14 @@ export class JoinTable {
     this.#layout = layout;
     this.#level = level;
     this.#charge = charge;
-    this.#slotScratch = new Int32Array(scratchRows);
+    this.#slotScratch =
+      kind === "direct"
+        ? EMPTY_SLOT_SCRATCH
+        : slotScratch !== undefined && slotScratch.length >= scratchRows
+          ? slotScratch
+          : scratchRows === 0
+            ? EMPTY_SLOT_SCRATCH
+            : new Int32Array(scratchRows);
   }
 
   #allocate(bytes: number): boolean {
@@ -352,6 +363,7 @@ export class JoinTable {
       readonly direct?: boolean;
       readonly existenceOnly?: boolean;
       readonly countOnly?: boolean;
+      readonly slotScratch?: Int32Array;
     } = {},
   ): JoinTable | null {
     return runToEnd(
@@ -369,7 +381,7 @@ export class JoinTable {
   }
 
   /**
-   * `build` as a sliced job (R23.2): it yields when `slice` is due, checked after each store
+   * `build` as a sliced job: it yields when `slice` is due, checked after each store
    * chunk (2,048 rows) of the key scan and the inserts. `scratch` is the operator's.
    */
   static *buildJob(
@@ -384,6 +396,7 @@ export class JoinTable {
       readonly direct?: boolean;
       readonly existenceOnly?: boolean;
       readonly countOnly?: boolean;
+      readonly slotScratch?: Int32Array;
     } = {},
     /** The key-byte budget (tests pass one to read the work per step). */
     work: KeyWork = new KeyWork(),
@@ -403,7 +416,16 @@ export class JoinTable {
       if (direct !== undefined) return direct;
     }
     const kind = layout.family === "words" ? "words" : "bytes";
-    const table = new JoinTable(kind, store, keyColumns, layout, level, charge, scratch.capacity);
+    const table = new JoinTable(
+      kind,
+      store,
+      keyColumns,
+      layout,
+      level,
+      charge,
+      scratch.capacity,
+      options.slotScratch,
+    );
     let capacity = 2;
     while (capacity * MAX_LOAD < Math.max(1, rows)) capacity *= 2;
     const shortOnly =
@@ -735,14 +757,14 @@ export class JoinTable {
     }
     // Steps of at most KEY_STEP_BYTES of key work: each row's key is hashed (or encoded) once,
     // and an insert may compare it once with an equal key, so a step is half the budget in key
-    // bytes (review B7-p2c-1 #3).
+    // bytes.
     for (let k = startChunk; k < store.chunkCount; k++) {
       const count = Math.min(store.chunkRows, store.rows - k * store.chunkRows);
       const keys = chunkKeys(store, this.#keyColumns, k);
       const bytesKeys = this.#layout.family !== "words";
       for (let from = 0; from < count;) {
         // Encoding goes by steps of key bytes; hashing and comparing spend the work budget byte
-        // by byte, resumable within a key and a collision chain (review B7-p2c-2).
+        // by byte, resumable within a key and a collision chain.
         const m =
           this.#layout.family === "raw"
             ? count - from
@@ -1581,7 +1603,8 @@ export class JoinTable {
     const stride = this.#stride;
     const level = this.#level;
     const hashes = scratch.hashes;
-    const starts = this.#slotScratch;
+    // The first slots go where the heads will: row k's slot is read before its head is written.
+    const starts = heads;
     const precomputed = this.#touch || level !== 0;
     if (precomputed) {
       for (let k = 0; k < count; k++)
@@ -1590,7 +1613,7 @@ export class JoinTable {
         // Touch every first slot before comparing: the misses overlap instead of serialising.
         let sink = 0;
         for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
-        if (sink === 0x7fff_ffff) heads[0] = 0;
+        if (sink === 0x7fff_ffff) starts[0] = starts[0] ?? 0;
       }
     }
     if (this.kind === "words") {
@@ -1768,7 +1791,8 @@ export class JoinTable {
     const rawOffsets = this.#rawOffsets;
     const rawBytes = this.#rawBytes;
     const rawViews = this.#rawViews;
-    const starts = this.#slotScratch;
+    // As in `lookup`: a row's first slot is read before its head replaces it.
+    const starts = heads;
     const useTouch =
       this.#touch && startK === 0 && startSlot < 0 && count >= 64 && count <= starts.length;
     if (useTouch && !shortOnly) {
@@ -1780,7 +1804,7 @@ export class JoinTable {
       }
       let sink = 0;
       for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
-      if (sink === 0x7fff_ffff) heads[0] = 0;
+      if (sink === 0x7fff_ffff) starts[0] = starts[0] ?? 0;
     }
 
     let matched = 0;
@@ -1819,7 +1843,7 @@ export class JoinTable {
               }
             }
           }
-          if (sink === 0x7fff_ffff) heads[wStart] = 0;
+          if (sink === 0x7fff_ffff) starts[wStart] = starts[wStart] ?? 0;
         }
         for (let k = wStart; k < wEnd; k++) {
           let head = 0;

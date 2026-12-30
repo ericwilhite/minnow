@@ -2,8 +2,6 @@
 import fixtureData from "./executor-catalogue.json" with { type: "json" };
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { encodeValue } from "../../testing/differential-harness.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { PlanningError } from "../lower/errors.js";
@@ -11,9 +9,7 @@ import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 import { assertCatalogueOrder, catalogueOrderColumns } from "./catalogue-order.js";
 import { createExecutor } from "../exec/create.js";
-import { AggregateOperator } from "../exec/agg/aggregate.js";
 import * as aggregateStates from "../exec/agg/states.js";
-import type { Batch } from "../vector/vector.js";
 import { createReach } from "../../testing/reach.js";
 import {
   CATALOGUE_REFUSALS,
@@ -21,8 +17,6 @@ import {
   CATALOGUE_REFUSAL_REASONS,
   ROUND_OVERLOAD_AUTHORITY,
   type CatalogueRefusal,
-  CATALOGUE_CURRENT_AUTHORITY,
-  queryAuthorityValue,
 } from "./divergences.js";
 
 interface Table {
@@ -73,58 +67,24 @@ const canonical = (rows: ReadonlyArray<Record<string, unknown>>) =>
 for (const [dataset, packed] of [
   ["wide", false],
   ["wide", true],
-  ["wide", undefined],
   ["retail", false],
   ["star", false],
 ] as const)
-  it(`executes the ${dataset} catalogue through actual storage and records unsupported planning${packed === undefined ? " (default numeric record)" : packed ? " (packed wide state)" : ""}`, async () => {
+  it(`executes the ${dataset} catalogue through actual storage and records unsupported planning${packed ? " (dictionary MIN/MAX)" : ""}`, async () => {
     const core = await new StorageCore(32).open();
-    const enabled = packed !== false;
-    const executor = createExecutor(
-      packed === undefined
-        ? {}
-        : {
-            typedLayout: false,
-            packedAverages: packed,
-            packedIntegers: packed,
-            batchDictionaryMinMax: packed,
-          },
-    );
+    const enabled = packed;
+    const executor = createExecutor({ batchDictionaryMinMax: packed });
     core.executor.prepare = executor.prepare.bind(executor);
     const reach = enabled
       ? createReach("packed SQL catalogue", [
           "write path",
           "lowered",
-          ...(packed === undefined
-            ? ["typed numeric record"]
-            : ["packed float AVG", "packed integers"]),
           "dictionary MIN/MAX configured",
           "all PG columns",
-          "current engine",
-          ...(packed === undefined ? ["default"] : []),
         ])
       : null;
     reach?.beginHistory();
-    if (packed === undefined) reach?.reach("default");
-    let activeQuery = "";
     const accumulatorSpy = enabled ? vi.spyOn(aggregateStates, "accumulatorFor") : null;
-    const packedRows = new Map<string, { average: number; integer: number; layout: number }>();
-    // Explicit receiver below; do not bind this method to the prototype.
-    const originalPush = AggregateOperator.prototype.push; // eslint-disable-line @typescript-eslint/unbound-method
-    const spy = enabled
-      ? vi.spyOn(AggregateOperator.prototype, "push").mockImplementation(function (
-          this: AggregateOperator,
-          batch: Batch,
-        ) {
-          const result = originalPush.call(this, batch);
-          packedRows.set(activeQuery, {
-            average: this.packedAverageRows,
-            integer: this.packedIntegerRows,
-            layout: this.typedLayoutRows,
-          });
-          return result;
-        })
-      : null;
     // PGlite's default timestamp-without-zone parser constructs a host-local Date. The new
     // core's fixed session timezone is UTC; adapt the wire representation without shifting SQL
     // wall-clock fields, and keep DATE as PostgreSQL's text instead of a host-local midnight.
@@ -140,17 +100,12 @@ for (const [dataset, packed] of [
     });
     await pg.waitReady;
     await pg.exec("SET TIME ZONE 'UTC'");
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
     const compiled: string[] = [],
       refused: Array<{ id: string } & CatalogueRefusal> = [];
     try {
       for (const table of FIXTURE.datasets[dataset] ?? []) {
         await core.execute(table.ddl);
         await pg.exec(table.ddl);
-        await current.execute(table.ddl);
         if (table.rows.length === 0) continue;
         const def = core.harness.path.catalog.tableByName(table.name);
         if (def === undefined) throw new Error("missing fixture table");
@@ -165,7 +120,6 @@ for (const [dataset, packed] of [
           ),
         );
         await core.writeBatch("insertBatch", table.name, rows);
-        await current.insertBatch(table.name, rows);
         const names = def.columns.map((column) => column.name);
         const params: unknown[] = [];
         const tuples = table.rows.map(
@@ -223,7 +177,6 @@ for (const [dataset, packed] of [
       for (const query of FIXTURE.queries.filter((query) => query.dataset === dataset)) {
         const original = originalRoundSQL(query.id, query.sql);
         if (original !== null) {
-          // Record the retained legacy extension without crediting it as a PG-valid cell.
           await expect(
             pg.query(original),
             `${query.id}: ${ROUND_OVERLOAD_AUTHORITY}`,
@@ -231,22 +184,17 @@ for (const [dataset, packed] of [
           expect(() => core.prepare(original), query.id).toThrow(
             expect.objectContaining({ sqlState: "42883" }),
           );
-          expect((await current.query(original)).rows, query.id).toBeDefined();
         }
         const originalJson = originalJsonSQL(query.id, query.sql);
         if (originalJson !== null) {
           await expect(pg.query(originalJson), query.id).rejects.toMatchObject({ code: "42725" });
           const authority = await pg.query(query.sql);
           expect(authority.rows, query.id).toEqual([{ width: "30" }]);
-          expect((await current.query(query.sql)).rows, query.id).toEqual(authority.rows);
         }
-        activeQuery = query.id;
         accumulatorSpy?.mockClear();
         const expectedRefusal = CATALOGUE_REFUSALS[query.id];
-        let prepared: ReturnType<StorageCore["prepare"]>;
         let result: Awaited<ReturnType<StorageCore["execute"]>>;
         try {
-          prepared = core.prepare(query.sql);
           result = await core.execute(query.sql);
         } catch (error) {
           let actual: CatalogueRefusal;
@@ -284,22 +232,20 @@ for (const [dataset, packed] of [
         const expected = await pg.query<Record<string, unknown>>(
           CATALOGUE_QUERY_AUTHORITY[query.id] ?? query.sql,
         );
-        const pgRows = expected.rows.map((row) =>
-          Object.fromEntries(
-            Object.entries(row).map(([name, value], column) => [
-              name,
-              queryAuthorityValue(
-                prepared.plan,
-                column,
+        const numbersForSafeBigints = (rows: Array<Record<string, unknown>>) =>
+          rows.map((row) =>
+            Object.fromEntries(
+              Object.entries(row).map(([name, value]) => [
+                name,
                 typeof value === "bigint" &&
-                  value >= BigInt(Number.MIN_SAFE_INTEGER) &&
-                  value <= BigInt(Number.MAX_SAFE_INTEGER)
+                value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+                value <= BigInt(Number.MAX_SAFE_INTEGER)
                   ? Number(value)
                   : value,
-              ),
-            ]),
-          ),
-        );
+              ]),
+            ),
+          );
+        const pgRows = numbersForSafeBigints(expected.rows);
         const actual = oracleRows(result);
         assertCatalogueOrder(
           query.sql,
@@ -318,48 +264,8 @@ for (const [dataset, packed] of [
             `${query.id} row ${String(index)}, column ${String(cell)} (${String(result.columns[cell]?.name)}): next=${String(av[cell])} PG=${String(bv[cell])}; counts ${String(a.length)}/${String(b.length)}`,
           );
         }
-        const witnessSQL = CATALOGUE_CURRENT_AUTHORITY[query.id];
-        if (query.id === "guide-7" || query.id === "guide-8") {
-          const nullFree = (value: unknown): boolean =>
-            value !== null && (typeof value !== "object" || Object.values(value).every(nullFree));
-          for (const row of pgRows)
-            for (const [index, value] of Object.values(row).entries())
-              if (prepared.columns[index]?.type.kind === "json")
-                expect(
-                  typeof value === "string" && nullFree(JSON.parse(value)),
-                  "legacy compact-text witness must not remove NULL members",
-                ).toBe(true);
-        }
-        const legacyExpected =
-          witnessSQL === undefined
-            ? pgRows
-            : (await pg.query<Record<string, unknown>>(witnessSQL)).rows;
-        const legacy = await current.query(query.sql);
-        assertCatalogueOrder(query.sql, legacy.columns, legacy.rows, legacyExpected);
-        expect(
-          canonical(legacy.rows),
-          `${query.id} against independent PostgreSQL${witnessSQL === undefined ? "" : " R21 witness"}`,
-        ).toEqual(canonical(legacyExpected));
         if (enabled && query.id === "agg_3dims_20aggs") {
           reach?.reach("lowered");
-          const rows = packedRows.get(query.id);
-          if (packed === undefined) {
-            expect(
-              rows?.layout ?? 0,
-              "eligible SQL must execute the default numeric record",
-            ).toBeGreaterThan(0);
-            expect(rows?.average ?? 0).toBe(0);
-            expect(rows?.integer ?? 0).toBe(0);
-            reach?.reach("typed numeric record");
-          } else {
-            expect(rows?.average ?? 0, "eligible SQL must execute packed AVG").toBeGreaterThan(0);
-            expect(
-              rows?.integer ?? 0,
-              "eligible SQL must execute packed integer state",
-            ).toBeGreaterThan(0);
-            reach?.reach("packed float AVG");
-            reach?.reach("packed integers");
-          }
           expect(
             accumulatorSpy?.mock.calls.some(
               ([fn, , input, , options]) =>
@@ -369,7 +275,6 @@ for (const [dataset, packed] of [
           ).toBe(true);
           reach?.reach("dictionary MIN/MAX configured");
           reach?.reach("all PG columns");
-          reach?.reach("current engine");
         }
         compiled.push(query.id);
       }
@@ -405,9 +310,7 @@ for (const [dataset, packed] of [
         }),
       );
     } finally {
-      spy?.mockRestore();
       accumulatorSpy?.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
     }

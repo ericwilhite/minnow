@@ -1,5 +1,5 @@
 /**
- * Generated key reads over one table's memtable chunks and stored groups (#82 review, P3): how
+ * Generated key reads over one table's memtable chunks and stored groups: how
  * many keys, where they lie (one chunk, two chunks, either side of a chunk boundary, a stored
  * group, missing), how many sources read the table (one IN list, or a UNION ALL of one source a
  * key), and whether the memtable publishes between the read's sizing and its execution.
@@ -9,12 +9,10 @@
  * - a row's chunk is retained up front only when the table's one source selects rows of one
  *   memtable chunk: then a publication during the read lends that chunk, and otherwise lends
  *   nothing (a retained chunk read by another source, or one that does not cover every selected
- *   row, would be read uncovered: #82 review, P1);
+ *   row, would be read uncovered);
  * - a recipe for a row builds at most its own segment's wrapper, and a stored key's builds none
- *   (#82 review, P1: 512 wrappers). Since round 5 the wrappers are the view's, built one at a
- *   time as reads use them (write/view.ts `segmentAt`), and a recipe charges what main charged for
- *   its retention: the lead's ruling on #82 round 4 (no read may need a higher cap than on main;
- *   build only the wrappers a read uses), which replaced round 3's "charged before built" check;
+ *   (wrappers are the view's, built one at a time as reads use them in write/view.ts `segmentAt`,
+ *   building only the wrappers a read uses);
  * - once the query ends nothing stays lent, and the owner's close leaves nothing charged.
  */
 import fc from "fast-check";
@@ -150,8 +148,8 @@ async function runCase(c: Case, reach: ReturnType<typeof createReach>): Promise<
       c.form === "in"
         ? `SELECT id, v FROM t WHERE id IN (${ids.join(", ")})`
         : ids.map((id) => `SELECT id, v FROM t WHERE id = ${String(id)}`).join(" UNION ALL ");
-    // The wrappers each point recipe's prepare call builds, one at a time or as a list (#82 round
-    // 3 review, P3: the largest single list hid two builds of one wrapper each).
+    // The wrappers each point recipe's prepare call builds, one at a time or as a list
+    // (checking per call so two builds of one wrapper each are not hidden).
     let call: { start: number; built: number; prepaid: number } | null = null;
     const funds: number[] = [];
     const seen = new WeakSet();
@@ -175,7 +173,7 @@ async function runCase(c: Case, reach: ReturnType<typeof createReach>): Promise<
       try {
         const recipe = prepare.call(this, options);
         // A funded point recipe charges at least the governor's object floor and its measured
-        // state per column (#82 round 5 review, P3: a 1 B charge passed every check here).
+        // state per column (rejecting a 1 B charge).
         if (recipe !== null && call !== null) {
           const funded = (budget?.allocated ?? 0) - call.start;
           expect(funded, "a point recipe's charge").toBeGreaterThanOrEqual(
@@ -224,8 +222,8 @@ async function runCase(c: Case, reach: ReturnType<typeof createReach>): Promise<
     if (c.spread === "twoChunks" || c.spread === "boundary") reach.reach("several chunks");
     if (c.spread === "stored" || c.spread === "mixed") reach.reach("stored key");
     if (c.spread === "missing") reach.reach("missing key");
-    // A point recipe builds its own memtable's wrapper, never the table's list (#82 round 2
-    // review: 2,049 wrappers beside 2,048 stored groups refused a read main served).
+    // A point recipe builds its own memtable's wrapper, never the table's whole list
+    // (2,049 wrappers beside 2,048 stored groups would refuse a fitting read).
     expect(wrappers.largest, "wrappers one point recipe's prepare call built").toBeLessThanOrEqual(
       1,
     );
@@ -256,7 +254,7 @@ for (const seed of seedsFor("next-retained-key-read", [0x8201, 0x8202]))
         numRuns: 24,
         endOnFailure: true,
         examples: [
-          // The review's pairs: two keys sharing a noninitial chunk, and either side of a boundary.
+          // Pinned pairs: two keys sharing a noninitial chunk, and either side of a boundary.
           [
             {
               stored: false,

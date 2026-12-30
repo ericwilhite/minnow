@@ -1,6 +1,6 @@
 /**
- * A replayed step's text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED, #123 r2 Opus gate
- * P2-1): a table of four text columns and no index, one short row, then 2,047 rows of 4,000-byte
+ * A replayed step's text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED):
+ * a table of four text columns and no index, one short row, then 2,047 rows of 4,000-byte
  * values with every fifth value NULL in each column (not a dense append), so the second commit's
  * step goes into the live chunk value by value. `Memtable.append` fills the step's columns one after
  * another; its exact charge summed each column's arena at its own peak, replaced half included:
@@ -72,8 +72,8 @@ it("charges a replayed step's live text columns one after another", async () => 
     watch.opened();
     const steps = watch.steps.filter((s) => !s.read && s.exact > 1 << 20);
     // The commit's decoded columns' hold, then its rows' step into the live chunk (four text
-    // arenas of 8 MiB, the last value by value).
-    expect(steps.at(-1)?.used).toBeGreaterThan(32 * 2 ** 20);
+    // arenas of 8 MiB = 32 MiB; bulk flat validity append avoids the extra replaced-half peak).
+    expect(steps.at(-1)?.used).toBeGreaterThanOrEqual(32 * 2 ** 20);
     for (const s of steps) {
       expect(s.used, "within its exact charge").toBeLessThanOrEqual(s.exact);
       expect(s.exact, "the step law on crash replay").toBeLessThanOrEqual(s.used + 64 * 1024);

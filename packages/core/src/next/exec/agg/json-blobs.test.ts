@@ -8,7 +8,6 @@ import { MemorySpillService } from "../../spill/memory-spill.js";
 import { Charge, Pool, SpillIo } from "../spill-pool.js";
 import { PageWriter, SpillFiles } from "../spill-pages.js";
 import { Slice } from "../slices.js";
-import { JsonBlobs } from "./json-blobs.js";
 import { JsonStream } from "./json-stream.js";
 import { yieldTask } from "../pipeline.js";
 
@@ -45,8 +44,7 @@ it.each(seedsFor("next-json-blob-chains", [0xb704, 0xb705]))(
           const io = new SpillIo(pool, files, pages, { grant, queryId: 1, signal }, () =>
             signal.throwIfAborted(),
           );
-          const log = new JsonBlobs(io, spill),
-            writer = new JsonStream(log, new Slice(4), () => signal.throwIfAborted());
+          const writer = new JsonStream(io, spill, new Slice(4), () => signal.throwIfAborted());
           const bytes = Uint8Array.from(
             { length },
             (_, i) => (Math.floor(i / 65536) + i * step) % 256,
@@ -59,7 +57,7 @@ it.each(seedsFor("next-json-blob-chains", [0xb704, 0xb705]))(
             expect(spill.bytesInUse).toBeGreaterThan(length);
             const result = new Uint8Array(length);
             let at = 0;
-            await log.read(saved, async (part) => {
+            await writer.read(saved, async (part) => {
               result.set(part, at);
               at += part.length;
             });
@@ -67,8 +65,7 @@ it.each(seedsFor("next-json-blob-chains", [0xb704, 0xb705]))(
             reach.reach("forward byte order");
             expect(at).toBe(length);
           } finally {
-            writer.close();
-            await log.close();
+            await writer.close();
             await files.closeAll();
             pages.close();
             pool.close();
@@ -110,8 +107,7 @@ it.each(seedsFor("next-json-blob-lifetime", [0xb712, 0xb713]))(
           const io = new SpillIo(pool, files, pages, { grant, queryId: 1, signal }, () =>
               signal.throwIfAborted(),
             ),
-            log = new JsonBlobs(io, spill),
-            writer = new JsonStream(log, new Slice(4), () => signal.throwIfAborted());
+            writer = new JsonStream(io, spill, new Slice(4), () => signal.throwIfAborted());
           const bytes = Uint8Array.from({ length }, (_, i) => i % 251);
           let enter!: () => void, release!: () => void;
           const entered = new Promise<void>((resolve) => {
@@ -124,11 +120,10 @@ it.each(seedsFor("next-json-blob-lifetime", [0xb712, 0xb713]))(
           try {
             await writer.run(writer.copy(bytes));
             const saved = await writer.finish();
-            writer.close();
             const failure = new Error("injected visitor failure");
             let seen = 0,
               first = true;
-            reading = log.read(saved, async (part) => {
+            reading = writer.read(saved, async (part) => {
               if (first) {
                 first = false;
                 const snapshot = part.slice();
@@ -144,7 +139,7 @@ it.each(seedsFor("next-json-blob-lifetime", [0xb712, 0xb713]))(
             await entered;
             reach.reach("pending visitor");
             let closed = false;
-            closing = log.close().then(() => {
+            closing = writer.close().then(() => {
               closed = true;
             });
             await yieldTask();
@@ -165,8 +160,7 @@ it.each(seedsFor("next-json-blob-lifetime", [0xb712, 0xb713]))(
             release();
             await reading?.catch(() => undefined);
             await closing?.catch(() => undefined);
-            writer.close();
-            await log.close();
+            await writer.close();
             await files.closeAll();
             pages.close();
             pool.close();

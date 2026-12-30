@@ -28,8 +28,13 @@
  */
 import { DURABLE_FORMATS, DurableFormatError } from "../durable-format.js";
 import { SpaceFailedError } from "../storage-errors.js";
-import { isLegacyIndexedDb, LegacyDataError, refuseLegacyIndexedDb } from "./legacy-data.js";
-import { StoreQuotaError } from "./contract.js";
+import {
+  isLegacyIndexedDb,
+  LegacyDataError,
+  probeIndexedDb,
+  refuseLegacyIndexedDb,
+} from "./legacy-data.js";
+import { StoreCorruptionError, StoreQuotaError } from "./contract.js";
 
 export type IdbKey = number | string;
 
@@ -63,8 +68,10 @@ export interface IdbStoreLike {
 
 export interface IdbTransactionLike {
   store(name: string): IdbStoreLike;
-  /** Aborts: the transaction's promise rejects with `reason`. */
+  /** Aborts: the transaction's promise rejects with `reason`, and no callback runs any more. */
   abort(reason: Error): void;
+  /** Calls `heard` whenever one of its requests, issued from now on, ends: it is alive. */
+  onProgress?(heard: () => void): void;
 }
 
 export interface IdbDatabaseLike {
@@ -90,6 +97,63 @@ export const IDB_STORES = [
 ] as const;
 export const IDB_VERSION = DURABLE_FORMATS.indexedDb.version;
 
+/**
+ * What an IndexedDB database's object stores say it is: `native` (exactly the 1.0 stores),
+ * `legacy` (the 0.x `catalog`/`manifests`/`blocks` stores), `empty` (no stores), or `unknown`
+ * (anything else: another application's database, or a partial or extended layout).
+ */
+export type IdbLayout = "native" | "legacy" | "empty" | "unknown";
+
+export function idbLayout(stores: readonly string[]): IdbLayout {
+  if (stores.length === 0) return "empty";
+  if (isLegacyIndexedDb(stores)) return "legacy";
+  if (stores.length === IDB_STORES.length && IDB_STORES.every((store) => stores.includes(store)))
+    return "native";
+  return "unknown";
+}
+
+/**
+ * The IndexedDB database `name` of a 1.0 store, or null when there is none. `published`: it has a
+ * root, so it holds a database. A creation that ended before its first root holds none.
+ */
+export function inspectIndexedDb(
+  factory: IDBFactory,
+  name: string,
+): Promise<{ readonly stores: readonly string[]; readonly published: boolean } | null> {
+  return probeIndexedDb(factory, name, async (database) => {
+    const stores = Array.from(database.objectStoreNames as ArrayLike<string>);
+    if (!stores.includes("roots")) return { stores, published: false };
+    const roots = await new Promise<number>((resolve, reject) => {
+      const tx = database.transaction("roots", "readonly");
+      const count = tx.objectStore("roots").count();
+      count.onsuccess = () => {
+        resolve(count.result);
+      };
+      tx.onabort = () => {
+        reject(tx.error ?? new Error(`Cannot inspect IndexedDB ${name}`));
+      };
+    });
+    return { stores, published: roots > 0 };
+  });
+}
+
+/**
+ * The typed refusal for a database whose layout is not this build's to `open` or `delete`, or
+ * null. A 0.x layout is `LegacyDataError`; an unknown layout is `StoreCorruptionError`. Deleting
+ * an empty database is allowed (it holds nothing); opening one is not, because a fresh native
+ * database is created at version 0, never adopted.
+ */
+export function indexedDbLayoutRefusal(
+  name: string,
+  layout: IdbLayout,
+  purpose: "open" | "delete",
+): Error | null {
+  if (layout === "native" || (layout === "empty" && purpose === "delete")) return null;
+  if (layout === "legacy") return new LegacyDataError("indexeddb", name);
+  return new StoreCorruptionError(
+    `IndexedDB "${name}" does not hold the Minnow 1.0 layout (${layout === "empty" ? "it has no object stores" : "unrecognized object stores"}); refusing to ${purpose} it. Use a new database name or explicitly remove the old data`,
+  );
+}
 const errorName = (error: unknown): string =>
   typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
 
@@ -105,20 +169,48 @@ function keyRange(range: IdbRange | null): IDBKeyRange | null {
 
 const NATIVE_IDB_PREFIX = "minnow-core:";
 
-/** Opens (creating if needed) the database `name` on the platform's IndexedDB. */
+/**
+ * Opens (creating if needed) the IndexedDB database `name`, as the `database` option of
+ * `createIndexedDbBackend` needs it.
+ */
 export async function openIndexedDb(factory: IDBFactory, name: string): Promise<IdbDatabaseLike> {
-  // Unversioned inspection precedes the native schema upgrade, including direct callers.
-  if (name.startsWith(NATIVE_IDB_PREFIX) && name.length > NATIVE_IDB_PREFIX.length)
+  // Unversioned inspection precedes the native schema upgrade, including direct callers. A 0.x
+  // store of the same name counts only where there is no 1.0 store yet: a tab that still runs 0.x
+  // may have made it since.
+  const found = await inspectIndexedDb(factory, name);
+  if (
+    found?.published !== true &&
+    name.startsWith(NATIVE_IDB_PREFIX) &&
+    name.length > NATIVE_IDB_PREFIX.length
+  )
     await refuseLegacyIndexedDb(factory, name.slice(NATIVE_IDB_PREFIX.length));
-  await refuseLegacyIndexedDb(factory, name);
+  // An existing database must already hold the native layout; anything else (0.x, another
+  // application's, empty) refuses here, read-only, before the versioned open could upgrade it.
+  if (found !== null) {
+    const refusal = indexedDbLayoutRefusal(name, idbLayout(found.stores), "open");
+    if (refusal !== null) throw refusal;
+  }
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    let failure: LegacyDataError | null = null;
+    let failure: Error | null = null;
     let settled = false;
     const request = factory.open(name, IDB_VERSION);
-    request.onupgradeneeded = () => {
-      // An old writer may have created the database since the preflight. Abort before edits.
-      if (isLegacyIndexedDb(Array.from(request.result.objectStoreNames))) {
-        failure = new LegacyDataError("indexeddb", name);
+    request.onupgradeneeded = (event) => {
+      // Only a database that did not exist (version 0, no stores) is initialized. Any existing
+      // older database is refused before an edit: a 0.x layout (an old writer may have created
+      // it since the preflight), another application's version-1 database, or an older native
+      // development schema, which is not a supported predecessor (AGENTS.md). Aborting the
+      // upgrade leaves its version and stores exactly as they were.
+      const stores = Array.from(request.result.objectStoreNames);
+      if (event.oldVersion !== 0 || stores.length !== 0) {
+        const layout = idbLayout(stores);
+        failure =
+          layout === "native"
+            ? new DurableFormatError(
+                `IndexedDB "${name}" holds native schema version ${String(event.oldVersion)}, which this build (schema ${String(IDB_VERSION)}) does not upgrade`,
+                "older",
+              )
+            : (indexedDbLayoutRefusal(name, layout, "open") ??
+              new StoreCorruptionError(`IndexedDB "${name}" has an unrecognized layout`));
         request.transaction?.abort();
         return;
       }
@@ -126,13 +218,15 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
         request.transaction?.abort();
         return;
       }
-      for (const store of IDB_STORES)
-        if (!request.result.objectStoreNames.contains(store))
-          request.result.createObjectStore(store);
+      for (const store of IDB_STORES) request.result.createObjectStore(store);
     };
     request.onsuccess = () => {
-      if (isLegacyIndexedDb(Array.from(request.result.objectStoreNames)))
-        failure = new LegacyDataError("indexeddb", name);
+      // Same version: no upgrade ran, so nothing was changed. Only the exact native layout opens.
+      failure ??= indexedDbLayoutRefusal(
+        name,
+        idbLayout(Array.from(request.result.objectStoreNames)),
+        "open",
+      );
       if (settled || failure !== null) request.result.close();
       if (!settled) {
         if (failure !== null) reject(failure);
@@ -200,6 +294,7 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
       }
       return new Promise<void>((resolve, reject) => {
         let failure: Error | null = null;
+        let heard: (() => void) | null = null;
         let tx: IDBTransaction;
         try {
           tx = database.transaction([...stores], mode, { durability });
@@ -227,6 +322,9 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
         const guarded =
           <T>(then: (value: T) => void) =>
           (value: T) => {
+            heard?.();
+            // Given up: the caller may use the buffers of its callbacks for something else.
+            if (failure !== null) return;
             try {
               then(value);
             } catch (error) {
@@ -275,23 +373,28 @@ export async function openIndexedDb(factory: IDBFactory, name: string): Promise<
               request.onsuccess = () => guarded(then)(request.result?.value);
             },
             put(key, value) {
-              store.put(value, key);
+              store.put(value, key).onsuccess = heard;
             },
             delete(key) {
-              store.delete(key);
+              store.delete(key).onsuccess = heard;
             },
             deleteRange(range) {
               const bounds = keyRange(range);
-              if (bounds === null) store.clear();
-              else store.delete(bounds);
+              (bounds === null ? store.clear() : store.delete(bounds)).onsuccess = heard;
             },
             clear() {
-              store.clear();
+              store.clear().onsuccess = heard;
             },
           };
         };
         try {
-          body({ store: wrap, abort: fail });
+          body({
+            store: wrap,
+            abort: fail,
+            onProgress(listener) {
+              heard = listener;
+            },
+          });
         } catch (error) {
           fail(error);
         }

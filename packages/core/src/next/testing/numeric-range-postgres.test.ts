@@ -5,7 +5,7 @@
  * Law (PostgreSQL 18 numeric.c):
  * - A result with more than 131,072 digits before the point (NUMERIC_WEIGHT_MAX) is 22003 "value
  *   overflows numeric format" (make_result), for `+`, `-`, `*`, `/` and `%` as for `sum`.
- * - Any NUMERIC within that range is stored. next/ does not store one whose digits, without the
+ * - Any NUMERIC within that range is stored. Minnow does not store one whose digits, without the
  *   point, pass 2^127 − 1 (39 digits) yet: it refuses the statement with 0A000, and the rows
  *   before it stay as they were (the second test).
  */
@@ -65,7 +65,7 @@ add("arith/nines-plus-1-minus-1", "SELECT ($1::numeric + 1) - 1 AS x", [nines]);
 add("arith/nines-times-1.0", "SELECT $1::numeric * 1.0 AS x", [nines]);
 add("arith/nines-div-1", "SELECT $1::numeric / 1 AS x", [nines]);
 // Exactly 131,072 digits before the point, and a nonzero scale: in range, and long enough that the
-// range check counts their digits (#98 review P2-1: its ±10^131072 bound), so a limit off by one
+// range check counts their digits (at the ±10^131072 bound), so a limit off by one
 // refuses them.
 add("arith/nines-plus-0.5", "SELECT $1::numeric + 0.5 AS x", [nines]);
 add("arith/nines-minus-0.25", "SELECT $1::numeric - 0.25 AS x", [nines]);
@@ -124,7 +124,7 @@ async function sha(text: string): Promise<string> {
 }
 const short = async (text: string) =>
   text.length <= 256 ? text : `sha256:${await sha(text)}:${String(text.length)}`;
-/** PostgreSQL's text of a value as next/ returns it. */
+/** PostgreSQL's text of a value as Minnow returns it. */
 async function text(type: string, value: unknown): Promise<string | null> {
   if (value === null) return null;
   if (type === "boolean") return value === true ? "t" : "f";
@@ -132,7 +132,7 @@ async function text(type: string, value: unknown): Promise<string | null> {
   return short(typeof value === "string" ? value : JSON.stringify(value));
 }
 
-/** next/ refuses these (0A000); PostgreSQL stores the value. */
+/** Minnow refuses these (0A000); PostgreSQL stores the value. */
 const PAST_128_BITS = new Set([
   "store/param 1e39",
   "store/param 170141183460469231731687303715884105728",
@@ -229,9 +229,9 @@ describe("NUMERIC range and storage against PostgreSQL 18.3", () => {
     }
   });
 
-  // #98 review P1-2: ADD COLUMN with such a default was taken, and every row then read it: reads
-  // failed untyped (a RangeError) and the table refused every later row with 0A000. PostgreSQL
-  // stores it; next/ refuses the ALTER (lower/ddl.ts missingValue), and the table is unchanged.
+  // ADD COLUMN with a default past 128 bits must be refused at ALTER (lower/ddl.ts missingValue)
+  // rather than failing reads later with RangeError or breaking later inserts; PostgreSQL stores
+  // it, and Minnow leaves the table unchanged.
   it("refuses ADD COLUMN with a default past 128 bits, and the table stays usable", async () => {
     const owner = await publicOwner();
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });

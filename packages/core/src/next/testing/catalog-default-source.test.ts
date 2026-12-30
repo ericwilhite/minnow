@@ -1,11 +1,12 @@
-/** Shipped ColumnDefault keeps the API source kind and JS value type, not just SQL spelling. */
+/** ColumnDefault keeps the API source kind and JS value type, not just SQL spelling
+ * (authority: storage/types.ts ColumnDefault and engine/schema.ts default/defaultSql contract).
+ */
 import fc from "fast-check";
-import { dateIsoString } from "../../date-value.js";
+import { dateIsoString, dateMilliseconds } from "../../date-value.js";
 import { catalogDate, dateOverrides } from "./catalog-date.test-support.js";
 import { expect, it } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
+import type { ColumnDefault } from "../../storage/types.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_DEFAULT_SOURCE_REACH, createReach } from "../../testing/reach.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -74,6 +75,57 @@ function definition(
                       : column.datetime().default(date);
   return schema([table("defaults", { id: column.integer().unique(), value })]);
 }
+function expectedDefaultOf(
+  kind: (typeof kinds)[number],
+  n: number,
+  expression: boolean,
+  override: (typeof dateOverrides)[number],
+): ColumnDefault {
+  const text = kind === "text" && n === 0 ? "" : `汉'${String(n)}`,
+    stringSql = `'${text.replaceAll("'", "''")}'`,
+    date = catalogDate(Date.UTC(2001, 1, 3, 4, 5, 6, 123) + n, override),
+    cleanDate = new Date(dateMilliseconds(date));
+  if (expression) {
+    const sql =
+      kind === "boolean"
+        ? n % 2 === 0
+          ? "TRUE"
+          : "FALSE"
+        : kind === "integer"
+          ? String(n)
+          : kind === "float"
+            ? n === 0
+              ? "CAST('-0' AS DOUBLE PRECISION)"
+              : String(n + 0.25)
+            : kind === "text" || kind === "enum"
+              ? stringSql
+              : kind === "numeric-number"
+                ? String(n + 0.25)
+                : kind === "numeric-string"
+                  ? `'${String(n)}.250'`
+                  : kind === "timestamp"
+                    ? `CAST('${dateIsoString(date)}' AS TIMESTAMP)`
+                    : `CAST('${dateIsoString(date)}' AS TIMESTAMP WITH TIME ZONE)`;
+    return { kind: "expression", sql };
+  }
+  const value =
+    kind === "boolean"
+      ? n % 2 === 0
+      : kind === "integer"
+        ? n
+        : kind === "float"
+          ? n === 0
+            ? -0
+            : n + 0.25
+          : kind === "text" || kind === "enum"
+            ? text
+            : kind === "numeric-number"
+              ? n + 0.25
+              : kind === "numeric-string"
+                ? `${String(n)}.250`
+                : cleanDate;
+  return { kind: "literal", value };
+}
 for (const seed of seedsFor("next-catalog-default-source", [0xb7ec, 0xb7ed]))
   it(`retains literal/expression source identity through migrate and reopen seed ${String(seed)}`, async () => {
     const reach = createReach("default source", CATALOG_DEFAULT_SOURCE_REACH);
@@ -87,14 +139,17 @@ for (const seed of seedsFor("next-catalog-default-source", [0xb7ec, 0xb7ed]))
         async (kind, n, expression, checkpoint, override) => {
           reach.beginHistory();
           const core = await new StorageCore().open(),
-            old = new MinnowDatabase(new MemoryBlockStore()),
             def = definition(kind, n, expression, override);
           const migrate = (next = def) =>
             migrateCatalog(core.harness.path, core.lowerer, core.harness.governor, next);
           try {
-            await old.migrate(def);
             await migrate();
-            let expected = (await old.introspect()).tables[0]?.columns[1]?.defaultValue;
+            let expected: ColumnDefault | undefined = expectedDefaultOf(
+              kind,
+              n,
+              expression,
+              override,
+            );
             const check = () =>
               expect(
                 inspectCatalog(core.harness.path.catalog).tables[0]?.columns[1]?.defaultValue,
@@ -106,9 +161,8 @@ for (const seed of seedsFor("next-catalog-default-source", [0xb7ec, 0xb7ed]))
             check();
             expect((await migrate()).steps).toEqual([]);
             const alternate = definition(kind, n, !expression, override);
-            await old.migrate(alternate);
             await migrate(alternate);
-            expected = (await old.introspect()).tables[0]?.columns[1]?.defaultValue;
+            expected = expectedDefaultOf(kind, n, !expression, override);
             check();
             expect((await migrate(alternate)).steps).toEqual([]);
             reach.reach("ALTER source kind");
@@ -119,16 +173,13 @@ for (const seed of seedsFor("next-catalog-default-source", [0xb7ec, 0xb7ed]))
             const reduced = schema([
               table("defaults", { id: column.integer().unique(), value: without }),
             ]);
-            await old.migrate(reduced);
             await migrate(reduced);
             expected = undefined;
             check();
             expect((await migrate(reduced)).steps).toEqual([]);
             reach.reach("default removal clears source");
-            await old.migrate(alternate);
             await migrate(alternate);
-            expected = (await old.introspect()).tables[0]?.columns[1]?.defaultValue;
-            await old.execute("ALTER TABLE defaults ADD COLUMN extra INTEGER");
+            expected = expectedDefaultOf(kind, n, !expression, override);
             await core.execute("ALTER TABLE defaults ADD COLUMN extra INTEGER");
             check();
             await core.reopen();
@@ -147,7 +198,6 @@ for (const seed of seedsFor("next-catalog-default-source", [0xb7ec, 0xb7ed]))
             reach.reach("unrelated ALTER preserves source");
           } finally {
             await core.close();
-            await old.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
           reach.reach("zero resources");

@@ -32,27 +32,43 @@ CREATE TABLE order_items (
 )
 ```
 
+`UNIQUE` follows PostgreSQL: the column takes any number of `NULL`s unless it is also `NOT NULL`. In a table with no `PRIMARY KEY`, the first `UNIQUE` constraint on one `NOT NULL` column is the row key that batch writes such as `db.upsert()` use.
+
+A `NOT ENFORCED` foreign key is not checked, and its `ON DELETE` does nothing. When the key of the parent row changes, the reference always follows, whatever its `ON UPDATE` says: see [changing primary keys](/docs/sql/changing-keys#references-move-with-the-row).
+
+A constraint without a name gets the one PostgreSQL gives it, and errors report it: `order_items_quantity_check`, `order_items_order_id_line_no_key`, or `order_items_order_id_fkey`. A `CHECK` that does not read exactly one column is named after the table alone: `order_items_check`. When another constraint of the table has the name, a number follows, as in `order_items_order_id_fkey1`. Unlike in PostgreSQL, constraints of two tables can have the same name, and names longer than 63 bytes are not shortened.
+
+Errors for the row key always report `order_items_pkey`. That includes a `UNIQUE`, even one with a name of its own, that covers the same column as the `PRIMARY KEY` or is the row key itself.
+
 ## Data types & JavaScript mapping
 
 Minnow preserves exact precision across the wire — numbers never silently lose bits and timestamps never truncate to milliseconds:
 
-| SQL type                                         | JavaScript value returned | Notes                                                                                                        |
-| ------------------------------------------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `BOOLEAN`                                        | `boolean`                 |                                                                                                              |
-| `SMALLINT`, `INTEGER` (`INT2`, `INT4`)           | `number`                  | 16-bit and 32-bit signed integers.                                                                           |
-| `BIGINT` (`INT8`)                                | `bigint`                  | Full signed 64-bit integer range (`-2^63` to `2^63 - 1`). `COUNT(*)` returns `number`.                       |
-| `REAL` (`FLOAT4`), `DOUBLE PRECISION` (`FLOAT8`) | `number`                  | IEEE 754 floating-point, including `NaN` and `±Infinity`.                                                    |
-| `NUMERIC`, `NUMERIC(p, s)`                       | `string`                  | Arbitrary-precision exact decimal (preserves scale, `NaN`, `±Infinity`).                                     |
-| `TEXT`, `VARCHAR`, `VARCHAR(n)`                  | `string`                  | UTF-8 text (`VARCHAR(n)` enforces the character length bound).                                               |
-| `BYTEA` (via schema DSL `column.bytea()`)        | `Uint8Array`              | Raw binary data (declared with `column.bytea()` in `db.migrate()`; SQL `CREATE TABLE ... BYTEA` is refused). |
-| `DATE`                                           | `string`                  | ISO date (`"2026-04-01"`).                                                                                   |
-| `TIME`                                           | `string`                  | ISO wall-clock time (`"14:30:00.000000"`).                                                                   |
-| `TIMESTAMP`, `TIMESTAMPTZ`                       | `string`                  | ISO 8601 timestamp with 6-digit microsecond precision. `Date` accepted on input.                             |
-| `INTERVAL`                                       | `string`                  | PostgreSQL interval string.                                                                                  |
-| `UUID`                                           | `string`                  | Canonical lowercase hyphenated UUID.                                                                         |
-| `JSON`, `JSONB`                                  | `string`                  | Validated JSON text (`JSONB` stored in canonical PostgreSQL key order).                                      |
-| `ENUM` (`CREATE TYPE ... AS ENUM`)               | `string`                  | Ordered by declaration order in `CREATE TYPE`.                                                               |
-| `T[]` (arrays)                                   | `Value[]`                 | Native JavaScript arrays of any supported element type.                                                      |
+| SQL type                                         | JavaScript value returned | Notes                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------ | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BOOLEAN`                                        | `boolean`                 |                                                                                                                                                                                                                                                                                                      |
+| `SMALLINT`, `INTEGER` (`INT2`, `INT4`)           | `number`                  | 16-bit and 32-bit signed integers.                                                                                                                                                                                                                                                                   |
+| `BIGINT` (`INT8`)                                | `bigint`                  | Full signed 64-bit integer range (`-2^63` to `2^63 - 1`). `COUNT(*)` and integer arithmetic without a `BIGINT` return `number`; such a result past `2^53` fails with `22003`, so cast it: `(a * b)::BIGINT`.                                                                                         |
+| `REAL` (`FLOAT4`), `DOUBLE PRECISION` (`FLOAT8`) | `number`                  | IEEE 754 floating-point, including `NaN` and `±Infinity`.                                                                                                                                                                                                                                            |
+| `NUMERIC`, `NUMERIC(p, s)`                       | `string`                  | Exact decimal (preserves scale, `NaN`, `±Infinity`). Stored values fit in signed 128-bit coefficients (38 digits always fit; 39-digit values up to `2^127 − 1` also fit, ignoring the decimal point); storing a wider one fails with `0A000` and stores nothing. Query arithmetic has no such limit. |
+| `TEXT`, `VARCHAR`, `VARCHAR(n)`                  | `string`                  | UTF-8 text, up to 64 MiB (67,108,864 bytes) per value (`VARCHAR(n)` enforces the character length bound).                                                                                                                                                                                            |
+| `BYTEA` (via schema DSL `column.bytea()`)        | `Uint8Array`              | Raw binary data, up to 64 MiB (67,108,864 bytes) per value (declared with `column.bytea()` in `db.migrate()`; SQL `CREATE TABLE ... BYTEA` is refused).                                                                                                                                              |
+| `DATE`                                           | `string`                  | ISO date (`"2026-04-01"`).                                                                                                                                                                                                                                                                           |
+| `TIME`                                           | `string`                  | ISO wall-clock time (`"14:30:00"`, or `"14:30:00.5"` with a fraction).                                                                                                                                                                                                                               |
+| `TIMESTAMP`, `TIMESTAMPTZ`                       | `string`                  | ISO 8601 timestamp with 6-digit microsecond precision. No other precision: `TIMESTAMP(3)` is refused. `Date` accepted on input.                                                                                                                                                                      |
+| `INTERVAL`                                       | `string`                  | PostgreSQL interval string.                                                                                                                                                                                                                                                                          |
+| `UUID`                                           | `string`                  | Canonical lowercase hyphenated UUID.                                                                                                                                                                                                                                                                 |
+| `JSON`, `JSONB`                                  | `string`                  | Validated JSON text (`JSONB` stored in canonical PostgreSQL key order).                                                                                                                                                                                                                              |
+| `ENUM` (`CREATE TYPE ... AS ENUM`)               | `string`                  | Ordered by declaration order in `CREATE TYPE`.                                                                                                                                                                                                                                                       |
+| `T[]` (arrays)                                   | `Value[]`                 | Native JavaScript arrays of any supported element type.                                                                                                                                                                                                                                              |
+
+**Single-value limit:** one stored value (a `TEXT`, `BYTEA`, `JSON`/`JSONB`, or array value) can be at most 64 MiB (67,108,864 bytes). A larger value fails with `ExecutionError` (`code` `MINNOW_VALUE_TOO_LARGE`, SQLSTATE `54000`), and nothing of the statement is stored.
+
+A value larger than 64 MiB can also be refused with `MemoryAdmissionError` (SQLSTATE `53200`) instead, when it is larger than the memory cap allows too: at a 64 MiB `memoryLimitBytes`, a 65 MiB value fails the memory check before the 64 MiB check runs. Either way, nothing is stored.
+
+**Definition limit:** the definition of one table can take at most 4 MiB (4,194,304 bytes) to store. That includes its columns with their default values, its indexes, and its constraints. The same limit applies to one view, one type, and one trigger. A statement that would pass the limit fails with SQLSTATE `54000` and changes nothing. A plain text default of `ADD COLUMN` counts twice, once for new rows and once for the rows that are already there. To give rows a very long text, use `UPDATE`.
+
+A value within 64 MiB still needs room under the memory cap. At the default 512 MiB cap most writes store values up to 64 MiB; an upsert, or a lower cap, needs more room for each value, so its largest single value is smaller. See [large values and the cap](/docs/engine/memory#large-values-and-the-cap).
 
 ## Enums & sequences
 
@@ -61,6 +77,8 @@ Define custom ordered enums and standalone sequences:
 ```sql
 CREATE TYPE order_status AS ENUM ('pending', 'completed', 'returned', 'cancelled')
 ```
+
+`=`, `<`, `>`, `BETWEEN`, `MIN`, `MAX`, and `ORDER BY` follow the order in which the type lists its values. So with the type above, `status < 'returned'` finds pending and completed orders. A constant that is not one of the values fails with `22P02`. To compare with `TEXT`, or to sort by the text, cast the column: `status::text`.
 
 ```sql
 CREATE SEQUENCE invoice_seq
@@ -80,8 +98,10 @@ CREATE INDEX idx_orders_customer_date ON orders (customer_id, placed_at DESC)
 CREATE UNIQUE INDEX idx_customers_email ON customers (email)
 ```
 
+- Unique indexes and primary keys are checked when a statement ends. `UPDATE t SET n = n + 1` works on a unique `n`; PostgreSQL checks after each row and can refuse it. If other tables reference `n` with `ON UPDATE CASCADE`, each child row stays with its own parent row. One case can fail with `23505`, as in PostgreSQL: the column that references `n` is itself unique, and a trigger or a second foreign key with an `ON UPDATE` clause changes that child table too. If a trigger reads or writes the references to `n`, rows cannot swap their values (`0A000`): see [triggers](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows). If the new value reaches one child column through two foreign keys, one row cannot take the value of another in the same `UPDATE` (`0A000`): see [when two foreign keys write one column](/docs/sql/dml#when-two-foreign-keys-write-one-column).
 - Multi-column indexes support mixed `ASC` / `DESC` and `NULLS FIRST` / `NULLS LAST` directions.
-- If a non-unique secondary index encounters an individual encoded key larger than the 2 KiB key limit, Minnow keeps your write succeeding and marks only that index invalid (`checkIntegrity()` reports it; once the oversized value is fixed, `db.reindex()` rebuilds it online). Unique indexes refuse oversized keys cleanly with `IndexKeyTooLongError`.
+- You can add an index to a table of any size. Keys that do not fit in memory are [sorted in parts on storage](/docs/engine/memory#automatic-spilling-to-storage), so the index can be larger than the memory cap.
+- An indexed text key can hold about 13,000 characters (16,384 for a single-column primary key). If a value in a non-unique secondary index is longer, Minnow keeps your write succeeding and marks only that index invalid (`checkIntegrity()` reports it; once the oversized value is fixed, `db.reindex()` rebuilds it online). Primary keys and unique indexes refuse a key that is too long with `IndexKeyLimitError` (SQLSTATE `54000`).
 
 ## Views
 
@@ -111,7 +131,15 @@ ALTER TABLE customers RENAME COLUMN phone TO mobile_phone
 ALTER TABLE customers DROP COLUMN mobile_phone
 ```
 
+```sql
+ALTER TABLE customers ALTER COLUMN country SET DEFAULT 'US'
+```
+
+- `ALTER COLUMN` accepts `SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL`, and `DROP NOT NULL`. `SET NOT NULL` fails with SQLSTATE `23502` when the column holds a `NULL`. A new default applies to later inserts only. Changing a column's type is not supported. Each `ALTER TABLE` makes one change.
+- `ALTER TABLE … ADD COLUMN … DEFAULT` gives the rows that are already there the default's value, as PostgreSQL does, so the new column can be `NOT NULL`. Minnow computes the default once, when the statement runs, and does not rewrite the rows. With `DEFAULT now()`, every existing row reads the time of the `ALTER TABLE`. Without a `DEFAULT`, existing rows read `NULL`.
+- A volatile default (`random()`, `gen_random_uuid()`, `clock_timestamp()`, or `nextval()`) needs a different value for each row. `ADD COLUMN` accepts it on a table with no live rows and refuses it with SQLSTATE `0A000` on a table that has rows. Add the column without the default, fill it with `UPDATE`, and then use `ALTER COLUMN … SET DEFAULT`.
 - `ALTER TABLE … ADD COLUMN` accepts `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, and `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` on tables with no live rows (creating the owned sequence and a `NOT NULL` column). Adding a serial or identity column to a table that already contains rows is refused with SQLSTATE `0A000` because Minnow does not rewrite existing rows in place.
-- Unquoted SQL identifiers fold to lowercase across DDL and DML (`CREATE TABLE`, `ALTER TABLE`, `DROP`, `TRUNCATE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`), matching PostgreSQL. Double-quote mixed-case identifiers (such as camelCase columns declared through the [Schema DSL](/docs/schema)) when writing raw SQL DML or DDL. `SELECT` retains a case-insensitive fallback when no exact name matches.
+- Schema changes take turns, also from several tabs. One that waited for another works with the table that the other left. If the table is gone by then, it fails with SQLSTATE `42P01`, and a missing column gives `42703`.
+- Unquoted SQL identifiers fold to lowercase across DDL and DML (`CREATE TABLE`, `ALTER TABLE`, `DROP`, `TRUNCATE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`), matching PostgreSQL. Double-quote mixed-case identifiers (such as camelCase columns declared through the [Schema DSL](/docs/schema)) when writing raw SQL DML or DDL. In `SELECT`, a name that would otherwise be an error may also match a table or column in another case: `SELECT customerid` finds a column `"customerId"` when nothing in the query is named `customerid`. A name in double quotes, and an alias in double quotes, only ever match exactly.
 
 Drop objects cleanly with `DROP TABLE [IF EXISTS]`, `DROP INDEX [IF EXISTS]`, `DROP VIEW [IF EXISTS]`, `DROP SEQUENCE [IF EXISTS]`, `DROP TYPE [IF EXISTS]`, or `DROP TRIGGER name`. (Minnow refuses `DROP TABLE ... CASCADE` and `ALTER TABLE ... DROP COLUMN ... CASCADE` so dependent views, triggers, and constraints are never dropped silently.)

@@ -16,13 +16,19 @@ export function SqlConsole({
   client,
   height,
   theme,
+  onRestored,
 }: {
   client: MinnowDatabaseClient;
   height: number;
   theme: "light" | "dark";
+  onRestored?: () => void;
 }) {
   const mount = useRef<HTMLDivElement>(null);
   const panel = useRef<MountedDevtools | undefined>(undefined);
+  const latestOnRestored = useRef(onRestored);
+  useEffect(() => {
+    latestOnRestored.current = onRestored;
+  }, [onRestored]);
 
   // Read through a ref by the mount below, so flipping the site's theme repaints the panel
   // instead of rebuilding it.
@@ -49,6 +55,9 @@ export function SqlConsole({
         initialQuery: defaultQuery,
         storageKey: "minnow-playground",
         theme: current.current,
+        onRestored: () => {
+          latestOnRestored.current?.();
+        },
       });
     })().catch((error: unknown) => {
       if (!stopped()) console.error("Failed to mount Minnow SQL console:", error);

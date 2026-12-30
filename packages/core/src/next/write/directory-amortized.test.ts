@@ -169,8 +169,8 @@ async function locateKey(statement: Statement, table: number, id: number): Promi
     keys.close();
   }
 }
-/** Where main's one-group flushes carried a page holding a deletion, by `base` (the #139 gate's
- * trace of main): every mixed history reaches all four, so no one shape stands in for the rest. */
+/** Where one-group flushes carry a page holding a deletion, by `base`:
+ * every mixed history reaches all four, so no one shape stands in for the rest. */
 const CARRY_BOUNDARIES: Record<number, readonly number[]> = {
   16: [32, 64, 96, 112],
   32: [64, 128, 192, 256],

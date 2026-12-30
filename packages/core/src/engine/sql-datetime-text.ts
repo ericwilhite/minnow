@@ -79,14 +79,6 @@ function timestampText(milliseconds: number, separator: string, zone: string): s
   return bc ? `${text} BC` : text;
 }
 
-/**
- * PostgreSQL's text output for a timestamp held as epoch milliseconds: `timestamp with time
- * zone` (`zoned`) carries the UTC session's `+00`, `timestamp` carries no zone.
- */
-export function postgresTimestampText(milliseconds: number, zoned: boolean): string {
-  return timestampText(milliseconds, " ", zoned ? "+00" : "");
-}
-
 /** The ISO 8601 text `to_json` writes for a timestamp: a `T`, and `+00:00` when zoned. */
 export function postgresTimestampJsonText(milliseconds: number, zoned: boolean): string {
   return timestampText(milliseconds, "T", zoned ? "+00:00" : "");

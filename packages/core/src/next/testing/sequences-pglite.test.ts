@@ -2,9 +2,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import type { SequenceAccess } from "../access/write-path.js";
 import { SequenceExhaustedError } from "../access/write-path.js";
-import { compileStatement } from "../../engine/query.js";
-import { MemoryBlockStore } from "../../storage/memory.js";
-import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
 import { createExecutor } from "../exec/create.js";
 import { EXECUTOR_COSTS } from "../exec/executor.js";
 import { chunkReads } from "../exec/scan.js";
@@ -559,25 +556,45 @@ describe("1.0 sequences against PGlite 18.3", () => {
         }
       };
 
-      // P1-2: ProjectOperator forced-async multi-sequence retry must NOT double-advance column 0.
+      // ProjectOperator forced-async multi-sequence retry must NOT double-advance column 0.
       const proj = await runQuery("SELECT nextval('s'), nextval('s'), currval('s')");
       expect(proj.rows).toEqual([[1n, 2n, 2n]]);
-      // P1-3: ResultFrame.requiresLsn must reflect the sequence reservation LSN (> observedLsn).
+      // ResultFrame.requiresLsn must reflect the sequence reservation LSN (> observedLsn).
       expect(proj.frameLsns.length).toBeGreaterThan(0);
       expect(Math.max(...proj.frameLsns)).toBeGreaterThan(proj.observedLsn);
       expect(Math.max(...proj.frameLsns)).toBe(proj.summary.requiresLsn);
 
-      // P1-2: FilterOperator forced-async single-sequence predicate must NOT leak PendingSequenceError.
+      // FilterOperator forced-async single-sequence predicate must NOT leak PendingSequenceError.
       // counter is at 3; next 3 rows get 3, 4, 5 -> > 3 matches rows k=20 (4) and k=30 (5).
       const filt1 = await runQuery("SELECT k FROM nums WHERE nextval('s') > 3 ORDER BY k");
       expect(filt1.rows).toEqual([[20], [30]]);
 
-      // P1-2: FilterOperator forced-async multi-sequence predicate runs row-by-row without double-advance.
+      // FilterOperator forced-async multi-sequence predicate runs row-by-row without double-advance.
       // counter is at 6; rows get (6,6), (7,7), (8,8) -> currval % 2 = 0 matches k=10 (6) and k=30 (8).
       const filt2 = await runQuery(
         "SELECT k FROM nums WHERE nextval('s') > 0 AND currval('s') % 2 = 0 ORDER BY k",
       );
       expect(filt2.rows).toEqual([[10], [30]]);
+
+      // Numbers taken in a plan of their own, that of a subquery or of a CTE: the frame waits for
+      // their reservation too. counter is at 9.
+      for (const [sql, rows] of [
+        ["SELECT (SELECT nextval('s'))", [[9n]]],
+        [
+          "WITH c AS (SELECT nextval('s') n FROM nums) SELECT a.n,b.n FROM c a JOIN c b ON a.n=b.n ORDER BY 1",
+          [
+            [10n, 10n],
+            [11n, 11n],
+            [12n, 12n],
+          ],
+        ],
+      ] as const) {
+        const inner = await runQuery(sql);
+        expect(inner.rows, sql).toEqual(rows);
+        expect(inner.observedLsn, sql).toBeLessThan(reservedLsn);
+        expect(Math.min(...inner.frameLsns), sql).toBe(reservedLsn);
+        expect(inner.summary.requiresLsn, sql).toBe(reservedLsn);
+      }
     } finally {
       await harness.close();
     }
@@ -788,23 +805,6 @@ describe("1.0 sequences against PGlite 18.3", () => {
         "ALTER TABLE t2 ADD COLUMN g INT GENERATED ALWAYS AS IDENTITY DEFAULT 5",
         "42601",
       );
-
-      // 0.x engine isolation: ADD COLUMN SERIAL remains unchanged on the legacy 0.x path.
-      const legacyStmt = compileStatement("ALTER TABLE Empty0 ADD COLUMN Ser SERIAL");
-      expect(legacyStmt.kind).toBe("add-column");
-      if (legacyStmt.kind === "add-column") {
-        expect(legacyStmt.table).toBe("Empty0");
-        expect(legacyStmt.column.name).toBe("Ser");
-        expect(legacyStmt.column.nullable).toBe(true);
-        expect(legacyStmt.column.defaultValue).toBeUndefined();
-      }
-      const legacyDb = new LegacyMinnowDatabase(new MemoryBlockStore());
-      try {
-        await legacyDb.execute("CREATE TABLE Empty0 (a TEXT)");
-        await legacyDb.execute("ALTER TABLE Empty0 ADD COLUMN Ser SERIAL");
-      } finally {
-        await legacyDb.close();
-      }
 
       // Non-empty table: adding SERIAL/IDENTITY requires rewriting existing rows -> 0A000 (never silent NULL).
       await pair.minnow.execute("CREATE TABLE nonempty (a TEXT)");

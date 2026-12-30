@@ -181,7 +181,7 @@ it.each(seedsFor("next-series-large", [0xb668, 0xb669]))(
   120000,
 );
 it.each(seedsFor("next-series-rendering", [0xb676, 0xb677]))(
-  "keeps R17.1 int8 rendering separate from widening (seed %i)",
+  "keeps int8 rendering separate from widening (seed %i)",
   async (seed) => {
     const reach = createReach<string>("Series integer rendering", SERIES_RENDER_REACH);
     await fc.assert(

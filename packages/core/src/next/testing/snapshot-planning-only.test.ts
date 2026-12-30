@@ -2,17 +2,17 @@
  * Planning a statement never takes its transaction's snapshot; running it does, and so does a
  * prepare where PostgreSQL's Parse does.
  *
- * Neon's review of #59 (P2): `ComposedSession.plan` pinned the snapshot for every caller,
- * including those that never run the statement: an explain (`admin("explain")`), a request the
- * ledger did not admit (a refused retry), and a failed prepare. Each then fixed the isolation
- * level (25001) of a transaction PostgreSQL leaves untouched.
+ * `ComposedSession.plan` must not pin a snapshot for callers that never run the statement:
+ * an explain (`admin("explain")`), a request the ledger did not admit (a refused retry), or a
+ * failed prepare; otherwise each would fix the isolation level (25001) of a transaction PostgreSQL
+ * leaves untouched.
  *
  * Law: PostgreSQL 18 takes the snapshot when a statement runs (exec_simple_query, or Execute) or
  * when an extended-protocol Parse analyses it (exec_parse_message, `analyze_requires_snapshot`):
  * a query or data statement and CREATE TABLE AS, parsed or failing analysis; not a schema change,
  * not a raw syntax error. Checked here against PGlite's Parse alone (no Bind, no Execute). An
  * explain without running is not a statement PostgreSQL sees at all (EXPLAIN without ANALYZE is
- * one, and takes the snapshot; `admin("explain")` is next/'s inspection request).
+ * one, and takes the snapshot; `admin("explain")` is Minnow's inspection request).
  *
  * The probe: after `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, changing the isolation
  * level is refused with 25001 exactly when something took the snapshot.
@@ -52,7 +52,7 @@ async function postgresParse(sql: string): Promise<{ took: boolean; failed: bool
   return { took: changed === "25001", failed };
 }
 
-/** next/ over the owner harness, one raw connection, session 1 in a read-only transaction. */
+/** Minnow over the owner harness, one raw connection, session 1 in a read-only transaction. */
 async function session() {
   const { server, connect } = harness();
   const setup = await connect();
@@ -124,7 +124,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "INSERT INTO t VALUES (1, 1)",
     "CREATE TABLE z AS SELECT 1 AS a",
     // Analysis fails after the snapshot: taken (and the transaction aborts: 25P02 in
-    // PostgreSQL; next/ keeps it open, `FAILED_PREPARE_KEEPS_TRANSACTION`).
+    // PostgreSQL; Minnow keeps it open, `FAILED_PREPARE_KEEPS_TRANSACTION`).
     "SELECT missing_column FROM t",
     "SELECT * FROM missing_table",
     "UPDATE missing_table SET v = 1",
@@ -135,7 +135,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "SHOW search_path",
     // A raw syntax error: none.
     "SET",
-    // Neon's re-check of #59 (f361faf1). TRUNCATE is a utility statement: none at Parse.
+    // TRUNCATE is a utility statement: none at Parse.
     "TRUNCATE t",
     "TRUNCATE missing_table",
     // CREATE TABLE AS in every form, lowered or not, and CREATE MATERIALIZED VIEW: analysed.
@@ -149,19 +149,19 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "CREATE MATERIALIZED VIEW mv AS SELECT 1 WITH NO DATA",
     // A table whose element list holds an AS is no CREATE TABLE AS.
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED)",
-    // ... and when next/ cannot lower it (an unknown type), its failed prepare reads past CREATE.
+    // ... and when Minnow cannot lower it (an unknown type), its failed prepare reads past CREATE.
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED, b no_such_type)",
     "CREATE TABLE z (a text DEFAULT E'a'\n'\\') AS (', b no_such_type)",
-    // Analysed at Parse: EXPLAIN, DECLARE, CALL (failing in next/ too). Not: DO, PREPARE.
+    // Analysed at Parse: EXPLAIN, DECLARE, CALL (failing in Minnow too). Not: DO, PREPARE.
     "EXPLAIN SELECT 1",
     "DECLARE c CURSOR FOR SELECT 1",
     "CALL no_such()",
     "DO $$ BEGIN END $$",
     "PREPARE p AS SELECT 1",
-    // A keyword folds ASCII letters only: no statement in PostgreSQL, none in next/.
+    // A keyword folds ASCII letters only: no statement in PostgreSQL, none in Minnow.
     "ſelect 1",
-    // Neon's re-check of #59 (4d9e0a44): an astral dollar-quote tag (scan.l takes every
-    // non-ASCII byte) is one string, so its ") AS (" is no CREATE TABLE AS.
+    // An astral dollar-quote tag (scan.l takes every non-ASCII byte) is one string, so its ") AS ("
+    // is not CREATE TABLE AS.
     "CREATE TABLE z (a text DEFAULT $𝕏$) AS ($𝕏$, b no_such_type)",
   ]) {
     const postgres = await postgresParse(sql);
@@ -169,7 +169,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     const request = { ...header(), t: "prepare", session: 1, id: 7, text: sql };
     port.deliver(request);
     const reply = await port.reply(request.seq);
-    // Where each fails may differ (next/ reads the catalog when it prepares a DROP; PostgreSQL
+    // Where each fails may differ (Minnow reads the catalog when it prepares a DROP; PostgreSQL
     // when it runs one): the snapshot may not.
     const context = `prepare ${sql} (PostgreSQL ${postgres.failed ? "failed" : "parsed"}, next/ ${reply.t}; ${FAILED_PREPARE_KEEPS_TRANSACTION.id} for the abort)`;
     expect(await took(), `${context}: the snapshot`).toBe(postgres.took);

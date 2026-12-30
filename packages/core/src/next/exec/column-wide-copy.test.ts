@@ -143,11 +143,15 @@ for (const seed of seedsFor("next-column-wide-copy", [0xc011, 0xc012]))
               Array.from(ids, (id) => (id < 0 ? null : (values[c]?.[id] ?? null))),
             );
           }
+          // governor.ts: `bigintBytes` for each BigInt retained. A NULL row retains none: its slot
+          // keeps the array's one shared zero.
           let dynamic = 0;
           for (let c = 0; c < types.length; c++)
             if (types[c]?.kind === "decimal")
-              for (const id of ids)
-                dynamic += bigintBytes(id < 0 ? 0n : BigInt(values[c]?.[id] ?? 0));
+              for (const id of ids) {
+                const value = id < 0 ? null : (values[c]?.[id] ?? null);
+                if (value !== null) dynamic += bigintBytes(BigInt(value));
+              }
           expect(out.retainedBytes).toBe(out.fixedBytes(out.rows) + dynamic);
           expect(ledger.held).toBe(source.retainedBytes + out.retainedBytes);
           out.truncate(0);

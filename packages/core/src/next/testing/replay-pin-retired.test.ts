@@ -1,8 +1,7 @@
 /**
  * The state pin replay keeps prepaid from one step to the next is retired when the open ends, and
- * only then: an open that replayed no step keeps the metadata headroom it prepared (#70 round 9
- * review: the mutant that retired it at every open's end was seen only as a governor stall after
- * 5 s, a later query's fixed buffers waiting for the headroom it took). Law: write/engine.ts
+ * only then: an open that replayed no step keeps the metadata headroom it prepared (retiring it
+ * at every open's end would starve a later query's fixed buffers). Law: write/engine.ts
  * `#replayStep` and the open's retirement, and memory/governor.ts rule 2 (credit held is credit
  * a holder will use).
  */

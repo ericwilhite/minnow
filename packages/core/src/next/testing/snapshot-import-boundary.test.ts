@@ -1,5 +1,5 @@
 /**
- * An import's reopen at the edge of what fits (#71 r6 P1, the review's import-boundary probe):
+ * An import's reopen at the edge of what fits:
  * the write owner minimum's precheck and its bound count the import's funding, which the import
  * still holds while it reopens.
  *
@@ -7,21 +7,18 @@
  * never fit beside what its caller keeps is refused with 53200 at once, never left waiting. So at
  * an ordinary capacity just below the reopen's need it is refused (the owner steps down, and a
  * fresh open sees the published snapshot), with or without a cancellation as the minimum is
- * decided, and the 53200 says the snapshot was published; at its need it reopens. Nothing stalls,
+ * decided, and `ImportPublishedError` (40003) says so; at its need it reopens. Nothing stalls,
  * and the governor drains to zero. Cancelled before publication at a cap the old database fits by
  * 512 bytes, the same synchronous refusal answers with the caller's own reason, and the old data
- * stays (#71 r8 review P1, the reviewer's unpublished hard-cap case).
+ * stays.
  *
  * The need is read from the build (`WriteCredits.observeComplete` at a generous cap), so the probe
- * follows the engine's constants: the review's archive (33 tables) into an existing OPFS-shim
- * database.
+ * follows the engine's constants: a 33-table archive into an existing OPFS-shim database.
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { createLowerer } from "../lower/create.js";
 import { Governor } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { OwnerServer } from "../owner/server.js";
+import { openOwner } from "../owner/native-boot.js";
 import { createOpfsBackend } from "../storage/opfs.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
@@ -56,35 +53,16 @@ async function importAt(cap: number, cancel: boolean) {
     directory: new MemoryOpfs().root,
     locks: new SimLocks(),
   });
-  const first = await backend.acquire();
-  const initial = await openNativeOwnerEngine({
-    governor: new Governor(64 << 20),
-    backend,
-    lease: first,
-    planner: createLowerer(),
-  });
+  const initial = await openOwner({ backend, memoryLimitBytes: 64 << 20 });
   await initial.close();
-  await first.release();
-  const g = new Governor(cap);
-  const lease = await backend.acquire();
-  const engine = await openNativeOwnerEngine({
-    governor: g,
-    backend,
-    lease,
-    planner: createLowerer(),
-  });
+  const owner = await openOwner({ backend, memoryLimitBytes: cap });
   let fatal: unknown = null;
-  const server = new OwnerServer(engine, {
-    ownerId: "target",
-    epoch: lease.epoch,
-    build: "test",
-    onFatal: (error) => {
-      fatal = error;
-    },
+  owner.onReopenDue(() => {
+    fatal = owner.engine.snapshots?.fatalError ?? "reopenDue";
   });
   const ports = new MessageChannel(),
     client = new ProtocolClient();
-  server.accept(ports.port1);
+  owner.accept(ports.port1);
   await client.connect(ports.port2);
   Governor.stallAfterMs = 1_000;
   const stop = new AbortController();
@@ -106,45 +84,31 @@ async function importAt(cap: number, cancel: boolean) {
     Governor.stallAfterMs = null;
     WriteCredits.observeComplete = null;
     client.close();
-    const close = server.quiesce("closing");
-    await close.drained;
-    close.finish();
-    await engine.close();
-    ports.port1.close();
-    ports.port2.close();
-    await lease.release();
+    try {
+      await owner.close();
+    } finally {
+      ports.port1.close();
+      ports.port2.close();
+    }
   }
-  const used = g.usedBytes;
+  const used = owner.governor.usedBytes;
   // A fresh owner sees the published snapshot.
-  const next = await backend.acquire(),
-    nextGovernor = new Governor(64 << 20);
-  const recovered = await openNativeOwnerEngine({
-    governor: nextGovernor,
-    backend,
-    lease: next,
-    planner: createLowerer(),
-  });
-  const nextServer = new OwnerServer(recovered, {
-    ownerId: "recovered",
-    epoch: next.epoch,
-    build: "test",
-  });
+  const recovered = await openOwner({ backend, memoryLimitBytes: 64 << 20 });
   const nextPorts = new MessageChannel(),
     reader = new ProtocolClient();
-  nextServer.accept(nextPorts.port1);
+  recovered.accept(nextPorts.port1);
   let rows: unknown;
   try {
     await reader.connect(nextPorts.port2);
     rows = (await reader.query("SELECT id FROM t")).rows();
   } finally {
     reader.close();
-    const close = nextServer.quiesce("closing");
-    await close.drained;
-    close.finish();
-    await recovered.close();
-    nextPorts.port1.close();
-    nextPorts.port2.close();
-    await next.release();
+    try {
+      await recovered.close();
+    } finally {
+      nextPorts.port1.close();
+      nextPorts.port2.close();
+    }
   }
   return {
     outcome,
@@ -153,7 +117,7 @@ async function importAt(cap: number, cancel: boolean) {
     precheck: steps.at(-1) ?? 0,
     used,
     rows,
-    recoveredUsed: nextGovernor.usedBytes,
+    recoveredUsed: recovered.governor.usedBytes,
   };
 }
 
@@ -166,20 +130,20 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
   expect(roomy.outcome).toBe("imported");
   const need = roomy.precheck;
   expect(need).toBeGreaterThan(0);
-  // 512 bytes short of the need (the review's case: above what was counted without the 1,024
-  // byte transport): refused at once, with or without a cancellation, never a stall.
+  // 512 bytes short of the need (above what would be counted without the 1,024-byte transport):
+  // refused at once, with or without a cancellation, never a stall.
   for (const cancel of [false, true]) {
     const short = await importAt(capFor(need - 512), cancel);
-    expect(short.outcome, `cancel ${String(cancel)}`).toBe("53200");
+    expect(short.outcome, `cancel ${String(cancel)}`).toBe("40003");
     // Refused at once by the precheck after publication: classified by what the store holds,
-    // so the 53200 says the snapshot was published (#71 r8 review P1, native.ts:255).
+    // so the error says the snapshot was published.
     expect(short.message, `cancel ${String(cancel)}`).toMatch(/published/);
     expect(short.fatal, `cancel ${String(cancel)}`).not.toBe("GovernorStallError");
     expect(short.used).toBe(0);
     expect(short.rows).toEqual([[1]]);
     expect(short.recoveredUsed).toBe(0);
   }
-  // At its need (and 1,536 bytes above it, the review's control): it reopens.
+  // At its need (and 1,536 bytes above it as a control): it reopens.
   for (const above of [0, 1536]) {
     const fits = await importAt(capFor(need + above), false);
     expect(fits.outcome, `+${String(above)}`).toBe("imported");
@@ -190,31 +154,23 @@ it("refuses a reopen just short of the import's funding at once, and reopens at 
 
 /** An owner over `backend` at `cap`, served to one protocol client. */
 async function serve(backend: ReturnType<typeof createOpfsBackend>, cap: number) {
-  const g = new Governor(cap);
-  const lease = await backend.acquire();
-  const engine = await openNativeOwnerEngine({
-    backend,
-    lease,
-    governor: g,
-    planner: createLowerer(),
-  });
+  const owner = await openOwner({ backend, memoryLimitBytes: cap });
+  owner.onReopenDue(() => undefined);
   const client = new ProtocolClient();
-  const server = new OwnerServer(engine, { ownerId: "owner", build: "test", epoch: lease.epoch });
   const ports = new MessageChannel();
-  server.accept(ports.port1);
+  owner.accept(ports.port1);
   await client.connect(ports.port2);
   return {
     client,
     close: async () => {
       client.close();
-      const end = server.quiesce("closing");
-      await end.drained;
-      end.finish();
-      await engine.close();
-      ports.port1.close();
-      ports.port2.close();
-      await lease.release();
-      expect(g.usedBytes).toBe(0);
+      try {
+        await owner.close();
+      } finally {
+        ports.port1.close();
+        ports.port2.close();
+      }
+      expect(owner.governor.usedBytes).toBe(0);
     },
   };
 }
@@ -230,34 +186,45 @@ it("answers a cancellation before publication with the caller's reason when the 
   await old.client.query("CREATE TABLE t (id INT)");
   await old.client.query("INSERT INTO t VALUES (-1)");
   await old.close();
-  // The old database's own reopen need, read at a generous cap.
-  let need = 0;
+  // The old database's reopen need with the import's 1,024-byte transport header, read at a
+  // generous cap via a cancelled-before-publication reopen.
+  let needWithTransport = 0;
   WriteCredits.observeComplete = (step) => {
-    if (step.label === "write owner minimum") need = step.complete;
+    if (step.label === "write owner minimum") needWithTransport = step.complete;
   };
   const measure = await serve(backend, 64 << 20);
+  const dryCancel = new AbortController();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its receiver below.
+  const baseSweep = ScratchSpillService.prototype.sweep;
+  vi.spyOn(ScratchSpillService.prototype, "sweep").mockImplementationOnce(async function (
+    this: ScratchSpillService,
+  ) {
+    dryCancel.abort(new Error("measure reopen need"));
+    for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    await baseSweep.call(this);
+  });
+  await measure.client.importSnapshot(bytes, { signal: dryCancel.signal }).catch(() => undefined);
   await measure.close();
-  expect(need).toBeGreaterThan(0);
-  // It fits by 512 bytes; the import's 1,024-byte transport header, held through the reopen,
-  // does not: the precheck refuses at once.
-  const target = await serve(backend, capFor(need + 512));
+  expect(needWithTransport).toBeGreaterThan(1024);
+  // 512 bytes short of the reopen need with the import's 1,024-byte transport header: the old
+  // database opens on its own, but the reopen's precheck refuses at once beside the transport.
+  const tightCap = capFor(needWithTransport - 512);
+  const target = await serve(backend, tightCap);
   const stop = new AbortController();
   const reason = new Error("cancelled before publication");
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its receiver below.
-  const sweep = ScratchSpillService.prototype.sweep;
   vi.spyOn(ScratchSpillService.prototype, "sweep").mockImplementationOnce(async function (
     this: ScratchSpillService,
   ) {
     stop.abort(reason);
     for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve));
-    await sweep.call(this);
+    await baseSweep.call(this);
   });
   const outcome = await target.client.importSnapshot(bytes, { signal: stop.signal }).then(
     () => "imported" as const,
     (error: unknown) => error,
   );
   await target.close();
-  const fresh = await serve(backend, capFor(need + 512));
+  const fresh = await serve(backend, tightCap);
   const rows = (await fresh.client.query("SELECT id FROM t")).rows();
   await fresh.close();
   expect(outcome).toBe(reason);

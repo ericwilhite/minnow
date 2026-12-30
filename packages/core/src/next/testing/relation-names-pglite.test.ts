@@ -1,7 +1,7 @@
 /**
  * Law (PostgreSQL 18, sql-syntax-lexical "Identifiers and Key Words"): a quoted identifier may
  * hold any character but the zero byte, so a relation or column may be named like anything the
- * parser makes for itself. next/ tells what it made by structure, never by a name: the one-row
+ * parser makes for itself. Minnow tells what it made by structure, never by a name: the one-row
  * source of a block with no FROM (`TableSource.noFrom`), a VALUES list (`TableSource.union.values`,
  * which PostgreSQL's messages name VALUES), and `generate_series`, recursive references, derived
  * tables, MERGE sources and bound views by their `union`, `recursive` or `derived` parts.
@@ -14,15 +14,13 @@
  * compared with PGlite: the rows, or the SQLSTATE (and the message where it names VALUES or the
  * set operation).
  *
- * Left out, refused by next/ whatever the names (filed): a scalar subquery planned as an init plan
- * (0A000), `CREATE TABLE … AS` of a block with no FROM, HAVING without GROUP BY, `GROUP BY ()`, and
- * a grouped column qualified by a relation name holding a dot (QUOTED_DOT_GROUPED_REFERENCE: 42803).
+ * Left out, refused by Minnow whatever the names (filed): a scalar subquery planned as an init plan
+ * (0A000), `CREATE TABLE … AS` of a block with no FROM, and `GROUP BY ()`.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { mint, type MintKind } from "../../engine/minted-names.js";
-import { compileWithDeclaredTypes } from "../../engine/query.js";
 import { column, schema, table, type AnyTable, type TableOptions } from "../../engine/schema.js";
 import {
   createReach,
@@ -136,7 +134,6 @@ const READS = new Set([
   "self join",
   "insert select",
 ]);
-const QUALIFIED_GROUPED = new Set(["grouped by the table's name", "grouping the table's name"]);
 const GROUPED = new Set([
   "grouped by the table's name",
   "grouping the table's name",
@@ -178,29 +175,22 @@ async function next(sql: string): Promise<string> {
   }
 }
 
-const history = fc
-  .record({
-    // "(dual)" a third of the time: the one name next/ once told a source by.
-    name: fc.oneof(
-      { weight: 1, arbitrary: fc.constant("(dual)") },
-      { weight: 2, arbitrary: fc.constantFrom(...NAMES) },
-    ),
-    // x two fifths of the time: a plain name, also written bare.
-    column: fc.oneof(
-      { weight: 2, arbitrary: fc.constant("x") },
-      { weight: 3, arbitrary: fc.constantFrom(...COLUMNS) },
-    ),
-    // A plain column name written bare or quoted: next/ binds the two by different passes.
-    bare: fc.boolean(),
-    values: fc.array(fc.constantFrom(1, 2, 3), { maxLength: 3 }),
-    shapes: fc.array(fc.constantFrom(...Object.keys(SHAPES)), { minLength: 1, maxLength: 2 }),
-  })
-  // QUOTED_DOT_GROUPED_REFERENCE (filed, pre-existing): a grouped column qualified by a relation
-  // name holding a dot is 42803 in next/, whatever else the name is.
-  .filter(
-    ({ name, shapes }) =>
-      !(name.includes(".") && shapes.some((shape) => QUALIFIED_GROUPED.has(shape))),
-  );
+const history = fc.record({
+  // "(dual)" a third of the time: the one name the parser once told a source by.
+  name: fc.oneof(
+    { weight: 1, arbitrary: fc.constant("(dual)") },
+    { weight: 2, arbitrary: fc.constantFrom(...NAMES) },
+  ),
+  // x two fifths of the time: a plain name, also written bare.
+  column: fc.oneof(
+    { weight: 2, arbitrary: fc.constant("x") },
+    { weight: 3, arbitrary: fc.constantFrom(...COLUMNS) },
+  ),
+  // A plain column name written bare or quoted: the engine binds the two by different passes.
+  bare: fc.boolean(),
+  values: fc.array(fc.constantFrom(1, 2, 3), { maxLength: 3 }),
+  shapes: fc.array(fc.constantFrom(...Object.keys(SHAPES)), { minLength: 1, maxLength: 2 }),
+});
 
 for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   it(`reads a relation named like what the parser makes as PostgreSQL (seed ${String(seed)})`, async () => {
@@ -275,11 +265,11 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
     reach.assertReached();
   }, 600_000);
 
-// The names the engine makes (#109 r2): each history draws one spelling and puts it in one role ×
+// Engine-made names: each history draws one spelling and puts it in one role ×
 // clause where the engine builds a name of its own, beside a table `t (z, y)`. The spellings are
-// the engine's old ones (the 0.x spellings, which next/ made too), near misses of them, ordinary
+// printable ones an engine could have used for such names, near misses of them, ordinary
 // names (controls), and spellings that would hold NUL, raw or through U&"\0000": PostgreSQL has no
-// identifier holding NUL (08P01 for a raw one, 42601 for the escape), and next/ refuses either with
+// identifier holding NUL (08P01 for a raw one, 42601 for the escape), and Minnow refuses either with
 // 0A000 (it reads no U& identifier at all), so no SQL text spells what `mint` makes.
 const ENGINE_SPELLINGS = [
   "(dual)",
@@ -574,7 +564,7 @@ const CLEANUP = (n: string) => [
 
 for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   it(`keeps SQL names apart from the names the engine makes (seed ${String(seed)})`, async () => {
-    // A fresh PGlite: after a thousand histories of DDL one PGlite answers 54001 (#69 r18).
+    // A fresh PGlite: after a thousand histories of DDL one PGlite answers 54001.
     await pg.close();
     pg = new PGlite();
     const reach = createReach("engine-made names", NEXT_NAME_ROLE_REACH, { minimum: 3 });
@@ -587,7 +577,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
         fc.integer({ min: 3, max: 80 }),
         async ([role, drawn], x) => {
           if (drawn.kind === "nul" || drawn.kind === "uescape") {
-            // No such identifier exists in PostgreSQL; next/ refuses each statement that writes it.
+            // No such identifier exists in PostgreSQL; Minnow refuses each statement that writes it.
             const n = drawn.kind === "nul" ? quoteName(drawn.name) : drawn.sql;
             await next("CREATE TABLE t (z integer, y integer)");
             try {
@@ -627,8 +617,8 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
   }, 900_000);
 
 // The schema DSL names tables and columns without SQL text, so the tokenizer's refusal of NUL does
-// not reach it: next/ refuses such a name itself. Each history draws a kind the engine mints and
-// gives its next/ spelling to a DSL table or column, or names a DSL table like the binding of a
+// not reach it: Minnow refuses such a name itself. Each history draws a kind the engine mints and
+// gives its engine spelling to a DSL table or column, or names a DSL table like the binding of a
 // stored view's source (computed from the catalog's ids), and checks the refusal and the view.
 // A SQL table spelled like that binding without its NULs is an ordinary table: neither the view
 // nor a read of the table may confuse the two.
@@ -664,12 +654,11 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
             const catalog = owner.core.harness.path.catalog;
             const view = catalog.views.find((v) => v.name === "sv");
             const source = catalog.tableByName("src");
-            const name = compileWithDeclaredTypes(() =>
+            const name =
               role !== "a stored view's source binding" &&
               role !== "a SQL table spelled like that binding without NUL"
                 ? mint(kind, ...parts)
-                : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1),
-            );
+                : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1);
             if (role === "a SQL table spelled like that binding without NUL") {
               stripped = quoteName(name.replaceAll("\u0000", ""));
               const q = stripped;
@@ -753,9 +742,9 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
     reach.assertReached();
   }, 300_000);
 
-// RULINGS #109 r2 NUL: next/ refuses a statement holding NUL anywhere with 0A000. Literal
-// auto-parameterization reads the text before the tokenizer does, so once a statement of the same
-// shape was cached, a string literal holding NUL went to the binder instead (22023). Each history
+// Minnow refuses a statement holding NUL anywhere with 0A000. Literal
+// auto-parameterization reads the text before the tokenizer does, so even once a statement of the
+// same shape is cached, a string literal holding NUL must still be refused 0A000 (not 22023). Each history
 // draws a statement shape, a literal and where NUL goes in it, and whether a NUL-free statement of
 // the same shape ran first (the plan cache outlives a history, so either may meet a cached plan).
 const LITERAL_SHAPES: ReadonlyArray<(s: string) => string> = [

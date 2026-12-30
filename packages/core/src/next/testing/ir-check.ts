@@ -1,7 +1,7 @@
 /**
  * Structural type checks of a physical plan, for tests: every column reference is in range and
  * of its input column's type, every projection and VALUES row produces its declared output
- * types, every call's argument types are an overload of `ir/functions.ts` (R19), every explicit
+ * types, every call's argument types are an overload of `ir/functions.ts`, every explicit
  * cast exists, and `modify` inputs have the shapes access/ requires. Parameter reads, init plans
  * and apply bindings are checked against the plan's slot types; window calls against their
  * signatures and frames; work-table scans against the recursion that binds them. Types are
@@ -17,6 +17,7 @@ import {
   sqlTypeOf,
 } from "../ir/functions.js";
 import type {
+  Bound,
   AggregateFn,
   OutputColumn,
   PhysicalPlan,
@@ -25,6 +26,7 @@ import type {
   SortKey,
   WindowCall,
 } from "../ir/ir.js";
+import { mapInputs } from "../lower/tree.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 
 function base(type: PhysicalType): PhysicalType {
@@ -49,6 +51,12 @@ interface Context {
   readonly bound: Set<number>;
   /** Init-plan slots read, collected while one init plan's body is checked (for cycles). */
   reads: Set<number> | null;
+  /** The attempts at a page by slot, and how many projections name each. */
+  readonly attempts: ReadonlyMap<number, NonNullable<PhysicalPlan["pageAttempts"]>[number]>;
+  readonly attempted: Map<number, number>;
+  /** The columns of the CTEs (`PhysicalPlan.ctePlans`), and those the plan being checked reads. */
+  readonly ctes: ReadonlyMap<number, readonly OutputColumn[]>;
+  cteReads: Set<number>;
 }
 
 // checkPlan is synchronous: the plan under check, set for the duration of one call.
@@ -58,6 +66,10 @@ let context: Context = {
   global: new Set(),
   bound: new Set(),
   reads: null,
+  attempts: new Map(),
+  attempted: new Map(),
+  ctes: new Map(),
+  cteReads: new Set(),
 };
 
 /** A slot's declared type (writes and reads). */
@@ -86,6 +98,12 @@ function checkBound(bound: unknown, where: string): void {
   if (shape.kind === "param" && typeof shape.slot === "number") {
     checkSlot(shape.slot, INT8_TYPE, where);
     return;
+  }
+  if (shape.kind === "end") {
+    const { limit, offset, times, plus } = bound as Extract<Bound, { kind: "end" }>;
+    checkBound(limit, where);
+    checkBound(offset, where);
+    if (Number.isInteger(times) && times >= 1 && Number.isInteger(plus) && plus >= 0) return;
   }
   fail(where, `malformed bound ${JSON.stringify(bound)}`);
 }
@@ -117,8 +135,8 @@ const FLOAT8: PhysicalType = { kind: "float64" };
 const ORDERED_SET: ReadonlySet<string> = new Set(["percentile_cont", "percentile_disc", "mode"]);
 
 /**
- * An aggregate's argument and result types: exactly an overload of ir/functions.ts `AGGREGATES`
- * (R19), for every aggregate. An ordered-set aggregate's WITHIN GROUP key is its one ORDER BY.
+ * An aggregate's argument and result types: exactly an overload of ir/functions.ts `AGGREGATES`,
+ * for every aggregate. An ordered-set aggregate's WITHIN GROUP key is its one ORDER BY.
  */
 function checkAggregateSignature(
   fn: string,
@@ -351,6 +369,16 @@ function checkOutput(
 
 function checkRel(rel: Rel, catalog: CatalogView): void {
   const where = `${rel.op}#${String(rel.id)}`;
+  if (rel.op === "project" && rel.attempt !== undefined) {
+    const attempt = context.attempts.get(rel.attempt);
+    if (attempt === undefined) fail(where, "no page attempt for its slot");
+    checkOutput(
+      attempt.plan.output.map(({ type }, index) => ({ op: "column", index, type })),
+      rel.output,
+      where,
+    );
+    context.attempted.set(rel.attempt, (context.attempted.get(rel.attempt) ?? 0) + 1);
+  }
   switch (rel.op) {
     case "scan":
       if (rel.filter !== null) checkExpr(rel.filter, rel.output, where);
@@ -561,6 +589,8 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         checkExpr(rel.arrayKeys, [], where);
         if (rel.arrayKeys.type.kind !== "array") fail(where, "arrayKeys is not an array");
         if (rel.keys.length > 1) fail(where, "arrayKeys requires at most one prefix tuple");
+        if (rel.nullArrayReadsAll === true && rel.arrayKeys.op !== "param")
+          fail(where, "nullArrayReadsAll without a slot");
         const position = rel.keys[0]?.length ?? 0;
         const column = table.columns.find(
           (candidate) => candidate.id === index.columnIds[position],
@@ -568,17 +598,64 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         if (column === undefined || !sameBase(rel.arrayKeys.type.element, column.type))
           fail(where, `arrayKeys at ${String(position)} of another type`);
       }
+      if (rel.op === "keyLookup" && rel.fallbackRange !== undefined) {
+        if (rel.nullArrayReadsAll !== true) fail(where, "fallbackRange without nullArrayReadsAll");
+        const fbIndex = table.indexes.find(
+          (candidate) => candidate.id === rel.fallbackRange?.indexId,
+        );
+        if (fbIndex === undefined) fail(where, "unknown fallbackRange index");
+        for (const tuple of [
+          rel.fallbackRange.lower?.keys ?? [],
+          rel.fallbackRange.upper?.keys ?? [],
+        ])
+          for (const [position, key] of tuple.entries()) {
+            const col = table.columns.find(
+              (candidate) => candidate.id === fbIndex.columnIds[position],
+            );
+            if (col === undefined || !sameBase(key.type, col.type))
+              fail(where, `fallbackRange key ${String(position)} of another type`);
+          }
+      }
       return;
     }
     case "join": {
-      checkRel(rel.left, catalog);
+      // Key slots are filled between the two sides: the right side never reads one.
       checkRel(rel.right, catalog);
+      const filled = rel.keySlots ?? [];
+      if (filled.length > 0 && rel.algorithm !== "hash") fail(where, "key slots of a keyless join");
+      for (const { slot, key } of filled) {
+        const source = at(rel.rightKeys, key);
+        checkSlotType(slot, { kind: "array", element: source.type }, where);
+        context.bound.add(slot);
+      }
+      try {
+        checkRel(rel.left, catalog);
+      } finally {
+        for (const { slot } of filled) context.bound.delete(slot);
+      }
       if (rel.leftKeys.length !== rel.rightKeys.length) fail(where, "key counts differ");
       for (const [index, key] of rel.leftKeys.entries()) {
         checkExpr(key, rel.left.output, where);
         const other = at(rel.rightKeys, index);
         checkExpr(other, rel.right.output, where);
         if (!sameBase(key.type, other.type)) fail(where, `key ${String(index)} compares two types`);
+      }
+      if (rel.lookup !== undefined) {
+        const { lookup } = rel;
+        let side = rel.right;
+        while ("input" in side) side = side.input;
+        if (side.op !== "scan") fail(where, "lookup over no table scan");
+        const { tableId } = side,
+          table = catalog.table(tableId),
+          index = table?.indexes.find(({ id }) => id === lookup.indexId);
+        if (table === undefined || index === undefined) fail(where, "lookup through no index");
+        if (lookup.keys.length === 0 || lookup.keys.length > index.columnIds.length)
+          fail(where, "lookup key width");
+        for (const [k, key] of lookup.keys.entries()) {
+          const type = table.columns.find(({ id }) => id === index.columnIds[k])?.type;
+          if (type === undefined || !sameBase(at(rel.leftKeys, key).type, type))
+            fail(where, `lookup key ${String(k)} of another type`);
+        }
       }
       const both = [...rel.left.output, ...rel.right.output];
       if (rel.residual !== null) checkExpr(rel.residual, both, where);
@@ -667,6 +744,23 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
         fail(where, "series argument types");
       return;
     }
+    case "jsonRows": {
+      checkRel(rel.input, catalog);
+      const carried = rel.input.output.length - 1;
+      const document = at(rel.input.output, carried).type;
+      if (document.kind !== "json") fail(where, "JSON rows of another type");
+      const text: PhysicalType = { kind: "text" };
+      const value = rel.text ? text : document;
+      const types = [
+        ...rel.input.output.slice(0, carried).map((column) => column.type),
+        ...(rel.rows === "elements" ? [value] : rel.rows === "keys" ? [text] : [text, value]),
+        ...(rel.ordinality ? [{ kind: "int64" } as const] : []),
+      ];
+      if (types.length !== rel.output.length) fail(where, "JSON rows width");
+      for (const [index, type] of types.entries())
+        if (!sameBase(at(rel.output, index).type, type)) fail(where, "JSON rows column type");
+      return;
+    }
     case "recursive": {
       if (context.workTables.has(rel.workTable)) fail(where, "work table bound twice");
       checkRel(rel.base, catalog);
@@ -694,9 +788,25 @@ function checkRel(rel: Rel, catalog: CatalogView): void {
           fail(where, `work table column ${String(index)} of another type`);
       return;
     }
+    case "cteScan": {
+      const columns = context.ctes.get(rel.slot);
+      if (columns === undefined) fail(where, "a CTE without a plan");
+      checkSameColumns(columns, rel.output, where);
+      context.cteReads.add(rel.slot);
+      return;
+    }
     default:
       return;
   }
+}
+
+function holdsOperator(rel: Rel, id: number): boolean {
+  let holds = rel.id === id;
+  mapInputs(rel, (input) => {
+    holds ||= holdsOperator(input, id);
+    return input;
+  });
+  return holds;
 }
 
 /** Checks `plan` against `catalog` (see the module comment). */
@@ -709,6 +819,10 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     global,
     bound: new Set(),
     reads: null,
+    attempts: new Map((plan.pageAttempts ?? []).map((attempt) => [attempt.slot, attempt])),
+    attempted: new Map(),
+    ctes: new Map((plan.ctePlans ?? []).map((cte) => [cte.slot, cte.plan.output])),
+    cteReads: new Set(),
   };
   try {
     if (plan.placeholderCount > plan.parameters.length) fail("plan", "placeholders past the slots");
@@ -735,8 +849,17 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       initSlots.add(init.slot);
       global.add(init.slot);
     }
-    // Every declared slot has exactly one producer: a placeholder, the clock, an init plan or
-    // an apply binding (which fills it for its inner relation only, checked where it is read).
+    for (const { slot } of plan.pageAttempts ?? []) {
+      if (global.has(slot)) fail(`page attempt ${String(slot)}`, "slot filled twice");
+      global.add(slot);
+    }
+    for (const { slot } of plan.ctePlans ?? []) {
+      if (global.has(slot)) fail(`CTE ${String(slot)}`, "slot filled twice");
+      global.add(slot);
+    }
+    // Every declared slot has exactly one producer: a placeholder, the clock, an init plan, a
+    // page attempt, a CTE, a join's build keys or an apply binding (the last two for one relation
+    // only, checked where the slot is read).
     const producers = new Map<number, number>();
     for (const slot of global) producers.set(slot, 1);
     const visitApplies = (value: unknown): void => {
@@ -745,7 +868,14 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
         for (const item of value) visitApplies(item);
         return;
       }
-      const node = value as { op?: unknown; bindings?: ReadonlyArray<{ slot: number }> };
+      const node = value as {
+        op?: unknown;
+        bindings?: ReadonlyArray<{ slot: number }>;
+        keySlots?: ReadonlyArray<{ slot: number }>;
+      };
+      if (node.op === "join")
+        for (const { slot } of node.keySlots ?? [])
+          producers.set(slot, (producers.get(slot) ?? 0) + 1);
       if (node.op === "apply")
         for (const binding of node.bindings ?? [])
           producers.set(binding.slot, (producers.get(binding.slot) ?? 0) + 1);
@@ -753,6 +883,8 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
     };
     visitApplies(plan.root);
     for (const init of plan.initPlans) visitApplies(init.plan);
+    for (const { plan: own } of plan.pageAttempts ?? []) visitApplies(own);
+    for (const cte of plan.ctePlans ?? []) visitApplies(cte.plan);
     for (let slot = 0; slot < plan.parameters.length; slot += 1) {
       const count = producers.get(slot) ?? 0;
       if (count !== 1)
@@ -785,7 +917,35 @@ export function checkPlan(plan: PhysicalPlan, catalog: CatalogView): void {
       state.set(slot, "done");
     };
     for (const slot of initSlots) visit(slot);
+    // An attempt at a page reads only plan-wide slots, and names an operator of its own.
+    for (const { slot, plan: own, attempt } of plan.pageAttempts ?? []) {
+      checkRel(own, catalog);
+      if (!holdsOperator(own, attempt.outer))
+        fail(`page attempt ${String(slot)}`, "names no operator of it");
+    }
+    // A CTE reads only plan-wide slots, never itself, and has a reader.
+    const cteReads = new Map<number, ReadonlySet<number>>();
+    const readCtes = context.cteReads;
+    for (const cte of plan.ctePlans ?? []) {
+      context.cteReads = new Set();
+      checkRel(cte.plan, catalog);
+      cteReads.set(cte.slot, context.cteReads);
+    }
+    context.cteReads = readCtes;
     checkRel(plan.root, catalog);
+    const reached = new Set<number>();
+    const reach = (slot: number, path: readonly number[]): void => {
+      if (path.includes(slot)) fail(`CTE ${String(slot)}`, "reads itself");
+      reached.add(slot);
+      for (const next of cteReads.get(slot) ?? []) reach(next, [...path, slot]);
+    };
+    for (const slot of context.cteReads) reach(slot, []);
+    for (const slot of context.ctes.keys())
+      if (!reached.has(slot)) fail(`CTE ${String(slot)}`, "nothing reads it");
+    for (const slot of context.attempts.keys()) {
+      const pages = context.attempted.get(slot) ?? 0;
+      if (pages !== 1) fail(`page attempt ${String(slot)}`, `${String(pages)} pages name it`);
+    }
     checkOutput(
       plan.columns.map((column) => ({ op: "literal", type: column.type }) as ScalarExpr),
       plan.root.output,

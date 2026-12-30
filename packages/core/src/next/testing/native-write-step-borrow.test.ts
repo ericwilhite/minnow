@@ -219,8 +219,9 @@ for (const seed of seedsFor("next-native-write-owner-borrow", [0xb711, 0xb712]))
               reach.reach("foreign native chunk waits");
               if (cancel) {
                 stop.abort(reason);
-                await yieldTask();
-                await yieldTask();
+                // Bounded: the foreign borrower is never retired here, so more turns cannot help.
+                const isSettled = () => settled;
+                for (let turn = 0; turn < 50 && !isSettled(); turn++) await yieldTask();
                 expect(settled, "cancel settles without the foreign borrower retiring").toBe(true);
                 expect(core.harness.path.stats().borrowedChunkBytes).toBeGreaterThan(0);
               } else {

@@ -30,31 +30,26 @@
  * - **Error & volatility preservation:** Pushed aggregates and pruned dead aggregates must be pure
  *   and non-throwing (no volatile/sequence calls, no lazy `initPlan` slots, no division/casts/
  *   potentially-overflowing arithmetic; `sum`/`avg` pushdown restricted to `float64`, alongside
- *   `count_star`, `count`, `min`, `max`).
+ *   `count_star`, `count`, `min`, `max`). A float total itself can overflow, for a group that the
+ *   join drops: it keeps that error, which is raised above the join (float-totals.ts).
  * - **Star & EXISTS preservation:** Never alters `EXISTS` subtrees needed by
  *   `directExistsPreventsSimplify`, never alters `keyLookup` point-read shapes, and skips
  *   aggregate pushdown on `starDictionaryShape` candidates (all-text keys & groups).
  */
 import { mint } from "../../engine/minted-names.js";
 import type { CatalogView } from "../access/catalog.js";
-import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
+import { isPureNonVolatileExpr } from "../ir/can-raise.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
-import { column, columnsIn, mapColumns } from "./plan.js";
+import { groupDistinctArguments } from "./distinct-aggregates.js";
+import { keepOverflow } from "./float-totals.js";
+import { integerLiteralValue } from "./literals.js";
+import { column, columnsIn, mapColumns, substitute } from "./plan.js";
+import { conjunctsOf } from "./tree.js";
 
 type JoinRel = Extract<Rel, { op: "join" }>;
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 type ProjectRel = Extract<Rel, { op: "project" }>;
-
-/** Volatile or sequence-sensitive functions that must never be reordered or dropped. */
-const VOLATILE_FNS: ReadonlySet<string> = new Set([
-  ...VOLATILE_FUNCTIONS,
-  "currval",
-  "lastval",
-  "setval",
-  "clock_timestamp",
-  "timeofday",
-]);
 
 /** Functions that never throw on any valid typed input (assuming non-throwing args). */
 const NON_THROWING_CALL_FNS: ReadonlySet<string> = new Set(["coalesce", "nullif"]);
@@ -69,7 +64,7 @@ const NON_THROWING_CALL_FNS: ReadonlySet<string> = new Set(["coalesce", "nullif"
  * - `interval`: `INTERVAL '1 day' = INTERVAL '24 hours'`, yet `EXTRACT(DAY FROM x)` differs.
  * - `json` / `array` / `locator`: raw/composite/internal representations may carry non-canonical detail.
  */
-function hasCanonicalEquality(type: PhysicalType): boolean {
+export function hasCanonicalEquality(type: PhysicalType): boolean {
   switch (type.kind) {
     case "bool":
     case "int32":
@@ -113,6 +108,8 @@ interface RelFacts {
   readonly strictUniqueKeys: ReadonlyArray<readonly number[]>;
   /** Functional dependencies `lhs -> rhs` under `IS NOT DISTINCT FROM`. */
   readonly fds: readonly FunctionalDep[];
+  /** Output columns that hold a `row_number()`: 1 or more, and never NULL. */
+  readonly rowNumbers?: readonly number[];
   /** Whether this subtree contains any row-filtering predicate / limit / range / lookup. */
   readonly hasFilter: boolean;
 }
@@ -124,57 +121,14 @@ const EMPTY_FACTS: RelFacts = {
   hasFilter: true,
 };
 
-function isPureNonVolatileExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
-  switch (expr.op) {
-    case "column":
-    case "literal":
-      return true;
-    case "param":
-      return !initSlots.has(expr.slot);
-    case "cast":
-      return isPureNonVolatileExpr(expr.input, initSlots);
-    case "not":
-    case "isNull":
-      return isPureNonVolatileExpr(expr.arg, initSlots);
-    case "compare":
-    case "distinctFrom":
-      return (
-        isPureNonVolatileExpr(expr.left, initSlots) && isPureNonVolatileExpr(expr.right, initSlots)
-      );
-    case "like":
-      return (
-        isPureNonVolatileExpr(expr.arg, initSlots) && isPureNonVolatileExpr(expr.pattern, initSlots)
-      );
-    case "and":
-    case "or":
-      return expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots));
-    case "call":
-      return (
-        !VOLATILE_FNS.has(expr.fn) &&
-        expr.args.every((arg) => isPureNonVolatileExpr(arg, initSlots))
-      );
-    case "case":
-      return (
-        expr.branches.every(
-          (b) =>
-            isPureNonVolatileExpr(b.when, initSlots) && isPureNonVolatileExpr(b.then, initSlots),
-        ) &&
-        (expr.otherwise === null || isPureNonVolatileExpr(expr.otherwise, initSlots))
-      );
-    case "inList":
-      return (
-        isPureNonVolatileExpr(expr.arg, initSlots) &&
-        expr.list.every((item) => isPureNonVolatileExpr(item, initSlots))
-      );
-  }
-}
+export { isPureNonVolatileExpr };
 
 /**
  * Conservative proof that evaluating `expr` on any row cannot raise a SQL runtime error
  * (no division, arithmetic overflow, cast failure, regex/JSON/date_trunc error, volatile call,
  * or lazy `initPlan` evaluation).
  */
-function isNonThrowingPureExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
+export function isNonThrowingPureExpr(expr: ScalarExpr, initSlots: ReadonlySet<number>): boolean {
   switch (expr.op) {
     case "column":
     case "literal":
@@ -232,7 +186,7 @@ function isExistsMarkRight(node: JoinRel): boolean {
 
 /**
  * Mirrors `exec/star-shape.ts` eligibility without importing `exec/` (respecting next/ layer rules)
- * so aggregate pushdown never disturbs `starDictionaryShape` / `starLookupShape` plans.
+ * so aggregate pushdown never disturbs `starDictionaryShape` plans.
  */
 function isStarDictionaryCandidate(rel: AggregateRel): boolean {
   if (
@@ -242,6 +196,7 @@ function isStarDictionaryCandidate(rel: AggregateRel): boolean {
     !rel.aggregates.every(
       (a) =>
         !a.distinct &&
+        a.overflow === undefined &&
         a.filter === null &&
         a.orderBy.length === 0 &&
         ((a.fn === "count_star" && a.args.length === 0) ||
@@ -290,7 +245,7 @@ function isStarDictionaryCandidate(rel: AggregateRel): boolean {
     }
     return false;
   };
-  return visit(rel.input) && joins >= 1 && joins <= 3 && scans === joins + 1;
+  return visit(rel.input) && joins >= 1 && joins <= 8 && scans === joins + 1;
 }
 
 /** Substitutes `column(i)` in `expr` with `subst[i]`. Returns `null` on out-of-bounds index. */
@@ -385,6 +340,26 @@ function coversAnyKey(
     if (covered) return true;
   }
   return false;
+}
+
+/**
+ * Whether `rel` holds at most one row matching each row of the other side of a join: its key
+ * columns in `pairs` cover a unique key of `rel`. A key compared by IS NOT DISTINCT FROM needs a key
+ * that is unique counting NULL as a value.
+ */
+export function atMostOneMatch(
+  rel: Rel,
+  pairs: ReadonlyArray<{ readonly right: ScalarExpr; readonly nullSafe: boolean }>,
+  catalog: CatalogView,
+  initSlots: ReadonlySet<number>,
+): boolean {
+  const facts = analyzeFacts(rel, catalog, initSlots, new WeakMap());
+  const columnsOf = (keys: typeof pairs): Set<number> =>
+    new Set(keys.flatMap(({ right }) => (right.op === "column" ? [right.index] : [])));
+  return (
+    coversAnyKey(columnsOf(pairs), facts.strictUniqueKeys) ||
+    coversAnyKey(columnsOf(pairs.filter(({ nullSafe }) => !nullSafe)), facts.uniqueKeys)
+  );
 }
 
 function fdClosure(seed: ReadonlySet<number>, fds: readonly FunctionalDep[]): Set<number> {
@@ -483,6 +458,19 @@ function tableScanFacts(
   return { uniqueKeys, strictUniqueKeys, fds, hasFilter };
 }
 
+/** Which of `rowNumbers` are 1 in every row that satisfies `predicate`. */
+function firstRowsOnly(predicate: ScalarExpr, rowNumbers: readonly number[]): Set<number> {
+  const first = new Set<number>();
+  for (const expr of conjunctsOf(predicate)) {
+    if (expr.op !== "compare" || expr.left.op !== "column") continue;
+    if (!rowNumbers.includes(expr.left.index)) continue;
+    const bound = integerLiteralValue(expr.right);
+    if (bound === (expr.cmp === "<" ? 2n : expr.cmp === "<=" || expr.cmp === "=" ? 1n : null))
+      first.add(expr.left.index);
+  }
+  return first;
+}
+
 /**
  * Bottom-up uniqueness and functional-dependency analysis over `Rel`.
  * Memoized by `Rel` object identity per optimization pass.
@@ -521,7 +509,30 @@ function computeFacts(
       return tableScanFacts(node.tableId, node.columns, node.output.length, true, catalog);
     case "filter": {
       const inner = analyzeFacts(node.input, catalog, initSlots, cache);
-      return { ...inner, hasFilter: true };
+      const first = firstRowsOnly(node.predicate, inner.rowNumbers ?? []);
+      const without = (keys: RelFacts["uniqueKeys"]) =>
+        first.size === 0 ? keys : keys.map((key) => key.filter((index) => !first.has(index)));
+      return {
+        ...inner,
+        uniqueKeys: without(inner.uniqueKeys),
+        strictUniqueKeys: without(inner.strictUniqueKeys),
+        hasFilter: true,
+      };
+    }
+    case "window": {
+      // Every input row, its columns first. A partition numbers its rows apart.
+      const inner = analyzeFacts(node.input, catalog, initSlots, cache);
+      const width = node.input.output.length;
+      const rowNumbers = node.functions.flatMap(({ fn }, at) =>
+        fn === "row_number" ? [width + at] : [],
+      );
+      const numbered = rowNumbers.map((index) => [...node.partitionBy, index]);
+      return {
+        ...inner,
+        uniqueKeys: [...inner.uniqueKeys, ...numbered],
+        strictUniqueKeys: [...inner.strictUniqueKeys, ...numbered],
+        rowNumbers: [...(inner.rowNumbers ?? []), ...rowNumbers],
+      };
     }
     case "limit": {
       const inner = analyzeFacts(node.input, catalog, initSlots, cache);
@@ -541,6 +552,7 @@ function computeFacts(
         uniqueKeys: [...inner.uniqueKeys, allCols],
         strictUniqueKeys: [...inner.strictUniqueKeys, allCols],
         fds: inner.fds,
+        rowNumbers: inner.rowNumbers ?? [],
         hasFilter: inner.hasFilter,
       };
     }
@@ -658,7 +670,8 @@ function computeFacts(
         }
       }
 
-      return { uniqueKeys, strictUniqueKeys, fds, hasFilter: inner.hasFilter };
+      const rowNumbers = (inner.rowNumbers ?? []).flatMap((index) => inToOut.get(index) ?? []);
+      return { uniqueKeys, strictUniqueKeys, fds, rowNumbers, hasFilter: inner.hasFilter };
     }
     case "join": {
       const left = analyzeFacts(node.left, catalog, initSlots, cache);
@@ -1530,12 +1543,7 @@ function tryPushAggregate(
   initSlots: ReadonlySet<number>,
   factsCache: WeakMap<Rel, RelFacts>,
 ): Rel {
-  if (
-    agg.groupingSets !== null ||
-    agg.groupBy.length === 0 ||
-    agg.aggregates.length === 0 ||
-    isStarDictionaryCandidate(agg)
-  ) {
+  if (agg.groupingSets !== null || agg.groupBy.length === 0 || agg.aggregates.length === 0) {
     return agg;
   }
 
@@ -1663,7 +1671,20 @@ export function optimizePlannerRewrites(
         const input = walk(node.input, false);
         const updated: AggregateRel = input === node.input ? node : { ...node, input };
         if (preserveExists) return updated;
-        return tryPushAggregate(updated, catalog, nextId, initSlots, factsCache);
+        if (!isStarDictionaryCandidate(updated)) {
+          const kept = keepOverflow(updated);
+          const agg = kept?.agg ?? updated;
+          const pushed = tryPushAggregate(agg, catalog, nextId, initSlots, factsCache);
+          if (pushed.op === "project")
+            return kept === null
+              ? pushed
+              : {
+                  ...pushed,
+                  exprs: kept.exprs.map((expr) => substitute(expr, pushed.exprs)),
+                  output: updated.output,
+                };
+        }
+        return groupDistinctArguments(updated, nextId);
       }
       case "join": {
         const left = walk(node.left, false);
@@ -1692,6 +1713,7 @@ export function optimizePlannerRewrites(
       case "fetch":
       case "window":
       case "series":
+      case "jsonRows":
       case "fts":
       case "modify": {
         const input = walk(node.input, false);
@@ -1717,6 +1739,7 @@ export function optimizePlannerRewrites(
       case "input":
       case "values":
       case "workTableScan":
+      case "cteScan":
         return node;
     }
   };

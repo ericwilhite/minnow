@@ -3,7 +3,7 @@
  * Internal owner dispatch only; the public package/default engine is unchanged. */
 import { retryGuard } from "../memory/retry-guard.js";
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { TableRules } from "../access/modify.js";
+import type { StatementForwarding, TableRules } from "../access/modify.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { ParameterValue } from "../exec/executor.js";
@@ -25,8 +25,9 @@ import {
   PARAMETER_SIZING_BYTES,
 } from "../exec/parameters.js";
 import { nativeParameterMinimumBytes } from "../exec/native-parameters.js";
-import { StatementImpl } from "../write/transaction.js";
+import { StatementImpl, type RowLimit } from "../write/transaction.js";
 import { pauseIfDue } from "../task.js";
+import { nativeMerge } from "./native-merge.js";
 import { NativeCommandReach, nativeCommandReachBytes } from "./command-reach.js";
 import {
   NativeCommandRoot,
@@ -49,10 +50,13 @@ import {
 } from "./native-preparation-bound.js";
 import { withCopyMeter, type CopyMeter } from "../../engine/copy-meter.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import type { ByteCharge } from "../vector/varlen.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import type { StatementPlanner, PlannerContext } from "./planner.js";
+import { followedBody, type FollowedBodies } from "../lower/key-uses.js";
 
 export interface NativeCommandRequest {
+  readonly forwarding?: StatementForwarding;
   readonly transaction: WriteTransaction;
   readonly rootId: number;
   readonly plan: PhysicalPlan;
@@ -62,6 +66,10 @@ export interface NativeCommandRequest {
   readonly governor: NativeCommandRootScope["governor"];
   readonly execution: NativeCommandRootScope["execution"];
   readonly signal: AbortSignal;
+  /** Set where only a want of memory brings the statement here. */
+  readonly rowLimit?: RowLimit | null;
+  /** Trigger bodies that name an old key, with the current one. */
+  readonly bodies?: FollowedBodies | null;
 }
 export interface NativeCommandResult {
   readonly rowCount: number;
@@ -74,65 +82,52 @@ interface Binding {
   readonly minimum: number;
   rules: BoundTableRules | null;
 }
+/**
+ * What this runtime cannot run, found before it writes anything. The row hooks
+ * (row-trigger-hooks.ts) run it where they can.
+ */
+export class NativeRefusal extends UnsupportedPlanError {}
 function refuse(feature: string): never {
-  throw new UnsupportedPlanError(feature, { construct: "native modification" });
+  throw new NativeRefusal(feature, { construct: "native modification" });
 }
-/** Fixed-width kernels are fully probed by tableRuleMinimumBytes. Borrowed varlen
- * leaves may be compared without decoding/copying; growing rule kernels need a
- * separate immutable output bound before an image is borrowed, not a retry under it. */
-function fixedRule(expr: ScalarExpr): void {
-  if (["array", "json", "decimal"].includes(expr.type.kind))
-    refuse("structural or decimal native row-rule workspace");
-  const fixed = !["text", "bytes", "json", "array", "decimal", "enum"].includes(expr.type.kind);
-  if (expr.op === "column" || expr.op === "literal") return;
-  if (!fixed) refuse("growing native row-rule expression");
+/** What `rowHookTables` (row-trigger-hooks.ts) turns down. */
+export const rowHooksRefusal = (clause: string): string =>
+  `${clause} with cascaded or nested triggers, or with a BEFORE trigger that writes rows referencing the table`;
+
+const BUILT = ["array", "json", "decimal", "text", "bytes", "enum"];
+const builds = (expr: ScalarExpr): boolean => BUILT.includes(expr.type.kind);
+/**
+ * Whether `expr` needs memory that depends on the row, beside what `tableRuleMinimumBytes` counts:
+ * it builds text, NUMERIC, JSON or arrays, or matches a pattern. Text that is only compared is read
+ * where it is.
+ */
+function grows(expr: ScalarExpr): boolean {
   switch (expr.op) {
-    case "call":
-    case "and":
-    case "or":
-      for (const child of expr.args) fixedRule(child);
-      break;
+    case "column":
+    case "literal":
+      return ["array", "json", "decimal"].includes(expr.type.kind);
     case "compare":
     case "distinctFrom":
-      fixedRule(expr.left);
-      fixedRule(expr.right);
-      break;
-    case "cast":
-      if (["text", "bytes", "enum"].includes(expr.input.type.kind))
-        refuse("native row-rule variable cast workspace");
-      fixedRule(expr.input);
-      break;
+      return grows(expr.left) || grows(expr.right);
     case "not":
     case "isNull":
-      fixedRule(expr.arg);
-      break;
+      return grows(expr.arg);
     case "inList":
-      fixedRule(expr.arg);
-      for (const child of expr.list) fixedRule(child);
-      break;
+      return grows(expr.arg) || expr.list.some(grows);
+    case "and":
+    case "or":
+    case "call":
+      return builds(expr) || expr.args.some(grows);
+    case "cast":
+      return builds(expr) || builds(expr.input) || grows(expr.input);
     case "case":
-      for (const branch of expr.branches) {
-        fixedRule(branch.when);
-        fixedRule(branch.then);
-      }
-      if (expr.otherwise) fixedRule(expr.otherwise);
-      break;
-    case "like":
-      // Pattern compilation may allocate decoded strings proportional to input.
-      refuse("native row-rule LIKE workspace");
-      break;
-    case "param":
-      refuse("parameterized native row rule");
-  }
-}
-function qualify(program: TableRules): void {
-  const p = tableRuleProgram(program);
-  if (!p) return;
-  for (const check of p.checks) fixedRule(check.condition);
-  for (const generated of p.generated) {
-    if (["text", "bytes", "json", "array", "decimal", "enum"].includes(generated.expr.type.kind))
-      refuse("variable-width native generated result");
-    fixedRule(generated.expr);
+      return (
+        builds(expr) ||
+        expr.branches.some(({ when, then }) => grows(when) || grows(then)) ||
+        (expr.otherwise !== null && grows(expr.otherwise))
+      );
+    default:
+      return true;
   }
 }
 function minimum(binding: Pick<Binding, "table" | "program">): number {
@@ -140,20 +135,31 @@ function minimum(binding: Pick<Binding, "table" | "program">): number {
     ? tableRuleMinimumBytes(binding.program, 1)
     : columnRuleMinimumBytes(binding.table, 1);
 }
-function checkPlan(plan: PhysicalPlan): void {
+/** What no row trigger runtime supports: 0A000. Also asked of a body before a batched run. */
+export function checkPlan(plan: PhysicalPlan): void {
   const root = plan.root;
-  if (root.op === "modify" && root.kind === "merge")
-    refuse("MERGE with cascaded or nested triggers");
   if (
     root.op !== "modify" ||
-    !["insert", "update", "delete"].includes(root.kind) ||
+    !["insert", "update", "delete", "merge"].includes(root.kind) ||
     root.onConflict ||
     root.returning ||
     plan.columns.length
   )
-    refuse("native modification RETURNING or conflict action");
-  if (plan.volatile || plan.ftsQueries?.length || plan.initPlans.length)
-    refuse("volatile, FTS or init-plan native modification input");
+    refuse(rowHooksRefusal("RETURNING or ON CONFLICT"));
+  // The memory of one query at a time is prepaid.
+  if (plan.ftsQueries?.length || plan.initPlans.length)
+    refuse(rowHooksRefusal("MATCH, or a subquery that reads no outer column,"));
+}
+/** The plan the command runs: MERGE has its own (native-merge.ts). */
+function commandPlan(plan: PhysicalPlan, catalog: CatalogView): PhysicalPlan {
+  const { root } = plan;
+  if (root.op !== "modify" || root.kind !== "merge") return plan;
+  const table = catalog.table(root.tableId);
+  if (table === undefined) throw new TypeError("Missing MERGE table");
+  return (
+    nativeMerge(plan, table) ??
+    refuse(rowHooksRefusal("MERGE that takes values from one sequence in two places,"))
+  );
 }
 interface Want {
   readonly metadata: number;
@@ -170,16 +176,17 @@ const PREPARATION_SHORT = new Error("Native preparation reservation exceeded");
 /** Lowers one stored trigger body with its base share and every copy metered (shared with the
  * calibration tests, so they check the same path). */
 export function lowerBodyMetered(
-  request: Pick<NativeCommandRequest, "planner" | "context">,
+  request: Pick<NativeCommandRequest, "planner" | "context" | "bodies">,
   catalog: NativeCommandRequest["context"]["catalog"],
   body: TriggerBody,
   meter: CopyMeter,
 ): ReturnType<StatementPlanner["lower"]> {
-  meter.charge(bodyPreparationBound(body, catalog));
+  const { sql, ...followed } = followedBody(request.bodies, body, catalog);
+  meter.charge(bodyPreparationBound({ ...body, sql }, followed.catalog));
   const lowered = withCopyMeter(meter, () =>
-    request.planner.lower(body.sql, {
+    request.planner.lower(sql, {
       ...request.context,
-      catalog,
+      ...followed,
       parameterTypes: body.bindings.map((binding) => binding.type),
     }),
   );
@@ -260,15 +267,17 @@ async function executeNativeCommandAttempt(
   request: NativeCommandRequest,
   maskedInvalid: ReadonlySet<number>,
 ): Promise<NativeCommandResult | { readonly retryInvalidated: readonly number[] }> {
-  const { transaction, signal, plan, governor } = request;
+  const { transaction, signal, governor } = request;
   signal.throwIfAborted();
-  checkPlan(plan);
+  checkPlan(request.plan);
   const catalog = transaction.catalog;
-  if (catalog !== request.context.catalog || catalog.version !== plan.catalogVersion)
+  if (catalog !== request.context.catalog || catalog.version !== request.plan.catalogVersion)
     throw new TypeError("Stale native command catalog");
+  const plan = commandPlan(request.plan, catalog);
   const bindings: Binding[] = [];
   const statement = transaction.statement({
     signal,
+    ...(request.forwarding === undefined ? {} : { forwarding: request.forwarding }),
     rules: (id) => {
       const binding = bindings.find((binding) => binding.table.id === id);
       if (!binding?.rules) throw new TypeError("Unbound native command rules");
@@ -279,6 +288,7 @@ async function executeNativeCommandAttempt(
     statement.rollback();
     throw new TypeError("Native commands require the native statement provider");
   }
+  statement.rowLimit = request.rowLimit ?? null;
   let credits: NativeRootCredits | null = null,
     reach: NativeCommandReach | null = null,
     root: NativeCommandRoot | null = null,
@@ -289,6 +299,7 @@ async function executeNativeCommandAttempt(
   try {
     credits = await openRootCredits({ governor, statement, signal });
     const paid = credits;
+    statement.rootGrants = () => paid.grants;
     // Metered preparation with a growing reservation. The meter charges each base share (linear
     // in stored text, native-preparation-bound.ts) and every copy the parser, optimizer and
     // lowering make of one source subtree (engine/copy-meter.ts) to the root's metadata before
@@ -439,12 +450,9 @@ async function executeNativeCommandAttempt(
         );
         for (const table of tables) {
           signal.throwIfAborted();
-          if (table.columns.some((c) => c.autoIncrement === true))
-            refuse("native trigger auto-increment preflight");
           meter.charge(rulePreparationBound(table));
           const expr = withCopyMeter(meter, () => request.planner.lowerTableRules(table, catalog)),
             program = compileTableRules(table, catalog.version, expr);
-          qualify(program);
           const rows: Array<NativeRootPreparation["defaults"][number]> = [];
           for (const column of table.columns)
             if (column.generatedSql === null)
@@ -516,16 +524,40 @@ async function executeNativeCommandAttempt(
     }
     const bound = await parameters.bind(paid.parameters, request.execution.statementTime);
 
+    // What a rule builds has the size its row gives it: refused memory, it is computed again from
+    // the start with room for all it asked for (native-rows.ts). A room that sufficed is held for the
+    // writer too, which computes the rule once more and cannot start again.
+    let ruleRoom = prepared.ruleBytes,
+      refusedRoom = 0;
+    const ruleCharge: ByteCharge = {
+      allocate(bytes) {
+        if (paid.rules.allocate(bytes)) {
+          ruleRoom = Math.max(ruleRoom, paid.rules.allocated);
+          return true;
+        }
+        refusedRoom = Math.max(refusedRoom, paid.rules.allocated + bytes);
+        return false;
+      },
+      free: (bytes) => {
+        paid.rules.free(bytes);
+      },
+    };
     for (const binding of bindings)
       binding.rules = tableRuleProgram(binding.program)
-        ? bindTableRules(binding.program, paid.rules, { capacity: 1, signal })
-        : bindColumnRules(binding.table, paid.rules, { capacity: 1, signal });
+        ? bindTableRules(binding.program, ruleCharge, { capacity: 1, signal })
+        : bindColumnRules(binding.table, ruleCharge, { capacity: 1, signal });
     root = await NativeCommandRoot.create({
       ...preparation,
       statement,
       tables: bindings.map((binding) => {
         if (!binding.rules) throw new TypeError("Missing native rule binding");
-        return { table: binding.table, rules: binding.rules };
+        return {
+          table: binding.table,
+          rules: binding.rules,
+          growingChecks:
+            tableRuleProgram(binding.program)?.checks.some(({ condition }) => grows(condition)) ===
+            true,
+        };
       }),
       governor,
       signal,
@@ -535,7 +567,13 @@ async function executeNativeCommandAttempt(
         source: paid.source,
         prepareMetadata: (n, s) => paid.prepareMetadata(n, s),
         prepareSource: (n, s) => paid.prepareSource(n, s),
-        prepareRules: (_table, _image, _phase, s) => paid.protectRules(prepared.ruleBytes, s),
+        prepareRules: (_table, _image, _phase, s) => paid.protectRules(ruleRoom, s),
+        moreRuleRoom: () => {
+          if (refusedRoom <= ruleRoom) return false;
+          ruleRoom = Math.max(refusedRoom, Math.min(2 * ruleRoom, governor.capBytes >>> 2));
+          refusedRoom = 0;
+          return true;
+        },
         releaseIdleStep: () => paid.releaseIdleStep(),
         prepareEnd: (s) => paid.prepareEnd(s),
         sourceRoom: () => paid.sourceRoom,

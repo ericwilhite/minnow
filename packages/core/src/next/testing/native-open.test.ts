@@ -1,6 +1,6 @@
-/** R25 reopen: native lists are already immutable recovery authority. Opening must not copy
+/** Extent-list reopen: native lists are immutable recovery authority. Opening must not copy
  * their payloads into private storage. Descriptor credit survives startup close, and the first
- * publication/audit can form the R8 ticket at a full ordinary cap without waiting on its caller.
+ * publication/audit can form its retirement ticket at a full ordinary cap without waiting on its caller.
  * Virtual payload coordinates isolate metadata; real native datasets are measured separately.
  */
 import fc from "fast-check";

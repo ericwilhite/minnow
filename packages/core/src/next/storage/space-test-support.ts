@@ -3,7 +3,13 @@
  * `reachable` walk, counting budgets and cache memory, and opening a space over a backend.
  * Test support only; nothing in the engine imports it.
  */
-import type { StorageBackend, StoreSession } from "./contract.js";
+import { pauseIfDue, type TaskWork } from "../task.js";
+import {
+  DATA_ALIGN,
+  StoreCorruptionError,
+  type StorageBackend,
+  type StoreSession,
+} from "./contract.js";
 import type {
   BlobRef,
   ByteBudget,
@@ -13,6 +19,9 @@ import type {
   ExtentSpace,
   ReachableExtents,
 } from "./extents.js";
+import { openPairs, type ExtentPairs } from "./metadata-extents.js";
+import type { MetadataJournal } from "./metadata-journal.js";
+import { pairPhase, type MetadataWork } from "./metadata-work.js";
 import { openExtentSpace } from "./space.js";
 
 /** `items[index]`, which must exist. */
@@ -22,12 +31,11 @@ export function at<T>(items: readonly T[], index: number): T {
   return item;
 }
 
-/** Byte equality, fast on large arrays (the matcher's `toEqual` diffs element by element). */
 /**
  * The first offset where `actual` and `expected` differ (the shorter length when one is a prefix
  * of the other), or -1 when they are equal. Four bytes a step where both views are aligned: a
- * deep `toEqual` walks byte arrays element by element (14.2 s for the extent-space interleaving
- * test, B2), and coverage counts every loop iteration.
+ * deep `toEqual` walks byte arrays element by element, which cost the extent-space interleaving
+ * test 14 s, and under coverage every loop iteration is counted.
  */
 export function firstDifference(actual: Uint8Array, expected: Uint8Array): number {
   const length = Math.min(actual.length, expected.length);
@@ -94,6 +102,29 @@ export const jsonReachable: ReachableExtents = function* (root) {
   yield* parsed.blobs ?? [];
   yield* parsed.extents ?? [];
 };
+
+export interface TrackedBudget extends ByteBudget {
+  held: number;
+  peak: number;
+}
+
+/** A byte budget (unlimited by default) that records current (`held`) and high-water (`peak`) allocations. */
+export function trackedBudget(limit = Number.POSITIVE_INFINITY): TrackedBudget {
+  const budget: TrackedBudget = {
+    held: 0,
+    peak: 0,
+    allocate(bytes: number) {
+      if (budget.held + bytes > limit) return false;
+      budget.held += bytes;
+      budget.peak = Math.max(budget.peak, budget.held);
+      return true;
+    },
+    free(bytes: number) {
+      budget.held -= bytes;
+    },
+  };
+  return budget;
+}
 
 export interface CountingBudget extends ByteBudget {
   used: number;
@@ -168,4 +199,91 @@ export async function openOver(
     },
   });
   return { space, session, budget };
+}
+
+/** Test oracle: verifies `claims` (when non-null) matches `before - after` and returns retired
+ * bytes. */
+export function validateRetirements(
+  journal: MetadataJournal,
+  before: number,
+  after: number,
+  claims: number | null,
+  io: MetadataWork,
+  work?: TaskWork,
+): Promise<number> {
+  const sizeOf = (length: number) => Math.ceil(length / DATA_ALIGN) * DATA_ALIGN;
+  const check = async () => {
+    const pending = pauseIfDue(work);
+    if (pending !== undefined) await pending;
+  };
+  const closeAll = async (
+    a: ExtentPairs | null,
+    b: ExtentPairs | null,
+    c: ExtentPairs | null,
+    failed: boolean,
+  ) => {
+    let first: Error | undefined;
+    for (const close of [() => a?.close(), () => b?.close(), () => c?.close()]) {
+      try {
+        await close();
+      } catch (error) {
+        first ??= error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (!failed && first !== undefined) throw first;
+  };
+  return pairPhase(journal, io, "merge", async (slots) => {
+    let a: ExtentPairs | null = null,
+      b: ExtentPairs | null = null,
+      c: ExtentPairs | null = null,
+      failed = false;
+    try {
+      a = await openPairs(journal, before, slots.left, true);
+      b = await openPairs(journal, after, slots.right, true);
+      if (claims !== null) c = await openPairs(journal, claims, slots.right + 1, true);
+      let hasA = await a.next(work),
+        hasB = await b.next(work),
+        hasC = await c?.next(work),
+        total = 0,
+        steps = 0;
+      while (hasA) {
+        if (steps++ % 128 === 0) await check();
+        if (hasB && b.offset < a.offset) {
+          const nextB = b.next(work);
+          hasB = typeof nextB === "boolean" ? nextB : await nextB;
+          continue;
+        }
+        if (hasB && a.offset === b.offset) {
+          if (a.length !== b.length)
+            throw new StoreCorruptionError("Current/new roots disagree on extent length");
+          const nextA = a.next(work);
+          hasA = typeof nextA === "boolean" ? nextA : await nextA;
+          const nextB = b.next(work);
+          hasB = typeof nextB === "boolean" ? nextB : await nextB;
+          continue;
+        }
+        const size = sizeOf(a.length);
+        if (c !== null) {
+          if (!hasC || c.offset !== a.offset || sizeOf(c.length) !== size)
+            throw new RangeError(
+              `publish: retirement does not match the current/new root difference at ${String(a.offset)}`,
+            );
+          const nextC = c.next(work);
+          hasC = typeof nextC === "boolean" ? nextC : await nextC;
+        }
+        total += size;
+        const nextA = a.next(work);
+        hasA = typeof nextA === "boolean" ? nextA : await nextA;
+      }
+      if (hasC)
+        throw new RangeError("publish: retirement is not in the current/new root difference");
+      await check();
+      return total;
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      await closeAll(a, b, c, failed);
+    }
+  });
 }

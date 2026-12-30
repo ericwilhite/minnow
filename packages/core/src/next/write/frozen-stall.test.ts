@@ -1,5 +1,5 @@
 /**
- * Review B3-p2b-3 C1: a commit spanning memtables can only flush whole. When frozen memtables pass
+ * A commit spanning memtables can only flush whole. When frozen memtables pass
  * their cap and their commit continues into the live memtable, begin() freezes that committed
  * tail so the commit flushes, instead of waiting on a flush that can never run. The wait yields a
  * task each round and stops if a round changes nothing.
@@ -19,20 +19,26 @@ import {
   texts,
 } from "./test-support.js";
 
-/** A stalled begin makes no read/write progress. Real encoding and merges may check
- * cancellation many times, so only 1,000 failure reads without storage/publication progress
- * stop it. A task yield alone does not reset the guard. */
+/**
+ * Failure checks without storage or publication progress that count as a stall. A flush of 1,500
+ * memtables checks once or more in each time slice, so the count grows as the machine gets slower
+ * (about 100 on a fast one, over 1,100 on a loaded one): the bound is far above any of them, and a
+ * wait that never ends still reaches it within seconds.
+ */
+const STALLED_CHECKS = 20_000;
+/** A stalled begin makes no read/write progress. Real encoding and merges may check cancellation
+ * many times. A task yield alone does not reset the guard. */
 async function guardedBegin(path: WritePathImpl, space: Harness["space"]): Promise<unknown> {
   let checks = 0;
   let previous = "";
-  const stop = new Error("guard: 1,000 failure checks without the slot");
+  const stop = new Error("guard: failure checks went on without the slot");
   Object.defineProperty(path, "failure", {
     configurable: true,
     get: () => {
       // The admitted-minimum walk checks cancellation once per finite metadata item without
       // storage I/O. Those checks are work, not rounds of the writer's backpressure loop;
       // minimum-clock.test.ts separately proves that walk yields and cancels. Keep the
-      // original 1,000-check guard for the writer/flush wait this probe owns.
+      // guard for the writer/flush wait this probe owns.
       if ((new Error().stack ?? "").includes("/write/minimum.")) return null;
       const stats = space.stats;
       const progress = `${String(stats.dataBytes)}/${String(stats.writerBytes)}/${String(stats.cache.hits)}/${String(path.publications)}`;
@@ -40,7 +46,7 @@ async function guardedBegin(path: WritePathImpl, space: Harness["space"]): Promi
         previous = progress;
         checks = 0;
       }
-      return ++checks >= 1000 ? stop : null;
+      return ++checks >= STALLED_CHECKS ? stop : null;
     },
   });
   try {
@@ -70,7 +76,7 @@ async function table(path: WritePathImpl): Promise<number> {
 
 describe("frozen memtables whose commit continues into the live one", () => {
   for (const logRecycleBytes of [8 * 1024 * 1024, 64 * 1024 * 1024])
-    it(`one 1,500-row commit over 1-row memtables (log bound ${String(logRecycleBytes >> 20)} MiB; the reviewer's probe)`, async () => {
+    it(`one 1,500-row commit over 1-row memtables (log bound ${String(logRecycleBytes >> 20)} MiB)`, async () => {
       const harness = new Harness("strict", "memory", 1, undefined, { logRecycleBytes });
       const path = await harness.open();
       const t = await table(path);
@@ -92,9 +98,9 @@ describe("frozen memtables whose commit continues into the live one", () => {
       await harness.close();
     }, 300_000);
 
-  // The reviewer's probe used 1 MiB values. 1,000,000-byte values keep its shape (a commit over
-  // many memtables past the frozen cap); the flush stores them out of line (page/large-value.ts).
-  it("21 values of 1,000,000 bytes over 4-row memtables in one commit (the reviewer's second probe)", async () => {
+  // 1,000,000-byte values span many memtables past the frozen cap; the flush stores them out of
+  // line (page/large-value.ts).
+  it("21 values of 1,000,000 bytes over 4-row memtables in one commit", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, {
       logRecycleBytes: 256 * 1024 * 1024,
     });

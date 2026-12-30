@@ -1,8 +1,8 @@
 /** Native statement rollback and real enclosing savepoints, including RI/nested effects. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_TRIGGER_SAVEPOINT_REACH } from "../../testing/reach.js";
 import { ints } from "../write/test-support.js";
 import { nativeTriggerSession } from "./native-trigger-session.test-support.js";
@@ -37,8 +37,13 @@ async function state(work: () => Promise<unknown>): Promise<string | null> {
     throw error;
   }
 }
-for (const seed of seedsFor("next-native-trigger-savepoints", [0xb7e4, 0xb7e5])) {
-  const reach = createReach("native trigger savepoints", NATIVE_TRIGGER_SAVEPOINT_REACH);
+const savepointSeeds = seedsFor("next-native-trigger-savepoints", [0xb7e4, 0xb7e5]);
+const savepointReach = createReach("native trigger savepoints", NATIVE_TRIGGER_SAVEPOINT_REACH);
+afterAll(() => {
+  savepointReach.assertReached();
+});
+for (const seed of savepointSeeds) {
+  const reach = savepointReach;
   const ledgers = [
     new Map<number, { signature: string; completed: number }>(),
     new Map<number, { signature: string; completed: number }>(),
@@ -180,14 +185,10 @@ for (const seed of seedsFor("next-native-trigger-savepoints", [0xb7e4, 0xb7e5]))
                   record.completed++;
                 },
               ),
-              {
-                seed,
-                numRuns: 8,
-                examples: [
-                  [2, false, false, false],
-                  [4, true, true, true],
-                ],
-              },
+              seededExamples(seed, savepointSeeds, 6, [
+                [2, false, false, false],
+                [4, true, true, true],
+              ]),
             );
             const counts = attempts[group];
             if (!counts) throw new Error("Missing savepoint attempt counts");
@@ -196,7 +197,7 @@ for (const seed of seedsFor("next-native-trigger-savepoints", [0xb7e4, 0xb7e5]))
             await pg.close();
           }
         }, 120000);
-  it(`executes every savepoint history once and meets Reach seed ${String(seed)}`, () => {
+  it(`executes every savepoint history once seed ${String(seed)}`, () => {
     for (let group = 0; group < 2; group++) {
       const counts = attempts[group],
         ledger = ledgers[group];
@@ -207,6 +208,5 @@ for (const seed of seedsFor("next-native-trigger-savepoints", [0xb7e4, 0xb7e5]))
       for (const record of ledger.values())
         expect(record.completed, "every savepoint history exactly once").toBe(1);
     }
-    reach.assertReached();
   });
 }

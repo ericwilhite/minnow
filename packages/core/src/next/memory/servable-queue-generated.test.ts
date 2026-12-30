@@ -9,7 +9,7 @@
  * before the step's decision, or inside a drain (from another job's leave hook, as it is served).
  * The finite holders then release one at a time.
  *
- * Law (memory/README.md, lead rulings 2026-11-24): the step is refused 53200 if and only if it
+ * Law (memory/README.md): the step is refused 53200 if and only if it
  * could never be served beside what its statement keeps, judged when it is decided and again when
  * the queue changes; otherwise it is served once the finite holders release, never left waiting.
  * "Could never be served" is the shadow model below, written from the policy, not from the
@@ -52,7 +52,7 @@ interface History {
   readonly jobs: readonly Job[];
   readonly step: { readonly bytes: number; readonly progress: boolean };
   /**
-   * #71 r2 dimensions: whether the statement holds the writer turn (the owner's holdings are lent
+   * Turn and owner dimensions: whether the statement holds the writer turn (the owner's holdings are lent
    * to it; else the owner is another holder whose queued work holds its accounts), a loan on the
    * owner's first account, and the floor the owner keeps on each account when its work finishes.
    */
@@ -60,7 +60,7 @@ interface History {
   readonly lentLoan?: number;
   readonly floor?: number;
   /**
-   * #71 r3 dimensions: the owner's registered lifetime holding and the statement's pin, both
+   * Lifetime and pin dimensions: the owner's registered lifetime holding and the statement's pin, both
    * inside the owner's first account (the owner's one figure leaves them out), and a job that
    * names neither its returns nor its owner (credit nobody named).
    */
@@ -68,7 +68,7 @@ interface History {
   readonly pinned?: number;
   readonly unnamed?: number | null;
   /**
-   * #71 r5: how the job at `unnamed` reports what it keeps, drawn from every kind a holder may
+   * How the job at `unnamed` reports what it keeps, drawn from every kind a holder may
    * report by (`HOLDER_REPORTS`; absent: "nameless"). "held grants and a lent owner" is a
    * statement step beside the owner's lent holdings; "kept bytes" and "permanent only" add a
    * holder of their own just ahead of that job, on an owner chain (a snapshot load's retained
@@ -76,14 +76,14 @@ interface History {
    */
   readonly report?: HolderReport;
   /**
-   * #71 r5 X1: the "held grants and a lent owner" holder's statement keeps a grant of its own
+   * Statement-holder credit: the "held grants and a lent owner" holder's statement keeps a grant of its own
    * (`holderGrant`, in units) and a pin inside the owner's first account (`holderPin`), as an
    * engine statement step beside the writer's own queued work does.
    */
   readonly holderGrant?: number;
   readonly holderPin?: number;
   /**
-   * #71 r6 P1, the import's reopen: the "permanent only" holder's caller keeps a grant through
+   * Import reopen shape: the "permanent only" holder's caller keeps a grant through
    * its wait (`keptGrant`, in units: an import's transport and spool credit), named by its
    * holdings and released once it is served, and the holder asks `standaloneAsk` units (default
    * 1), at the boundary of what fits beside that grant.
@@ -179,7 +179,7 @@ const cancelShaped: fc.Arbitrary<History> = fc
     };
   });
 
-/** #71 r2 dimensions on top of any history: no turn, a lent loan, owner floors. */
+/** Extra dimensions on top of any history: no turn, a lent loan, owner floors. */
 const r2History: fc.Arbitrary<History> = fc
   .record({
     base: anyHistory,
@@ -194,7 +194,7 @@ const r2History: fc.Arbitrary<History> = fc
     floor,
   }));
 
-/** #71 r3 dimensions on top of the r2 ones: lifetime and pin inside the first account, an unnamed job. */
+/** Extra dimensions on top of turn/loan/floor: lifetime and pin inside the first account, an unnamed job. */
 const r3History: fc.Arbitrary<History> = fc
   .record({
     base: r2History,
@@ -224,7 +224,7 @@ const r3History: fc.Arbitrary<History> = fc
   });
 
 /**
- * #71 r5 X1-shaped (units, ordinary C − R = 35): a turn-less step beside a statement holder of
+ * Statement-holder shape (units, ordinary C − R = 35): a turn-less step beside a statement holder of
  * the owner's chain whose pin lies in the owner's one account. The holder waits for a finite
  * holder, then fits; counted twice, its pin would make it never fit, and the step refused. The
  * owner's own work may queue behind it.
@@ -237,7 +237,7 @@ const x1Shaped: fc.Arbitrary<History> = fc
     slack: fc.integer({ min: 0, max: 2 }),
     extra: fc.integer({ min: 0, max: 2 }),
     grant: fc.integer({ min: 0, max: 1 }),
-    // The owner's own work queued behind it (the review's "C then J").
+    // The owner's own work queued behind it.
     work: fc.boolean(),
   })
   .map(({ account, statement, pin, slack, extra, grant, work }) => {
@@ -252,7 +252,7 @@ const x1Shaped: fc.Arbitrary<History> = fc
       finite: [finite],
       jobs: [
         { ask, progress: false, returns: [0] },
-        // R* (#77): the maintenance tier is scanned, so work that fits now is served at once; it
+        // Under R*, the maintenance tier is scanned, so work that fits now is served at once; it
         // asks what fits only once the finite holder and the statement holder are gone.
         ...(work ? [{ ask: ask - extra, progress: false, returns: [0] }] : []),
       ],
@@ -271,7 +271,7 @@ const x1Shaped: fc.Arbitrary<History> = fc
   });
 
 /**
- * #71 r6 P1 import-shaped (units, ordinary C − R = 35): a reopen holder on an owner chain keeping
+ * Import reopen shape (units, ordinary C − R = 35): a reopen holder on an owner chain keeping
  * its caller's grant (`keptGrant`), asking what fits beside it exactly (`over` 0) or one unit
  * more (`over` 1), behind a finite holder; the owner's work and the statement's step behind it.
  * One unit more never fits while the grant is kept: the step behind it is refused, never left
@@ -308,7 +308,7 @@ const importShaped: fc.Arbitrary<History> = fc
   });
 
 /**
- * #77 (R*): a job naming nothing that does not fit beside what is held now but fits once the
+ * Under R*, a job naming nothing that does not fit beside what is held now but fits once the
  * finite holder goes, and a small step behind it: the order serves nothing below such a job, so
  * the step is refused conservatively where waiting would have served it (the reach "refused
  * behind a holder naming nothing", which the other shapes reach too rarely under R*).
@@ -539,7 +539,7 @@ async function run(
   // The job that names nothing, and which jobs left their queue. When the step was refused:
   // whether a job still queued at or before the nameless one did not fit beside what was held
   // then (the conservative default judges every holder up to a nameless one beside what is held
-  // now and refuses what waits behind it, #71 r3 P2 and r4 E2).
+  // now and refuses what waits behind it).
   const left = new Set<number>();
   let unnamedBlocked = false;
   // What the governor held when it last checked the step (its holdings are read synchronously,
@@ -831,7 +831,7 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
         // Zero false refusal, by replay (no shadow model): the same history with the step
         // unbounded must never be served; served, the refusal was false.
         if (result.actual.startsWith("refused")) {
-          // Every refusal is replayed (#71 r3), with no stall guard: served is served.
+          // Every refusal is replayed, with no stall guard: served is served.
           Governor.stallAfterMs = null;
           // The state the refusal judged: before a later cancel (refused at once), or with the
           // cancel that preceded it already made (refused after a cancel).
@@ -844,14 +844,14 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
           const replay = await run(judged, quiet, false);
           Governor.stallAfterMs = 2_000;
           // Behind a holder that names nothing and did not fit beside what was held then, the
-          // refusal is the conservative default's (#71 r3 P2): a wait could have served it.
+          // refusal is the conservative default's: a wait could have served it.
           if (replay.actual.startsWith("served") && result.unnamedBlocked)
             reach.reach("refused behind a holder naming nothing");
           // A figure pin of a statement that lends no owner counts beside the owner's figure,
-          // not inside it (#77 r3: placed in the one owner counted, it hid an account when it lay
-          // in an owner no waiter names, and a knot went unrefused): early, a declared limit
+          // not inside it (placing it inside the one counted owner would hide an account when it
+          // lies in an owner no waiter names and leave a knot unrefused): early, a declared limit
           // (memory/README.md "Knots"; engine statements pin by identity). Only that double count
-          // is accepted (#77 r3 review finding 4): the policy with the pin counted once more
+          // is accepted: the policy with the pin counted once more
           // beside the owner (as memory the statement keeps outside it) must refuse it too.
           else if (replay.actual.startsWith("served") && (h.pinned ?? 0) > 0 && !h.turn) {
             const doubled = predict({ ...judged, statement: judged.statement + (h.pinned ?? 0) });

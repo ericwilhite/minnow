@@ -8,7 +8,7 @@ import {
 } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
-import { recyclingFrame } from "../owner/recycling-frame.js";
+import { recyclingFrame } from "./recycling-frame.js";
 for (const seed of seedsFor("result-return-pool", [0xb2c0, 0xb2c1]))
   it(`exclusive return and bounded reuse (${String(seed)})`, () => {
     const reach = createReach("output return pool", OUTPUT_RETURN_REACH);

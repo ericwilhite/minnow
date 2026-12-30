@@ -1,4 +1,4 @@
-/** R25: replacing unclaimed FTS payload is bounded independently of its page count. */
+/** Replacing unclaimed FTS payload is bounded independently of its page count. */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, FTS_RETIREMENT_PRESSURE_REACH } from "../../testing/reach.js";

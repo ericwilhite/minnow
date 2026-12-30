@@ -119,29 +119,23 @@ for (const seed of seedsFor("browser-perf-workload", [47140, 47141]))
     reach.assertReached();
   });
 
-it("identifies all checked-in cells and keeps S_q7's old SQL identity until hosted calibration", () => {
+it("identifies all checked-in baseline profiles and limits", () => {
   const baseline = parseBrowserPerfBaseline(
     JSON.parse(
       readFileSync(new URL("../packages/core/browser-perf-baseline.json", import.meta.url), "utf8"),
     ),
   );
   for (const [name, profile] of Object.entries(baseline.profiles)) {
-    const variant = name.endsWith("-next-idb")
-      ? "next-idb"
-      : name.endsWith("-next-opfs")
-        ? "next-opfs"
-        : "legacy";
+    const variant = name.endsWith("-next-idb") ? "next-idb" : "next-opfs";
     for (const [cell, entry] of Object.entries(profile.cells)) {
-      if (variant === "legacy" && cell.endsWith("/S_q7") && entry.calibration === undefined) {
-        // Original Nov5 FLOAT query, before authority4e7b6a0c changed its SQL.
-        expect(entry.workload).toBe(
-          "5dec4ecac3cf661e391d321e0799cd1b7ac4ea9b65ec377f86d0f0b0f6a1ff48",
-        );
-        expect(entry.workload).not.toBe(browserWorkload(cell));
-        expect(entry.threshold).toBe(name.endsWith("-ci") ? 9.56 : 7.97);
-      } else {
-        expect(entry.workload).toBe(browserWorkload(cell, variant));
-        if (cell.endsWith("/S_q7")) expect(entry.calibration).toBeDefined();
+      expect(entry.workload).toBe(browserWorkload(cell, variant));
+      if (cell.endsWith("/S_q7")) expect(entry.calibration).toBeDefined();
+    }
+  }
+  for (const [variant, limits] of Object.entries(baseline.limits)) {
+    for (const [cell, entry] of Object.entries(limits.cells)) {
+      if ("workload" in entry) {
+        expect(entry.workload).toBe(browserWorkload(cell, variant as "next-opfs" | "next-idb"));
       }
     }
   }
@@ -190,9 +184,10 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
   };
   expect(() => requireMeasuredCalibration(valid, "next-idb")).not.toThrow();
   for (const check of ["tolerance", "ties"] as const) {
-    const legacyAnswer = { ...valid, minnow: { ...valid.minnow, check } };
-    expect(() => requireMeasuredCalibration(legacyAnswer, "legacy")).not.toThrow();
-    expect(() => requireMeasuredCalibration(legacyAnswer, "next-idb")).toThrow("result-verified");
+    const approximateAnswer = { ...valid, minnow: { ...valid.minnow, check } };
+    expect(() => requireMeasuredCalibration(approximateAnswer, "next-idb")).toThrow(
+      "result-verified",
+    );
   }
   for (const broken of [
     { ...valid, minnow: { ok: false } },
@@ -201,14 +196,7 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     { ...valid, minnow: { ok: true, check: "match" as const } },
     { ...valid, minnow: { ...valid.minnow, check: "mismatch" as const } },
   ])
-    expect(() => requireMeasuredCalibration(broken, "legacy")).toThrow("result-verified");
-});
-
-it("separates the next typed lazy reference and byte spill caps from the legacy workload", () => {
-  const lookup = "W500/lookup_point_pk";
-  const spill = "W1M/spill_group_1m@64MiB";
-  expect(browserWorkload(lookup, "next-idb")).not.toBe(browserWorkload(lookup));
-  expect(browserWorkload(spill, "next-idb")).not.toBe(browserWorkload(spill));
+    expect(() => requireMeasuredCalibration(broken, "next-opfs")).toThrow("result-verified");
 });
 
 it("does not judge or calibrate an unexecuted or unverified analytics cell", () => {

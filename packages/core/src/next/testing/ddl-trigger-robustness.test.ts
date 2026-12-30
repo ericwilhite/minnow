@@ -34,7 +34,7 @@ async function openPair() {
   return { owner, db, pg, execBoth, expectSameRows, expectSameError, close };
 }
 
-describe("Wave 9 Lane 3: CREATE SEQUENCE options & IDENTITY options", () => {
+describe("CREATE SEQUENCE options and IDENTITY options", () => {
   it("matches PGlite on CREATE SEQUENCE [IF NOT EXISTS] with START, INCREMENT, MINVALUE, MAXVALUE, CYCLE", async () => {
     const h = await openPair();
     try {
@@ -159,7 +159,7 @@ describe("Wave 9 Lane 3: CREATE SEQUENCE options & IDENTITY options", () => {
   });
 });
 
-describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
+describe("DROP TRIGGER [IF EXISTS] name [ON table]", () => {
   it("validates table ownership, supports IF EXISTS, and rolls back cleanly", async () => {
     const h = await openPair();
     try {
@@ -238,7 +238,7 @@ describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
         sqlState: "42704",
       });
 
-      // 0.x compileStatement stays unchanged: ON table and IF EXISTS remain refused in 0.x
+      // Lowering reads these forms itself; the shared parser refuses them.
       expect(() => compileStatement("DROP TRIGGER trg ON b")).toThrow();
       expect(() => compileStatement("DROP TRIGGER IF EXISTS nope")).toThrow();
       expect(() => compileStatement("CREATE SEQUENCE s START WITH 10")).toThrow();
@@ -248,7 +248,7 @@ describe("Wave 9 Lane 3: DROP TRIGGER [IF EXISTS] name [ON table]", () => {
   });
 });
 
-describe("Wave 9 Lane 3: ALTER TABLE ... ALTER COLUMN", () => {
+describe("ALTER TABLE ... ALTER COLUMN", () => {
   it("matches PGlite on SET DEFAULT, DROP DEFAULT, SET NOT NULL, and DROP NOT NULL", async () => {
     const h = await openPair();
     try {

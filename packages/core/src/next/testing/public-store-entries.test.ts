@@ -4,14 +4,14 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, PUBLIC_STORE_ENTRY_REACH } from "../../testing/reach.js";
-import { connectNativeWorkerClient } from "../owner/entries/client.js";
-import { MemoryBackend, installNativeOwnerWorker } from "../owner/entries/worker/memory.js";
+import { connectWorkerClient } from "../owner/entries/client.js";
+import { MemoryBackend, installOwnerWorker } from "../owner/entries/worker/memory.js";
 import { createIndexedDbBackend, openIndexedDb } from "../owner/entries/storage/indexeddb.js";
 import { createOpfsBackend } from "../owner/entries/storage/opfs.js";
 import { chooseBackend } from "../owner/entries/storage/auto.js";
 import type { StorageBackend } from "../owner/entries/storage/contracts.js";
 import type { ComposeOptions } from "../owner/compose.js";
-import type { NativeWorkerScope } from "../owner/native-worker.js";
+import type { OwnerWorkerScope } from "../owner/native-worker.js";
 import type { OwnerHostCommand, OwnerHostStatus } from "../owner/host.js";
 import { SimDisk, SimLocks } from "../storage/sim-disk.js";
 import { FakeLockRegistry } from "./fake-locks.js";
@@ -52,11 +52,11 @@ for (const seed of seedsFor("next-public-store-entries", [0xb75c, 0xb75d]))
           let onmessage: ((event: { data: OwnerHostStatus }) => void) | null = null,
             terminated = 0;
           const commands: OwnerHostCommand[] = [];
-          const scope: NativeWorkerScope = {
+          const scope: OwnerWorkerScope = {
             onmessage: null,
             postMessage: (data) => queueMicrotask(() => onmessage?.({ data })),
           };
-          const service = installNativeOwnerWorker(
+          const service = installOwnerWorker(
             scope,
             () => backend,
             { memoryLimitBytes: 32 << 20 },
@@ -82,7 +82,7 @@ for (const seed of seedsFor("next-public-store-entries", [0xb75c, 0xb75d]))
           const platform = { mobile: false };
           const document = Object.assign(new EventTarget(), { visibilityState: "hidden" });
           const lifecycleTarget = Object.assign(new EventTarget(), { document });
-          const db = connectNativeWorkerClient({
+          const db = connectWorkerClient({
             database: `entries-${String(seed)}`,
             locks: registry.context(),
             openBroker: null,

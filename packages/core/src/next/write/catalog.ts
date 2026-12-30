@@ -4,6 +4,7 @@ import {
   validateCatalogMissing,
 } from "./catalog-values.js";
 import type { ByteBudget } from "../storage/extents.js";
+import { RESERVED_TABLE_IDS } from "../format/built-in-tables.js";
 import { ParseBudgetError } from "../format/manifest-codec.js";
 /**
  * The catalog the write path keeps (access/catalog.ts): immutable `Catalog` values, the DDL
@@ -43,15 +44,17 @@ import {
   INT32_MIN,
   INT64_MAX,
   INT64_MIN,
-  ENUM_LABEL_LIMIT,
-  ENUM_LABEL_BYTES,
   samePhysicalType,
 } from "../types.js";
+import { ENUM_LABEL_LIMIT, ENUM_LABEL_BYTES } from "../catalog-grammar.js";
 import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
 import { mint } from "../../engine/minted-names.js";
 import { ownedSequenceName } from "../access/catalog-names.js";
+import { catalogRecordSize } from "./catalog-records.js";
 import {
+  CATALOG_RECORD_BYTES,
+  CATALOG_SECTIONS,
   decodeCatalogStream,
   encodeCatalogStream,
   encodeCatalogChange,
@@ -64,6 +67,7 @@ import {
   type TriggerDef,
 } from "../access/trigger-def.js";
 import { validateFtsDef, type FtsDef } from "../access/fts-def.js";
+import { KEY_FORWARDS_TABLE, KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
 import { DurableFormatError } from "../durable-format.js";
 import {
   requireWritableCatalog,
@@ -212,7 +216,7 @@ export class Catalog implements CatalogView {
   }
 
   table(tableId: number): TableDef | undefined {
-    return this.#tables.get(tableId);
+    return tableId === KEY_FORWARDS_TABLE_ID ? KEY_FORWARDS_TABLE : this.#tables.get(tableId);
   }
 
   tableByName(name: string): TableDef | undefined {
@@ -232,6 +236,8 @@ export class Catalog implements CatalogView {
   }
 
   index(indexId: number): IndexDef | undefined {
+    if (indexId >= KEY_FORWARDS_TABLE_ID)
+      return KEY_FORWARDS_TABLE.indexes.find((index) => index.id === indexId);
     for (const table of this.tables) {
       const found = table.indexes.find((index) => index.id === indexId);
       if (found !== undefined) return found;
@@ -284,8 +290,36 @@ export class Catalog implements CatalogView {
       if (error instanceof StoreCorruptionError) throw new CatalogChangeError(error.message);
       throw error;
     }
+    this.#checkSizes(next, logged);
     const id = createdId(logged[0] ?? null);
     return { catalog: next, logged, id };
+  }
+
+  /**
+   * 54000 (program_limit_exceeded): a change, or an object as the change leaves it, that is larger
+   * than one stored catalog record may be. It is refused here, before anything holds it. An object
+   * can outgrow its record by a small change: an index is stored with its table.
+   */
+  #checkSizes(next: Catalog, logged: readonly LoggedChange[]): void {
+    const refuse = (what: string, bytes: number) => {
+      if (bytes > CATALOG_RECORD_BYTES)
+        throw new CatalogChangeError(
+          `${what} would take ${String(bytes)} bytes to store, with its default values, past the limit of ${String(CATALOG_RECORD_BYTES)} bytes`,
+          "54000",
+        );
+    };
+    const [before, after] = [this.#data(), next.#data()];
+    for (const [kind, key] of CATALOG_SECTIONS) {
+      if (before[key] === after[key]) continue;
+      const known = new Set<unknown>(before[key]);
+      for (const record of after[key])
+        if (!known.has(record))
+          refuse(
+            `The definition of ${kind === "namedType" ? "type" : kind} ${"name" in record ? `"${record.name}"` : String(record.id)}`,
+            catalogRecordSize(kind, record),
+          );
+    }
+    for (const change of logged) refuse("This change", catalogRecordSize("change", change));
   }
 
   #nameTaken(name: string): boolean {
@@ -505,7 +539,10 @@ export class Catalog implements CatalogView {
       view.dependencies?.some((dep) => dep.kind === kind && dep.objectId === objectId),
     );
     if (view !== undefined)
-      throw new CatalogChangeError(`${kind} ${String(objectId)} is used by view ${view.name}`);
+      throw new CatalogChangeError(
+        `${kind} ${String(objectId)} is used by view ${view.name}`,
+        "2BP01",
+      );
   }
 
   #indexDef(
@@ -557,6 +594,7 @@ export class Catalog implements CatalogView {
         )
           throw new CatalogChangeError(
             "Cannot rename a column used by a stored expression or view",
+            "2BP01",
           );
         if (!samePhysicalType(prior.type, column.type))
           throw new CatalogChangeError("ALTER column type requires a rewrite");
@@ -614,7 +652,7 @@ export class Catalog implements CatalogView {
             ),
           )
         )
-          throw new CatalogChangeError(`Column ${column.name} is used by another object`);
+          throw new CatalogChangeError(`Column ${column.name} is used by another object`, "2BP01");
       }
     // Existing constraints are stable; adding/changing row constraints needs data validation.
     if (
@@ -929,6 +967,7 @@ export class Catalog implements CatalogView {
         )
           throw new CatalogChangeError(
             `Foreign key ${input_.name} column types differ from the key`,
+            "42804",
           );
       });
       let supportIndexId: number | null = null;
@@ -942,22 +981,22 @@ export class Catalog implements CatalogView {
           index.columnIds
             .slice(columnIds.length)
             .every((id) => columns.find((column) => column.id === id)?.nullable === false);
-        // Only the primary key's index or one next/ built may support the key, never a UNIQUE
-        // constraint's or a user's (#111 r2 ruling (a)): PostgreSQL lets a user drop their own
+        // Only the primary key's index or one the engine built may support the key, never a UNIQUE
+        // constraint's or a user's: PostgreSQL lets a user drop their own
         // index, a unique one included, whatever foreign keys the table has.
         const reusable = (index: IndexDef) =>
           index.role === "primary" || index.role === "foreignKey";
         // The first one: the primary key's, then the built supports in build order. An ALTER
         // that changes no key keeps each key's support. A managed-schema migration that makes a
         // column NOT NULL can complete an earlier built support, which the key then takes, and
-        // its own built support goes; no statement's answer tells the two apart (#111 r3).
+        // its own built support goes; no statement's answer tells the two apart.
         // An invalid one still serves: an exact scan of the key's columns takes over
         // (access/catalog.ts), and a rebuild over the same rows would be invalid too.
         const covering = indexes.find((index) => reusable(index) && complete(index));
         if (covering !== undefined) supportIndexId = covering.id;
         else {
           // PostgreSQL builds no index for a foreign key, so this one takes no name a user can
-          // write or collide with (#109 S3): CREATE INDEX of any name succeeds beside it, and
+          // write or collide with: CREATE INDEX of any name succeeds beside it, and
           // DROP INDEX cannot reach it. Its id is never reused, so neither is its name.
           const id = counters.nextIndexId++;
           const index = this.#indexDef(
@@ -1003,7 +1042,7 @@ export class Catalog implements CatalogView {
         ? {}
         : { dependencies: resolveDependencies(check.dependencies, ids) }),
     }));
-    // A support next/ built goes once no enforced key uses it (PostgreSQL has no such index).
+    // A support index the engine built goes once no enforced key uses it (PostgreSQL has no such index).
     const supports = new Set(foreignKeys.map((key) => key.supportIndexId));
     const table: TableDef = {
       id: tableId,
@@ -1341,7 +1380,7 @@ function validateStoredCatalog(data: CatalogData): void {
       );
       seen.add(value.id);
     }
-    check(counter >= 1, `Invalid stored ${name} counter`);
+    check(counter >= 1 && counter <= RESERVED_TABLE_IDS, `Invalid stored ${name} counter`);
   };
   const names = (values: ReadonlyArray<{ readonly name: string }>) => {
     const seen = new Set<string>();

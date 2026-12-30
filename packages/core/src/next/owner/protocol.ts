@@ -1,4 +1,5 @@
-import type { RekeyEffect } from "../access/changes.js";
+import { MinnowError } from "../../minnow-error.js";
+import type { KeyChangeRun } from "../access/key-changes.js";
 import type { SnapshotOp } from "./snapshot-api.js";
 /**
  * The owner/client wire protocol: every message that crosses the MessagePort between a client
@@ -12,7 +13,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   (election.ts `Broker`). After the handout the broker is off the path: the port connects the
  *   client straight to the owner worker.
  * - There is no SharedArrayBuffer. Result frames are **transferred** (frame.ts); batch-write input
- *   is cloned so the client can resend it (ruling R9).
+ *   is cloned so the client can resend it.
  *
  * ## Connection
  * 1. The client sends `hello`. The owner answers `welcome` or `refused`. Nothing else is sent
@@ -37,51 +38,63 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   reply.
  * - The owner may answer requests out of order. Requests on one session run in arrival order.
  *
- * ## Result frames and the window (ruling R3)
+ * ## Result frames and the window
  * - The owner pulls frames from the executor's result stream (exec/result.ts `ResultStream`) and
  *   posts each one as soon as it has it; frames already queued go out together in one message.
  *   The last frames ride in the terminal `done`, so a small result is one message.
  * - A frame stays charged to the owner until the client releases it: in the `releases` of its
  *   next request, or in a standalone `release { target, through }` when no request follows within
- *   `RELEASE_DELAY_MS` or the unreleased bytes reach half the request's window (ruling R22.2; the
- *   owner accepts both). The client releases a cursor frame when the caller takes it from the
- *   iterator, and a buffered result's frames as they arrive. Unreleased bytes reach the request's
- *   `windowBytes` and the executor pauses: a slow consumer costs one window, never a growing
- *   buffer.
+ *   `RELEASE_DELAY_MS` or the unreleased bytes reach half the request's window (the owner accepts
+ *   both). The client releases a cursor frame when the caller takes it from the iterator, and a
+ *   buffered result's frames as they arrive. Unreleased bytes reach the request's `windowBytes` and
+ *   the executor pauses: a slow consumer costs one window, never a growing buffer.
  * - Ordinary messages whose buffers total less than `TRANSFER_MIN_BYTES` (frame.ts) are cloned,
- *   larger ones transferred (ruling R22.1). Explicit streaming exports always transfer. Their
- *   credits return on handout as for cursors; only consumer `release()` sends `returnBuffers`.
- *   These one-use capabilities belong to their issuing connection, never to a replacement owner.
- *   Missing returns never block. Released views are detached and must not be accessed.
- * - RETURNING rows (ruling R2) are delivered only once the write is committed: for an autocommit
- *   write, after its commit is acknowledged per durability mode (strict: durable; relaxed:
- *   applied). Until then the executor keeps them in a charged, spillable spool and offers no
- *   frames; if the commit fails they are discarded and the client gets only the error. Inside an
- *   explicit transaction they flow when the statement has executed, before COMMIT, as in
- *   PostgreSQL (ruling R11). A plain SELECT streams at once.
+ *   larger ones transferred. Explicit streaming exports always transfer. Their credits return on
+ *   handout as for cursors; only consumer `release()` sends `returnBuffers`. These one-use
+ *   capabilities belong to their issuing connection, never to a replacement owner. Missing returns
+ *   never block. Released views are detached and must not be accessed.
+ * - RETURNING rows are delivered only once the write is committed: for an autocommit write, after
+ *   its commit is acknowledged per durability mode (strict: durable; relaxed: applied). Until then
+ *   the executor keeps them in a charged, spillable spool and offers no frames; if the commit
+ *   fails they are discarded and the client gets only the error. Inside an explicit transaction
+ *   they flow when the statement has executed, before COMMIT, as in PostgreSQL. A plain SELECT
+ *   streams at once.
  * - Under strict durability a frame is posted only once `writePath.durable(frame.requiresLsn)`
  *   holds (no wait in the common case: a read snapshot sees only durable commits).
  * - A stream whose request is not `live` (below) and whose frames stay unreleased for
  *   `ABANDONED_STREAM_MS` is treated as abandoned: cancelled, frames released, `SessionLostError`.
+ *
+ * ## Live results
+ * - A commit's changed results go out in one turn of the owner (live/runtime.ts). Each is a `live`
+ *   message of its own; all but the last on a connection carry `more`, and the client hands them out
+ *   together with the last one, so that whoever reads several of them renders once.
+ * - Any other message ends the turn too, and so does the loss of the connection, after which the
+ *   client subscribes again. A client without subscription `seq` ignores its results.
+ * - The client acknowledges a result once it is installed. Until then the owner keeps it charged
+ *   and sends no newer one, so what a turn keeps on the page is bounded by the owner's live share.
  *
  * ## Cancellation and its acknowledgement
  * - `cancel { target }` asks the owner to stop request `target`. Its acknowledgement is the
  *   target's terminal reply, which always follows:
  *   - `error` with code `MINNOW_CANCELLED`: stopped, with no effect.
  *   - its normal reply: it finished first.
- * - **The commit boundary** (ruling R9) is the owner's call to the write path's `commit()`.
+ * - **The commit boundary** is the owner's call to the write path's `commit()`.
  *   Cancelling before it aborts the transaction; from that call on the request completes and its
  *   reply reports the commit. Explicit `COMMIT` and autocommit writes are the same here.
  * - `cancel { target, close: true }` ends a cursor or subscription early. Its terminal reply is
- *   `done` with `summary.closedEarly`, never an error.
+ *   `done` with `summary.closedEarly`, never an error. Like PostgreSQL's `CLOSE`, it ends the
+ *   cursor's statement normally: inside a transaction it does not abort the transaction (a cancel
+ *   without `close` does, 57014 then 25P02).
  * - A cancel for a seq the owner has already answered, or never saw, is ignored.
  *
  * ## Exactly-once (format/ledger.ts)
  * - The owner admits every request through `RequestLedger.admit` before running it; `sentAtMs`
  *   and `resolvedThrough` feed it, and the receiver enforces the retry window. The client keeps
- *   `seq − resolvedThrough ≤ MAX_OUTSTANDING_REQUESTS` (sequence.ts).
- * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides; rulings R9,
- *   R12, R16.1, R16.2):
+ *   at most `MAX_OUTSTANDING_REQUESTS` seqs unresolved, and one for each open transaction besides
+ *   (sequence.ts "Rules"). While they lie further apart than that, each request lists them
+ *   (`unresolved`). A read-only cursor that has started streaming and up to 64 administration
+ *   commands that still run are not among them.
+ * - What a retry gets depends on the request (outcomes.ts `ledgerAction` decides):
  *   - **Commits are exactly-once** (an autocommit write or DDL, `COMMIT`): the write path records
  *     the committed outcome once durable (strict) or applied (relaxed); a retry gets it.
  *   - **Statements inside an open transaction** that change it (DML, DDL, savepoints, `BEGIN`,
@@ -94,8 +107,9 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *     inside a transaction (re-running reads the same transaction state), `ROLLBACK`, prepares and
  *     subscriptions are `settle`d: no outcome, and a retry runs again.
  *   - **Failures** of requests that would have committed are recorded by the owner (in memory);
- *     a retry gets the same error.
- * - The ledger identity is derived by the owner (ruling R18.2), never sent: `sessionId` is the
+ *     a retry gets the same error. One that the end of its connection stopped before the commit
+ *     boundary failed at nothing of its own: it is `settle`d, and a retry runs it.
+ * - The ledger identity is derived by the owner, never sent: `sessionId` is the
  *   request's session (`String(session)`), `generation` the request's, and `scope` comes from the
  *   routing table (outcomes.ts `ledgerScope`): `transaction` for a statement inside a transaction
  *   the client opened, `standalone` for everything else (autocommit writes and DDL, COMMIT,
@@ -107,7 +121,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   late completions are not recorded; a commit already past the boundary still records.
  * - After a reconnect, the client resends every request it has no terminal reply for, unchanged
  *   (same seq, same `sentAtMs`, same cloned input), except those it already saw frames of (it
- *   fails those itself).
+ *   fails those itself) and session-free administration commands: it asks for a read again under a
+ *   new seq, and fails one that changes the store with an unknown outcome.
  * - The owner answers a recorded duplicate from the ledger record, not from its plan (the owner
  *   may still plan the text before admission; whether that succeeds changes nothing): a
  *   committed write gets `done` with `summary.replayed: true`, its original command tag and its
@@ -124,8 +139,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   Such a refusal asks the ledger what admission would answer, without admitting: a request
  *   past the retry window is `RequestExpiredError` there too, and a duplicate whose original is
  *   still running waits for it and is answered from its outcome, never "nothing took effect".
- * - A session with an open transaction belongs to its connection generation (B5-p2b reviews 1
- *   to 3). What a request does to its session's transaction comes from authority: a prepared
+ * - A session with an open transaction belongs to its connection generation. What a request does
+ *   to its session's transaction comes from authority: a prepared
  *   statement's kind from this owner's `prepared` reply (`statementKind`), SQL text from the
  *   client's classifier, which follows the front end's lexer (sequence.ts
  *   `classifyStatementText`; multi-statement text is `unknown`). A request that may open, end or
@@ -149,7 +164,7 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   before its commit point. `unknown` otherwise: a statement of a transaction that may have
  *   committed after it (in memory only in the ledger), a multi-statement text, a cursor in a
  *   transaction whose frames were handed out, a result whose statement passed its commit point. *
- * ## Idle transactions (ruling R16.7)
+ * ## Idle transactions
  * - The owner rolls back a transaction left idle for `transactionIdleTimeoutMs` (default 30 s, as
  *   in 0.19): no request of its session running and none arriving. The timer starts when the
  *   session's last running request ends, and is cleared by any request on that session or any
@@ -187,12 +202,30 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   generation, resolving through the ledger.
  *
  * ## Version skew
- * - `PROTOCOL_VERSION` changes with any change to these messages or to frame.ts. The owner refuses
- *   a `hello` with another version (`refused { reason: "version" }`).
- * - A newer client asks the owner to step aside (election.ts `SkewSignal`); an older client is
- *   superseded and reloads (0.19's `whenSuperseded` behaviour, engine/client.ts).
+ * - `PROTOCOL_VERSION` changes with any change to these messages or to frame.ts. Each side speaks
+ *   a range, `[MIN_PROTOCOL_VERSION, PROTOCOL_VERSION]`: a `hello` offers
+ *   `[minProtocol ?? protocol, maxProtocol ?? protocol]`, and the owner answers `welcome` with the
+ *   highest version both ranges hold (`negotiateProtocol`). It refuses (`refused { reason:
+ *   "version" }`, carrying its own range) only when the ranges are disjoint. A build that adds a
+ *   message the older side cannot read keeps the older version in its range, or advertises it as
+ *   a capability, so a mixed deploy keeps working.
+ * - Optional features are named capabilities (`PROTOCOL_CAPABILITIES`). The `welcome` carries the
+ *   intersection of the owner's and the client's lists; a side uses a capability only when it is
+ *   in that intersection.
+ * - The newest build runs the database, also when the ranges overlap: a client with a higher
+ *   `engine` than its owner's asks it to step aside (election.ts `SkewSignal`). The owner then
+ *   names the `Successor` in `refused` and `stepDown`, and starts nothing new: it answers each
+ *   request it does not start with `held`. Each client decides for itself whether it can follow.
+ * - Fields and messages a side does not know are ignored, and an unknown `refused` or `stepDown`
+ *   reason means "connect again".
+ * - Tabs that share no protocol version still have to hand the database over. What they use for
+ *   that never changes: `hello`, `welcome`, `refused`, `held`, `stepDown`, `bye`, the messages and
+ *   names in election.ts, how each lock is asked for, the `minnow:*` messages between a page and
+ *   its worker (host.ts), and the reload note (superseded-page.ts). `frozen-wire.test-support.ts`
+ *   lists each field as 1.0.0 sends it; `owner-frozen-wire.test.ts` and
+ *   `owner-frozen-broker.test.ts` hold this build to it.
  *
- * ## Latency (ruling R6)
+ * ## Latency
  * Targets for a warm primary-key read from another tab, measured at the client from `query()` to
  * its resolution, in the browser perf lane:
  *
@@ -215,16 +248,17 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   durable commits.
  * - **Reply:** one message; `columns` omitted when the client already has them for that prepared
  *   statement and catalog version.
- * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms, B4; scans check
- *   between batches), and the owner handles each message as its own task. On the R6 stand-in
- *   workload (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium
- *   and ~2.2 ms on WebKit (both well under the 5 ms target).
- * - On WebKit a busy main thread in the owner's page delays messages to its worker (probe 7):
+ * - **Under load:** cooperative loops yield on `YIELD_INTERVAL_MS` (0.5 ms; scans check between
+ *   batches), and the owner handles each message as its own task. On the latency stand-in workload
+ *   (`next-owner-latency.spec.ts`), loaded point-read p95 stays ~0.55–0.60 ms on Chromium and
+ *   ~2.2 ms on WebKit (both well under the 5 ms target).
+ * - On WebKit a busy main thread in the owner's page delays messages to its worker:
  *   outside these targets, documented.
  */
 import type { PhysicalType } from "../types.js";
 import type { WireError } from "./errors.js";
-import type { FramePayload, WireInputColumn } from "./frame.js";
+import type { FramePayload, WireFlat, WireInputColumn } from "./frame.js";
+import type { LiveResultBytes } from "./live-bytes.js";
 
 /** A session's transaction state as the owner reports it. */
 export type TransactionState = "idle" | "open" | "failed" | "timedOut";
@@ -239,11 +273,25 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  * outside any transaction (client.ts `changesNothing`); inside one it stays `unknown`, because its
  * error fails the transaction. An owner of 11 does not, and a client of 12 must not reach it.
  *
- * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
- * request sequence), whichever lands second adding its meaning here without a further bump. A main
- * build between the two merges is unsupported against either neighbour; no build of it is deployed.
+ * 12 also lets a request list its client's unresolved seqs (`RequestHeader.unresolved`), and then be
+ * further past `resolvedThrough` than the window: an owner without it refuses such a request.
+ *
+ * 13 has the calls that resolve and merge keys, and sends the changed primary keys before the live
+ * results of their commit. The owner also counts what a client will keep for a live result
+ * (`Done.liveSize`, `Live.size`): a client cannot show a result of an owner that does not say it.
  */
-export const PROTOCOL_VERSION = 12;
+export const PROTOCOL_VERSION = 13;
+/**
+ * The oldest protocol version this build still speaks (owner and client alike). 1.0 is the first
+ * release of the 1.0 protocol chain, so its range is the one version; a later build that keeps
+ * reading 13's messages keeps 13 here.
+ */
+export const MIN_PROTOCOL_VERSION = 13;
+/**
+ * Optional protocol features this build supports, offered in `hello` and intersected in
+ * `welcome`. Additive features land here instead of bumping `PROTOCOL_VERSION`; 1.0 has none.
+ */
+export const PROTOCOL_CAPABILITIES: readonly string[] = Object.freeze([]);
 
 /** The owner sends `alive` at least this often while a client has requests in flight. */
 export const ALIVE_INTERVAL_MS = 1_000;
@@ -285,7 +333,7 @@ export const MAX_SILENCE_BACKOFF_MS = 2_500;
 export const DEFAULT_UNRESPONSIVE_AFTER_MS = 10_000;
 /** Default result window: two frames of ~1 MiB, equal to the executor's `RESULT_WINDOW_BYTES`. */
 export const DEFAULT_RESULT_WINDOW_BYTES = 2 * 1024 * 1024;
-/** A release waits at most this long for a request to ride on (ruling R22.2). */
+/** A release waits at most this long for a request to ride on. */
 export const RELEASE_DELAY_MS = 10;
 /** A non-live stream with frames unreleased this long is abandoned. */
 export const ABANDONED_STREAM_MS = 30_000;
@@ -293,7 +341,7 @@ export const ABANDONED_STREAM_MS = 30_000;
 // --- Values ------------------------------------------------------------------------------------
 
 /**
- * A parameter or input value as it crosses the port (structured clone). DECISIONS.md types:
+ * A parameter or input value as it crosses the port (structured clone). Wire value types:
  * int8 takes `bigint` or a safe-integer `number`; TIMESTAMP takes ISO/PostgreSQL text or a `Date`
  * (exact to the ms); NUMERIC takes text or a number; JSON takes text; arrays are JS arrays.
  * The owner converts each value to its slot's type and fails with a bind error naming the
@@ -323,6 +371,39 @@ export interface Hello {
    * older connections to this owner.
    */
   readonly generation: number;
+  /** The oldest version this client speaks; absent means `protocol` (a single-version client). */
+  readonly minProtocol?: number;
+  /** The newest version this client speaks; absent means `protocol`. Equals `protocol` if sent. */
+  readonly maxProtocol?: number;
+  /** The optional features this client supports (`PROTOCOL_CAPABILITIES`); absent means none. */
+  readonly capabilities?: readonly string[];
+  /** The client's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
+  /** The app's own version, and the oldest one it still works beside; absent means 0. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /**
+   * This client does not know that it could run the database, so the owner must not make way for
+   * its `minAppVersion`: while the owner's page or a connected tab is too old for it, the owner
+   * refuses this `hello` with `olderTabs`. Absent means false: the owner makes way.
+   */
+  readonly waits?: boolean;
+}
+
+/** The newer build an owner makes way for or, where that is the app's, that a client is too old for. */
+export interface Successor {
+  /** The newest and the oldest protocol it speaks. */
+  readonly protocol: number;
+  readonly minProtocol: number;
+  /** Its `ENGINE_VERSION`. */
+  readonly engine: number;
+  /** The oldest version of the app that may still use the database; absent means any. */
+  readonly minAppVersion?: number;
+  /**
+   * The client that asked. It holds its liveness lock (election.ts `clientLockName`) until it has
+   * an owner again: the others leave the election to it for no longer than that.
+   */
+  readonly clientId?: string;
 }
 
 export interface RequestHeader {
@@ -332,6 +413,12 @@ export interface RequestHeader {
   readonly sentAtMs: number;
   /** Highest S such that the client holds the terminal reply of every request ≤ S. */
   readonly resolvedThrough: number;
+  /**
+   * Every seq without its terminal reply when this was sent, in order, this one included; there
+   * once the newest is more than `MAX_OUTSTANDING_REQUESTS` past `resolvedThrough`. The client
+   * holds the reply of every other seq up to the last (format/ledger.ts "Identity").
+   */
+  readonly unresolved?: readonly number[];
   /** The sender holds its liveness lock until this request's terminal reply. */
   readonly live: boolean;
   /** Means the same on any connection (see "Exactly-once"). */
@@ -341,8 +428,8 @@ export interface RequestHeader {
   /** The generation of the connection the request was first sent on (≤ the current one). */
   readonly generation: number;
   /**
-   * Releases riding on this request (ruling R22.2): applied before the request runs, as if each
-   * had been a `release` signal. Absent or empty when none are pending.
+   * Releases riding on this request: applied before the request runs, as if each had been a
+   * `release` signal. Absent or empty when none are pending.
    */
   readonly releases?: ReadonlyArray<{ readonly target: number; readonly through: number }>;
   /**
@@ -417,7 +504,7 @@ export interface PrepareRequest extends RequestHeader {
 
 /**
  * Opens session `session` (client-chosen, ≥ 1) and its transaction. A read-write transaction
- * waits for the write path's single writer slot (B3, FIFO) and holds it until commit or
+ * waits for the write path's single writer slot (FIFO) and holds it until commit or
  * rollback; `readOnly` only pins a snapshot.
  */
 export interface BeginRequest extends RequestHeader {
@@ -443,15 +530,16 @@ export interface WireUpsertConflictWhere {
 }
 
 /**
- * A batch write without SQL: rows as cloned columns (frame.ts; the client keeps them to resend).
- * One transaction unless it runs inside an open session transaction. Counts come back in
- * `done.summary.counts`.
+ * A batch write without SQL: rows as client-owned read-only columns (frame.ts; the client keeps
+ * them to resend, so the receiver must never mutate request columns). One transaction unless it
+ * runs inside an open session transaction. Counts come back in `done.summary.counts`.
  */
 export interface WriteRequest extends RequestHeader {
   readonly t: "write";
   readonly session: SessionId;
   readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
+  /** `merge` is `mergeKey`: `keys` holds two rows, the source and the target, and nothing else. */
+  readonly op: "insert" | "upsert" | "update" | "delete" | "merge";
   /**
    * Input column names, parallel to `columns`. For `delete`, the primary key columns only. For
    * `update`, the primary key columns plus the columns to set.
@@ -459,6 +547,11 @@ export interface WriteRequest extends RequestHeader {
   readonly names: readonly string[];
   readonly columns: readonly WireInputColumn[];
   readonly rowCount: number;
+  /**
+   * For `update`: the primary keys of the rows to change, one input column per key column in key
+   * order. `names` may then hold key columns: they are new values.
+   */
+  readonly keys?: readonly WireInputColumn[];
   /** INSERT … ON CONFLICT DO NOTHING semantics for `insert`; ignored otherwise. */
   readonly ignoreConflicts: boolean;
   /** Conditional ON CONFLICT DO UPDATE WHERE predicate for `upsert`; ignored otherwise. */
@@ -467,6 +560,20 @@ export interface WriteRequest extends RequestHeader {
   readonly returning: readonly string[] | null;
   readonly result: ResultRequest;
 }
+
+/** What a batch write asks for, apart from its transport. */
+export type BatchWrite = Pick<
+  WriteRequest,
+  | "table"
+  | "op"
+  | "names"
+  | "columns"
+  | "rowCount"
+  | "keys"
+  | "ignoreConflicts"
+  | "conflictWhere"
+  | "returning"
+>;
 
 /**
  * Subscribes to a query: the first reply is its result (`rows`/`done`, kept open), then `live`
@@ -479,6 +586,21 @@ export interface SubscribeRequest extends RequestHeader {
   readonly params: readonly WireValue[];
 }
 
+/**
+ * Opens the connection's stream of key changes (rekeys and merges, every table), one at most:
+ * answered with `keyChangesOpened`, then `keyChanges` for the commits that recorded some, each
+ * acknowledged with `liveAck` (`version`: its `through`). A client that shows key changes with live
+ * results opens it before it subscribes. Ends with `cancel { close: true }`, `liveEnded` or `error`.
+ */
+export interface KeyChangesOpenRequest extends RequestHeader {
+  readonly t: "keyChangesOpen";
+  /**
+   * The last ordinal this client delivered from the same database: later changes that are still
+   * stored are sent first. Omit it to start with the next commit, and after `databaseReplaced`.
+   */
+  readonly after?: number;
+}
+
 /** Catalog and administration calls whose reply is a structured-clone `value`. */
 export interface AdminRequest extends RequestHeader {
   readonly t: "admin";
@@ -488,19 +610,39 @@ export interface AdminRequest extends RequestHeader {
   readonly args: readonly WireValue[];
 }
 
+/** Administration that reads what a SQL session sees; every other op names no session. */
+const SESSION_ADMIN_OPS = ["describeCatalog", "explain", "resolveKeys"] as const;
+export type SessionAdminOp = (typeof SESSION_ADMIN_OPS)[number];
+export const isSessionAdminOp = (op: string): op is SessionAdminOp =>
+  (SESSION_ADMIN_OPS as readonly string[]).includes(op);
+
+/**
+ * The value of `resolveKeys`, whose args are the table and the keys (composite ones as arrays). A
+ * key in no part has not moved, or names no row, and comes back as it was given.
+ */
+export interface ResolvedKeys {
+  /** The primary key's columns. */
+  readonly columns: readonly WireColumnMeta[];
+  /** `rows`: positions among the keys given; `columns`: their current keys. */
+  readonly parts: ReadonlyArray<{
+    readonly rows: Uint32Array;
+    readonly columns: readonly WireFlat[];
+  }>;
+}
+
 /**
  * The administrative surface (devtools, Kysely introspection). Each op's argument and value shape
  * is fixed by its client method in api.ts. Snapshot export streams through `rows` frames of bytes.
  */
 export type AdminOp =
   | SnapshotOp
-  | "describeCatalog"
-  | "explain"
+  | SessionAdminOp
   | "catalog"
   | "storageStats"
   | "memoryStats"
   | "checkIntegrity"
   | "reindex"
+  | "compact"
   | "migrate"
   | "exportSnapshot"
   | "importSnapshot";
@@ -512,6 +654,7 @@ export type Request =
   | EndRequest
   | WriteRequest
   | SubscribeRequest
+  | KeyChangesOpenRequest
   | AdminRequest;
 
 export interface Cancel {
@@ -550,7 +693,7 @@ export interface Liveness {
 
 /**
  * The client has taken live update `version` of subscription `target`: its frames are released
- * and one more update may follow.
+ * and one more update may follow. For the stream of key changes, `version` is the `through` it took.
  */
 export interface LiveAck {
   readonly t: "liveAck";
@@ -597,8 +740,13 @@ export interface OwnerLimits {
 export interface Welcome {
   readonly t: "welcome";
   readonly databaseId: bigint;
+  /** The negotiated version: the highest both the client's and the owner's ranges hold. */
   readonly protocol: number;
+  /** The negotiated capabilities: those both sides listed, in the owner's order. */
+  readonly capabilities?: readonly string[];
   readonly build: string;
+  /** The owner's `ENGINE_VERSION`; absent means 0. */
+  readonly engine?: number;
   /** Random per owner worker; changes on every election. */
   readonly ownerId: string;
   /** The storage fence epoch this owner holds. */
@@ -616,16 +764,29 @@ export interface Welcome {
 export interface Refused {
   readonly t: "refused";
   /**
-   * - `version`: protocol mismatch; `ownerProtocol` says which side is newer.
+   * - `version`: the client's and the owner's protocol ranges are disjoint; `ownerProtocol` (the
+   *   owner's newest version) and `ownerMinProtocol` say which side is newer.
    * - `steppingDown`: this owner is leaving; reconnect through the broker.
-   * - `superseded`: a newer build owns (or is taking) the database; this client must reload.
+   * - `superseded`: the owner makes way for `successor`. A client that shares a protocol with it
+   *   connects again; one that does not is refused by the next owner, and must reload then.
    * - `staleGeneration`: this client already connected with this generation or a newer one; the
    *   hello belongs to an ended connection.
+   * - `olderTabs`: only for a `hello` that `waits`.
    */
   readonly reason:
-    "version" | "steppingDown" | "superseded" | "staleGeneration" | "databaseReplaced";
+    | "version"
+    | "steppingDown"
+    | "superseded"
+    | "staleGeneration"
+    | "databaseReplaced"
+    | "olderTabs";
+  /** The newest version the owner speaks. */
   readonly ownerProtocol: number;
+  /** The oldest version the owner speaks; absent means `ownerProtocol`. */
+  readonly ownerMinProtocol?: number;
   readonly ownerBuild: string;
+  /** With `superseded`. */
+  readonly successor?: Successor;
 }
 
 /** Output column metadata, sent once per statement (or omitted, see `knownColumnsVersion`). */
@@ -636,7 +797,7 @@ export interface WireColumnMeta {
   /** The SQL type name as PostgreSQL prints it (`numeric(10,2)`, `timestamp with time zone`). */
   readonly sqlType: string;
   /**
-   * How row access renders an int64-family column: `bigint` (D2, every BIGINT) or `number`
+   * How row access renders an int64-family column: `bigint` (every BIGINT) or `number`
    * (COUNT, and SUM over int2/int4, which are exact-or-RangeError by construction).
    */
   readonly render: "bigint" | "number" | null;
@@ -663,7 +824,6 @@ export interface StatementSummary {
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;
-  /** The session's transaction state after the request, like PostgreSQL's ReadyForQuery. */
   /**
    * The session's transaction state after the request, like PostgreSQL's ReadyForQuery: `failed`
    * after an error inside it (25P02 until it ends), `timedOut` after the idle timeout.
@@ -672,12 +832,26 @@ export interface StatementSummary {
   readonly catalogVersion: number;
 }
 
+/**
+ * Why a request on a session is refused while a cursor holds that session: the owner's answer
+ * when the cursor waits for its caller (server.ts `#refuseBehindCursor`), and the client's while
+ * its caller still holds an unclosed cursor inside a transaction (client.ts `#heldBy`).
+ */
+export const CURSOR_HOLDS_SESSION_MESSAGE =
+  "This session's cursor is still open. Inside a transaction, and behind a row-locking cursor (FOR UPDATE, FOR SHARE) or a cursor that calls a volatile function (random(), gen_random_uuid()), no other statement can run on the session until the cursor ends: read the cursor to its end or close it (break out of the loop) first, or run the statement on another session";
+
 /** Frames of request `seq`'s rows, in sequence order (all those the stream had queued). */
 export interface Rows {
   readonly t: "rows";
   readonly seq: number;
   /** Present on the first message of a result unless the client already has them. */
   readonly columns: readonly WireColumnMeta[] | null;
+  /**
+   * A cursor that holds its session inside a transaction (server.ts `#holding`): the client
+   * refuses that session's later requests, except a rollback, until its caller closes the cursor
+   * or reads it to its end, however many rows it has (client.ts `#heldBy`).
+   */
+  readonly holdsSession?: true;
   readonly frames: readonly FramePayload[];
   /** One capability list per frame, only for explicit recycling exports. */
   readonly bufferIds?: ReadonlyArray<readonly number[]>;
@@ -687,7 +861,9 @@ export interface Done {
   /** Initial live result acknowledgement token; the request slot itself is settled. */
   readonly liveVersion?: number;
   readonly liveReset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /** As on `Live`. */
+  readonly keysThrough?: number;
+  readonly liveSize?: LiveResultBytes;
   readonly t: "done";
   readonly seq: number;
   readonly columns: readonly WireColumnMeta[] | null;
@@ -701,6 +877,8 @@ export interface Done {
   readonly frames: readonly FramePayload[];
   readonly bufferIds?: ReadonlyArray<readonly number[]>;
   readonly summary: StatementSummary;
+  /** As on `Rows`: a cursor that holds its session inside a transaction. */
+  readonly holdsSession?: true;
 }
 
 export interface Prepared {
@@ -741,19 +919,62 @@ export interface Failure {
 
 /**
  * A new result for subscription `seq`, sent only after the previous version was acknowledged
- * (`liveAck`, which also releases its frames); changes in between coalesce. Unacknowledged subscriptions are dropped after
- * `LIVE_UNACKED_DROP_MS` (election.ts) with `liveEnded`; a client that wakes later resubscribes.
+ * (`liveAck`, which also releases its frames, unless `LIVE_HELD_MS` did before); changes in between coalesce.
+ * Unacknowledged subscriptions are dropped after `LIVE_UNACKED_DROP_MS` (election.ts) with
+ * `liveEnded`; a client that wakes later resubscribes.
  */
 export interface Live {
   readonly reset?: boolean;
-  readonly keyChanges?: readonly RekeyEffect[];
+  /**
+   * The ordinal of the last key change its snapshot shows. The connection's `keyChanges` stream has
+   * sent everything up to it before this message, so the key changes of this result are those after
+   * the `keysThrough` of the last result the client installed. They are complete also with `reset`.
+   */
+  readonly keysThrough?: number;
+  /**
+   * With `keyForwardRetentionMs: 0` only, where nothing is told as a key change: the keys
+   * that rows got since the last acknowledged result, so that a keyed diff can name a `rekey`. A
+   * merge is not in it: no row got a key.
+   */
+  readonly rekeys?: readonly KeyChangeRun[];
   /** Snapshot LSN, distinct from the per-subscription acknowledgement token. */
   readonly lsn?: number;
   readonly t: "live";
   readonly seq: number;
   readonly version: number;
+  /**
+   * Another result of the same turn follows on this connection: the client hands them out together
+   * once one without `more` or any other message arrives.
+   */
+  readonly more?: true;
+  /** What the client will keep for this result, which the owner counts (live-bytes.ts). */
+  readonly size: LiveResultBytes;
   readonly columns: readonly WireColumnMeta[] | null;
   readonly frames: readonly FramePayload[];
+}
+
+/**
+ * The answer to `keyChangesOpen`: every change after `through` will be sent. When `through` is above
+ * the `after` asked for, the changes in between have expired: the client goes on from `through` and
+ * reports nothing for the gap. When it is below, the client lowers its watermark to it.
+ */
+export interface KeyChangesOpened {
+  readonly t: "keyChangesOpened";
+  readonly seq: number;
+  readonly through: number;
+}
+
+/**
+ * Key changes in ordinal order, complete through `through` (live-keys.ts `readKeyChanges`). A commit
+ * with many comes in several parts. They precede the live results that show the same commit.
+ */
+export interface KeyChangesUpdate {
+  readonly t: "keyChanges";
+  readonly seq: number;
+  readonly through: number;
+  /** Changes before `through` expired before they were sent: `runs` is empty. */
+  readonly gap: boolean;
+  readonly runs: readonly KeyChangeRun[];
 }
 
 export interface LiveEnded {
@@ -782,15 +1003,42 @@ export interface SessionAborted {
 export interface StepDown {
   readonly t: "stepDown";
   readonly reason: "freeze" | "pagehide" | "hidden" | "superseded" | "closing" | "lockLost";
+  /**
+   * The highest request `seq` the owner read on this connection. One first sent on it after that
+   * never arrived. Absent means unknown.
+   */
+  readonly through?: number;
+  /** With `superseded`, as in `Refused`. */
+  readonly successor?: Successor;
+}
+
+/**
+ * The owner makes way for a newer build and did not start this request: nothing of it took effect
+ * on this connection. It gets no other answer here; the client sends it to the next owner.
+ */
+export interface Held {
+  readonly t: "held";
+  readonly seq: number;
 }
 
 /**
  * A coordination diagnostic with this context and SessionLostError(effect unknown) means lease
- * release did not settle. Clients fail pending calls before reconnecting and suggest a reload.
+ * release did not settle. Clients fail pending calls before reconnecting.
  * This uses the existing diagnostic wire shape; it is not a successful commit acknowledgement.
  */
-export const LEASE_RELEASE_FAILURE_CONTEXT =
-  "lease.release: outcome unknown; reload this page before continuing";
+export const LEASE_RELEASE_FAILURE_CONTEXT = "lease.release: outcome unknown";
+
+/** The context of the diagnostic an owner sends its clients while storage is full. */
+export const STORAGE_FULL_CONTEXT =
+  "storage: the browser refused space; writes are refused until space is freed";
+
+/**
+ * The context of the diagnostic an owner sends when it stops while storage is full and commits it
+ * acknowledged under relaxed durability were never stored: they are gone. Its error is the
+ * `StoreQuotaError`. The release itself was clean, so reconnecting is safe.
+ */
+export const COMMITS_LOST_CONTEXT =
+  "storage: relaxed commits were lost because the browser refused space until the owner stopped";
 
 /** A failure that belongs to no request (maintenance, coordination), for `onOwnerError`. */
 export interface Diagnostic {
@@ -811,27 +1059,20 @@ export type OwnerMessage =
   | Reply
   | Live
   | LiveEnded
+  | KeyChangesOpened
+  | KeyChangesUpdate
   | Alive
   | SessionAborted
   | StepDown
+  | Held
   | Diagnostic
   | DatabaseReplaced
   | { readonly t: "connectionReset" };
 
-/** Whether `message` is the last message about its seq. */
-export function isTerminal(message: OwnerMessage): boolean {
-  return (
-    message.t === "done" ||
-    message.t === "error" ||
-    message.t === "prepared" ||
-    message.t === "value"
-  );
-}
-
 // --- Parsing -----------------------------------------------------------------------------------
 
 /** A message that is not a protocol message or breaks its shape: the connection is closed. */
-export class ProtocolError extends Error {
+export class ProtocolError extends MinnowError {
   readonly code = "MINNOW_PROTOCOL";
   constructor(message: string) {
     super(message);
@@ -848,6 +1089,7 @@ const CLIENT_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
   "cancel",
   "release",
@@ -867,8 +1109,66 @@ const HEADER_KINDS = new Set<string>([
   "rollback",
   "write",
   "subscribe",
+  "keyChangesOpen",
   "admin",
 ]);
+
+/** An inclusive range of protocol versions one side speaks. */
+export interface ProtocolRange {
+  readonly min: number;
+  readonly max: number;
+}
+
+const isProtocolVersion = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+
+/**
+ * The range a `hello` offers: `[minProtocol ?? protocol, maxProtocol ?? protocol]`. A hello from
+ * a single-version client (no `minProtocol`/`maxProtocol`) offers just `protocol`. Throws
+ * `ProtocolError` on a malformed range: a bound that is not a positive safe integer, `min > max`,
+ * or a `protocol` outside it.
+ */
+export function helloProtocolRange(hello: Hello): ProtocolRange {
+  const protocol: unknown = hello.protocol;
+  if (!isProtocolVersion(protocol))
+    throw new ProtocolError("Hello protocol must be a positive integer");
+  const min: unknown = hello.minProtocol ?? protocol;
+  const max: unknown = hello.maxProtocol ?? protocol;
+  if (!isProtocolVersion(min) || !isProtocolVersion(max))
+    throw new ProtocolError("Hello minProtocol and maxProtocol must be positive integers");
+  if (min > max) throw new ProtocolError("Hello minProtocol must not exceed maxProtocol");
+  if (protocol < min || protocol > max)
+    throw new ProtocolError("Hello protocol must lie within [minProtocol, maxProtocol]");
+  return { min, max };
+}
+
+/**
+ * The version a client and an owner agree on: the highest both ranges hold, or `null` when they
+ * are disjoint (the owner refuses with `version`).
+ */
+export function negotiateProtocol(client: ProtocolRange, owner: ProtocolRange): number | null {
+  const negotiated = Math.min(client.max, owner.max);
+  return negotiated >= Math.max(client.min, owner.min) ? negotiated : null;
+}
+
+/**
+ * The capabilities both sides support, in `owner`'s order, without duplicates. `client` is wire
+ * input: anything but an array of strings (absent included) offers none, and a non-array that is
+ * present throws `ProtocolError`.
+ */
+export function negotiateCapabilities(
+  owner: readonly string[],
+  client: unknown,
+): readonly string[] {
+  if (client === undefined) return [];
+  if (!Array.isArray(client) || client.some((item) => typeof item !== "string"))
+    throw new ProtocolError("Hello capabilities must be an array of strings");
+  const offered = new Set<unknown>(client);
+  const agreed: string[] = [];
+  for (const capability of owner)
+    if (offered.has(capability) && !agreed.includes(capability)) agreed.push(capability);
+  return agreed;
+}
 
 const isSeq = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
@@ -895,6 +1195,15 @@ export function parseClientMessage(value: unknown): ClientMessage {
       header.resolvedThrough >= header.seq
     )
       throw new ProtocolError("Request resolvedThrough must be in [0, seq)");
+    const unresolved: unknown = header.unresolved;
+    if (
+      unresolved !== undefined &&
+      (!Array.isArray(unresolved) ||
+        !unresolved.every(isSeq) ||
+        unresolved.some((seq, at) => at > 0 && seq <= Number(unresolved[at - 1])) ||
+        !unresolved.includes(header.seq))
+    )
+      throw new ProtocolError("Request unresolved must list seqs in order, its own among them");
     if (
       typeof header.generation !== "number" ||
       !Number.isSafeInteger(header.generation) ||
@@ -923,14 +1232,24 @@ export function parseClientMessage(value: unknown): ClientMessage {
     )
       throw new ProtocolError("Request releases must be { target, through } pairs");
   }
-  if (kind === "statement" && "queryOnly" in value && typeof value.queryOnly !== "boolean")
-    throw new ProtocolError("Statement queryOnly must be a boolean");
-  if (
-    kind === "statement" &&
-    "scopedTransaction" in value &&
-    typeof value.scopedTransaction !== "boolean"
-  )
-    throw new ProtocolError("Statement scopedTransaction must be a boolean");
+  if (kind === "statement") {
+    const stmt = value as { text?: unknown; queryOnly?: unknown; scopedTransaction?: unknown };
+    if (stmt.text !== null && typeof stmt.text !== "string")
+      throw new ProtocolError("Statement text must be a string or null");
+    if ("queryOnly" in value && typeof stmt.queryOnly !== "boolean")
+      throw new ProtocolError("Statement queryOnly must be a boolean");
+    if ("scopedTransaction" in value && typeof stmt.scopedTransaction !== "boolean")
+      throw new ProtocolError("Statement scopedTransaction must be a boolean");
+  }
+  if (kind === "prepare" && typeof (value as { text?: unknown }).text !== "string")
+    throw new ProtocolError("Prepare text must be a string");
+  if (kind === "subscribe" && typeof (value as { text?: unknown }).text !== "string")
+    throw new ProtocolError("Subscribe text must be a string");
+  if (kind === "keyChangesOpen") {
+    const { after } = value as { after?: unknown };
+    if (after !== undefined && !(Number.isSafeInteger(after) && (after as number) >= 0))
+      throw new ProtocolError("keyChangesOpen needs an ordinal or none");
+  }
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {

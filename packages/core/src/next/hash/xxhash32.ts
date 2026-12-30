@@ -1,14 +1,14 @@
 /**
  * xxHash32 (Yann Collet's XXH32, spec: https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md).
  *
- * The one checksum of the new core: log frames, header slots, root slots, page references and
+ * The one checksum of stored data: log frames, header slots, root slots, page references and
  * spill pages all use it. It is not a cryptographic hash and is never used as one.
  *
  * Contract: `xxHash32(bytes, seed, start, end)` equals the reference XXH32 of
  * `bytes.subarray(start, end)` with seed `seed >>> 0`, as an unsigned 32-bit integer, at any
  * alignment and any byteOffset, on any platform byte order.
  *
- * Reading (ruling R15.8): inputs of at least `WORD_READ_BYTES` read their 16-byte stripes a
+ * Reading: inputs of at least `WORD_READ_BYTES` read their 16-byte stripes a
  * 32-bit word at a time through one `DataView` (explicitly little-endian, unaligned reads are
  * fine); shorter ones read bytes, because creating the view costs more than it saves there
  * (measured: the two meet near 256 bytes; words are ~2.5× faster from 4 KiB). The tail (< 16
@@ -210,7 +210,7 @@ export function xxHash32View(view: DataView, seed = 0, start = 0, end = view.byt
 /**
  * XXH32 over input given in pieces (the spec's streaming form): `update` any number of ranges,
  * then `digest`, equal to `xxHash32` of their concatenation with the same seed. Hashing a large
- * value in bounded steps (the join's key work, R23.2) keeps four lanes and up to 15 buffered
+ * value in bounded steps (e.g., join key work) keeps four lanes and up to 15 buffered
  * bytes between steps.
  */
 export class XxHash32Stream {

@@ -185,7 +185,7 @@ it.each(seedsFor("executor-hash-transition", [0xb7bf, 0xb7c0]))(
         ),
         {
           seed,
-          numRuns: 23, // Preserve ten old cases, add five cap/key witnesses, plus eight random cases.
+          numRuns: 24, // Ten old cases, five cap/key witnesses, one merge witness, eight random cases.
           endOnFailure: true,
           examples: [
             [800000, 1, 0, false, false, false, false, 256],
@@ -203,6 +203,8 @@ it.each(seedsFor("executor-hash-transition", [0xb7bf, 0xb7c0]))(
             [800000, 16, 0, false, false, false, false, 64],
             [800000, 16, 1, false, false, false, false, 128],
             [800000, 16, 0, false, false, false, false, 16],
+            // The merge's output arenas must stop at 1 MiB each, or its step passes the cap.
+            [774438, 12, 2, true, true, false, false, 128],
           ],
         },
       );

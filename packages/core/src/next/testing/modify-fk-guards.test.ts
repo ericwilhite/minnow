@@ -1,10 +1,9 @@
-/** New catalog action modes require their actual RI driver, never legacy follow aliases. */
+/** Action modes the executor does not run are refused; ON UPDATE CASCADE follows the key. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_FK_GUARDS_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { column, INT, tableInput } from "../write/test-support.js";
@@ -23,8 +22,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
   "refuses unexecuted RI modes seed %i",
   async (seed) => {
     const reach = createReach("modify FK guards", MODIFY_FK_GUARDS_REACH),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     try {
       await fc.assert(
@@ -38,22 +36,14 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
             const core = await new StorageCore().open();
             try {
               await pg.exec("DROP TABLE IF EXISTS c;DROP TABLE IF EXISTS p");
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS c" });
-              await shipped.run({ kind: "sql", sql: "DROP TABLE IF EXISTS p" });
               const all = async (sql: string) => {
                 await core.execute(sql);
                 await pg.exec(sql);
-                await shipped.run({ kind: "sql", sql });
               };
               await core.execute(
                 "CREATE TABLE p(id INTEGER PRIMARY KEY,k INTEGER UNIQUE,v INTEGER)",
               );
               await pg.exec("CREATE TABLE p(id INTEGER PRIMARY KEY,k INTEGER UNIQUE,v INTEGER)");
-              // Shipped references require the primary key; this is a default-follow semantic control.
-              await shipped.run({
-                kind: "sql",
-                sql: "CREATE TABLE p(id INTEGER UNIQUE,k INTEGER PRIMARY KEY,v INTEGER)",
-              });
               const def = core.harness.path.catalog.tableByName("p");
               if (!def) throw new Error("p");
               const parentIndex = def.indexes.find(
@@ -61,7 +51,9 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
               );
               if (!parentIndex) throw new Error("k index");
               const deleting = mode === "deleteDefault",
-                info = mode === "informational";
+                info = mode === "informational",
+                // CASCADE, or no named action: a changed key is followed, NOT ENFORCED too.
+                follows = info || mode === "follow" || mode === "CASCADE";
               const action = deleting
                 ? "ON DELETE SET DEFAULT"
                 : info || mode === "follow"
@@ -91,13 +83,9 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                 );
               await pg.exec(
                 "CREATE TABLE c(cid INTEGER PRIMARY KEY,pid INTEGER DEFAULT 2 REFERENCES p(k) " +
-                  (info || mode === "follow" ? "ON UPDATE CASCADE" : action) +
+                  (follows ? "ON UPDATE CASCADE" : action) +
                   ")",
               );
-              await shipped.run({
-                kind: "sql",
-                sql: "CREATE TABLE c(cid INTEGER PRIMARY KEY,pid INTEGER REFERENCES p(k))",
-              });
               await all("INSERT INTO p VALUES(1,1,0),(2,2,0)");
               await all("INSERT INTO c VALUES(1,1)");
               await all("UPDATE p SET v=v+1 WHERE id=1");
@@ -110,7 +98,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                   : upsert
                     ? "INSERT INTO p VALUES(1,3,0) ON CONFLICT(id) DO UPDATE SET k=EXCLUDED.k"
                     : "UPDATE p SET k=k+2 WHERE id=1") + (returning ? " RETURNING *" : "");
-              const direct = raw && mode !== "follow";
+              const direct = raw && !follows;
               if (direct) {
                 const lowered = core.lowerer.lower(sql, core.context());
                 if (lowered.kind !== "modify") throw new Error("modify");
@@ -139,7 +127,7 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                 } finally {
                   tx.rollback();
                 }
-              } else if (mode === "follow") await core.execute(sql);
+              } else if (follows) await core.execute(sql);
               else await expect(core.execute(sql)).rejects.toMatchObject({ sqlState: "0A000" });
               const actual = await core.execute("SELECT * FROM p ORDER BY id"),
                 child = await core.execute("SELECT * FROM c");
@@ -151,10 +139,10 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
               )
                 throw new Error("rows");
               expect(oracleRows(actual)).toEqual([
-                { id: 1, k: mode === "follow" ? 3 : 1, v: 1 },
+                { id: 1, k: follows ? 3 : 1, v: 1 },
                 { id: 2, k: 2, v: 0 },
               ]);
-              expect(oracleRows(child)).toEqual([{ cid: 1, pid: mode === "follow" ? 3 : 1 }]);
+              expect(oracleRows(child)).toEqual([{ cid: 1, pid: follows ? 3 : 1 }]);
               if (mode === "NO ACTION" || mode === "RESTRICT")
                 await expect(pg.exec(sql)).rejects.toMatchObject({
                   code: mode === "RESTRICT" ? "23001" : "23503",
@@ -164,13 +152,6 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
                 expect((await pg.query("SELECT pid FROM c")).rows).toEqual([
                   { pid: mode === "SET NULL" ? null : deleting || mode === "SET DEFAULT" ? 2 : 3 },
                 ]);
-              }
-              // The shipped omitted-update contract is follow. New explicit actions cannot alias it.
-              if (!deleting) {
-                await shipped.run({ kind: "sql", sql: "UPDATE p SET k=k+2 WHERE id=1" });
-                expect((await shipped.run({ kind: "sql", sql: "SELECT pid FROM c" })).rows).toEqual(
-                  [{ pid: 3 }],
-                );
               }
               reach.reach(mode);
               reach.reach(deleting ? "delete" : upsert ? "upsert" : "update");
@@ -195,7 +176,6 @@ it.each(seedsFor("next-modify-fk-guards", [0xb5d4]))(
       reach.assertReached();
     } finally {
       await pg.close();
-      await shipped.close();
     }
   },
   60000,

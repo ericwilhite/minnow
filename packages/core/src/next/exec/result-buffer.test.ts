@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { ResultBuffers, takeResultBuffers } from "./result-buffer.js";
 import { ResultChannel } from "./result.js";
-import { ResultSink } from "./result-sink.js";
+import { ResultSink, resultFrameMetadataBytes } from "./result-sink.js";
 import { TEXT } from "./kernels/test-support.js";
 import type { Batch } from "../vector/vector.js";
 function batch(owned: ResultBuffers, size: number): Batch {
@@ -224,4 +224,80 @@ it("rejects a foreign grant before moving any result charge", async () => {
     result.close();
   }
   expect(governor.usedBytes).toBe(0);
+});
+
+it("dictionaries sent before leave an owned row the room that was admitted for it", async () => {
+  const governor = new Governor(8 << 20),
+    size = 65536,
+    columns = 8;
+  const types = Array.from({ length: columns }, () => TEXT);
+  // The row, the frame around it, and not a byte for anything else.
+  const metadata = resultFrameMetadataBytes(columns);
+  const grant = await governor.admit({
+    label: "result",
+    minimumBytes: size + metadata,
+    spillable: false,
+  });
+  const names = types.map((type, c) => ({ name: `c${String(c)}`, type, nullable: false }));
+  const channel = new ResultChannel(names, { windowBytes: 1 << 20 });
+  const sink = new ResultSink(types, grant, channel, 0);
+  // Batches of eight columns, each with a dictionary of its own.
+  const coded = (round: number): Batch => ({
+    length: 2,
+    selection: null,
+    columns: types.map((type, c) => ({
+      form: "dictionary",
+      type,
+      length: 2,
+      validity: null,
+      codes: new Int32Array([1, 0]),
+      dictionaryId: 100 * round + c,
+      dictionary: {
+        form: "flat",
+        type,
+        length: 2,
+        validity: null,
+        data: {
+          layout: "varlen",
+          offsets: new Int32Array([0, 2, 4]),
+          bytes: new TextEncoder().encode(`${String(round)}${String(c)}zz`),
+        },
+      },
+    })),
+  });
+  const send = async (batch: Batch) => {
+    const pushed = sink.push(batch);
+    const ready = pushed === "blocked" ? sink.ready() : Promise.resolve();
+    const frame = await channel.next();
+    if (frame === null) throw new Error("Expected frame");
+    const { dictionaries, columns: sent } = frame.payload;
+    frame.release();
+    await ready;
+    return { dictionaries, sent };
+  };
+  const first = coded(1);
+  const ids = (await send(first)).dictionaries.map(({ id }) => id);
+  expect(ids).toHaveLength(columns);
+  for (let round = 2; round < 5; round++) await send(coded(round));
+  const kept = grant.allocated;
+  expect(kept).toBeGreaterThan(metadata);
+  const row = await sink.allocateOwnedResult(size);
+  expect(grant.allocated).toBe(size);
+  // Nothing is outstanding, so nothing can make room for a second one: a typed, retryable refusal.
+  await expect(sink.allocateOwnedResult(size)).rejects.toMatchObject({
+    code: "MINNOW_MEMORY_ADMISSION",
+    sqlState: "53200",
+    overCap: false,
+  });
+  row.close();
+  // A dictionary that comes again is sent again, under a name of its own.
+  const again = await send(first);
+  expect(again.dictionaries).toHaveLength(columns);
+  for (const { id } of again.dictionaries) expect(ids).not.toContain(id);
+  expect(again.sent.map((column) => column.form === "dictionary" && column.dictionary)).toEqual(
+    again.dictionaries.map(({ id }) => id),
+  );
+  await sink.finish();
+  expect(grant.allocated).toBe(0);
+  grant.close();
 });

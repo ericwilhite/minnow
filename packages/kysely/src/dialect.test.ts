@@ -74,6 +74,7 @@ type DeclaredDatabase = InferKyselyDatabase<typeof declaredSchema>;
 const functionSchema = schema([
   table("events", {
     amount: column.number(),
+    units: column.integer(),
     exact_amount: column.numeric({ precision: 12, scale: 2 }),
     happened_at: column.datetime(),
     calendar_day: column.date(),
@@ -177,7 +178,16 @@ function inferredDecodedResults(driver: MinnowSqlDriver): void {
   expectTypeOf<Awaited<ReturnType<typeof query.execute>>>().toEqualTypeOf<
     Array<{ id: number; amount: number; document: MinnowJsonValue | null }>
   >();
-  void db;
+  const averages = db
+    .selectFrom("decoded_values")
+    .select((builder) => [
+      builder.fn.avg("id").as("integer_average"),
+      builder.fn.avg("amount").as("numeric_average"),
+    ]);
+  expectTypeOf<Awaited<ReturnType<typeof averages.execute>>>().toEqualTypeOf<
+    Array<{ integer_average: number | null; numeric_average: number | null }>
+  >();
+  void averages;
   void query;
 }
 
@@ -285,6 +295,9 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
     .select((builder) => [
       builder.fn.sum("amount").as("sum"),
       builder.fn.avg("amount").as("average"),
+      builder.fn.avg("units").as("unit_average"),
+      builder.fn.agg("avg", ["units"]).as("aggregate_average"),
+      builder.fn.avg(builder.ref("units")).as("untraced_average"),
       builder.fn.min("amount").as("minimum"),
       builder.fn.max("amount").as("maximum"),
       builder.fn.sum("exact_amount").as("exact_sum"),
@@ -315,6 +328,9 @@ function inferredMinnowFunctions(db: Kysely<FunctionDatabase>): void {
     Array<{
       sum: number | null;
       average: number | null;
+      unit_average: string | null;
+      aggregate_average: string | null;
+      untraced_average: string | number | null;
       minimum: number | null;
       maximum: number | null;
       exact_sum: string | null;
@@ -836,6 +852,7 @@ describe("schema-derived Kysely types", () => {
       .values([
         {
           amount: 2,
+          units: 1,
           exact_amount: 1.25,
           happened_at: january,
           calendar_day: "2026-01-19",
@@ -844,6 +861,7 @@ describe("schema-derived Kysely types", () => {
         },
         {
           amount: 4,
+          units: 2,
           exact_amount: 2.75,
           happened_at: new Date("2026-02-01T00:00:00.000Z"),
           calendar_day: "2026-02-01",
@@ -858,6 +876,7 @@ describe("schema-derived Kysely types", () => {
       .select((builder) => [
         builder.fn.sum("amount").as("sum"),
         builder.fn.avg("amount").as("average"),
+        builder.fn.avg("units").as("unit_average"),
         builder.fn.min("amount").as("minimum"),
         builder.fn.max("amount").as("maximum"),
         builder.fn.sum("exact_amount").as("exact_sum"),
@@ -871,6 +890,7 @@ describe("schema-derived Kysely types", () => {
       Array<{
         sum: number | null;
         average: number | null;
+        unit_average: string | null;
         minimum: number | null;
         maximum: number | null;
         exact_sum: string | null;
@@ -882,6 +902,7 @@ describe("schema-derived Kysely types", () => {
     expect(await aggregate.executeTakeFirstOrThrow()).toEqual({
       sum: 6,
       average: 3,
+      unit_average: "1.5000000000000000",
       minimum: 2,
       maximum: 4,
       exact_sum: "4.00",
@@ -892,6 +913,7 @@ describe("schema-derived Kysely types", () => {
     expect(await aggregate.where("amount", ">", 100).executeTakeFirstOrThrow()).toEqual({
       sum: null,
       average: null,
+      unit_average: null,
       minimum: null,
       maximum: null,
       exact_sum: null,
@@ -1352,9 +1374,7 @@ describe("MinnowDialect", () => {
           columnChunks: () => {
             throw new Error("unused");
           },
-          values: () => {
-            throw new Error("unused");
-          },
+          values: () => [includeDomain ? "1e400" : "2"],
           [Symbol.iterator]: function* () {
             yield { amount: includeDomain ? "1e400" : "2" };
           },
@@ -1781,5 +1801,60 @@ describe("arithmetic scalar functions over exact NUMERIC columns", () => {
     expectTypeOf<DecodedRow["rejected"]>().not.toExtend<number>();
     void query;
     void decodedQuery;
+  });
+});
+
+describe("64-bit integer results", () => {
+  const bigintSchema = schema([
+    table("counters", {
+      id: column.integer().unique(),
+      big: column.bigint(),
+      small: column.integer(),
+    }),
+  ]);
+
+  it("types bigint casts, sequences and integer-preserving arithmetic as bigint, as the engine returns them", async () => {
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.migrate(bigintSchema);
+      await database.execute("CREATE SEQUENCE ticket_ids");
+      await database.execute("INSERT INTO counters VALUES (1, 9007199254740993, -7)");
+      const db = createKysely({ driver: database, schema: bigintSchema });
+      const query = db
+        .selectFrom("counters")
+        .select((eb) => [
+          eb.cast("small", "bigint").as("cast_big"),
+          eb.cast("small", "integer").as("cast_int"),
+          eb.fn("nextval", [sql.lit("ticket_ids")]).as("next"),
+          eb.fn("abs", ["big"]).as("abs_big"),
+          eb.fn("mod", ["big", "small"]).as("mod_big"),
+          eb.fn("abs", ["small"]).as("abs_int"),
+          eb.fn("round", ["big"]).as("round_big"),
+          eb.fn("sqrt", ["big"]).as("sqrt_big"),
+        ]);
+      type Row = Awaited<ReturnType<typeof query.execute>>[number];
+      expectTypeOf<Row["cast_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["cast_int"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["next"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["abs_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["mod_big"]>().toEqualTypeOf<bigint>();
+      expectTypeOf<Row["abs_int"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["round_big"]>().toEqualTypeOf<number>();
+      expectTypeOf<Row["sqrt_big"]>().toEqualTypeOf<number>();
+      // The values the engine returns match the types.
+      const [row] = await query.execute();
+      expect(row).toEqual({
+        cast_big: -7n,
+        cast_int: -7,
+        next: 1n,
+        abs_big: 9007199254740993n,
+        mod_big: 9007199254740993n % -7n,
+        abs_int: 7,
+        round_big: 9007199254740992,
+        sqrt_big: Math.sqrt(Number(9007199254740993n)),
+      });
+    } finally {
+      await database.close();
+    }
   });
 });

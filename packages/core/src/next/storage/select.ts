@@ -1,18 +1,24 @@
 import { StoreConflictError } from "../storage-errors.js";
 import { validateStoreName, encodeStoreName } from "../store-name.js";
 /**
- * Which backend a database gets (the ownership track calls this in the owner worker).
+ * Which backend a database gets (called in the owner worker).
  *
- * ## Order (review B1-p2c findings 2 and 3)
+ * ## Order
  * 1. **Probe OPFS.** `navigator.storage.getDirectory()`, even without sync access handles.
  *    Only the refusals the private modes produce mean "no OPFS here" (`REFUSALS`: Firefox private
  *    browsing `SecurityError`, Safari private browsing `UnknownError`, `NotSupportedError`), as does
  *    a context without the API. Sync handles are required to select OPFS, not to inspect it.
+ *    WebKit also raises `UnknownError` for a transient backend failure, where falling back would
+ *    create an IndexedDB store that hides the OPFS one (and is a `StoreConflictError` once OPFS
+ *    answers again), so `UnknownError` is retried (`OPFS_PROBE_RETRY_DELAYS_MS`) and only one
+ *    that persists is taken as the private mode's refusal.
  *    Anything else (quota, an I/O error, a bug) propagates: falling back
  *    would open an empty IndexedDB store over a database that exists in OPFS.
- * 2. **Refuse pre-reset data** (PROPOSAL "Refuse old data cleanly"), before anything is created:
- *    the old engine's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
- *    database under the bare name holding the old engine's object stores. Either is a
+ * 2. **Refuse 0.x data**, before anything is created and only while this database has no 1.0
+ *    store: a tab that still runs 0.x makes a 0.x store beside an existing one, and that must not
+ *    lock the users of the 1.0 store out. What counts as 0.x data:
+ *    Minnow 0.x's OPFS directory `minnowdb/<name>` (its own segment encoding), or an IndexedDB
+ *    database under the bare name holding Minnow 0.x's object stores. Either is a
  *    `LegacyDataError` naming what was found; the owner surfaces it, and deleting old data is an
  *    explicit call the application makes.
  * 3. **Never hide a database.** Choosing OPFS while this name's IndexedDB store exists (made when
@@ -28,7 +34,7 @@ import { validateStoreName, encodeStoreName } from "../store-name.js";
  */
 import type { StorageBackend } from "./contract.js";
 import type { LockManagerLike } from "./fence.js";
-import { openIndexedDb } from "./idb-like.js";
+import { idbLayout, inspectIndexedDb, openIndexedDb } from "./idb-like.js";
 import {
   createIndexedDbBackend,
   DEFAULT_IDB_DELETE_BLOCKED_MS,
@@ -39,20 +45,22 @@ import {
 } from "./indexeddb.js";
 import {
   indexedDbStores,
-  isLegacyIndexedDb,
+  isLegacyIndexedDbMarker,
+  isLegacyOpfsMarker,
   LegacyDataError,
   refuseLegacyIndexedDb,
 } from "./legacy-data.js";
 import { MemoryBackend } from "./memory-store.js";
+import { answered } from "../silence.js";
 import {
   createOpfsBackend,
   OPFS_NAMESPACE,
+  opfsStoreExists,
   removeOpfsDatabaseUnlocked,
-  webLocks,
   type OpfsDirectoryLike,
   type OpfsRootDirectoryLike,
-  type WebLocksLike,
 } from "./opfs.js";
+import { requirePersistentLocks, webLocks, type WebLockManager } from "../web-locks.js";
 import { SimLocks } from "./sim-disk.js";
 import {
   DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
@@ -71,20 +79,26 @@ export const REFUSALS: ReadonlySet<string> = new Set([
   "UnknownError",
   "NotSupportedError",
 ]);
+/**
+ * Delays (ms) before each repeat of a `getDirectory()` that failed with `UnknownError`. Safari
+ * private browsing refuses every call at once; a transient WebKit failure clears within these.
+ */
+export const OPFS_PROBE_RETRY_DELAYS_MS: readonly number[] = [10, 40, 100];
+
 /** IndexedDB refusals that mean "this context has no IndexedDB" (private/sandboxed/disabled).
  * `UnknownError` is deliberately excluded: Chromium surfaces transient backing-store I/O errors
  * as `UnknownError`, and treating it as "no IndexedDB" would shadow an existing database. */
-const IDB_REFUSALS: ReadonlySet<string> = new Set([
+export const IDB_REFUSALS: ReadonlySet<string> = new Set([
   "SecurityError",
   "InvalidStateError",
   "NotSupportedError",
 ]);
 
-interface DirectoryFileHandleLike {
-  getFile?(): Promise<{ readonly size: number }>;
+export interface DirectoryFileHandleLike {
+  getFile?(): Promise<{ readonly size: number; text?(): Promise<string> }>;
 }
 
-interface DirectoryHandleLike {
+export interface DirectoryHandleLike {
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandleLike>;
   getFileHandle?(name: string, options?: { create?: boolean }): Promise<DirectoryFileHandleLike>;
   entries?(): AsyncIterableIterator<[string, { readonly kind?: string }]>;
@@ -119,6 +133,18 @@ export interface StoragePlatform {
   readonly FileSystemFileHandle?: { readonly prototype: object };
 }
 
+const DELETE_OPTIONS = ["openTabs", "signal", "inUseTimeoutMs", "blockedTimeoutMs"];
+
+/** Refuses a call that passes its options where the platform goes: they would do nothing. */
+export function refuseOptionsAsPlatform(platform: StoragePlatform): void {
+  if (platform === globalThis) return;
+  const option = DELETE_OPTIONS.find((name) => Object.hasOwn(platform, name));
+  if (option !== undefined)
+    throw new TypeError(
+      `${option} is an option: pass options as the third argument, after globalThis`,
+    );
+}
+
 export interface ChosenBackend {
   readonly kind: "opfs" | "indexeddb" | "memory";
   readonly backend: StorageBackend;
@@ -126,10 +152,10 @@ export interface ChosenBackend {
   readonly opfsRefused: string | null;
 }
 
-const errorName = (error: unknown): string =>
+export const errorName = (error: unknown): string =>
   typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
 
-function readIndexedDbFactory(platform: StoragePlatform): IDBFactory | undefined {
+export function readIndexedDbFactory(platform: StoragePlatform): IDBFactory | undefined {
   try {
     return platform.indexedDB ?? undefined;
   } catch (error) {
@@ -138,13 +164,13 @@ function readIndexedDbFactory(platform: StoragePlatform): IDBFactory | undefined
   }
 }
 
-function readNavigatorLocks(platform: StoragePlatform): WebLocksLike | undefined {
+export function readNavigatorLocks(platform: StoragePlatform): WebLockManager | undefined {
   try {
     const raw = platform.navigator?.locks;
     return raw !== null &&
       typeof raw === "object" &&
       typeof (raw as { request?: unknown }).request === "function"
-      ? (raw as WebLocksLike)
+      ? (raw as WebLockManager)
       : undefined;
   } catch (error) {
     if (REFUSALS.has(errorName(error))) return undefined;
@@ -152,7 +178,7 @@ function readNavigatorLocks(platform: StoragePlatform): WebLocksLike | undefined
   }
 }
 
-async function probeOpfsRoot(
+export async function probeOpfsRoot(
   platform: StoragePlatform,
 ): Promise<{ readonly root: DirectoryHandleLike | null; readonly refused: string | null }> {
   let storage: { getDirectory?: () => Promise<unknown> } | undefined;
@@ -164,12 +190,19 @@ async function probeOpfsRoot(
   }
   const getDirectory = storage?.getDirectory;
   if (getDirectory === undefined) return { root: null, refused: "unsupported" };
-  try {
-    const root = (await getDirectory.call(storage)) as DirectoryHandleLike;
-    return { root, refused: null };
-  } catch (error) {
-    if (!REFUSALS.has(errorName(error))) throw error;
-    return { root: null, refused: errorName(error) };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const root = (await answered(getDirectory.call(storage), "none")) as DirectoryHandleLike;
+      return { root, refused: null };
+    } catch (error) {
+      const name = errorName(error);
+      if (!REFUSALS.has(name)) throw error;
+      const wait = name === "UnknownError" ? OPFS_PROBE_RETRY_DELAYS_MS[attempt] : undefined;
+      if (wait === undefined) return { root: null, refused: name };
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, wait);
+      });
+    }
   }
 }
 
@@ -240,18 +273,8 @@ async function opfsStoreHasData(directory: DirectoryHandleLike): Promise<boolean
   return false;
 }
 
-function requirePersistentLocks(
-  locks: LockManagerLike | undefined,
-  kind: "opfs" | "indexeddb",
-): LockManagerLike {
-  if (locks !== undefined) return locks;
-  throw new Error(
-    `Persistent ${kind} storage requires Web Locks (navigator.locks in a secure context); pass a custom locks manager or use MemoryBackend`,
-  );
-}
-
 /** A directory's child, or null when it does not exist (never created). */
-async function child(
+export async function child(
   parent: DirectoryHandleLike,
   name: string,
 ): Promise<DirectoryHandleLike | null> {
@@ -290,35 +313,38 @@ export async function chooseBackend(
   const opfsRefused = root !== null ? (syncHandles ? null : "unsupported") : probed.refused;
   let factory = readIndexedDbFactory(platform);
 
-  // 2. Pre-reset data, anywhere this context can see, before anything is created.
-  if (root !== null) {
-    const legacy = await child(root, LEGACY_OPFS_NAMESPACE);
-    const segment = encodeLegacySegment(name);
-    if (legacy !== null && (await child(legacy, segment)) !== null)
-      throw new LegacyDataError("opfs", `${LEGACY_OPFS_NAMESPACE}/${segment}`);
-  }
+  // 2. This database, if there is one already; else pre-reset data, anywhere this context can see,
+  // before anything is created.
+  const ownNamespace = root === null ? null : await child(root, OPFS_NAMESPACE);
+  const segment = encodeStoreName(name);
+  const inOpfs = ownNamespace === null ? null : await child(ownNamespace, segment);
+  let exists = inOpfs !== null && (await opfsStoreExists(inOpfs as unknown as OpfsDirectoryLike));
+  let inIndexedDb: Awaited<ReturnType<typeof inspectIndexedDb>> = null;
   if (factory !== undefined) {
     try {
-      await refuseLegacyIndexedDb(factory, name);
+      inIndexedDb = await inspectIndexedDb(factory, `${INDEXEDDB_PREFIX}${name}`);
+      exists ||= inIndexedDb?.published === true;
     } catch (error) {
       if (IDB_REFUSALS.has(errorName(error))) factory = undefined;
       else throw error;
     }
   }
+  if (!exists && root !== null) {
+    const legacy = await child(root, LEGACY_OPFS_NAMESPACE);
+    const old = encodeLegacySegment(name);
+    const store = legacy === null ? null : await child(legacy, old);
+    if (store !== null && !(await isLegacyOpfsMarker(store)))
+      throw new LegacyDataError("opfs", `${LEGACY_OPFS_NAMESPACE}/${old}`);
+  }
+  if (!exists && factory !== undefined) await refuseLegacyIndexedDb(factory, name);
 
   // 3–4. OPFS, unless that would hide this database's IndexedDB store; else IndexedDB or memory,
   // unless that would hide this database's visible OPFS store.
   if (root !== null && syncHandles) {
     const persistentLocks = requirePersistentLocks(resolvedLocks, "opfs");
-    if (
-      factory !== undefined &&
-      (await indexedDbStores(factory, `${INDEXEDDB_PREFIX}${name}`)) !== null
-    )
-      throw new StoreConflictError(`${INDEXEDDB_PREFIX}${name}`);
+    if (inIndexedDb !== null) throw new StoreConflictError(`${INDEXEDDB_PREFIX}${name}`);
     const namespace = await root.getDirectoryHandle(OPFS_NAMESPACE, { create: true });
-    const directory = await namespace.getDirectoryHandle(encodeStoreName(name), {
-      create: true,
-    });
+    const directory = await namespace.getDirectoryHandle(segment, { create: true });
     return {
       kind: "opfs",
       backend: createOpfsBackend({
@@ -329,13 +355,8 @@ export async function chooseBackend(
       opfsRefused: null,
     };
   }
-  if (root !== null) {
-    const namespace = await child(root, OPFS_NAMESPACE);
-    const segment = encodeStoreName(name);
-    const existingOpfs = namespace === null ? null : await child(namespace, segment);
-    if (existingOpfs !== null && (await opfsStoreHasData(existingOpfs)))
-      throw new StoreConflictError(`${OPFS_NAMESPACE}/${segment}`);
-  }
+  if (inOpfs !== null && (await opfsStoreHasData(inOpfs)))
+    throw new StoreConflictError(`${OPFS_NAMESPACE}/${segment}`);
   if (factory !== undefined) {
     const persistentLocks = requirePersistentLocks(resolvedLocks, "indexeddb");
     const idbFactory = factory;
@@ -368,9 +389,9 @@ export async function chooseBackend(
 export const DEFAULT_IDB_PROBE_TIMEOUT_MS = 1_000;
 
 /** Maximum character length enforced for legacy 0.x database names (0.4.0+). */
-const MAX_LEGACY_DATABASE_NAME_CHARACTERS = 256;
+export const MAX_LEGACY_DATABASE_NAME_CHARACTERS = 256;
 
-function isWellFormedUnicode(value: string): boolean {
+export function isWellFormedUnicode(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -388,16 +409,6 @@ function isValidLegacyStoreName(name: string): boolean {
   return name.length <= MAX_LEGACY_DATABASE_NAME_CHARACTERS && isWellFormedUnicode(name);
 }
 
-function validateLegacyStoreName(name: string): void {
-  if (typeof name !== "string") throw new TypeError("Legacy database name must be a string");
-  if (name.length > MAX_LEGACY_DATABASE_NAME_CHARACTERS)
-    throw new RangeError(
-      `Legacy database name exceeds ${String(MAX_LEGACY_DATABASE_NAME_CHARACTERS)} characters`,
-    );
-  if (!isWellFormedUnicode(name))
-    throw new TypeError("Legacy database name must be well-formed Unicode");
-}
-
 export interface ListDatabasesOptions {
   /** Maximum time (ms) to wait when probing each unprefixed IndexedDB database for a 0.x layout. */
   readonly probeTimeoutMs?: number;
@@ -407,15 +418,18 @@ export interface ListDatabasesOptions {
  * Enumerates 1.0 and legacy 0.x Minnow databases visible on `platform` across OPFS and IndexedDB.
  *
  * - 1.0 OPFS databases live under `minnow-core/<encoded>` and are decoded to their logical name.
- * - 1.0 IndexedDB databases are prefixed with `minnow-core:`.
+ * - 1.0 IndexedDB databases are prefixed with `minnow-core:` AND hold the 1.0 object stores. A
+ *   `minnow-core:`-prefixed database holding the 0.x layout is a 0.x database whose own name
+ *   starts with `minnow-core:` and is listed as legacy under that full name; any other layout is
+ *   not listed.
  * - Legacy 0.x OPFS databases live under `minnowdb/<legacy-encoded>`.
  * - Legacy 0.x IndexedDB databases are unprefixed databases whose object stores match the shipped
  *   0.x layout (`catalog`, `manifests`, `blocks`); unrelated application IndexedDB databases are
  *   never included.
  *
  * Gracefully skips OPFS when refused or unsupported, skips IndexedDB enumeration when
- * `indexedDB.databases()` is unavailable, and skips any unprefixed IndexedDB database whose layout
- * probe exceeds `options.probeTimeoutMs` (default `DEFAULT_IDB_PROBE_TIMEOUT_MS`). Results merge
+ * `indexedDB.databases()` is unavailable, and skips any IndexedDB database whose read-only layout
+ * probe fails or exceeds `options.probeTimeoutMs` (default 1 second). Results merge
  * OPFS + IndexedDB flags per `(name, legacy)` entry and are sorted deterministically by `name`
  * then `legacy` (`false` before `true`).
  */
@@ -453,7 +467,9 @@ export async function listDatabases(
     if (legacyDir !== null) {
       for (const segment of await childDirectoryNames(legacyDir)) {
         const decoded = decodeLegacySegment(segment);
-        if (decoded !== null && isValidLegacyStoreName(decoded)) record(decoded, true, "opfs");
+        if (decoded === null || !isValidLegacyStoreName(decoded)) continue;
+        const store = await child(legacyDir, segment);
+        if (store !== null && !(await isLegacyOpfsMarker(store))) record(decoded, true, "opfs");
       }
     }
   }
@@ -470,23 +486,33 @@ export async function listDatabases(
       for (const info of databases) {
         const dbName = info.name;
         if (typeof dbName !== "string" || dbName.length === 0) continue;
-        if (dbName.startsWith(INDEXEDDB_PREFIX)) {
-          const logical = dbName.slice(INDEXEDDB_PREFIX.length);
+        // The prefix alone does not prove 1.0 ownership: 0.x accepted any name, including
+        // `minnow-core:orders`, and other applications may use one too. Every database's object
+        // stores are inspected (read-only) and classified by layout, never by name.
+        const prefixed = dbName.startsWith(INDEXEDDB_PREFIX);
+        const logical = prefixed ? dbName.slice(INDEXEDDB_PREFIX.length) : null;
+        let native = false;
+        if (logical !== null)
           try {
             validateStoreName(logical);
-            record(logical, false, "indexeddb");
+            native = true;
           } catch {
-            // Skip invalid/corrupt minnow-core: names that 1.0 cannot open or delete.
+            // Not a name 1.0 can open or delete: never a 1.0 database (maybe a 0.x one).
           }
+        if (!native && !isValidLegacyStoreName(dbName)) continue;
+        let stores: readonly string[] | null;
+        try {
+          stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
+        } catch {
+          // Do not let an unreadable, blocked, or stalled IndexedDB database break listing.
           continue;
         }
-        if (!isValidLegacyStoreName(dbName)) continue;
-        try {
-          const stores = await indexedDbStores(factory, dbName, probeTimeoutMs);
-          if (stores !== null && isLegacyIndexedDb(stores)) record(dbName, true, "indexeddb");
-        } catch {
-          // Do not let an unreadable, blocked, or stalled unrelated IndexedDB database break listing.
-        }
+        if (stores === null) continue;
+        const layout = idbLayout(stores);
+        if (layout === "legacy" && isValidLegacyStoreName(dbName))
+          record(dbName, true, "indexeddb");
+        else if (layout === "native" && native && logical !== null)
+          record(logical, false, "indexeddb");
       }
     }
   }
@@ -504,6 +530,23 @@ export async function listDatabases(
     }));
 }
 
+/** What `deleteLegacyDatabase` with `openTabs: "ask"` left in the place of a 0.x store. */
+async function removeLegacyMarkers(
+  name: string,
+  root: DirectoryHandleLike | null,
+  factory: IDBFactory | undefined,
+): Promise<void> {
+  const namespace = root === null ? null : await child(root, LEGACY_OPFS_NAMESPACE);
+  const segment = encodeLegacySegment(name);
+  const store = namespace === null ? null : await child(namespace, segment);
+  if (store !== null && (await isLegacyOpfsMarker(store)))
+    await (namespace as unknown as FileSystemDirectoryHandle).removeEntry(segment, {
+      recursive: true,
+    });
+  if (factory !== undefined && (await isLegacyIndexedDbMarker(factory, name)))
+    await deleteRawIndexedDbUnlocked(name, factory, DEFAULT_IDB_DELETE_BLOCKED_MS);
+}
+
 export interface DeleteDatabaseOptions {
   /** Optional abort signal checked before platform access and during deletion. */
   readonly signal?: AbortSignal;
@@ -518,7 +561,12 @@ export interface DeleteDatabaseOptions {
  * `minnow-core/<encoded>` and/or IndexedDB `minnow-core:<name>`). Validates the name first,
  * coordinates via Web Locks to refuse while an owner is open, succeeds idempotently when absent
  * or in memory-only contexts, and never touches the 0.x `minnowdb/` namespace or unprefixed 0.x
- * IndexedDB databases.
+ * IndexedDB databases, except for the empty markers that `deleteLegacyDatabase` leaves in the place of
+ * a 0.x store. `minnow-core:<name>` is handled first and deleted only when it holds the
+ * 1.0 layout: a 0.x database that happens to be named `minnow-core:<name>` is refused with
+ * `LegacyDataError`, another layout with `StoreCorruptionError`, before anything is deleted from
+ * either backend (the OPFS store of the same name included). OPFS is removed only after that
+ * step, so no refusal can follow a removal.
  */
 export async function deleteDatabase(
   name: string,
@@ -526,6 +574,7 @@ export async function deleteDatabase(
   options: DeleteDatabaseOptions = {},
 ): Promise<void> {
   const encoded = encodeStoreName(name);
+  refuseOptionsAsPlatform(platform);
   const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
   if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
     throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");
@@ -539,80 +588,20 @@ export async function deleteDatabase(
       ...(signal === undefined ? {} : { signal }),
     },
     async () => {
+      // IndexedDB goes first, and in one step: its layout is inspected and, only when it is the
+      // 1.0 layout, deleted. That is the only refusal either backend can raise (OPFS removal has
+      // no layout check), so a `minnow-core:<name>` database that is not 1.0 (0.x or another
+      // application's) refuses here while the OPFS store of the same name is still whole. There
+      // is no second inspection after OPFS is gone: a 0.x database created concurrently, after
+      // this step, is left alone and cannot turn a finished OPFS removal into a refusal.
+      const factory = readIndexedDbFactory(platform);
+      if (factory !== undefined)
+        await deleteIndexedDbUnlocked(name, factory, blockedTimeoutMs, signal);
       const { root } = await probeOpfsRoot(platform);
       if (root !== null) {
         await removeOpfsDatabaseUnlocked(encoded, root as unknown as OpfsRootDirectoryLike, signal);
       }
-      const factory = readIndexedDbFactory(platform);
-      if (factory !== undefined) {
-        await deleteIndexedDbUnlocked(name, factory, blockedTimeoutMs, signal);
-      }
+      await removeLegacyMarkers(name, root, factory);
     },
   );
-}
-
-/**
- * Deletes ONLY legacy 0.x data for `name`: OPFS `minnowdb/<encodeLegacySegment(name)>` and/or
- * an unprefixed IndexedDB database `name` confirmed to hold the legacy 0.x Minnow layout
- * (`catalog`, `manifests`, `blocks`). Never touches 1.0 stores (`minnow-core/` or
- * `minnow-core:<name>`) and never deletes an unrelated application IndexedDB database of the same
- * name. Returns `true` if any legacy store was deleted, `false` if none existed.
- */
-export async function deleteLegacyDatabase(
-  name: string,
-  platform: StoragePlatform = globalThis,
-  options: DeleteDatabaseOptions = {},
-): Promise<boolean> {
-  validateLegacyStoreName(name);
-  const { signal, blockedTimeoutMs = DEFAULT_IDB_DELETE_BLOCKED_MS } = options;
-  if (!Number.isSafeInteger(blockedTimeoutMs) || blockedTimeoutMs < 0)
-    throw new RangeError("blockedTimeoutMs must be a non-negative safe integer");
-  signal?.throwIfAborted();
-
-  let deleted = false;
-  const { root } = await probeOpfsRoot(platform);
-  if (root !== null) {
-    signal?.throwIfAborted();
-    let legacyNamespace: {
-      removeEntry(entryName: string, opts?: { recursive?: boolean }): Promise<void>;
-    } | null = null;
-    try {
-      legacyNamespace = await (root as unknown as OpfsRootDirectoryLike).getDirectoryHandle(
-        LEGACY_OPFS_NAMESPACE,
-        { create: false },
-      );
-    } catch (error) {
-      if (errorName(error) !== "NotFoundError") throw error;
-    }
-    if (legacyNamespace !== null) {
-      signal?.throwIfAborted();
-      const segment = encodeLegacySegment(name);
-      try {
-        await legacyNamespace.removeEntry(segment, { recursive: true });
-        deleted = true;
-      } catch (error) {
-        if (errorName(error) !== "NotFoundError") throw error;
-      }
-    }
-  }
-
-  const factory = readIndexedDbFactory(platform);
-  if (factory !== undefined) {
-    signal?.throwIfAborted();
-    // Keep the plain open() layout probe bounded without letting a tiny fail-fast blockedTimeoutMs
-    // time out a normal unblocked IndexedDB open().
-    const probeTimeoutMs = Math.max(blockedTimeoutMs, DEFAULT_IDB_PROBE_TIMEOUT_MS);
-    let stores: string[] | null = null;
-    try {
-      stores = await indexedDbStores(factory, name, probeTimeoutMs);
-    } catch (error) {
-      if (!IDB_REFUSALS.has(errorName(error))) throw error;
-    }
-    if (stores !== null && isLegacyIndexedDb(stores)) {
-      await deleteRawIndexedDbUnlocked(name, factory, blockedTimeoutMs, signal);
-      deleted = true;
-    }
-  }
-
-  return deleted;
 }

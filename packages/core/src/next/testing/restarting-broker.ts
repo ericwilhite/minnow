@@ -114,6 +114,21 @@ export class RestartingBroker {
     });
   }
 
+  /**
+   * The instance dies without a word, as a crashed or terminated SharedWorker does: its ports are
+   * never served or announced to again, and a new, empty instance answers ports opened from now on.
+   */
+  crash(): void {
+    const dying = this.#broker;
+    if (dying !== null) {
+      this.restarts.push({ registered: dying.registrations.size, waiting: dying.heldPorts });
+      this.#pastDuplicates += dying.duplicates;
+    }
+    for (const { port } of this.#ports.splice(0)) port.onmessage = null;
+    this.#broker = new Broker(this.#locks);
+    this.instances++;
+  }
+
   /** Duplicate requests every instance so far received. */
   get duplicates(): number {
     return this.#pastDuplicates + (this.#broker?.duplicates ?? 0);

@@ -1,4 +1,4 @@
-/** Every physical publication interruption reopens from durable R25 roots, never private files. */
+/** Every physical publication interruption reopens from durable extent-list roots, never private files. */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, BOUNDED_RETIREMENT_CRASH_REACH } from "../../testing/reach.js";

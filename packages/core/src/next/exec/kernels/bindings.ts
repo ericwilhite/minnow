@@ -1,5 +1,5 @@
 /**
- * Kernel bindings onto ir/functions.ts (ruling R19): that table is the one authority for function
+ * Kernel bindings onto ir/functions.ts: that table is the one authority for function
  * names, overloads and casts; this file says, for each of its entries, which kernel implements it
  * or that the executor refuses it, with a construct key. No second list of functions.
  *
@@ -19,7 +19,7 @@ import type { PhysicalKind, PhysicalType } from "../../types.js";
 import { UnsupportedPlanError } from "../errors.js";
 
 /** The call kernels compile.ts dispatches to. */
-export type CallKernel =
+type CallKernel =
   | "arith"
   | "neg"
   | "coalesce"
@@ -30,16 +30,22 @@ export type CallKernel =
   | "extremum"
   | "dateTrunc"
   | "temporalSub"
+  | "timeArith"
+  | "intervalArith"
   | "calendarAdd"
   | "intervalExtract"
   | "temporalExtract"
   | "temporalFn"
   | "json"
+  | "jsonInspect"
+  | "arrayInspect"
+  | "jsonEdit"
   | "sqlJson"
   | "regex"
   | "array"
   | "fts"
   | "concat"
+  | "keptError"
   | "volatile"
   | "sequence";
 
@@ -52,7 +58,7 @@ export type Binding =
   | { readonly refused: string; readonly construct: "function" };
 
 /** One binding per overload of a function, keyed by `overloadKey`. */
-export interface PerOverload {
+interface PerOverload {
   readonly overloads: Readonly<Record<string, Binding>>;
 }
 const per = (overloads: Record<string, Binding>): PerOverload => ({ overloads });
@@ -76,10 +82,10 @@ const ARITH: Binding = { kernel: "arith" };
 /** float48pl and float84pl (ir/functions.ts `crossFloat`): the float kernel reads a real operand as
  * its exact double and answers in double precision. */
 const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
-const DATETIME = refuse("date, time and interval arithmetic (temporal kernels come later)");
-const INTERVAL = refuse("interval arithmetic (temporal kernels come later)");
+const TIME: Binding = { kernel: "timeArith" };
+const INTERVAL: Binding = { kernel: "intervalArith" };
 
-/** Kinds `compare`, `distinctFrom`, `inList` and `nullif` take. */
+/** Kinds `compare`, `distinctFrom` and `inList` take. */
 export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   "bool",
   "int32",
@@ -93,22 +99,21 @@ export const COMPARABLE_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>
   "text",
   "bytes",
   "uuid",
-]);
-
-/** Kinds CASE and COALESCE can produce. */
-export const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
-  ...COMPARABLE_KINDS,
-  "json",
   "enum",
-  "interval",
+  "json",
   "array",
 ]);
 
-/** Kinds GREATEST and LEAST can order. */
-export const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
+/** Kinds CASE and COALESCE can produce. */
+const CASE_RESULT_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
   ...COMPARABLE_KINDS,
   "interval",
-  "enum",
+]);
+
+/** Kinds GREATEST and LEAST can order, and NULLIF can compare. */
+const EXTREMUM_KINDS: ReadonlySet<PhysicalKind> = new Set<PhysicalKind>([
+  ...COMPARABLE_KINDS,
+  "interval",
 ]);
 
 const bindAll = (names: string, binding: Binding): Record<string, Binding> =>
@@ -140,6 +145,14 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   ),
   json_get: JSON_GET,
   json_get_text: JSON_GET,
+  ...bindAll(
+    "json_typeof jsonb_typeof json_array_length jsonb_array_length jsonb_contains jsonb_exists jsonb_exists_any jsonb_exists_all",
+    { kernel: "jsonInspect" },
+  ),
+  ...bindAll(
+    "json_extract_path json_extract_path_text jsonb_concat jsonb_delete jsonb_delete_keys jsonb_set",
+    { kernel: "jsonEdit" },
+  ),
   generate_series: refuse("set-returning GENERATE_SERIES requires its relational operator"),
   add: per({
     ...each(NUMERIC, 2, ARITH),
@@ -149,7 +162,11 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "date,interval": { kernel: "calendarAdd" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
-    "time,interval": DATETIME,
+    "interval,date": { kernel: "calendarAdd" },
+    "interval,timestamp": { kernel: "calendarAdd" },
+    "interval,timestamptz": { kernel: "calendarAdd" },
+    "time,interval": TIME,
+    "interval,time": TIME,
     "interval,interval": INTERVAL,
   }),
   sub: per({
@@ -162,7 +179,8 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
     "timestamptz,timestamptz": { kernel: "temporalSub" },
     "timestamp,interval": { kernel: "calendarAdd" },
     "timestamptz,interval": { kernel: "calendarAdd" },
-    "time,time": DATETIME,
+    "time,interval": TIME,
+    "time,time": TIME,
     "interval,interval": INTERVAL,
   }),
   mul: per({
@@ -180,22 +198,26 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   neg: per({ ...each(NUMERIC, 1, { kernel: "neg" }), interval: INTERVAL }),
   ...bindAll("textcat array_append array_prepend", { kernel: "concat" }),
   array_cat: { kernel: "concat", kinds: new Set(["array"]) },
+  ...bindAll("cardinality array_ndims array_length array_lower array_upper array_position", {
+    kernel: "arrayInspect",
+  }),
   ...bindAll("array_construct array_at array_any array_all", { kernel: "array" }),
   round: ROUND_TRUNC,
   trunc: ROUND_TRUNC,
   ...bindAll(
-    "abs ceil floor sign sqrt exp ln log log10 power pi cbrt int_div width_bucket degrees radians sin cos tan asin acos atan atan2 gcd lcm",
+    "abs ceil floor sign sqrt exp ln log log10 power pi cbrt int_div width_bucket degrees radians sin cos tan asin acos atan atan2 gcd lcm numeric_var_pop numeric_var_samp numeric_stddev_pop numeric_stddev_samp",
     { kernel: "math" },
   ),
   ...bindAll(
-    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap split_part translate ascii chr to_hex quote_literal quote_ident num_nonnulls num_nulls",
+    "lower upper length octet_length substr btrim ltrim rtrim replace strpos left right starts_with concat concat_ws lpad rpad overlay md5 format reverse repeat initcap lower_c upper_c initcap_c split_part translate ascii chr to_hex like_escape quote_literal quote_ident num_nonnulls num_nulls",
     { kernel: "text" },
   ),
   ...bindAll("regex_match regexp_substr regexp_replace", { kernel: "regex" }),
   ...bindAll("json_value json_query json_exists is_json", { kernel: "sqlJson" }),
   coalesce: { kernel: "coalesce", kinds: CASE_RESULT_KINDS },
-  nullif: { kernel: "nullif", kinds: COMPARABLE_KINDS },
+  nullif: { kernel: "nullif", kinds: EXTREMUM_KINDS },
   ...bindAll("greatest least", { kernel: "extremum", kinds: EXTREMUM_KINDS }),
+  ...bindAll("keep_value keep_error raise_kept", { kernel: "keptError" }),
   date_trunc: per({
     "text,timestamp": { kernel: "dateTrunc" },
     "text,timestamptz": { kernel: "dateTrunc" },
@@ -215,8 +237,6 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
  */
 export const CAST_REFUSALS: ReadonlyMap<string, string> = new Map([
   ["text→bytea", "casts from text to bytea"],
-  ["bool→int4", "bool ↔ int4 casts"],
-  ["int4→bool", "bool ↔ int4 casts"],
   ["time→interval", "time ↔ interval casts"],
   ["interval→time", "time ↔ interval casts"],
   ["json→jsonb", "json ↔ jsonb casts"],
@@ -249,7 +269,7 @@ export function bindCall(
   args: readonly PhysicalType[],
 ): Extract<Binding, { kernel: CallKernel }> {
   const overloads = FUNCTIONS[fn];
-  const signature = `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
+  const signature = () => `${fn}(${args.map((type) => sqlTypeOf(type) ?? type.kind).join(", ")})`;
   if (overloads === undefined)
     throw new UnsupportedPlanError(`the function ${fn}, which ir/functions.ts does not list`, {
       construct: "function",
@@ -270,7 +290,7 @@ export function bindCall(
     );
   });
   if (overload === undefined)
-    throw new UnsupportedPlanError(`${signature}: no such overload in ir/functions.ts`, {
+    throw new UnsupportedPlanError(`${signature()}: no such overload in ir/functions.ts`, {
       construct: "function",
     });
   const entry = FUNCTION_BINDINGS[fn];
@@ -281,9 +301,9 @@ export function bindCall(
         ? entry.overloads[overloadKey(overload)]
         : entry;
   if (binding === undefined)
-    throw new UnsupportedPlanError(`${signature}: no kernel binding`, { construct: "function" });
+    throw new UnsupportedPlanError(`${signature()}: no kernel binding`, { construct: "function" });
   if ("refused" in binding)
-    throw new UnsupportedPlanError(`${signature}: ${binding.refused}`, {
+    throw new UnsupportedPlanError(`${signature()}: ${binding.refused}`, {
       construct: binding.construct,
     });
   if (binding.kinds !== undefined) {
@@ -291,7 +311,7 @@ export function bindCall(
       (_, k) => (overload.args[k] ?? overload.args[overload.args.length - 1]) === "T",
     );
     if (variable !== undefined && !binding.kinds.has(variable.kind))
-      throw new UnsupportedPlanError(`${signature} over ${variable.kind}`, {
+      throw new UnsupportedPlanError(`${signature()} over ${variable.kind}`, {
         construct: "function",
       });
   }

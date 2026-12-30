@@ -5,12 +5,11 @@
  * NUMERIC (mixed scales, every tier, NaN and infinities). PostgreSQL's answer is the law; rows
  * are compared as sets (group order is unspecified).
  *
- * Deliberate, documented differences (DECISIONS.md C11): AVG of integers and floats is float64
- * here, NUMERIC in PostgreSQL; those columns are compared numerically within float rounding.
+ * Integer and NUMERIC averages are compared as exact decimals; float AVG is compared as a float.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createReach } from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { AggregateCall, OutputColumn, ScalarExpr } from "../../ir/ir.js";
@@ -47,12 +46,13 @@ function at<T>(xs: readonly T[], i: number): T {
 }
 
 const SEEDS = seedsFor("next-aggregate-pglite", [0xa66, 0x5]);
+/** One for each test: PGlite answers every statement with 54001 after some hundreds it refused. */
 let pg: PGlite;
-beforeAll(async () => {
+beforeEach(async () => {
   pg = new PGlite();
   await pg.waitReady;
 }, 60_000);
-afterAll(async () => {
+afterEach(async () => {
   await pg.close();
 });
 
@@ -257,7 +257,7 @@ const COLUMN_SQL = ["k", "t", "i", "b", "f", "n", "m", "flag"];
 interface Case {
   readonly sql: string;
   readonly call: AggregateCall;
-  /** How to compare: exact text, or float within rounding (AVG of ints/floats, C11). */
+  /** How to compare: exact text, or float within rounding (AVG of floats). */
   readonly compare: "exact" | "float";
 }
 
@@ -286,7 +286,8 @@ const CASES: readonly Case[] = [
   { sql: "sum(m)", call: call("sum", D, [col(6, D12)]), compare: "exact" },
   { sql: "avg(n)", call: call("avg", D, [col(5, D)]), compare: "exact" },
   { sql: "avg(m)", call: call("avg", D, [col(6, D12)]), compare: "exact" },
-  { sql: "avg(i)", call: call("avg", F64, [col(2, I32)]), compare: "float" },
+  { sql: "avg(i)", call: call("avg", D, [col(2, I32)]), compare: "exact" },
+  { sql: "avg(b)", call: call("avg", D, [col(3, I64)]), compare: "exact" },
   { sql: "avg(f)", call: call("avg", F64, [col(4, F64)]), compare: "float" },
   { sql: "min(n)", call: call("min", D, [col(5, D)]), compare: "exact" },
   { sql: "max(b)", call: call("max", I64, [col(3, I64)]), compare: "exact" },
@@ -661,7 +662,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
     180_000,
   );
 
-  it("review B4-p2d-1: an int4 minimum beside an overflowing SUM: the 22003 is the SUM's", async () => {
+  it("an int4 minimum beside an overflowing SUM: the 22003 is the SUM's", async () => {
     // Unquoted, −2147483648::int4 failed in PostgreSQL itself (22003, integer out of range), and
     // the suite took that for SUM(f)'s 22003: a false accept. Quoted, the input stands
     // (SUM(i) alone has a value), and SUM(f)'s 22003 is PostgreSQL's answer.
@@ -687,7 +688,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
     );
   });
 
-  it("review B4-p2d-2: refuses an invalid unused input even when SUM has the same SQLSTATE", async () => {
+  it("refuses an invalid unused input even when SUM has the same SQLSTATE", async () => {
     const rows: Row[] = [1e308, 1e308].map((f) => ({
       k: 1,
       t: "a",
@@ -718,7 +719,7 @@ describe("aggregation against PostgreSQL (PGlite, generated)", () => {
   });
 
   it.each(SEEDS)(
-    "review B4-p2d-2: a masked group's overflow needs an independent execution (seed %i)",
+    "a masked group's overflow needs an independent execution (seed %i)",
     async (seed) => {
       const reach = createReach("next-aggregate-overflow-masking", [
         "positive earlier overflow",
