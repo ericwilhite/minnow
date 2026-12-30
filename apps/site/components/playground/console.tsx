@@ -12,8 +12,14 @@
  * checker is a large download, and a visitor who never opens it never fetches it.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { SalesChart } from "./sales-chart";
 import type { MinnowDatabaseClient } from "@minnowdb/core/client";
-import { PLAYGROUND_DATABASE, isLoaded, loadRetailDataset } from "@/lib/dataset/load";
+import {
+  PLAYGROUND_DATABASE,
+  isLoaded,
+  isRecoverablePlaygroundStoreError,
+  loadRetailDataset,
+} from "@/lib/dataset/load";
 import { retailSizes } from "@/lib/dataset/retail";
 import { SqlConsole } from "./sql-console";
 import { TypeScriptConsole } from "./typescript-console";
@@ -43,13 +49,20 @@ function format(value: number): string {
   return value.toLocaleString("en-US");
 }
 
-export function PlaygroundConsole({ height = 620 }: { height?: number }) {
+export function PlaygroundConsole({
+  height = 620,
+  showSales = false,
+}: {
+  height?: number;
+  showSales?: boolean;
+}) {
   const client = useRef<MinnowDatabaseClient | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ kind: "starting" });
   const [scale, setScale] = useState(0.25);
   const [build, setBuild] = useState<{
     generation: number;
     force: boolean;
+    wipeStore?: boolean;
     preserveExisting?: boolean;
   }>({ generation: 0, force: false });
   const [language, setLanguage] = useState<Language>("sql");
@@ -76,15 +89,19 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
     // across awaits, which would quietly turn every later cancellation check into dead code.
     const stopped = (): boolean => cancelled;
 
-    const releaseAttempt = (): void => {
+    const closeAttempt = async (): Promise<void> => {
       const connection = attemptClient;
       attemptClient = undefined;
       if (client.current === connection) client.current = undefined;
-      void connection?.close().catch(() => undefined);
+      await connection?.close().catch(() => undefined);
+    };
+
+    const releaseAttempt = (): void => {
+      void closeAttempt();
     };
 
     async function start(): Promise<void> {
-      const { connectWorkerClient } = await import("@minnowdb/core/client");
+      const { StoreLockedError, connectWorkerClient } = await import("@minnowdb/core/client");
       if (stopped()) return;
 
       const openBroker =
@@ -94,25 +111,62 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
                 type: "module",
               }).port
           : null;
-      const connection = connectWorkerClient({
-        database: PLAYGROUND_DATABASE,
-        locks: navigator.locks,
-        openBroker,
-        createOwnerWorker: () =>
-          new Worker(new URL("./minnow-worker.ts", import.meta.url), {
-            type: "module",
+
+      const openConnection = async (): Promise<MinnowDatabaseClient> => {
+        const connection = connectWorkerClient({
+          database: PLAYGROUND_DATABASE,
+          locks: navigator.locks,
+          openBroker,
+          createOwnerWorker: () =>
+            new Worker(new URL("./minnow-worker.ts", import.meta.url), {
+              type: "module",
+            }),
+          context: () => ({
+            kind: "page",
+            visible: document.visibilityState !== "hidden",
+            platform: { mobile: false },
+            superseded: false,
           }),
-        context: () => ({
-          kind: "page",
-          visible: document.visibilityState !== "hidden",
           platform: { mobile: false },
-          superseded: false,
-        }),
-        platform: { mobile: false },
-      });
-      attemptClient = connection;
-      client.current = connection;
-      await connection.ready();
+        });
+        attemptClient = connection;
+        client.current = connection;
+        await connection.ready();
+        return connection;
+      };
+
+      const wipePlaygroundStore = async (label: string): Promise<void> => {
+        await closeAttempt();
+        if (stopped()) return;
+        setStatus({ kind: "building", label, done: 0, total: 1 });
+        const { deleteDatabase } = await import("@minnowdb/core/storage/auto");
+        if (stopped()) return;
+        try {
+          await deleteDatabase(PLAYGROUND_DATABASE);
+        } catch (deleteError) {
+          // Another open tab may have already reset and reopened the fresh 1.0 playground store.
+          if (!(deleteError instanceof StoreLockedError)) throw deleteError;
+        }
+      };
+
+      if (build.wipeStore === true) {
+        await wipePlaygroundStore("Resetting playground storage");
+        if (stopped()) return;
+      }
+
+      let connection: MinnowDatabaseClient;
+      try {
+        connection = await openConnection();
+      } catch (error) {
+        if (stopped() || !isRecoverablePlaygroundStoreError(error)) throw error;
+        // The playground dataset is disposable and regenerated on demand. If a returning visitor
+        // has a leftover pre-1.0 beta store (for example, format 16), a backend conflict, or
+        // corrupted local browser storage for `PLAYGROUND_DATABASE`, clear only this store and
+        // rebuild cleanly on the current 1.0 format without touching any 0.x databases.
+        await wipePlaygroundStore("Resetting outdated playground data");
+        if (stopped()) return;
+        connection = await openConnection();
+      }
       if (stopped()) return;
 
       let rows = 0;
@@ -162,10 +216,14 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
       cancelled = true;
       releaseAttempt();
     };
-  }, [scale, build.force, build.generation, build.preserveExisting]);
+  }, [scale, build.force, build.generation, build.preserveExisting, build.wipeStore]);
 
   const reset = useCallback(() => {
     setBuild((current) => ({ generation: current.generation + 1, force: true }));
+  }, []);
+
+  const resetAndRetry = useCallback(() => {
+    setBuild((current) => ({ generation: current.generation + 1, force: true, wipeStore: true }));
   }, []);
 
   const reopenAfterRestore = useCallback(() => {
@@ -192,8 +250,8 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
     if (next === "typescript") setEverTyped(true);
   }, []);
 
-  return (
-    <div className="not-prose flex flex-col gap-3">
+  const editor = (
+    <div className="not-prose flex flex-col gap-3" data-controls="">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <div
           role="tablist"
@@ -271,9 +329,18 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
           style={{ height }}
         >
           {status.kind === "failed" ? (
-            <p className="max-w-md text-sm text-red-500">
-              The playground could not start: {status.message}
-            </p>
+            <div className="flex flex-col items-center gap-3">
+              <p className="max-w-md text-sm text-red-500">
+                The playground could not start: {status.message}
+              </p>
+              <button
+                type="button"
+                onClick={resetAndRetry}
+                className="rounded-md border border-fd-border px-3 py-1.5 text-xs font-medium text-fd-foreground hover:bg-fd-accent"
+              >
+                Reset playground &amp; retry
+              </button>
+            </div>
           ) : (
             <>
               <p className="text-sm text-fd-muted-foreground">
@@ -302,9 +369,17 @@ export function PlaygroundConsole({ height = 620 }: { height?: number }) {
 
       <p className="text-xs text-fd-muted-foreground">
         {status.kind === "ready" && !status.fresh
-          ? "Opened from browser storage — this database was already on your machine."
-          : "Everything here runs in your browser. The data is generated locally and persisted in OPFS (or IndexedDB), so a reload opens it instantly."}
+          ? "Minnow reopened your data from browser storage."
+          : "Minnow generates the sample data here and saves it in OPFS or IndexedDB."}
       </p>
     </div>
+  );
+
+  if (!showSales || status.kind !== "ready") return editor;
+  return (
+    <>
+      <SalesChart client={status.client} />
+      {editor}
+    </>
   );
 }

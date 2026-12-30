@@ -10,13 +10,14 @@
  * and the bundler is told to leave alone. Every asset beside the entry then resolves exactly as
  * the package expects.
  *
- * The imports stay dynamic, so a benchmark run that selects only Minnow downloads neither.
+ * The imports stay dynamic, so a benchmark run that selects only Minnow downloads none of them.
  */
 import type { Sqlite3Static } from "@sqlite.org/sqlite-wasm";
 import type { PGlite as PGliteClass, types as pgTypes } from "@electric-sql/pglite";
 import type * as DuckDB from "@duckdb/duckdb-wasm";
 import type * as Arrow from "apache-arrow";
 
+const TURSO_ENTRY = "/vendor/turso/main.es.js";
 const SQLITE_ENTRY = "/vendor/sqlite/index.mjs";
 const PGLITE_ENTRY = "/vendor/pglite/index.js";
 const DUCKDB_VENDOR_DIR = "/vendor/duckdb/";
@@ -34,6 +35,12 @@ export interface DuckdbModule {
   duckdb: typeof DuckDB;
   arrow: typeof Arrow;
   bundles: DuckDB.DuckDBBundles;
+}
+
+export async function loadTurso(): Promise<typeof import("@tursodatabase/database-wasm")> {
+  return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ TURSO_ENTRY) as Promise<
+    typeof import("@tursodatabase/database-wasm")
+  >;
 }
 
 export async function loadSqlite(): Promise<SqliteModule["default"]> {

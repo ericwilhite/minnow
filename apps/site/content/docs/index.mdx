@@ -5,12 +5,44 @@ description: Run PostgreSQL-style SQL over durable browser-local data with no se
 
 Minnow is a columnar SQL database built for the browser. It stores data locally in OPFS or IndexedDB and runs PostgreSQL-style queries right on the user's device — no server round trips, no WebAssembly binary, and no `SharedArrayBuffer` headers to configure.
 
+<DocIllustration
+  kind="columns"
+  eyebrow="Columnar storage"
+  title="Read only the columns your query asks for"
+  caption="Data is packed into compressed columnar segments with min/max statistics, so analytical scans skip irrelevant columns and segments while secondary indexes keep point lookups fast."
+/>
+
 <Callout title="Upgrading to 1.0">
   Minnow 1.0 starts a new stored format. It does not open databases written by 0.x or by the 1.0
   betas: it refuses them with `LegacyDataError` or `DurableFormatError` and leaves their data
   unchanged. From `1.0.0` on, later releases upgrade your databases automatically when they open.
   See [Stored-data upgrade guarantee](/docs/reference/versioning#stored-data-upgrade-guarantee).
 </Callout>
+
+## How Minnow runs in the browser
+
+Instead of making every browser tab open storage independently (and fight over locks), Minnow elects **one Web Worker** to own storage while every tab talks to it through a lightweight client:
+
+```mermaid
+flowchart LR
+  subgraph Tabs["Browser Tabs (lightweight client)"]
+    T1["Tab A"]
+    T2["Tab B"]
+    T3["Tab C"]
+  end
+
+  Broker["SharedWorker Broker<br/>(or BroadcastChannel)"]
+  Owner["Single Elected Owner Worker<br/>SQL Engine · MVCC · Memory Governor"]
+  Store[("OPFS / IndexedDB<br/>Columnar Segments + WAL")]
+
+  T1 & T2 & T3 --> Broker
+  Broker --> Owner
+  Owner --> Store
+```
+
+If the tab hosting the owner worker closes or reloads, another tab automatically claims the Web Lock, starts a fresh owner worker, replays the write-ahead log, and reconnects every other tab.
+
+## Quick taste
 
 ```ts
 import { connectWorkerClient } from "@minnowdb/core/client";
@@ -54,10 +86,10 @@ console.log(result.rows());
 
 ## Why developers pick Minnow
 
-- **Familiar PostgreSQL-style SQL.** Joins, CTEs, window functions, grouping sets, upserts, `RETURNING`, triggers, stored generated columns, full-text search, exact `NUMERIC`, `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, sequences, and savepoints. Check the [PostgreSQL compatibility matrix](/docs/sql/feature-matrix) for the complete list.
-- **Fast local analytics and point lookups.** Data is stored in compressed columns, queries read only the columns they need, and secondary indexes speed up selective filters and sorted views.
+- **Familiar PostgreSQL-style SQL.** Joins, CTEs, window functions, grouping sets, upserts, `RETURNING`, triggers, stored generated columns, full-text search (`MATCH` / `BM25`), exact `NUMERIC`, `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, sequences, and savepoints. Check the [PostgreSQL compatibility matrix](/docs/sql/feature-matrix) for the complete tested surface.
+- **Fast local analytics and point lookups.** Data is stored in compressed columns, queries decode only the columns they need, and secondary indexes speed up selective filters and sorted views.
 - **Lock-free concurrent reads across tabs.** A single elected worker owns storage while every tab reads from MVCC snapshots without waiting behind writes or other queries. Failover and recovery happen automatically when a tab closes or reloads.
-- **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, no compile pause, and no `COOP`/`COEP` response headers.
+- **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, no compile pause, and no `COOP`/`COEP` response headers. Non-owner tabs load only the thin client.
 - **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (512 MiB by default, less on low-memory phones) covers the whole engine. Large sorts, joins, and window functions spill cleanly to storage instead of crashing the tab.
 - **Reactive and type-safe.** Subscribe to SQL queries with `liveQuery()`, plug straight into `@minnowdb/react` hooks, or build type-safe queries with `@minnowdb/kysely`.
 
@@ -79,7 +111,7 @@ Minnow is a single-device local database, not a server or sync engine. If you ne
 ## Where to go next
 
 - **[Installation](/docs/installation)** — install packages and wire up your worker in a minute.
-- **[Quickstart](/docs/first-query)** — create tables, insert rows, run queries, and try the live console.
+- **[Quickstart](/docs/first-query)** — create tables, insert rows, run queries, and explore the live console.
 - **[SQL](/docs/sql)** — querying, writes, batch CRUD, DDL, triggers, full-text search, and query plans.
 - **[Workers & multi-tab](/docs/engine/workers)** — how multi-tab ownership, failover, and bundlers work.
 - **[Storage](/docs/storage)** — OPFS, IndexedDB, memory, durability, integrity checks, and snapshots.

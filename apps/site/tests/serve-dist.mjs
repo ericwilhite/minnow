@@ -31,7 +31,7 @@ const contentTypes = new Map([
 /**
  * Mirrors the `headers` block in vercel.json.
  *
- * Isolation is scoped to the benchmarks document, not the whole site. The build's own assets
+ * Isolation is scoped to the homepage and benchmark documents. The build's own assets
  * need CORP and COEP too, though: a module worker spawned from an isolated document is a new
  * execution context that has to opt in, and Chrome blocks its script outright
  * (ERR_BLOCKED_BY_RESPONSE) when the response carries neither. That covers /_next/ rather than
@@ -44,7 +44,7 @@ function isolationHeaders(pathname) {
       "cross-origin-embedder-policy": "require-corp",
     };
   }
-  if (!pathname.startsWith("/benchmarks")) return {};
+  if (pathname !== "/index.html" && !pathname.startsWith("/benchmarks")) return {};
   return {
     "cross-origin-opener-policy": "same-origin",
     "cross-origin-embedder-policy": "require-corp",

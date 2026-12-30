@@ -1,5 +1,5 @@
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
-import { Logo } from "@/components/logo";
+import { PixelLogo } from "@/components/logo";
 
 /**
  * Shared chrome for every layout: the wordmark, the top-level links, and the repository.
@@ -12,10 +12,10 @@ export function baseOptions(): BaseLayoutProps {
   return {
     nav: {
       title: (
-        <>
-          <Logo size={24} />
-          <span className="font-semibold">Minnow</span>
-        </>
+        <span className="inline-flex items-center gap-2.5 text-[18px] font-semibold tracking-[-0.04em]">
+          <PixelLogo size={28} />
+          <span>Minnow</span>
+        </span>
       ),
       transparentMode: "top",
     },

@@ -1,14 +1,13 @@
 /**
- * Measures what a browser downloads to run each comparison engine, and writes a scratch report
- * to apps/site/components/bench/library-sizes.json. Copy the rounded result into the benchmark
- * configuration and comparison prose; the generated report is not a page data source.
+ * Measures what a browser downloads to run each comparison engine, and writes the results
+ * to apps/site/components/bench/library-sizes.json. The homepage and the benchmark runner read this file.
  *
  * Every engine gets identical treatment: its browser entry is bundled with the same esbuild
  * settings (ESM, browser platform, minified, production), and the binary assets the bundle
  * fetches at runtime — Wasm modules and packed data directories — are added at their shipped
  * size. Sizes are reported raw and gzipped, because gzip is what a plain static host serves.
  *
- * Run with `npm run benchmark:sizes` after changing dependencies or the public entry.
+ * Run with `pnpm run benchmark:sizes` after changing dependencies or the public entry.
  */
 import { writeFileSync } from "node:fs";
 import path from "node:path";

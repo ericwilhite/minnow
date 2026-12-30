@@ -196,6 +196,13 @@ function toMarkdown(page) {
     /<ConcurrencyDemo[^>]*\/>/g,
     `_An interactive single-tab concurrency demo runs here on the site (3 independent Minnow 1.0 clients over 1 elected owner worker, testing MVCC snapshot isolation, live-query updates, and owner-crash failover): ${url("/docs/engine/transactions/")} — and the multi-tab stress benchmark lives at ${url("/benchmarks/concurrency/")}._`,
   );
+  body = body.replace(/<DocIllustration([^>]*)\/>/g, (_match, attributes) => {
+    const title = /title="([^"]*)"/.exec(attributes ?? "")?.[1];
+    const caption = /caption="([^"]*)"/.exec(attributes ?? "")?.[1];
+    if (title && caption) return `> **${title}** — ${caption}`;
+    if (caption) return `> _${caption}_`;
+    return "";
+  });
   body = outsideCode(body, absoluteLinks);
 
   const leftover = /<\/?[A-Z][A-Za-z]*/.exec(proseOnly(body));

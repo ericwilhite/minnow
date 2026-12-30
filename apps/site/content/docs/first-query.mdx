@@ -3,7 +3,7 @@ title: Quickstart
 description: Open a database, create a table, insert rows, run a grouped query, and inspect the query plan.
 ---
 
-You can try every SQL example in these docs right now in the [home-page console](/#console) — it comes preloaded with a sample retail dataset. Or follow the five steps below in your own app.
+You can try every SQL example in these docs right now in the [home-page console](/#console) — it comes preloaded with a sample coffee retailer dataset. Or follow the five steps below in your own app.
 
 <Steps>
 
@@ -40,7 +40,7 @@ await db.execute(`
 `);
 ```
 
-If you prefer defining tables in TypeScript with automatic migrations, see [Schema & migrations](/docs/schema).
+If you prefer defining tables in TypeScript with inferred row types and automatic migrations, see [Schema & migrations](/docs/schema).
 
 </Step>
 
@@ -115,6 +115,32 @@ await db.close();
 </Step>
 
 </Steps>
+
+## The sample dataset used in these docs
+
+Every SQL guide on this site queries the same seven-table coffee retailer schema preloaded into the [live console](/#console), so you can copy any example straight in and experiment:
+
+```mermaid
+erDiagram
+  stores ||--o{ employees : employs
+  stores ||--o{ orders : fulfills
+  customers ||--o{ orders : places
+  employees ||--o{ orders : handles
+  orders ||--|{ order_items : contains
+  products ||--o{ order_items : sold_as
+  orders ||--o{ returns : has
+  order_items ||--o{ returns : refunded_by
+```
+
+| Table         | Key column      | Highlights                                                           |
+| ------------- | --------------- | -------------------------------------------------------------------- |
+| `stores`      | `store_id`      | Store `name`, `city`, `region`, `country`, `format`, `floor_sqm`     |
+| `employees`   | `employee_id`   | `store_id`, `name`, `role`, `hourly_rate`, `hired_on`, `active`      |
+| `products`    | `product_id`    | `sku`, `name`, `category`, `subcategory`, `brand`, `list_price`      |
+| `customers`   | `customer_id`   | `name`, `email`, `city`, `region`, `loyalty_tier`, `signed_up_on`    |
+| `orders`      | `order_id`      | `customer_id`, `store_id`, `channel`, `status`, `total`, `placed_at` |
+| `order_items` | `order_item_id` | `order_id`, `product_id`, `quantity`, `unit_price`, `line_total`     |
+| `returns`     | `return_id`     | `order_item_id`, `order_id`, `product_id`, `reason`, `refund_amount` |
 
 ## Next steps
 

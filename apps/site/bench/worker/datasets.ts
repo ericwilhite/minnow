@@ -2,7 +2,7 @@
  * Dataset lifecycle: materialize the deterministic commerce dataset into each requested
  * engine sequentially, recording per-engine outcomes; list; delete.
  */
-import { commerceEntities, relationalTotalRows } from "../benchmark";
+import { commerceEntities } from "../benchmark";
 import type {
   DatasetCreatePayload,
   DatasetDeletePayload,
@@ -60,16 +60,15 @@ export function validateCreatePayload(value: unknown): DatasetCreatePayload {
   };
 }
 
-export async function datasetCreate(
-  requestId: string,
+export function newDatasetRecord(
   payload: DatasetCreatePayload,
-): Promise<DatasetRecord> {
-  const entities = commerceEntities;
-  const record: DatasetRecord = {
+  entities = commerceEntities,
+): DatasetRecord {
+  return {
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
     scale: payload.scale,
-    totalRows: relationalTotalRows(payload.scale),
+    totalRows: entities.reduce((total, entity) => total + entity.rows(payload.scale), 0),
     tableRows: Object.fromEntries(
       entities.map((entity) => [entity.name, entity.rows(payload.scale)]),
     ),
@@ -79,6 +78,13 @@ export async function datasetCreate(
     secondaryIndexes: payload.secondaryIndexes,
     engines: {},
   };
+}
+
+export async function datasetCreate(
+  requestId: string,
+  payload: DatasetCreatePayload,
+): Promise<DatasetRecord> {
+  const record = newDatasetRecord(payload);
   const totalRows = record.totalRows * payload.engines.length;
   for (const [index, engine] of payload.engines.entries()) {
     assertNotCancelled(requestId);
@@ -109,7 +115,8 @@ export async function datasetCreate(
       if (error instanceof DOMException && error.name === "AbortError") {
         // A cancelled run keeps whatever engines already finished; an empty record is
         // not worth keeping at all.
-        await cleanupPartial(record, engine);
+        // Preserve the original cancellation even if the partial copy cannot be removed.
+        await cleanupPartial(record, engine).catch(() => undefined);
         if (Object.keys(record.engines).length > 0) await putDataset(record);
         throw error;
       }
@@ -141,30 +148,28 @@ export async function datasetCreate(
 }
 
 /** Removes the partially written copy of the engine that was cancelled mid-load. */
-async function cleanupPartial(record: DatasetRecord, engine: EngineId): Promise<void> {
-  try {
-    const driver = await loadDriver(engine);
-    await driver.deleteDataset({
-      engine,
-      status: "failed",
-      storageName:
-        engine === "sqlite"
-          ? `/mdb-dataset-${record.id}.sqlite3`
-          : engine === "duckdb"
-            ? `mdb-dataset-${record.id}.duckdb`
-            : `mdb-dataset-${record.id}`,
-      version: "",
-      persistence: "",
-      dataStoredBytes: null,
-      indexStoredBytes: null,
-      storedBytes: null,
-      buildMs: 0,
-      insertMs: 0,
-      indexMs: 0,
-    });
-  } catch {
-    // Best effort; orphaned partial storage is reclaimed on delete.
-  }
+export async function cleanupPartial(record: DatasetRecord, engine: EngineId): Promise<void> {
+  const driver = await loadDriver(engine);
+  await driver.deleteDataset({
+    engine,
+    status: "failed",
+    storageName:
+      engine === "sqlite"
+        ? `/mdb-dataset-${record.id}.sqlite3`
+        : engine === "duckdb"
+          ? `mdb-dataset-${record.id}.duckdb`
+          : engine === "pglite"
+            ? `mdb-dataset-${record.id}`
+            : (await import("../engines/minnow")).datasetStorageName(record, engine),
+    version: "",
+    persistence: "",
+    dataStoredBytes: null,
+    indexStoredBytes: null,
+    storedBytes: null,
+    buildMs: 0,
+    insertMs: 0,
+    indexMs: 0,
+  });
 }
 
 export async function datasetList(): Promise<DatasetListResult> {

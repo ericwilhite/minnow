@@ -135,7 +135,7 @@ export function createMinnowDriver(backend: MinnowStorageBackend): EngineDriver 
       let dataStoredBytes: number;
       let indexStoredBytes: number;
       try {
-        const entities = commerceEntities;
+        const entities = context.entities ?? commerceEntities;
         for (const entity of entities) {
           await database.execute(createTableSql(entity));
         }

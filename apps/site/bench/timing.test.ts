@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { measureRead, referenceQueryDefinitions } from "./worker/reference-suite";
 import { measureRepeated } from "./worker/support";
 
 /**
@@ -73,4 +74,28 @@ describe("measureRepeated", () => {
     expect(result.medianMs).toBe(0);
     expect(calls).toBeLessThan(200_000);
   });
+});
+
+it("warms up once and times just one execution for a local homepage run", async () => {
+  const clock = quantizedClock(0.005);
+  clock.install();
+  const query = referenceQueryDefinitions(10_000).find(({ id }) => id === "q5");
+  if (!query) throw new Error("Missing sales query");
+  let calls = 0;
+  const measurement = await measureRead(
+    async () => ({
+      execute: async () => {
+        calls++;
+        clock.advance(calls === 1 ? 20 : 2);
+        return [{ category: "coffee", net_revenue: 100 }];
+      },
+      close: vi.fn(),
+    }),
+    query,
+    [["coffee", 100]],
+    { single: true, checkCancelled: vi.fn() },
+  );
+  expect(calls).toBe(2);
+  expect(measurement.verified).toBe(true);
+  expect(measurement.medianMs).toBeCloseTo(2);
 });

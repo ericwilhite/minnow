@@ -8,6 +8,17 @@ import {
   type WorkerResponse,
   type WorkProgress,
 } from "./protocol";
+import { homeDatasetId, homeLockName } from "./home-reads";
+import { deleteDatabase } from "./worker/support";
+
+// WebKit can keep PGlite's IndexedDB mount open until the worker exits. Retry from
+// the page, allowing a brief wait for termination to release the worker's lock.
+export async function removeHomePglite() {
+  if (!("locks" in navigator)) return;
+  await navigator.locks.request(homeLockName("pglite"), { signal: AbortSignal.timeout(2000) }, () =>
+    deleteDatabase(`/pglite/mdb-dataset-${homeDatasetId}`),
+  );
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -58,8 +69,8 @@ export class BenchWorker {
   }
 
   /** Tears the worker down. Anything still in flight rejects rather than hanging. */
-  terminate(): void {
-    const error = new Error("The benchmark worker was terminated");
+  terminate(reason = "The benchmark worker was terminated"): void {
+    const error = new Error(reason);
     for (const request of this.pending.values()) request.reject(error);
     this.pending.clear();
     this.worker.terminate();

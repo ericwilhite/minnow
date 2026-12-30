@@ -92,9 +92,18 @@ Facts about this repository that are easy to get wrong:
   API reference, and the SQL feature matrix page. Do not create parallel docs directories.
 - Every published package version must appear in `apps/site/content/docs/changelog.mdx`, with its
   migration and stored-format impact. `pnpm run version:check` enforces the version entries.
-- Benchmarks are not published numbers. `/benchmarks` runs the suites live in the visitor's
-  browser from `apps/site/bench`, so there are no capture files to regenerate and no results to
-  keep in step with the code.
+- `/benchmarks` runs live in the visitor's browser. The home page compares Minnow, DuckDB-Wasm,
+  SQLite Wasm, and PGlite across two dataset sizes (50,000 and 500,000 rows), showing all four
+  databases on every tab (`Query time`, `Memory`, `Bundle size`). Published times average three
+  runs per size and database. A local run times each query once after warm-up at 50,000 or
+  500,000 rows; PGlite is opt-in because of memory use. Query rankings use the sum of the three
+  500k timings (small local runs keep the recorded order), memory uses the 500k peak increase,
+  and bundle size uses gzip bytes.
+  `pnpm run benchmark:sizes` refreshes the compressed bundle sizes. To refresh the query and memory measurements in
+  `apps/site/components/home/recorded.json`, run `pnpm run site:build`, serve the export
+  with `pnpm exec node apps/site/tests/serve-dist.mjs 4186`
+  and run `pnpm exec node apps/site/scripts/capture-home-benchmark.mjs http://127.0.0.1:4186/`.
+  Rebuild to include the new results.
 - The console on the home page is the runnable example. `apps/site/lib/dataset` declares a
   retailer's schema with the core DSL and generates its data in the browser; the docs query it,
   so prose examples should use that schema and a reader can paste them straight in. There is no

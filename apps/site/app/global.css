@@ -3,62 +3,183 @@
 @import "fumadocs-ui/css/preset.css";
 
 /*
- * Minnow's palette over Fumadocs' tokens. The look carries over from the previous site: a
- * near-white canvas, quiet warm greys, decoration by omission, and one blue that does all the
- * signalling. Fumadocs reads everything through `--color-fd-*`, so restating those is the whole
- * theme — no component overrides, and UI updates keep landing.
+ * Minnow's river palette over Fumadocs' tokens.
+ *
+ * Dark mode carries the homepage's deep-water navy and mint directly into the docs and benchmarks.
+ * Light mode is its sunlit-river counterpart: clean mist surfaces, deep slate-navy ink, and a
+ * WCAG-AA river-teal primary accent that shares the exact same hue family as the dark mint.
  */
 @theme {
-  --color-fd-background: #ffffff;
-  --color-fd-foreground: rgb(55, 53, 47);
-  --color-fd-muted: #f7f7f5;
-  --color-fd-muted-foreground: rgba(55, 53, 47, 0.65);
+  --color-fd-background: #f9fcfe;
+  --color-fd-foreground: #0b2239;
+  --color-fd-muted: #edf4f9;
+  --color-fd-muted-foreground: #45627b;
   --color-fd-popover: #ffffff;
-  --color-fd-popover-foreground: rgb(55, 53, 47);
+  --color-fd-popover-foreground: #0b2239;
   --color-fd-card: #ffffff;
-  --color-fd-card-foreground: rgb(55, 53, 47);
-  --color-fd-border: rgba(55, 53, 47, 0.11);
-  --color-fd-primary: #2383e2;
+  --color-fd-card-foreground: #0b2239;
+  --color-fd-border: rgba(11, 34, 57, 0.12);
+  --color-fd-primary: #0b8770;
   --color-fd-primary-foreground: #ffffff;
-  --color-fd-secondary: #f7f7f5;
-  --color-fd-secondary-foreground: rgb(55, 53, 47);
-  --color-fd-accent: rgba(55, 53, 47, 0.06);
-  --color-fd-accent-foreground: rgb(55, 53, 47);
-  --color-fd-ring: rgba(35, 131, 226, 0.45);
+  --color-fd-secondary: #e7f2f8;
+  --color-fd-secondary-foreground: #0b2239;
+  --color-fd-accent: rgba(11, 135, 112, 0.08);
+  --color-fd-accent-foreground: #076654;
+  --color-fd-ring: rgba(11, 135, 112, 0.42);
 
   --font-sans:
-    ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica,
-    "Apple Color Emoji", Arial, sans-serif;
+    "Geist Variable", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter,
+    Helvetica, "Apple Color Emoji", Arial, sans-serif;
   --font-mono:
     ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 .dark {
-  --color-fd-background: #191919;
-  --color-fd-foreground: rgba(255, 255, 255, 0.81);
-  --color-fd-muted: #202020;
-  --color-fd-muted-foreground: rgba(255, 255, 255, 0.46);
-  --color-fd-popover: #202020;
-  --color-fd-popover-foreground: rgba(255, 255, 255, 0.81);
-  --color-fd-card: #202020;
-  --color-fd-card-foreground: rgba(255, 255, 255, 0.81);
-  --color-fd-border: rgba(255, 255, 255, 0.1);
-  --color-fd-primary: #529cca;
-  --color-fd-primary-foreground: #101010;
-  --color-fd-secondary: #202020;
-  --color-fd-secondary-foreground: rgba(255, 255, 255, 0.81);
-  --color-fd-accent: rgba(255, 255, 255, 0.06);
-  --color-fd-accent-foreground: rgba(255, 255, 255, 0.81);
-  --color-fd-ring: rgba(82, 156, 202, 0.5);
+  --color-fd-background: #031328;
+  --color-fd-foreground: #edf7ff;
+  --color-fd-muted: #071e38;
+  --color-fd-muted-foreground: #9db9d2;
+  --color-fd-popover: #06182e;
+  --color-fd-popover-foreground: #edf7ff;
+  --color-fd-card: #061b34;
+  --color-fd-card-foreground: #edf7ff;
+  --color-fd-border: rgba(174, 205, 227, 0.17);
+  --color-fd-primary: #63fbd1;
+  --color-fd-primary-foreground: #022033;
+  --color-fd-secondary: #0c2544;
+  --color-fd-secondary-foreground: #eaf6ff;
+  --color-fd-accent: rgba(99, 251, 209, 0.1);
+  --color-fd-accent-foreground: #8ffde0;
+  --color-fd-ring: rgba(99, 251, 209, 0.45);
 }
 
 :root {
   --fd-layout-width: 1440px;
 }
 
-/* A reading measure rather than a full-bleed column: prose is easier to follow narrow. */
+/* Comfortable reading measure with breathing room for tables and Mermaid diagrams. */
 #nd-page article {
-  --fd-page-width: 46rem;
+  --fd-page-width: 50rem;
+}
+
+#nd-page article h1,
+#nd-page article h2,
+#nd-page article h3 {
+  letter-spacing: -0.026em;
+}
+
+/* Subtle river-surface polish for dark-mode docs chrome. */
+.dark #nd-sidebar,
+.dark #nd-subnav {
+  background-color: #020e21;
+}
+
+/*
+ * Mermaid diagrams inside docs pages: framed like the homepage's cards, centered, and scrollable
+ * horizontally on narrow viewports so wide sequences or ER diagrams never clip.
+ */
+.minnow-mermaid {
+  margin: 1.5rem 0;
+  padding: 1.25rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 14px;
+  background: linear-gradient(155deg, #ffffff, #f2f8fc);
+  overflow-x: auto;
+}
+
+.dark .minnow-mermaid {
+  background: linear-gradient(135deg, #071e38, #041326);
+  box-shadow: inset 0 1px 0 rgba(174, 205, 227, 0.08);
+}
+
+.minnow-mermaid-svg {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.minnow-mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.minnow-mermaid-fallback {
+  margin: 0;
+  padding: 0.5rem;
+  font: 12.5px/1.55 var(--font-mono);
+  color: var(--color-fd-muted-foreground);
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+/*
+ * Framed pixel-river illustrations inside docs guides. Always sits on a deep-water tile so the
+ * homepage artwork reads identically in light and dark mode.
+ */
+.minnow-figure {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: center;
+  margin: 1.5rem 0;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 14px;
+  background: var(--color-fd-card);
+}
+
+.dark .minnow-figure {
+  background: linear-gradient(125deg, #09223f, #05162b);
+}
+
+.minnow-figure-art {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(114, 219, 232, 0.24);
+  background: linear-gradient(180deg, #05203b, #031328);
+  aspect-ratio: 3 / 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.minnow-figure-art svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.minnow-figure-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.minnow-figure-eyebrow {
+  font: 500 11.5px/1.3 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--color-fd-primary);
+}
+
+.minnow-figure-title {
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-fd-foreground);
+}
+
+.minnow-figure-caption {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+}
+
+@media (max-width: 640px) {
+  .minnow-figure {
+    grid-template-columns: 1fr;
+  }
 }
 
 /*
@@ -95,38 +216,38 @@
 }
 
 /*
- * The hero's pond. Every colour the canvas draws with is a variable here, so the scene follows the
- * theme, and the gradient stands in for the water until the canvas has painted its first frame.
+ * The fishing pond. Every colour the canvas draws with is a variable here, so the scene follows
+ * the theme, and the gradient stands in for the water until the canvas has painted its first frame.
  */
 .minnow-pond {
-  --pond-surface: #e8f3fd;
-  --pond-deep: #cfe4f7;
-  --pond-floor: #b6d3ee;
-  --pond-fish: #2383e2;
-  --pond-school: #2383e2;
-  --pond-weed: #5e9c7a;
-  --pond-weed-back: #8fb9a4;
-  --pond-glow: rgba(255, 255, 255, 0.5);
+  --pond-surface: #e3f4fa;
+  --pond-deep: #c7e6f2;
+  --pond-floor: #aad5e8;
+  --pond-fish: #0b8770;
+  --pond-school: #129888;
+  --pond-weed: #3c8c72;
+  --pond-weed-back: #77b4a0;
+  --pond-glow: rgba(255, 255, 255, 0.52);
   --pond-glow-fade: rgba(255, 255, 255, 0);
-  --pond-net: rgba(55, 53, 47, 0.55);
-  --pond-foam: rgba(255, 255, 255, 0.8);
+  --pond-net: rgba(11, 34, 57, 0.55);
+  --pond-foam: rgba(255, 255, 255, 0.82);
   --pond-eye: #ffffff;
   background: linear-gradient(var(--pond-surface), var(--pond-floor));
 }
 
 .dark .minnow-pond {
-  --pond-surface: #16252f;
-  --pond-deep: #101c24;
-  --pond-floor: #0a1319;
-  --pond-fish: #6bb2e6;
-  --pond-school: #7fc0ef;
-  --pond-weed: #2f6b52;
-  --pond-weed-back: #24513f;
-  --pond-glow: rgba(190, 226, 255, 0.16);
-  --pond-glow-fade: rgba(190, 226, 255, 0);
-  --pond-net: rgba(255, 255, 255, 0.5);
-  --pond-foam: rgba(190, 226, 255, 0.28);
-  --pond-eye: #0f1a22;
+  --pond-surface: #07223e;
+  --pond-deep: #04182e;
+  --pond-floor: #020e1e;
+  --pond-fish: #63fbd1;
+  --pond-school: #5fd2e6;
+  --pond-weed: #1e6b62;
+  --pond-weed-back: #154e4c;
+  --pond-glow: rgba(99, 251, 209, 0.14);
+  --pond-glow-fade: rgba(99, 251, 209, 0);
+  --pond-net: rgba(237, 247, 255, 0.5);
+  --pond-foam: rgba(163, 240, 232, 0.28);
+  --pond-eye: #04182e;
 }
 
 /* Inside the water the pointer is the net that is drawn, not the one the system draws. */

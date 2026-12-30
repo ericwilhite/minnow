@@ -1,8 +1,17 @@
-import { MinnowDatabase } from "@minnowdb/core";
+import {
+  DurableFormatError,
+  LegacyDataError,
+  LogCorruptionError,
+  ManifestCorruptionError,
+  MinnowDatabase,
+  StoreConflictError,
+  StoreCorruptionError,
+  StoreQuotaError,
+} from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { describe, expect, it } from "vitest";
 import { retailBatches, retailDefinition } from "./retail";
-import { isLoaded, loadRetailDataset } from "./load";
+import { isLoaded, isRecoverablePlaygroundStoreError, loadRetailDataset } from "./load";
 
 describe("playground dataset lifecycle", () => {
   it("does not mistake an interrupted build for a complete dataset", async () => {
@@ -42,5 +51,28 @@ describe("playground dataset lifecycle", () => {
     } finally {
       await database.close();
     }
+  });
+
+  it("auto-recovers only outdated beta formats, conflicts, and corruption", () => {
+    expect(
+      isRecoverablePlaygroundStoreError(
+        new DurableFormatError("Unknown rootSlot manifest format: 16", "older"),
+      ),
+    ).toBe(true);
+    expect(isRecoverablePlaygroundStoreError(new StoreCorruptionError("corrupt"))).toBe(true);
+    expect(isRecoverablePlaygroundStoreError(new LogCorruptionError("corrupt log"))).toBe(true);
+    expect(isRecoverablePlaygroundStoreError(new ManifestCorruptionError("corrupt manifest"))).toBe(
+      true,
+    );
+    expect(isRecoverablePlaygroundStoreError(new StoreConflictError("conflict"))).toBe(true);
+
+    expect(isRecoverablePlaygroundStoreError(new DurableFormatError("newer format", "newer"))).toBe(
+      false,
+    );
+    expect(
+      isRecoverablePlaygroundStoreError(new LegacyDataError("indexeddb", "minnow-playground")),
+    ).toBe(false);
+    expect(isRecoverablePlaygroundStoreError(new StoreQuotaError("disk full"))).toBe(false);
+    expect(isRecoverablePlaygroundStoreError(new Error("generic"))).toBe(false);
   });
 });

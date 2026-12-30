@@ -63,7 +63,7 @@ Each column in `columns` must have the same length and can be a plain `Param[]` 
 
 ## Engine options
 
-Minnow 1.0 keeps configuration intentionally small — no manual compaction knobs or separate buffer pools to tune:
+Minnow 1.0 keeps configuration intentionally small — no manual compaction knobs or separate buffer pools to tune. Pass these options directly to `MinnowDatabase.open({ backend, ... })`, or inside `settings: { ... }` on `connectWorkerClient()` (or as default options to `installOwnerWorker()`):
 
 | Option                     | Default                 | What it controls                                                                                                                                                                                                                                                                           |
 | -------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

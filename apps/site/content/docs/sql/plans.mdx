@@ -5,6 +5,18 @@ description: Inspect how Minnow runs a query with EXPLAIN and write fast browser
 
 Minnow's query optimizer rewrites and plans SQL automatically before running it. When a query feels slower than expected, `EXPLAIN` shows you exactly what the engine is doing.
 
+```mermaid
+flowchart LR
+  SQL["SQL + Params"]
+  Parse["Parse & Bind<br/>(catalog check)"]
+  Opt["Rewrite & Optimize<br/>(decorrelate · push filters · prune columns)"]
+  Scan["Access Path<br/>(index scan · segment skip · columnar scan)"]
+  Exec["Vectorized Operators<br/>(hash join · group · top-N · disk spill)"]
+  Res["Columnar Result<br/>(.rows() · .tuples() · .column())"]
+
+  SQL --> Parse --> Opt --> Scan --> Exec --> Res
+```
+
 ## Reading `EXPLAIN`
 
 ```ts

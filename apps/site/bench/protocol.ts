@@ -20,6 +20,7 @@ const workerOperations = [
   "datasetDelete",
   "runQuery",
   "suiteReference",
+  "homeReads",
   "suiteWrite",
   "suiteFeatureMatrix",
   "suiteLive",

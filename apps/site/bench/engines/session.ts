@@ -3,7 +3,7 @@
  * engine's copy of a dataset. Each driver lives in its own module so an engine's wasm
  * loads only when that engine is actually used.
  */
-import type { LogicalType } from "../benchmark";
+import type { EntityDefinition, LogicalType } from "../benchmark";
 import type { DatasetRecord, EngineId, EngineMaterialization } from "../protocol";
 
 export interface PreparedStatement {
@@ -110,6 +110,8 @@ export interface LiveSession {
 }
 
 export interface LoadContext {
+  /** The homepage materializes only the tables its queries read. Other suites use the full schema. */
+  entities?: readonly EntityDefinition[];
   record: DatasetRecord;
   /** Rows loaded so far into this engine; the caller scales to overall progress. */
   report(message: string, completedRows: number): void;

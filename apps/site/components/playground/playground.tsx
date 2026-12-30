@@ -4,6 +4,7 @@
  * worker, opens IndexedDB, and mounts a CodeMirror editor, none of which exist while the page is
  * being prerendered.
  */
+import { useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 
 const Console = dynamic(async () => (await import("./console")).PlaygroundConsole, {
@@ -17,4 +18,25 @@ const Console = dynamic(async () => (await import("./console")).PlaygroundConsol
 
 export function Playground({ height }: { height?: number }) {
   return <Console {...(height === undefined ? {} : { height })} />;
+}
+
+/** The comparison uses its own temporary data. Wait until the editors are near before loading the console. */
+export function RetailDemo() {
+  const container = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        observer.disconnect();
+        setVisible(true);
+      },
+      { rootMargin: "200px 0px" },
+    );
+    if (container.current) observer.observe(container.current);
+    return () => observer.disconnect();
+  }, []);
+
+  return <div ref={container}>{visible ? <Console showSales /> : null}</div>;
 }

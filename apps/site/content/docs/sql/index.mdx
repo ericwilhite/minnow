@@ -7,6 +7,19 @@ Every database handle (`MinnowDatabaseClient` and `MinnowDatabase`) exposes the 
 
 ## Choose the right method
 
+```mermaid
+flowchart LR
+  Need["What are you doing?"]
+  Read["SELECT rows (fits in memory)"] --> Q["db.query()<br/>lock-free · parallel"]
+  Stream["SELECT many rows (export / scan)"] --> C["db.cursor()<br/>bounded streaming frames"]
+  Write["INSERT / UPDATE / DELETE / DDL"] --> E["db.execute()<br/>atomic write"]
+  Bulk["Load 1,000s of JS objects / arrays"] --> B["db.insert() / upsert()<br/>skips SQL parsing"]
+  Loop["Same SQL repeated in a hot loop"] --> P["db.prepare()<br/>parse & plan once"]
+  Tune["Why is this query slow?"] --> X["db.explain()<br/>inspect query plan"]
+
+  Need --> Read & Stream & Write & Bulk & Loop & Tune
+```
+
 | Method                               | Use it for                                                                                            | Returns                                        |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | `db.query(sql, params?, options?)`   | Read-only `SELECT` queries. Runs lock-free in parallel alongside writes and other reads.              | `Promise<Result<TRow>>`                        |

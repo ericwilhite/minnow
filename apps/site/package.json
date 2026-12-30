@@ -12,6 +12,7 @@
     "postinstall": "fumadocs-mdx"
   },
   "dependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
     "@minnowdb/core": ">=1.0.0 <2.0.0",
     "@minnowdb/devtools": ">=1.0.0 <2.0.0",
     "@minnowdb/kysely": ">=1.0.0 <2.0.0",
@@ -19,6 +20,7 @@
     "fumadocs-mdx": "^15.2.3",
     "fumadocs-ui": "^16.14.4",
     "kysely": "^0.29.5",
+    "mermaid": "^13.0.0",
     "monaco-editor": "^0.56.0",
     "next": "^16.3.8",
     "react": "^19.2.8",
@@ -29,6 +31,7 @@
     "@electric-sql/pglite": "^0.5.5",
     "@sqlite.org/sqlite-wasm": "^3.53.0-build1",
     "@tailwindcss/postcss": "^4.3.3",
+    "@tursodatabase/database-wasm": "0.8.4",
     "@types/mdx": "^2.0.14",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",

@@ -1,3 +1,4 @@
+import { runHomeReads } from "./worker/home-reads";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import { createMinnowDriver } from "./engines/minnow";
@@ -390,4 +391,35 @@ it("retains execution, statement and session cleanup errors in an ad-hoc query r
   expect(result.runs[0]?.error).toContain("query execution failed");
   expect(result.runs[0]?.error).toContain("statement cleanup failed");
   expect(result.runs[0]?.error).toContain("session cleanup failed");
+});
+
+it("deletes the temporary homepage copy even if an engine fails to open the read session", async () => {
+  vi.stubGlobal("self", { postMessage: vi.fn() });
+  const { driver } = failingDriver("minnow");
+  const remove = vi.fn(async () => undefined);
+  const copy = { ...record.engines.minnow, storageName: "home-copy" } as NonNullable<
+    DatasetRecord["engines"]["minnow"]
+  >;
+  vi.mocked(loadDriver).mockResolvedValue({
+    ...driver,
+    loadDataset: async ({ record }) => {
+      expect(record.tableRows).toEqual({
+        orders: 100_000,
+        order_items: 300_000,
+        payments: 60_000,
+        products: 20_000,
+        customers: 20_000,
+      });
+      expect(record.totalRows).toBe(500_000);
+      return copy;
+    },
+    openSession: async () => {
+      throw new Error("session failed");
+    },
+    deleteDataset: remove,
+  });
+  await expect(runHomeReads("test", { engine: "minnow", size: "large" })).rejects.toThrow(
+    "session failed",
+  );
+  expect(remove).toHaveBeenCalledWith(copy);
 });

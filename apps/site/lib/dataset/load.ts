@@ -8,15 +8,17 @@
  * which is the point of doing it this way rather than the convenient way.
  */
 import {
-  column,
-  schema,
-  table,
-  type AnySchema,
+  DurableFormatError,
+  LogCorruptionError,
+  ManifestCorruptionError,
+  StoreConflictError,
+  StoreCorruptionError,
   type CatalogDescription,
   type MigrationOptions,
   type Result,
   type WriteInput,
-} from "@minnowdb/core";
+} from "@minnowdb/core/client";
+import { column, schema, table, type AnySchema } from "@minnowdb/core/schema";
 import { retailBatches, retailEstimatedRows, retailSchema, retailTables } from "./retail";
 
 interface LoadProgress {
@@ -32,6 +34,24 @@ interface LoadProgress {
  * `minnow-playground-v1`) so returning 0.x visitors never hit `LegacyDataError`.
  */
 export const PLAYGROUND_DATABASE = "minnow-playground-1.0";
+
+/**
+ * Whether an open failure on the disposable playground database can be fixed automatically by
+ * deleting `PLAYGROUND_DATABASE` and regenerating the sample dataset.
+ *
+ * Covers pre-1.0 beta formats (`DurableFormatError` with `writtenBy: "older"`), storage backend
+ * switches (`StoreConflictError`), and corrupted browser storage. Never resets on a newer format
+ * (`writtenBy: "newer"`), quota refusal, or unrelated errors.
+ */
+export function isRecoverablePlaygroundStoreError(error: unknown): boolean {
+  if (error instanceof DurableFormatError) return error.writtenBy === "older";
+  return (
+    error instanceof StoreCorruptionError ||
+    error instanceof LogCorruptionError ||
+    error instanceof ManifestCorruptionError ||
+    error instanceof StoreConflictError
+  );
+}
 
 const DATASET_REVISION = 2;
 const RECEIPT_TABLE = "__minnow_playground_dataset";
