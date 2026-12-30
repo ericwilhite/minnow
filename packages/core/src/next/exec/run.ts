@@ -2520,49 +2520,63 @@ export class QueryRuntime {
           Number.isSafeInteger(total) &&
           total <= this.governor.capBytes - this.governor.reserveBytes
         ) {
-          const whole = this.governor.tryAdmit({
-            label: `${prefix}/fixed-buffers`,
-            minimumBytes: total,
-            spillable: false,
-          });
-          if (whole !== null) {
-            let scratch: Grant | null;
-            let result: Grant | null;
-            let ok = false;
-            try {
-              scratch = this.governor.tryAdmit({
-                label: `${prefix}/fast-scratch`,
-                minimumBytes: 0,
-                spillable: false,
-              });
-              result =
-                scratch === null
-                  ? null
-                  : this.governor.tryAdmit({
-                      label: `${prefix}/fast-result`,
-                      minimumBytes: 0,
-                      spillable: true,
-                    });
-              if (
-                scratch !== null &&
-                result !== null &&
-                this.governor.transferCredit(whole, scratch, scratchBytes) &&
-                this.governor.transferCredit(whole, result, resultBytes) &&
-                whole.held === 0
-              ) {
-                ok = true;
-              }
-            } finally {
-              whole.close();
-            }
-            if (ok && scratch !== null && result !== null) {
+          if (this.governor.tryAdmitPair !== undefined) {
+            const pair = this.governor.tryAdmitPair(
+              { label: `${prefix}/fast-scratch`, minimumBytes: scratchBytes, spillable: false },
+              { label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true },
+            );
+            if (pair !== null) {
+              const [scratch, result] = pair;
               this.#meter(scratch);
               this.#meter(result);
               this.#fastGrants = { scratch, result };
               return this.#finishAfterReservation(undefined);
             }
-            scratch?.close();
-            result?.close();
+          } else {
+            const whole = this.governor.tryAdmit({
+              label: `${prefix}/fixed-buffers`,
+              minimumBytes: total,
+              spillable: false,
+            });
+            if (whole !== null) {
+              let scratch: Grant | null;
+              let result: Grant | null;
+              let ok = false;
+              try {
+                scratch = this.governor.tryAdmit({
+                  label: `${prefix}/fast-scratch`,
+                  minimumBytes: 0,
+                  spillable: false,
+                });
+                result =
+                  scratch === null
+                    ? null
+                    : this.governor.tryAdmit({
+                        label: `${prefix}/fast-result`,
+                        minimumBytes: 0,
+                        spillable: true,
+                      });
+                if (
+                  scratch !== null &&
+                  result !== null &&
+                  this.governor.transferCredit(whole, scratch, scratchBytes) &&
+                  this.governor.transferCredit(whole, result, resultBytes) &&
+                  whole.held === 0
+                ) {
+                  ok = true;
+                }
+              } finally {
+                whole.close();
+              }
+              if (ok && scratch !== null && result !== null) {
+                this.#meter(scratch);
+                this.#meter(result);
+                this.#fastGrants = { scratch, result };
+                return this.#finishAfterReservation(undefined);
+              }
+              scratch?.close();
+              result?.close();
+            }
           }
         }
       }

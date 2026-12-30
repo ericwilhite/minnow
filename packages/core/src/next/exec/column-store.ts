@@ -259,6 +259,8 @@ const FITTED_MIN_ROWS = 64;
 
 const F64_CHUNK_POOL: Float64Array[] = [];
 const I32_CHUNK_POOL: Int32Array[] = [];
+const BITMAP_CHUNK_POOL: Uint32Array[] = [];
+const BITMAP_WORDS = (BATCH_ROWS + 31) >>> 5;
 const MAX_CHUNK_POOL = 32;
 
 function acquireF64Chunk(rows: number): Float64Array {
@@ -271,6 +273,26 @@ function acquireI32Chunk(rows: number): Int32Array {
   return rows === BATCH_ROWS
     ? (I32_CHUNK_POOL.pop() ?? new Int32Array(rows))
     : new Int32Array(rows);
+}
+
+function acquireBitmapChunk(rows: number): Uint32Array {
+  if (rows === BATCH_ROWS) {
+    const pooled = BITMAP_CHUNK_POOL.pop();
+    if (pooled !== undefined) return pooled;
+  }
+  return new Uint32Array((rows + 31) >>> 5).fill(0xffff_ffff);
+}
+
+function recycleBitmapChunk(bitmap: Validity): void {
+  if (
+    BITMAP_CHUNK_POOL.length < MAX_CHUNK_POOL &&
+    bitmap.length === BITMAP_WORDS &&
+    bitmap.byteOffset === 0 &&
+    bitmap.buffer.byteLength === bitmap.byteLength
+  ) {
+    bitmap.fill(0xffff_ffff);
+    BITMAP_CHUNK_POOL.push(bitmap);
+  }
 }
 
 function recycleChunkData(data: VectorData): void {
@@ -643,7 +665,7 @@ export class ColumnStore {
         validity: null,
         data: this.#newData(column),
       });
-      column.bitmaps.push(undefined);
+      column.bitmaps.push(acquireBitmapChunk(this.chunkRows));
       column.used.push(0);
       pushArray(column);
     }
@@ -1113,8 +1135,31 @@ export class ColumnStore {
     else if (data.layout === "interval") values = data.micros;
     else if (data.layout === "decimal") {
       const tier = decimalTier(data);
-      if (tier !== TIER_INT64 || column.tier >= TIER_INT64) return tier;
-      values = data.coefficients as { repr: "int64"; values: BigInt64Array };
+      if (tier <= column.tier) return tier;
+      if (tier === TIER_INT64) {
+        values = data.coefficients as { repr: "int64"; values: BigInt64Array };
+      } else if (tier === TIER_INT128) {
+        const limbs = (data.coefficients as { repr: "int128"; limbs: Uint32Array }).limbs;
+        const specials = data.specials;
+        let need = column.tier;
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? from + i : (ids[from + i] ?? 0);
+          const slot = slotOf(source, row);
+          if (slot < 0) continue;
+          if (specials !== null && (specials[slot] ?? 0) !== 0) continue;
+          const base = slot * 4;
+          const w0 = (limbs[base] ?? 0) | 0;
+          const w1 = (limbs[base + 1] ?? 0) | 0;
+          const sign = w1 >> 31;
+          if (((limbs[base + 2] ?? 0) | 0) !== sign || ((limbs[base + 3] ?? 0) | 0) !== sign) {
+            return TIER_INT128;
+          }
+          if (need < TIER_INT64 && Number.isNaN(safeFromWords(w0, w1))) need = TIER_INT64;
+        }
+        return need;
+      } else {
+        return tier;
+      }
     } else return column.tier;
     if (values.repr === "safe" || column.tier >= TIER_INT64) return int64Tier(values);
     // Narrow optimistically: an int64 batch whose values are safe keeps the safe column.
@@ -1156,20 +1201,18 @@ export class ColumnStore {
   ): void {
     const k = this.chunkCount - 1;
     const at = this.rows - k * this.chunkRows;
-    const chunkRows = this.chunkRows;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       const source = sources[c];
       if (column === undefined || column.skipped || source === undefined) continue;
-      if (c >= split) writeFromSource(column, k, at, source, null, denseFrom, n, chunkRows);
-      else writeFromSource(column, k, at, source, ids, from, n, chunkRows);
+      if (c >= split) writeFromSource(column, k, at, source, null, denseFrom, n);
+      else writeFromSource(column, k, at, source, ids, from, n);
     }
   }
 
   #writeStore(source: ColumnStore, columns: readonly number[], rows: Rows): void {
     const k = this.chunkCount - 1;
     const at = this.rows - k * this.chunkRows;
-    const chunkRows = this.chunkRows;
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined || column.skipped) continue;
@@ -1177,15 +1220,7 @@ export class ColumnStore {
         skipRows(column, k, at, rows.count);
         continue;
       }
-      writeFromStore(
-        column,
-        k,
-        at,
-        source.#col(columns[c] ?? 0),
-        source.chunkShift,
-        rows,
-        chunkRows,
-      );
+      writeFromStore(column, k, at, source.#col(columns[c] ?? 0), source.chunkShift, rows);
     }
   }
 
@@ -1337,7 +1372,7 @@ export class ColumnStore {
       column.used[k] = 0;
       chunk.validity = null;
       column.bitmaps[k]?.fill(0xffff_ffff);
-      writeFromSource(column, k, 0, entry.source, null, 0, entry.count, this.chunkRows);
+      writeFromSource(column, k, 0, entry.source, null, 0, entry.count);
       chunk.length = entry.count;
     }
     return true;
@@ -1481,6 +1516,9 @@ export class ColumnStore {
         for (const ch of column.chunks) {
           if (ch !== undefined) recycleChunkData(ch.data);
         }
+        for (const bm of column.bitmaps) {
+          if (bm !== undefined) recycleBitmapChunk(bm);
+        }
       }
       column.chunks.length = 0;
       column.bitmaps.length = 0;
@@ -1494,37 +1532,21 @@ export class ColumnStore {
   }
 }
 
-/** Allocates chunk k's all-valid bitmap on first null write (already charged in `#chunkBytes`). */
-function ensureBitmap(column: Column, k: number, chunkRows: number): Uint32Array {
-  let bitmap = column.bitmaps[k];
-  if (bitmap === undefined) {
-    bitmap = new Uint32Array((chunkRows + 31) >>> 5).fill(0xffff_ffff);
-    column.bitmaps[k] = bitmap;
-  }
-  return bitmap;
-}
-
 /** Marks slot `at` of chunk k null. */
-function setNull(column: Column, k: number, at: number, chunkRows: number): void {
+function setNull(column: Column, k: number, at: number): void {
   const chunk = column.chunks[k];
-  if (chunk === undefined) return;
-  const bitmap = ensureBitmap(column, k, chunkRows);
+  const bitmap = column.bitmaps[k];
+  if (chunk === undefined || bitmap === undefined) return;
   bitmap[at >>> 5] = (bitmap[at >>> 5] ?? 0) & ~(1 << (at & 31));
   chunk.validity = bitmap;
   column.hasNulls = true;
 }
 
 /** Marks slots `at … at + count` of chunk k null: whole words at once. */
-function setNullRange(
-  column: Column,
-  k: number,
-  at: number,
-  count: number,
-  chunkRows: number,
-): void {
+function setNullRange(column: Column, k: number, at: number, count: number): void {
   const chunk = column.chunks[k];
-  if (chunk === undefined || count <= 0) return;
-  const bitmap = ensureBitmap(column, k, chunkRows);
+  const bitmap = column.bitmaps[k];
+  if (chunk === undefined || bitmap === undefined || count <= 0) return;
   let i = at;
   const end = at + count;
   for (; i < end && (i & 31) !== 0; i++)
@@ -1578,13 +1600,13 @@ function copyValidityRange(
   target: FlatVector,
   dstAt: number,
   count: number,
-  chunkRows: number,
 ): void {
   if (rangeAllValid(src, srcFrom, count)) {
     if (target.validity !== null) setValidRange(column, k, dstAt, count);
     return;
   }
-  const bitmap = ensureBitmap(column, k, chunkRows);
+  const bitmap = column.bitmaps[k];
+  if (bitmap === undefined) return;
   target.validity = bitmap;
   column.hasNulls = true;
   let i = 0;
@@ -1624,7 +1646,6 @@ function copyValiditySelected(
   target: FlatVector,
   dstAt: number,
   count: number,
-  chunkRows: number,
 ): void {
   let bitmap = target.validity;
   for (let i = 0; i < count; i++) {
@@ -1632,7 +1653,9 @@ function copyValiditySelected(
     const isVal = ((src[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
     if (!isVal) {
       if (bitmap === null) {
-        bitmap = ensureBitmap(column, k, chunkRows);
+        const chunkBitmap = column.bitmaps[k];
+        if (chunkBitmap === undefined) return;
+        bitmap = chunkBitmap;
         target.validity = bitmap;
         column.hasNulls = true;
       }
@@ -1710,12 +1733,45 @@ function writeLimbsFrom(limbs: Uint32Array, at: number, source: Decimal, slot: n
   limbs[at * 4 + 3] = extension;
 }
 
-/** Copies one slot of any decimal into a decimal target of tier ≥ the source's. */
+/** Copies one slot of any decimal into a decimal target whose tier fits the value. */
 function writeDecimal(target: Decimal, at: number, source: Decimal, slot: number): void {
   const coefficients = target.coefficients;
-  if (coefficients.repr === "safe" || coefficients.repr === "int64")
-    writeInt64(coefficients, at, source.coefficients as typeof coefficients, slot);
-  else if (coefficients.repr === "int128") writeLimbsFrom(coefficients.limbs, at, source, slot);
+  const srcCoeff = source.coefficients;
+  if (coefficients.repr === "safe") {
+    if (srcCoeff.repr === "int128") {
+      const base = slot * 4;
+      coefficients.values[at] =
+        (source.specials?.[slot] ?? 0) !== 0
+          ? 0
+          : safeFromWords((srcCoeff.limbs[base] ?? 0) | 0, (srcCoeff.limbs[base + 1] ?? 0) | 0);
+    } else {
+      writeInt64(
+        coefficients,
+        at,
+        srcCoeff as { repr: "safe" | "int64"; values: Float64Array | BigInt64Array },
+        slot,
+      );
+    }
+  } else if (coefficients.repr === "int64") {
+    if (srcCoeff.repr === "int128") {
+      const words = wordsOf(coefficients.values);
+      if ((source.specials?.[slot] ?? 0) !== 0) {
+        words[at * 2] = 0;
+        words[at * 2 + 1] = 0;
+      } else {
+        const base = slot * 4;
+        words[at * 2] = (srcCoeff.limbs[base] ?? 0) | 0;
+        words[at * 2 + 1] = (srcCoeff.limbs[base + 1] ?? 0) | 0;
+      }
+    } else {
+      writeInt64(
+        coefficients,
+        at,
+        srcCoeff as { repr: "safe" | "int64"; values: Float64Array | BigInt64Array },
+        slot,
+      );
+    }
+  } else if (coefficients.repr === "int128") writeLimbsFrom(coefficients.limbs, at, source, slot);
   else coefficients.values[at] = coefficientAt(source, slot);
   const scale = source.scale ?? source.scales?.[slot] ?? 0;
   if (target.scales !== null) target.scales[at] = scale;
@@ -1797,15 +1853,8 @@ function skipRows(column: Column, k: number, at: number, count: number): void {
 }
 
 /** Finishes a null slot: a varlen null is an empty value; the bitmap carries the null. */
-function writeNull(
-  column: Column,
-  k: number,
-  target: FlatVector,
-  at: number,
-  used: number,
-  chunkRows: number,
-): void {
-  setNull(column, k, at, chunkRows);
+function writeNull(column: Column, k: number, target: FlatVector, at: number, used: number): void {
+  setNull(column, k, at);
   if (target.data.layout === "varlen") target.data.offsets[at + 1] = used;
 }
 
@@ -1817,7 +1866,6 @@ function writeFromSource(
   ids: ArrayLike<number> | null,
   from: number,
   n: number,
-  chunkRows: number,
 ): void {
   const target = column.chunks[k];
   if (target === undefined || n === 0) return;
@@ -1846,9 +1894,9 @@ function writeFromSource(
         if (srcValidity === null) {
           if (target.validity !== null) setValidRange(column, k, at, n);
         } else if (ids === null) {
-          copyValidityRange(srcValidity, from, column, k, target, at, n, chunkRows);
+          copyValidityRange(srcValidity, from, column, k, target, at, n);
         } else {
-          copyValiditySelected(srcValidity, ids, from, column, k, target, at, n, chunkRows);
+          copyValiditySelected(srcValidity, ids, from, column, k, target, at, n);
         }
         return;
       }
@@ -1876,9 +1924,9 @@ function writeFromSource(
         if (srcValidity === null) {
           if (target.validity !== null) setValidRange(column, k, at, n);
         } else if (ids === null) {
-          copyValidityRange(srcValidity, from, column, k, target, at, n, chunkRows);
+          copyValidityRange(srcValidity, from, column, k, target, at, n);
         } else {
-          copyValiditySelected(srcValidity, ids, from, column, k, target, at, n, chunkRows);
+          copyValiditySelected(srcValidity, ids, from, column, k, target, at, n);
         }
         return;
       }
@@ -1889,7 +1937,7 @@ function writeFromSource(
           if (srcValidity === null) {
             if (target.validity !== null) setValidRange(column, k, at, n);
           } else {
-            copyValidityRange(srcValidity, from, column, k, target, at, n, chunkRows);
+            copyValidityRange(srcValidity, from, column, k, target, at, n);
           }
           return;
         }
@@ -1966,9 +2014,9 @@ function writeFromSource(
           if (srcValidity === null) {
             if (target.validity !== null) setValidRange(column, k, at, n);
           } else if (ids === null) {
-            copyValidityRange(srcValidity, from, column, k, target, at, n, chunkRows);
+            copyValidityRange(srcValidity, from, column, k, target, at, n);
           } else {
-            copyValiditySelected(srcValidity, ids, from, column, k, target, at, n, chunkRows);
+            copyValiditySelected(srcValidity, ids, from, column, k, target, at, n);
           }
           return;
         }
@@ -1982,7 +2030,7 @@ function writeFromSource(
   if (out.layout === "varlen" && at === 0) out.offsets[0] = 0;
   if (source.form === 1 && srcValidity !== null && ((srcValidity[0] ?? 0) & 1) === 0) {
     // A NULL constant (an all-NULL or unread column): one bitmap range, empty varlen values.
-    setNullRange(column, k, at, n, chunkRows);
+    setNullRange(column, k, at, n);
     if (out.layout === "varlen") for (let i = 1; i <= n; i++) out.offsets[at + i] = used;
     return;
   }
@@ -2021,7 +2069,9 @@ function writeFromSource(
       const row = ids === null ? from + i : (ids[from + i] ?? 0);
       if (((srcValidity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
         if (bitmap === null) {
-          bitmap = ensureBitmap(column, k, chunkRows);
+          const chunkBitmap = column.bitmaps[k];
+          if (chunkBitmap === undefined) break;
+          bitmap = chunkBitmap;
           target.validity = bitmap;
           column.hasNulls = true;
         }
@@ -2086,7 +2136,9 @@ function writeFromSource(
       const row = ids === null ? from + i : (ids[from + i] ?? 0);
       if (((srcValidity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
         if (bitmap === null) {
-          bitmap = ensureBitmap(column, k, chunkRows);
+          const chunkBitmap = column.bitmaps[k];
+          if (chunkBitmap === undefined) break;
+          bitmap = chunkBitmap;
           target.validity = bitmap;
           column.hasNulls = true;
         }
@@ -2115,7 +2167,7 @@ function writeFromSource(
     const row = ids === null ? from + i : (ids[from + i] ?? 0);
     const slot = slotOf(source, row);
     if (slot < 0) {
-      writeNull(column, k, target, at + i, used, chunkRows);
+      writeNull(column, k, target, at + i, used);
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);
@@ -2131,7 +2183,6 @@ function writeFromStore(
   source: Column,
   shift: number,
   rows: Rows,
-  chunkRows: number,
 ): void {
   const target = column.chunks[k];
   if (target === undefined) return;
@@ -2195,7 +2246,7 @@ function writeFromStore(
     if (nulls >= 0) {
       if (nulls > 0 || target.validity !== null)
         for (let i = 0; i < n; i++) {
-          if ((ids[from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0, chunkRows);
+          if ((ids[from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0);
           else if (target.validity !== null) setValidSlot(column, k, at + i);
         }
       return;
@@ -2222,7 +2273,7 @@ function writeFromStore(
         }
         if (nulls || target.validity !== null)
           for (let i = 0; i < n; i++) {
-            if ((ids[rows.from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0, chunkRows);
+            if ((ids[rows.from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0);
             else if (target.validity !== null) setValidSlot(column, k, at + i);
           }
         return;
@@ -2291,8 +2342,7 @@ function writeFromStore(
               }
               if (nulls || target.validity !== null)
                 for (let i = 0; i < n; i++) {
-                  if ((ids[rows.from + i] ?? -1) < 0)
-                    writeNull(column, k, target, at + i, 0, chunkRows);
+                  if ((ids[rows.from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0);
                   else if (target.validity !== null) setValidSlot(column, k, at + i);
                 }
               return;
@@ -2315,8 +2365,7 @@ function writeFromStore(
             }
             if (nulls || target.validity !== null)
               for (let i = 0; i < n; i++) {
-                if ((ids[rows.from + i] ?? -1) < 0)
-                  writeNull(column, k, target, at + i, 0, chunkRows);
+                if ((ids[rows.from + i] ?? -1) < 0) writeNull(column, k, target, at + i, 0);
                 else if (target.validity !== null) setValidSlot(column, k, at + i);
               }
             return;
@@ -2380,7 +2429,7 @@ function writeFromStore(
     column.used[k] = used;
     if (nulls || target.validity !== null)
       for (let i = 0; i < n; i++) {
-        if ((ids[rows.from + i] ?? -1) < 0) setNull(column, k, at + i, chunkRows);
+        if ((ids[rows.from + i] ?? -1) < 0) setNull(column, k, at + i);
         else if (target.validity !== null) setValidSlot(column, k, at + i);
       }
     return;
@@ -2390,7 +2439,7 @@ function writeFromStore(
     const chunk = id < 0 ? undefined : chunks[id >>> shift];
     const slot = id & mask;
     if (chunk === undefined || !valid(chunk.validity, slot)) {
-      writeNull(column, k, target, at + i, used, chunkRows);
+      writeNull(column, k, target, at + i, used);
       continue;
     }
     if (target.validity !== null) setValidSlot(column, k, at + i);

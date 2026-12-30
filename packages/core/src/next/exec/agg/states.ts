@@ -409,10 +409,24 @@ class CountAccumulator implements Accumulator {
     if (validity === null) {
       if (scalar) counts[0] = (counts[0] ?? 0) + count;
       else if (rows === IDENTITY) {
-        for (let i = 0; i < count; i++) {
-          const g = gids[i] ?? 0;
-          counts[g] = (counts[g] ?? 0) + 1;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        let i = 0;
+        const limit = count - 3;
+        for (; i < limit; i += 4) {
+          const g0 = gids[i] as number;
+          counts[g0] = (counts[g0] as number) + 1;
+          const g1 = gids[i + 1] as number;
+          counts[g1] = (counts[g1] as number) + 1;
+          const g2 = gids[i + 2] as number;
+          counts[g2] = (counts[g2] as number) + 1;
+          const g3 = gids[i + 3] as number;
+          counts[g3] = (counts[g3] as number) + 1;
         }
+        for (; i < count; i++) {
+          const g = gids[i] as number;
+          counts[g] = (counts[g] as number) + 1;
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       } else {
         for (let k = 0; k < count; k++) {
           const g = gids[rows[k] ?? 0] ?? 0;

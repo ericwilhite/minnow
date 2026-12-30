@@ -1609,39 +1609,92 @@ export class DirectUniqueJoin {
         }
         while (fillFrom <= length) dd.offsets[fillFrom++] = used;
       } else {
-        for (let k = 0; k < count; k++) {
-          const dstRow = active === null ? k : (active[k] ?? 0);
-          const d = rowToDistinct[k] ?? -1;
-          const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
-          if (f < 0 || (src.validity !== null && !isValid(src.validity, f))) {
-            allValid = false;
-            continue;
+        const srcVal = src.validity;
+        switch (dd.layout) {
+          case "bool":
+          case "i32":
+          case "f32":
+          case "f64": {
+            const dstArr = dd.values;
+            const srcArr = (sd as typeof dd).values;
+            if (active === null && srcVal === null) {
+              for (let k = 0; k < count; k++) {
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) dstVal[k >>> 5] = (dstVal[k >>> 5] ?? 0) | (1 << (k & 31));
+                dstArr[k] = srcArr[f] ?? 0;
+              }
+            } else {
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] = srcArr[f] ?? 0;
+              }
+            }
+            break;
           }
-          if (dstVal !== null) setValid(dstVal, dstRow, true);
-          switch (dd.layout) {
-            case "bool":
-            case "i32":
-            case "f32":
-            case "f64":
-              dd.values[dstRow] = (sd as typeof dd).values[f] ?? 0;
-              break;
-            case "int64": {
-              const sv = (sd as typeof dd).values;
-              if (dd.values.repr === "safe") {
-                if (sv.repr !== "safe") return null;
-                dd.values.values[dstRow] = sv.values[f] ?? 0;
-              } else {
-                dd.values.values[dstRow] =
+          case "int64": {
+            const sv = (sd as typeof dd).values;
+            if (dd.values.repr === "safe") {
+              if (sv.repr !== "safe") return null;
+              const dstArr = dd.values.values;
+              const srcArr = sv.values;
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] = srcArr[f] ?? 0;
+              }
+            } else {
+              const dstArr = dd.values.values;
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] =
                   sv.repr === "safe" ? BigInt(sv.values[f] ?? 0) : (sv.values[f] ?? 0n);
               }
-              break;
             }
-            case "fixed16":
-              dd.bytes.set((sd as typeof dd).bytes.subarray(f * 16, f * 16 + 16), dstRow * 16);
-              break;
-            default:
-              return null;
+            break;
           }
+          case "fixed16": {
+            const srcBytes = (sd as typeof dd).bytes;
+            const dstBytes = dd.bytes;
+            for (let k = 0; k < count; k++) {
+              const dstRow = active === null ? k : (active[k] ?? 0);
+              const d = rowToDistinct[k] ?? -1;
+              const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+              if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                allValid = false;
+                continue;
+              }
+              if (dstVal !== null) setValid(dstVal, dstRow, true);
+              dstBytes.set(srcBytes.subarray(f * 16, f * 16 + 16), dstRow * 16);
+            }
+            break;
+          }
+          default:
+            return null;
         }
       }
       if (allValid) dst.validity = null;

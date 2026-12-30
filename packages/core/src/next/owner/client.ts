@@ -1151,7 +1151,7 @@ export class ProtocolClient {
       }
     }
     this.#rejectWindowWaiters(error);
-    this.#takeReleases();
+    this.#clearReleases();
     const port = this.#port;
     this.#port = null;
     try {
@@ -1179,7 +1179,7 @@ export class ProtocolClient {
       return Promise.reject(this.#superseded);
     }
     // Releases name the old connection's streams, which ended with it.
-    this.#takeReleases();
+    this.#clearReleases();
     this.#port?.close();
     // End any handshake still waiting on the replaced port so its promise settles and its abort
     // listener is removed.
@@ -1263,7 +1263,7 @@ export class ProtocolClient {
     this.#keyStream = null;
     this.keyHistory.close(formatted(new ClientClosedError()));
     // Pending releases and their timer go: `bye` makes the owner release every frame anyway.
-    this.#takeReleases();
+    this.#clearReleases();
     this.#port?.postMessage({ t: "bye" });
     this.#port?.close();
     const welcome = this.#welcome;
@@ -2532,16 +2532,26 @@ export class ProtocolClient {
       this.#flushReleases();
       return;
     }
-    this.#releaseTimer ??= setTimeout(() => {
-      this.#releaseTimer = null;
-      this.#flushReleases();
-    }, RELEASE_DELAY_MS);
+    if (this.#releaseTimer === null) {
+      const timer = setTimeout(() => {
+        this.#releaseTimer = null;
+        this.#flushReleases();
+      }, RELEASE_DELAY_MS);
+      (timer as { unref?: () => void }).unref?.();
+      this.#releaseTimer = timer;
+    }
+  }
+
+  #clearReleases(): void {
+    if (this.#releaseTimer !== null) clearTimeout(this.#releaseTimer);
+    this.#releaseTimer = null;
+    this.#releases.clear();
   }
 
   #takeReleases(): Array<{ target: number; through: number }> | null {
     if (this.#releases.size === 0) return null;
-    if (this.#releaseTimer !== null) clearTimeout(this.#releaseTimer);
-    this.#releaseTimer = null;
+    // Keep any armed release timer rather than cancelling and re-arming on every piggybacked
+    // request; when it fires with nothing queued it simply clears itself.
     const releases = [...this.#releases].map(([target, { through }]) => ({ target, through }));
     this.#releases.clear();
     return releases;
@@ -2888,7 +2898,7 @@ export class ProtocolClient {
     this.#welcome = null;
     for (const pending of [...this.#pending.values()]) this.#fail(pending, error);
     this.#rejectWindowWaiters(error);
-    this.#takeReleases();
+    this.#clearReleases();
     const port = this.#port;
     this.#port = null;
     try {

@@ -94,7 +94,7 @@ export interface KeyCapture {
 }
 
 export class StreamingRangeCursor implements IndexCursor {
-  readonly #abort = ownedController();
+  #abort: AbortController | null = null;
   readonly #unwatch: () => void;
   readonly #direction: number;
   #closed = false;
@@ -130,7 +130,7 @@ export class StreamingRangeCursor implements IndexCursor {
     this.#unwatch = index.table.snapshot.watchCursor(this);
     if (admitted !== undefined) {
       const cancel = () => {
-        this.#abort.abort(admitted.signal.reason);
+        this.#abort?.abort(admitted.signal.reason);
         this.close();
       };
       ownedSignal(admitted.signal).addEventListener("abort", cancel, { once: true });
@@ -218,6 +218,20 @@ export class StreamingRangeCursor implements IndexCursor {
       keyBytes,
     };
   }
+  /** Lazily allocates the internal abort controller only when an async/run input needs its signal. */
+  #abortSignal(): AbortSignal {
+    if (this.#abort === null) {
+      const controller = ownedController();
+      this.#abort = controller;
+      if (this.#closed) {
+        controller.abort(
+          this.admitted?.signal.aborted === true ? this.admitted.signal.reason : cursorClosed(),
+        );
+      }
+    }
+    return this.#abort.signal;
+  }
+
   /** Closes an exhausted run piece and opens the next continuation piece in its chain, if any. */
   #advanceChain(done: RunRangeInput): RunRangeInput | null {
     done.close();
@@ -232,7 +246,7 @@ export class StreamingRangeCursor implements IndexCursor {
       this.range,
       this.#direction,
       chain.limit,
-      this.#abort.signal,
+      this.#abortSignal(),
       chain.pure,
     );
     const slot = this.#inputs.indexOf(done);
@@ -279,15 +293,15 @@ export class StreamingRangeCursor implements IndexCursor {
           ...options,
           holdsCredit: shared.holderChain,
           ...(snapshot.holdings === null ? {} : { holdings: snapshot.holdings }),
-          signal: this.#abort.signal,
+          signal: this.#abortSignal(),
         })) as Grant;
         this.#ownedGrant = owned;
         grant = owned;
       }
       this.#grant = grant;
       if (this.#stopped()) return;
-      // Staging may have published during admission: recompute before allocating anything.
-      const current = this.#sizes();
+      // Staging may have published during admission: recompute only if we may have suspended.
+      const current = this.admitted !== undefined ? sizes : this.#sizes();
       if (this.#ownedGrant !== null && current.minimum > this.#ownedGrant.held) {
         this.#ownedGrant.close();
         this.#ownedGrant = null;
@@ -298,6 +312,12 @@ export class StreamingRangeCursor implements IndexCursor {
         throw new TypeError("Admitted cursor scratch did not fit");
       this.#pair = new Uint8Array(current.keyBytes);
       this.#previous = new Uint8Array(current.keyBytes);
+      const isStopped = (): boolean => this.#closed || this.admitted?.signal.aborted === true;
+      const deltaSignal: { readonly aborted: boolean } = {
+        get aborted() {
+          return isStopped();
+        },
+      };
       this.#layers((delta, runs, limit, pure) => {
         if (this.#prepared !== null) {
           this.#inputs.push(
@@ -306,7 +326,7 @@ export class StreamingRangeCursor implements IndexCursor {
               this.index.table.snapshot.bound,
               this.range,
               this.#direction,
-              this.#abort.signal,
+              deltaSignal,
               this.#prepared,
             ),
           );
@@ -317,7 +337,7 @@ export class StreamingRangeCursor implements IndexCursor {
               this.index.table.snapshot.bound,
               this.range,
               this.#direction,
-              this.#abort.signal,
+              deltaSignal,
             ),
           );
         } else {
@@ -329,7 +349,7 @@ export class StreamingRangeCursor implements IndexCursor {
             this.range,
             this.#direction,
             limit,
-            this.#abort.signal,
+            this.#abortSignal(),
             pure,
           );
           this.#inputs.push(input);
@@ -460,7 +480,7 @@ export class StreamingRangeCursor implements IndexCursor {
       } finally {
         this.close();
       }
-      if (this.#abort.signal.aborted && error === cursorClosed()) return 0;
+      if (this.#abort?.signal.aborted === true && error === cursorClosed()) return 0;
       throw error;
     };
     return resume();
@@ -780,7 +800,7 @@ export class StreamingRangeCursor implements IndexCursor {
   close(): void {
     if (!this.#closed) {
       this.#closed = true;
-      this.#abort.abort(cursorClosed());
+      this.#abort?.abort(cursorClosed());
     }
     if (!this.#busy) this.#dispose();
   }

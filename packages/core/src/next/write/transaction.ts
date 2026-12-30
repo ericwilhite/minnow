@@ -1821,15 +1821,24 @@ export class StatementImpl implements Statement {
     for (const view of this.#views) if (!view.pinReleased) yield view.pinSet();
   }
 
+  #combinedSigA: AbortSignal | undefined;
+  #combinedSigB: AbortSignal | null | undefined;
+  #combinedSigOut: AbortSignal | undefined;
+
   #combinedSignal(): AbortSignal | undefined {
-    const signals = [this.#signal, this.waitSignal].filter(
-      (signal): signal is AbortSignal => signal !== undefined && signal !== null,
-    );
-    const [only, second] = signals;
+    const a = this.#signal;
+    const b = this.waitSignal;
+    if (a === undefined) return b ?? undefined;
+    if (b === null) return a;
+    if (a === this.#combinedSigA && b === this.#combinedSigB) return this.#combinedSigOut;
     // One composite per pair of the statement's signals, not one per write step, for every
     // pair (next/signals.ts `sharedSignal`; it cached only the last pair, so alternating
     // executors composed again on every switch).
-    return only !== undefined && second !== undefined ? sharedSignal([only, second]) : only;
+    const combined = sharedSignal([a, b]);
+    this.#combinedSigA = a;
+    this.#combinedSigB = b;
+    this.#combinedSigOut = combined;
+    return combined;
   }
 
   /** Everything it keeps while the writer waits for growth on its behalf (`waitingHoldings`), its

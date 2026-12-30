@@ -1,12 +1,12 @@
 /**
  * Whether two results of one live query hold the same values. A commit that changes nothing the
- * query selects can still move a value to another place in the encoded frames, so values are
- * compared, not bytes. Decodes nothing: the page asks before it decodes a result. The answer may be
- * "different" for equal decimals when one of them needed wider storage beside its neighbours: at
- * worst a result is shown once more.
+ * query selects can still move a value to another place in the encoded frames or narrow a decimal
+ * coefficient tier, so values are compared, not bytes. Decodes nothing: the page asks before it
+ * decodes a result.
  */
 import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
 import type { WireColumnMeta } from "../owner/protocol.js";
+import { int128At } from "../vector/int128.js";
 import { sameLiveValue } from "./rows.js";
 
 type Data = WireFlat["data"];
@@ -233,6 +233,13 @@ function sameRange(
   for (; i < len; i++) if (left[start + i] !== right[from + i]) return false;
   return true;
 }
+function decimalCoeffBigInt(c: DecimalData["coefficients"], at: number): bigint {
+  if (c.repr === "wide") return c.values[at] ?? 0n;
+  if (c.repr === "int128") return int128At(c.limbs, at);
+  const v = c.values[at] ?? 0;
+  return typeof v === "bigint" ? v : BigInt(v);
+}
+
 function sameDecimal(left: DecimalData, at: number, right: DecimalData, to: number): boolean {
   const special = left.specials?.[at] ?? 0;
   if (special !== (right.specials?.[to] ?? 0)) return false;
@@ -240,13 +247,19 @@ function sameDecimal(left: DecimalData, at: number, right: DecimalData, to: numb
   if ((left.scale ?? left.scales?.[at]) !== (right.scale ?? right.scales?.[to])) return false;
   const a = left.coefficients,
     b = right.coefficients;
-  if (a.repr === "wide") return b.repr === "wide" && a.values[at] === b.values[to];
-  if (a.repr !== "int128")
-    return b.repr !== "wide" && b.repr !== "int128" && sameInt64(a, at, b, to);
-  if (b.repr !== "int128") return false;
-  for (let limb = 0; limb < 4; limb++)
-    if (a.limbs[at * 4 + limb] !== b.limbs[to * 4 + limb]) return false;
-  return true;
+  if (a.repr === b.repr) {
+    if (a.repr === "wide") return a.values[at] === (b as typeof a).values[to];
+    if (a.repr === "int128") {
+      const bl = (b as typeof a).limbs;
+      for (let limb = 0; limb < 4; limb++)
+        if (a.limbs[at * 4 + limb] !== bl[to * 4 + limb]) return false;
+      return true;
+    }
+    return sameInt64(a, at, b as typeof a, to);
+  }
+  if ((a.repr === "safe" || a.repr === "int64") && (b.repr === "safe" || b.repr === "int64"))
+    return sameInt64(a, at, b, to);
+  return decimalCoeffBigInt(a, at) === decimalCoeffBigInt(b, to);
 }
 
 function sameCell(left: CellReader, right: CellReader): boolean {
