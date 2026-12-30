@@ -3,7 +3,19 @@ title: React hooks
 description: Bind Minnow live queries to React components with useLiveQuery, useSuspenseLiveQuery, and useLiveSelector.
 ---
 
-`@minnowdb/react` gives you lightweight React hooks built on `useSyncExternalStore`. They work directly with both `db.liveQuery()` and `@minnowdb/kysely`'s live queries.
+`@minnowdb/react` gives you lightweight React hooks built on `useSyncExternalStore`. They work directly with both `db.liveQuery()` and `@minnowdb/kysely`'s live queries — no React Context provider required.
+
+```mermaid
+flowchart LR
+  Store["LiveStore<br/>db.liveQuery() or createKyselyLiveQueries()"]
+  Sync["useSyncExternalStore<br/>(concurrent-safe, tear-free)"]
+  H1["useLiveQuery(store)<br/>status: loading | ready | error"]
+  H2["useSuspenseLiveQuery(store)<br/>suspends only on cold load"]
+  H3["useLiveSelector(store, { select })<br/>re-renders only when slice changes"]
+
+  Store --> Sync
+  Sync --> H1 & H2 & H3
+```
 
 ```bash
 npm install @minnowdb/core @minnowdb/react

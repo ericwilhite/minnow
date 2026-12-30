@@ -5,12 +5,39 @@ description: Run Minnow off the UI thread with automatic single-owner election, 
 
 In a real browser app, you want the database off the main thread **and** safe when a user opens your app in five tabs at once. Minnow 1.0 handles both automatically using a **single elected owner worker** plus a lightweight **SharedWorker broker**.
 
+<DocIllustration
+  kind="shared-tabs"
+  eyebrow="Multi-tab ownership"
+  title="One elected worker serves every open tab"
+  caption="Non-owner tabs load only the lightweight client. If the hosting tab closes or crashes, another tab claims the Web Lock, boots a fresh worker, replays the WAL, and reconnects every tab automatically."
+/>
+
 ## How multi-tab ownership works
 
 1. **One tab hosts the owner worker.** Tabs coordinate with browser Web Locks (`navigator.locks`) so exactly one dedicated Web Worker opens OPFS or IndexedDB storage for a database at any time.
 2. **Other tabs connect to that worker.** The SharedWorker broker gives every tab a direct MessagePort to the owner worker. A tab that cannot use the same broker [connects over a BroadcastChannel](#without-a-shared-broker) instead. Non-owner tabs load only the lightweight client — zero engine or storage code runs in them.
 3. **Failover is automatic.** If the hosting tab closes, reloads, steps down on a `freeze` lifecycle event, or its worker crashes, another tab automatically wins the lock, starts a fresh owner worker, replays the WAL, and reconnects every other tab. (If the OS freezes a tab abruptly without firing a `freeze` event, that tab holds its Web Lock until it thaws or is discarded.)
 4. **Writes are exactly-once across failovers.** An on-disk request ledger remembers recently committed sequences so an unanswered write retried during failover commits at most once.
+
+```mermaid
+sequenceDiagram
+  participant TabA as Tab A (Host)
+  participant Broker as SharedWorker Broker
+  participant Owner as Owner Worker
+  participant TabB as Tab B (Client)
+
+  TabA->>Owner: Claim Web Lock & boot engine
+  Owner->>Broker: Register active owner
+  TabB->>Broker: Request connection
+  Broker-->>TabB: Direct MessagePort to Owner
+  TabB->>Owner: db.query() / db.execute()
+  Owner-->>TabB: Columnar Result
+
+  Note over TabA,Owner: Tab A closes or crashes
+  TabB->>TabB: Acquire Web Lock & boot fresh Owner
+  Note right of TabB: Replay WAL & restore request ledger
+  TabB->>Broker: Register new owner & reconnect live queries
+```
 
 ## Wiring it up
 
@@ -39,7 +66,24 @@ Serve the worker file so that the browser may cache it. Then Chromium takes both
 
 ## Connection status & app upgrades
 
-Inspect `db.status` at any time:
+Inspect `db.status` at any time, or listen for transitions with `db.onStatusChange(listener)`:
+
+```mermaid
+stateDiagram-v2
+  [*] --> connecting
+  connecting --> ready: Handshake succeeded
+  connecting --> unresponsive: Timeout or full storage
+  ready --> reconnecting: Owner closed / crashed / stepped down
+  reconnecting --> ready: New owner elected
+  reconnecting --> unresponsive: No owner answered in time
+  unresponsive --> connecting: Next request or live-query retry
+  ready --> superseded: Newer incompatible build took over
+  reconnecting --> superseded: Newer incompatible build took over
+  connecting --> superseded: Newer incompatible build took over
+  ready --> closed: db.close()
+  unresponsive --> closed: db.close()
+  superseded --> closed: db.close()
+```
 
 | Status           | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

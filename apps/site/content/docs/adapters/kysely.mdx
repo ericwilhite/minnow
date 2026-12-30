@@ -5,6 +5,21 @@ description: Build type-safe PostgreSQL queries, nested JSON projections, full-t
 
 `@minnowdb/kysely` connects [Kysely](https://kysely.dev/) directly to Minnow — both in the browser over a worker client and in local `MinnowDatabase` tests. You get Kysely's full TypeScript inference on top of Minnow's PostgreSQL-style SQL engine.
 
+```mermaid
+flowchart LR
+  Schema["Minnow schema()<br/>(optional, infers DB types)"]
+  Kysely["Kysely Query Builder<br/>selectFrom · insertInto · transaction"]
+  Dialect["MinnowDialect<br/>(optional resultDecoding)"]
+  Live["createKyselyLiveQueries()<br/>live() · changes() · window()"]
+  Client["MinnowDatabaseClient / MinnowDatabase"]
+  React["@minnowdb/react<br/>useLiveQuery / useSuspenseLiveQuery"]
+
+  Schema --> Kysely
+  Kysely --> Dialect --> Client
+  Kysely --> Live --> Client
+  Live --> React
+```
+
 ## Quick setup
 
 ```bash

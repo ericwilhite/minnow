@@ -16,6 +16,22 @@ export const MINNOW = {
   length: 68,
 };
 
+export function PixelLogo({ size = 30 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 24 14"
+      width={size}
+      height={Math.round((size * 14) / 24)}
+      aria-hidden="true"
+      fill="currentColor"
+      className="text-fd-primary"
+    >
+      <path d="M0 2h2v1h2v2h2v-2h3V1h4V0h4v2h2v1h2v2h2v1h1v2h-2v2h-3v2h-4v2h-3v-1H9v-2H6V9H4v2H2v1H0V9h1V5H0Z" />
+      <path d="M17 4h2v2h-2z" className="minnow-eye" />
+    </svg>
+  );
+}
+
 /**
  * The mark itself. A fish drawn once and reused at every size — the wordmark in the navbar and
  * the favicon both render this. `swim` animates the tail.

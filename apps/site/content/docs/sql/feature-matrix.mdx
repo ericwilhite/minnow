@@ -5,6 +5,13 @@ description: Every SQL feature Minnow supports, every deliberate difference from
 
 Minnow targets PostgreSQL's SQL dialect and verifies its behavior against PostgreSQL (via PGlite) and SQLLogicTest. Every entry below is generated directly from `@minnowdb/core/sql-feature-matrix.json`, and the test suites run every example in that file against the engine.
 
+<DocIllustration
+  kind="compatibility"
+  eyebrow="Verified PostgreSQL surface"
+  title="Every supported and unsupported form is tested in CI"
+  caption="Every supported form is diffed against PostgreSQL and SQLite on every run, and every unsupported form is verified to fail with its documented SQLSTATE."
+/>
+
 ## Supported features
 
 <SqlFeatureMatrix status="supported" />

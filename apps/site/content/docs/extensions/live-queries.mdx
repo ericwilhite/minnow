@@ -5,6 +5,27 @@ description: Subscribe to SQL queries and get automatic updates whenever underly
 
 A live query keeps a `SELECT` result fresh automatically. Whenever any tab commits a change that can affect your query, Minnow re-runs it on the owner worker and pushes the updated snapshot to every subscriber. Commits whose changed rows cannot affect the query are skipped without re-running it.
 
+<DocIllustration
+  kind="live-query"
+  eyebrow="Reactive SQL"
+  title="Push updates across tabs without polling"
+  caption="Every live query subscribes to commits on the owner worker, skips unrelated writes, batches results from one commit together, and preserves unchanged row references."
+/>
+
+```mermaid
+flowchart LR
+  Commit["Write commits<br/>(from any tab)"]
+  Filter{"Can changed rows<br/>affect query?"}
+  Skip["Skip re-run<br/>(keep same snapshot ref)"]
+  Rerun["Re-run query on Owner<br/>(coalesced per commit)"]
+  Diff["Keyed structural sharing<br/>(only changed rows decode)"]
+  Notify["Notify subscribers<br/>(React / for-await)"]
+
+  Commit --> Filter
+  Filter -- No --> Skip
+  Filter -- Yes --> Rerun --> Diff --> Notify
+```
+
 ## Creating a live query
 
 ```ts

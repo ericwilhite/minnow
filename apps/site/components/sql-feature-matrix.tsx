@@ -50,15 +50,29 @@ const postgresLabels: Record<PostgresClassification, string> = {
   unsupported: "Unsupported",
   inapplicable: "Not applicable",
 };
+
+const postgresBadgeStyles: Record<PostgresClassification, string> = {
+  compatible:
+    "border-emerald-600/25 bg-emerald-500/10 text-emerald-800 dark:border-[#63fbd1]/30 dark:bg-[#63fbd1]/10 dark:text-[#63fbd1]",
+  different:
+    "border-amber-600/25 bg-amber-500/10 text-amber-800 dark:border-amber-300/30 dark:bg-amber-400/10 dark:text-amber-200",
+  extension:
+    "border-cyan-600/25 bg-cyan-500/10 text-cyan-800 dark:border-cyan-300/30 dark:bg-cyan-400/10 dark:text-cyan-200",
+  unsupported: "border-fd-border bg-fd-muted text-fd-muted-foreground",
+  inapplicable: "border-fd-border bg-fd-muted text-fd-muted-foreground",
+};
+
 function Feature({ feature }: { feature: SqlFeature }) {
   const pg = postgresClassification(feature);
   const pgReason = overrides.get(feature.id)?.reason;
   const hasDetails = feature.notes !== undefined || pgReason !== undefined;
   return (
-    <div className="rounded-lg border border-fd-border p-3">
+    <div className="rounded-lg border border-fd-border bg-fd-card p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <code className="text-xs text-fd-muted-foreground">{feature.id}</code>
-        <span className="rounded bg-fd-muted px-1.5 py-0.5 text-[11px] text-fd-muted-foreground">
+        <span
+          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${postgresBadgeStyles[pg]}`}
+        >
           {postgresLabels[pg]}
         </span>
       </div>

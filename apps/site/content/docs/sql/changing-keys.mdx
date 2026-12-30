@@ -10,6 +10,23 @@ queued requests, and other tabs still hold the old key, and they must still find
 In Minnow you change a primary key with an ordinary `UPDATE`. In the same commit, Minnow moves every
 reference to the row and remembers the old key. For 10 days, the old key still finds the row.
 
+```mermaid
+sequenceDiagram
+  participant App as Offline App / Other Tabs
+  participant DB as Minnow Database
+  participant Server as Backend Server
+
+  App->>DB: INSERT order (-1) & order_items (order_id = -1)
+  Note over App,DB: Device reconnects and syncs
+  App->>Server: POST order (temp key -1)
+  Server-->>App: Permanent key = 900001
+  App->>DB: UPDATE orders SET order_id = 900001 WHERE order_id = -1
+  Note over DB: Single atomic commit:<br/>1. Update orders.order_id -> 900001<br/>2. Move order_items.order_id -> 900001<br/>3. Record forward -1 -> 900001 (10 days)
+  DB-->>App: onKeyChanges({ table: "orders", from: -1, to: 900001 })
+  App->>DB: SELECT ... WHERE order_id = -1
+  DB-->>App: Returns row 900001 transparently
+```
+
 PostgreSQL does not remember old keys. To switch this off, see
 [turning it off](#turning-it-off).
 

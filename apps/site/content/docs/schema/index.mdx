@@ -121,6 +121,22 @@ For standalone sequences, triggers, or SQL DDL not covered by the DSL, run SQL (
 
 Call `db.migrate(appSchema)` during app startup. Minnow compares `appSchema` against the database's live catalog and runs only the steps needed atomically on the owner:
 
+```mermaid
+flowchart LR
+  Def["TypeScript appSchema<br/>schema([tables], { views })"]
+  Diff["db.migrate(appSchema)<br/>diff against live catalog"]
+  Safe{"Destructive changes?<br/>(drop table/col/index or narrow type)"}
+  Apply["Apply atomically on Owner<br/>(new tables, nullable/backfill cols, renames, views)"]
+  Opt{"allowDestructive: true?"}
+  Refuse["Refuse cleanly<br/>(existing data untouched)"]
+
+  Def --> Diff --> Safe
+  Safe -- No --> Apply
+  Safe -- Yes --> Opt
+  Opt -- Yes --> Apply
+  Opt -- No --> Refuse
+```
+
 ```ts
 await db.migrate(appSchema);
 ```

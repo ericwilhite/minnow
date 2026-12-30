@@ -30,11 +30,28 @@ Every major consumer in the engine is accounted under this one cap:
 - Active query operators (hash joins, grouped aggregations, sorts, window functions, JSON workspaces, and batch write buffers)
 - New results of live queries until your page has them (at most a quarter of the cap)
 
+```mermaid
+flowchart TB
+  Cap["memoryLimitBytes<br/>(512 MiB default · 256 / 128 MiB on low-RAM phones)"]
+  Mem["Active & Flushing Memtables"]
+  Cache["Decoded Page & Metadata Cache"]
+  Ops["Query Operators<br/>(Joins, Sorts, Groups, Windows)"]
+  Live["Pending Live-Query Results<br/>(up to 25% of cap)"]
+  Spill["Automatic Disk Spill<br/>(scratch extents on OPFS / IndexedDB)"]
+  Retry["Retryable 53200<br/>(overCap: false — wait or close cursors)"]
+  Refuse["Deterministic 53200<br/>(overCap: true — smaller batch or higher cap)"]
+
+  Cap --> Mem & Cache & Ops & Live
+  Ops -- "exceeds budget" --> Spill
+  Spill -- "contends with active work" --> Retry
+  Spill -- "fixed minimum exceeds cap" --> Refuse
+```
+
 Once a query completes and transfers its `Result` to your app, those result buffers belong to your application code (not the engine's working cap).
 
 ### Memory of live queries
 
-Your page keeps the rows of its live queries itself, outside the worker's cap. That memory has a limit of its own: the `memoryLimitBytes` you pass to `MinnowDatabase.connect()`, or else the same default by device memory as above. Minnow counts a live query's rows and their text before it decodes them, and counts slightly high, so the page does not go past the limit. When a result changes, it decodes only the rows that changed.
+Your page keeps the rows of its live queries itself, outside the worker's cap. That memory has a limit of its own: the `memoryLimitBytes` you pass in `settings: { memoryLimitBytes }` to `connectWorkerClient()` / `connectClient()` (or directly to `MinnowDatabase.open()`), or else the same default by device memory as above. Minnow counts a live query's rows and their text before it decodes them, and counts slightly high, so the page does not go past the limit. When a result changes, it decodes only the rows that changed.
 
 In the worker, results that have no room together go to your pages one after the other. A live query that shows rows and only waits for its turn reports no error, however slow the device is. One that waits for memory reports a `MemoryAdmissionError` beside its rows in three cases: other work keeps the memory it needs for more than five seconds, the live queries before it stop moving, or they have run about four times each before it. If a long statement holds nearly all of the worker's memory, a live query may instead wait for it without an error, still showing its last rows. A result that is too large by itself is reported as such, with `err.overCap` `true`. [Live queries](/docs/extensions/live-queries) says more about how many fit.
 

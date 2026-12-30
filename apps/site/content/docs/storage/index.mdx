@@ -21,6 +21,29 @@ Both persistent backends use `navigator.locks` so that only one owner writes the
 
 In your owner worker, use `chooseBackend(database, globalThis)` from `@minnowdb/core/worker/auto`. It picks **OPFS** whenever the browser supports worker sync access handles, falls back to **IndexedDB** when OPFS is unavailable (such as Firefox or Safari private-browsing windows), and falls back to **Memory** when neither persistent store is available (such as Safari Lockdown Mode).
 
+```mermaid
+flowchart LR
+  Start["chooseBackend(database)"]
+  OPFS{"OPFS sync handles<br/>+ Web Locks?"}
+  ConflictA{"Existing 1.0 store<br/>in IndexedDB?"}
+  UseOPFS["Use OPFS<br/>(fastest durable store)"]
+  IDB{"IndexedDB<br/>+ Web Locks?"}
+  ConflictB{"Existing 1.0 store<br/>in OPFS?"}
+  UseIDB["Use IndexedDB<br/>(durable fallback)"]
+  UseMem["Use MemoryBackend<br/>(ephemeral fallback)"]
+  Err["Throw StoreConflictError<br/>(never shadow existing data)"]
+
+  Start --> OPFS
+  OPFS -- Yes --> ConflictA
+  ConflictA -- No --> UseOPFS
+  ConflictA -- Yes --> Err
+  OPFS -- No --> IDB
+  IDB -- Yes --> ConflictB
+  ConflictB -- No --> UseIDB
+  ConflictB -- Yes --> Err
+  IDB -- No --> UseMem
+```
+
 If a 1.0 database with the same name already exists in IndexedDB while opening OPFS, or already exists in OPFS while falling back to IndexedDB or Memory (for example, opening from a context without worker sync access handles), `chooseBackend` refuses with `StoreConflictError` (`MINNOW_STORE_CONFLICT`) rather than silently opening an empty store over your existing data.
 
 If IndexedDB fallback is used for a re-syncable cache where relaxed commit durability is preferred over strict per-commit fsyncs, pass the 4th options argument — `chooseBackend(database, globalThis, undefined, { indexeddb: { durability: "relaxed" } })` — or set `indexeddb: { durability: "relaxed" }` in `OwnerBootOptions` / `installOwnerWorker` (and forward the second `options` argument from your worker callback into `chooseBackend(database, globalThis, undefined, options)`). Strict durability remains the default.

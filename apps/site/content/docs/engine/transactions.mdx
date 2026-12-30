@@ -5,6 +5,24 @@ description: Run atomic transactions and savepoints while keeping same-tab and c
 
 Minnow gives you full ACID transactions with **MVCC snapshot isolation**: every read sees a consistent point-in-time snapshot, and writes never block readers.
 
+```mermaid
+sequenceDiagram
+  participant Writer as db.transaction(tx)
+  participant Owner as Owner Worker (MVCC)
+  participant Reader as db.query() (same tab or another tab)
+
+  Note over Owner: Committed snapshot v10
+  Writer->>Owner: BEGIN (takes writer slot)
+  Writer->>Owner: tx.execute("UPDATE accounts ...")
+  Reader->>Owner: db.query("SELECT SUM(balance) ...")
+  Owner-->>Reader: Reads snapshot v10 immediately (lock-free!)
+  Writer->>Owner: tx.query("SELECT balance ...")
+  Owner-->>Writer: Reads own uncommitted write inside tx
+  Writer->>Owner: COMMIT (flushes WAL -> snapshot v11)
+  Reader->>Owner: db.query("SELECT SUM(balance) ...")
+  Owner-->>Reader: Reads snapshot v11
+```
+
 ## Lock-free concurrent reads (same tab & across tabs)
 
 When one tab is running a large batch write or holding an open transaction:

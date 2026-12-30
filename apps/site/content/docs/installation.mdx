@@ -32,11 +32,11 @@ npm install @minnowdb/core @minnowdb/export
 
 Minnow runs in modern browsers (Chrome, Edge, Firefox, and Safari). It needs:
 
-- **Web Workers** and **Web Locks** (`navigator.locks`, available in secure contexts) for persistent OPFS and IndexedDB storage (`chooseBackend` refuses persistent storage when `navigator.locks` is unavailable so tabs cannot fence each other silently; `MemoryBackend` requires neither).
+- **Web Workers** and **Web Locks** (`navigator.locks`, available in secure contexts — HTTPS or `localhost`) for persistent OPFS and IndexedDB storage. `chooseBackend` refuses persistent storage when `navigator.locks` is unavailable so tabs cannot fence each other silently; `MemoryBackend` requires neither.
 - **OPFS** (default when available) or **IndexedDB** (automatic fallback, including Safari and Firefox private browsing).
 - **CompressionStream** / **DecompressionStream** for optional columnar page gzip compression.
 
-Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
+Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAssembly. It is a browser database — there is no Node.js durable runtime build, though `MemoryBackend` runs cleanly in Node-based test runners like Vitest.
 
 <Callout title="Upgrading to 1.0">
   Minnow 1.0 starts a new stored format. It does not open databases written by 0.x or by the 1.0
@@ -47,9 +47,22 @@ Minnow does **not** require `SharedArrayBuffer`, `COOP`/`COEP` headers, or WebAs
 
 ## Standard browser setup (recommended)
 
-In a browser app, keep the database engine in a dedicated worker and let a lightweight SharedWorker broker route multiple tabs to one elected owner:
+In a browser app, Minnow splits cleanly across **three tiny files** so bundlers keep the SQL engine out of your main UI bundle and non-owner tabs stay feather-light:
 
-**1. Create your owner worker (`minnow-worker.ts`):**
+```mermaid
+flowchart LR
+  App["db.ts<br/>connectWorkerClient()<br/>(thin client in main bundle)"]
+  Broker["minnow-broker.ts<br/>installBroker()<br/>(SharedWorker router)"]
+  Worker["minnow-worker.ts<br/>installOwnerWorker()<br/>(dedicated Worker + SQL engine)"]
+  Storage[("OPFS / IndexedDB")]
+
+  App -- "MessagePort / BroadcastChannel" --> Broker
+  Broker -- "routes to elected owner" --> Worker
+  App -. "spawns only if this tab wins Web Lock" .-> Worker
+  Worker --> Storage
+```
+
+**1. Create your owner worker (`minnow-worker.ts`)** — holds the engine and storage backend off the UI thread:
 
 ```ts
 import {
@@ -69,7 +82,7 @@ installOwnerWorker(
 );
 ```
 
-**2. Create your multi-tab broker (`minnow-broker.ts`):**
+**2. Create your multi-tab broker (`minnow-broker.ts`)** — routes MessagePorts between tabs and the active owner:
 
 ```ts
 import { installBroker } from "@minnowdb/core/broker";
@@ -77,7 +90,7 @@ import { installBroker } from "@minnowdb/core/broker";
 installBroker(self as unknown as SharedWorkerGlobalScope, navigator.locks);
 ```
 
-**3. Connect from your app:**
+**3. Connect from your app (`db.ts`)** — imports only the lightweight client:
 
 ```ts
 import { connectWorkerClient } from "@minnowdb/core/client";
@@ -101,9 +114,11 @@ export const db = connectWorkerClient({
 await db.ready();
 ```
 
-This setup also works in Safari, where Minnow does not use the SharedWorker, and in browsers that have none, such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
+This exact setup also works in Safari (where Minnow automatically skips the SharedWorker and uses `BroadcastChannel`) and in browsers without `SharedWorker` such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
 
-In a test, you can open an in-memory database directly:
+## In-memory setup for tests
+
+In unit tests or ephemeral scripts, skip the workers and open an in-memory database directly:
 
 ```ts
 import { MinnowDatabase } from "@minnowdb/core";

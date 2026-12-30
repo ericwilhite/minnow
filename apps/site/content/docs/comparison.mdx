@@ -1,20 +1,21 @@
 ---
 title: Compare alternatives
-description: How Minnow compares to IndexedDB, Dexie, SQLite Wasm, PGlite, DuckDB-Wasm, and sync engines.
+description: How Minnow compares to IndexedDB, Dexie, SQLite Wasm, PGlite, DuckDB-Wasm, Turso Wasm, and sync engines.
 ---
 
-Minnow is one tool among several good browser storage options. Here is an honest look at where it fits — and when you should pick something else.
+Minnow is one tool among several good browser storage options. Here is an honest look at where it fits — and when you should pick something else. You can also compare live query speed, memory use, and bundle size directly in your browser on the [homepage](/#benchmark) and [Benchmarks](/benchmarks) page.
 
 ## Quick comparison
 
-| Tool                            | Model                           | Runtime                                                      | Cross-tab durability                   | Best at                                                         |
-| ------------------------------- | ------------------------------- | ------------------------------------------------------------ | -------------------------------------- | --------------------------------------------------------------- |
-| **Minnow**                      | Columnar SQL (PostgreSQL-style) | Plain JS (no Wasm, no COOP/COEP)                             | OPFS & IndexedDB, elected owner worker | Local analytics + app CRUD with zero Wasm setup                 |
-| **IndexedDB / Dexie**           | Key-value / object stores       | Browser built-in / tiny JS                                   | Built-in                               | Simple key lookups, minimal bundle size                         |
-| **SQLite Wasm**                 | Row-oriented SQL (SQLite)       | Wasm (OPFS SAH needs worker; SharedArrayBuffer for some VFS) | Single writer via worker/locks         | Exact `.sqlite` file compatibility & mature SQLite ecosystem    |
-| **PGlite**                      | Full PostgreSQL engine          | Postgres compiled to Wasm                                    | Multi-tab worker                       | 100% PostgreSQL extensions, custom types, exact Postgres parity |
-| **DuckDB-Wasm**                 | Analytical columnar SQL         | Wasm                                                         | Primarily in-memory / Parquet          | Heavy OLAP over Parquet/CSV files                               |
-| **Zero / Electric / PowerSync** | Sync layer over local store     | Varies                                                       | Synced with a backend                  | Multi-user apps that sync client state with a server            |
+| Tool                            | Model                            | Runtime                                                      | Cross-tab durability                   | Best at                                                         |
+| ------------------------------- | -------------------------------- | ------------------------------------------------------------ | -------------------------------------- | --------------------------------------------------------------- |
+| **Minnow**                      | Columnar SQL (PostgreSQL-style)  | Plain JS (no Wasm, no COOP/COEP)                             | OPFS & IndexedDB, elected owner worker | Local analytics + app CRUD with zero Wasm setup                 |
+| **IndexedDB / Dexie**           | Key-value / object stores        | Browser built-in / tiny JS                                   | Built-in                               | Simple key lookups, minimal bundle size                         |
+| **SQLite Wasm**                 | Row-oriented SQL (SQLite)        | Wasm (OPFS SAH needs worker; SharedArrayBuffer for some VFS) | Single writer via worker/locks         | Exact `.sqlite` file compatibility & mature SQLite ecosystem    |
+| **Turso Wasm**                  | Row-oriented SQL (SQLite-compat) | Wasm (OPFS worker with shared Wasm memory / COOP+COEP)       | Worker-hosted OPFS                     | SQLite-compatible workloads in the Turso/libSQL ecosystem       |
+| **PGlite**                      | Full PostgreSQL engine           | Postgres compiled to Wasm                                    | Multi-tab worker                       | 100% PostgreSQL extensions, custom types, exact Postgres parity |
+| **DuckDB-Wasm**                 | Analytical columnar SQL          | Wasm                                                         | Primarily in-memory / Parquet / OPFS   | Heavy OLAP over external Parquet, Arrow, or CSV files           |
+| **Zero / Electric / PowerSync** | Sync layer over local store      | Varies                                                       | Synced with a backend                  | Multi-user apps that sync client state with a server            |
 
 ## Detailed trade-offs
 
@@ -22,24 +23,24 @@ Minnow is one tool among several good browser storage options. Here is an honest
 
 Pick IndexedDB or Dexie when your app only fetches records by key or simple index ranges and you want the smallest possible bundle. Switch to Minnow when you start writing multi-table joins, aggregations, window functions, `CHECK`/foreign-key constraints, or full-text search in JavaScript loops.
 
-### SQLite Wasm
+### SQLite Wasm & Turso Wasm
 
-Pick SQLite Wasm when you need binary `.sqlite` file interoperability (import/export files users open in desktop SQLite tools) or rely on SQLite-specific pragmas and extensions. Pick Minnow when you want PostgreSQL-style SQL, columnar scans for analytical queries, lock-free multi-tab reads out of the box, and no Wasm bundle or special response headers.
+Pick SQLite Wasm or Turso Wasm when you need binary `.sqlite` file interoperability (import/export files users open in desktop SQLite tools) or rely on SQLite-specific pragmas and extensions. Pick Minnow when you want PostgreSQL-style SQL, columnar scans for analytical queries, lock-free multi-tab reads out of the box, and no Wasm bundle or `COOP`/`COEP` response headers.
 
 ### PGlite
 
-Pick PGlite when you need real PostgreSQL extensions (`pgvector`, custom PL/pgSQL functions, exact Postgres catalog views) and the larger Wasm payload is fine for your app. Pick Minnow when you want a much smaller, faster-starting pure-JS engine with native browser OPFS/IndexedDB storage, bounded memory spilling, and fast columnar aggregations.
+Pick PGlite when you need real PostgreSQL extensions (`pgvector`, custom PL/pgSQL functions, exact Postgres catalog views) and the larger Wasm payload is fine for your app. Pick Minnow when you want a smaller, faster-starting pure-JS engine with native browser OPFS/IndexedDB storage, bounded memory spilling, and fast columnar aggregations.
 
 ### DuckDB-Wasm
 
-Pick DuckDB-Wasm when your primary workload is ad-hoc analytics over external Parquet, Arrow, or CSV files. Pick Minnow when you want durable transactional storage (`INSERT`/`UPDATE`/`DELETE`, constraints, triggers, crash-safe WAL, live queries, multi-tab failover) alongside competitive analytical query speed. You can compare live numbers right in your browser on the [Benchmarks](/benchmarks) page.
+Pick DuckDB-Wasm when your primary workload is ad-hoc analytics over external Parquet, Arrow, or CSV files. Pick Minnow when you want durable transactional storage (`INSERT`/`UPDATE`/`DELETE`, constraints, triggers, crash-safe WAL, live queries, multi-tab failover) alongside competitive analytical query speed.
 
 ### Sync engines
 
-Minnow is a **local database**, not a sync protocol. If you need multi-device replication or collaborative real-time sync, use a sync engine — or pair Minnow's local storage and snapshots with your own sync layer.
+Minnow is a **local database**, not a sync protocol. If you need multi-device replication or collaborative real-time sync, use a sync engine — or pair Minnow's local storage, offline [primary-key rekeying](/docs/sql/changing-keys), and [portable snapshots](/docs/storage/snapshots) with your own sync layer.
 
 ## Honest limits
 
-- **Browser-focused:** No native Node.js storage build (use `MemoryBackend` in Node tests).
+- **Browser-focused:** No native Node.js durable storage build (use `MemoryBackend` in Node tests).
 - **Single device:** Bounded by the browser's origin storage quota and one writer slot at a time (reads run lock-free in parallel).
 - **PostgreSQL subset:** Minnow covers a large, rigorously tested PostgreSQL surface, but not every Postgres feature (no stored procedures, custom aggregates, or `pg_*` system catalogs). See the [PostgreSQL compatibility matrix](/docs/sql/feature-matrix) for exact support.

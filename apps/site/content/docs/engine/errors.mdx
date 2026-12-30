@@ -25,6 +25,34 @@ try {
 
 A few Minnow errors also keep the built-in class they extend: `SqlCompileError`, `InvalidStoreNameError`, and `AmbiguousResultColumnError` are `TypeError`s, and `MemoryAdmissionError`, `DatetimeSyntaxError`, and `IndexKeyLimitError` are `RangeError`s.
 
+## Deciding how to respond (`classifyError`)
+
+Instead of matching dozens of individual error classes by hand, pass any caught error to `classifyError(error)`. It answers the three questions your app actually cares about: **did my write commit?**, **is it safe to retry?**, and **can I keep using this client?**
+
+```mermaid
+flowchart TD
+  Err["catch (error) -> info = classifyError(error)"]
+  Pub{"info.mayHavePublished?"}
+  Retry{"info.retryable?"}
+  Quota{"info.kind === 'quota'?"}
+  Fmt{"info.kind === 'unsupported-format'<br/>or 'superseded'?"}
+  Reconcile["Re-read database state first<br/>(write may have committed)"]
+  SafeRetry["Safe to retry<br/>(nothing took effect)"]
+  ReadOnly["Keep reading; ask user to free space<br/>(writes resume automatically)"]
+  Upgrade["NEVER delete the database!<br/>Reload or open with newer build"]
+  Fix["Fix SQL / constraint / input<br/>or reopen if !info.connectionUsable"]
+
+  Err --> Pub
+  Pub -- Yes --> Reconcile
+  Pub -- No --> Retry
+  Retry -- Yes --> SafeRetry
+  Retry -- No --> Quota
+  Quota -- Yes --> ReadOnly
+  Quota -- No --> Fmt
+  Fmt -- Yes --> Upgrade
+  Fmt -- No --> Fix
+```
+
 ## Quick error guide
 
 | Error class                                                                                     | Code / SQLSTATE                                                                            | Did my write commit?                                                     | What to do                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |

@@ -5,6 +5,13 @@ description: Search any column with MATCH, rank results with BM25, and match pre
 
 Full-text search is built right into SQL. You don't need shadow tables or a separate search service — name the columns you want to search and Minnow handles the rest.
 
+<DocIllustration
+  kind="search"
+  eyebrow="Built-in full-text search"
+  title="Search any column with MATCH and rank with BM25"
+  caption="Unicode NFKC tokenization, CJK character-pair indexing, and trailing-* prefix autocomplete work out of the box with no external search index to maintain."
+/>
+
 ```sql
 SELECT product_id, name
 FROM products

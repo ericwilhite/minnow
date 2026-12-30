@@ -56,6 +56,27 @@ To move a database written by a 1.0 beta to `1.0.0`, see [Moving data from a bet
 
 ## How snapshot import behaves
 
+Importing a snapshot never leaves a half-restored database behind. Minnow streams and validates the entire archive before atomically swapping the active root, then retires every existing client so no tab accidentally mixes pre-restore and post-restore state:
+
+```mermaid
+sequenceDiagram
+  participant App as App / Tab A
+  participant Owner as Owner Worker
+  participant Store as Storage (OPFS / IDB)
+  participant Other as Other Tabs
+
+  App->>Owner: db.importSnapshot(bytes) or importSnapshotStream(stream)
+  Owner->>Owner: Verify format version, checksums, enums, CHECKs & FTS
+  alt Archive invalid or newer version
+    Owner-->>App: SnapshotFormatError / SnapshotVersionError (old DB untouched)
+  else Archive valid
+    Owner->>Store: Write columnar groups & atomically swap root slot
+    Owner-->>App: Import resolves
+    Owner-->>Other: Retire old incarnation (DatabaseReplacedError)
+    App->>App: Close old client & open fresh client (or reload)
+  end
+```
+
 - **Atomic replacement:** Minnow validates every checksum, closed-set enum, `CHECK` constraint, and FTS index _before_ publishing. If the snapshot is truncated, corrupt, or invalid (`SnapshotFormatError`), written by a newer Minnow (`SnapshotVersionError`), or written by Minnow 0.x (`LegacySnapshotError`), the existing database stays completely untouched.
 - **Exact publish outcome reporting:** If storage fails while publishing the replacement root, Minnow verifies which root is live and throws `ImportNotPublishedError` when the old database is proven intact, or `ImportOutcomeUnknownError` (`40003`) if the deciding read also failed (reconnect to read whichever database is live). If the import was stored but a later step failed, it throws `ImportPublishedError` (also `40003`): the database could not be opened again, you cancelled while it was opening, or the cleanup failed. Open a new client to read the imported data, and do not import again.
 - **Refused while storage is full:** `importSnapshot()` then fails with `StoreQuotaError` before it starts. Commits made with relaxed durability that are not stored yet stay in the database. [Free space](/docs/storage#when-storage-is-full), then import again once writes work.

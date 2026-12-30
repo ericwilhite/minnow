@@ -5,6 +5,19 @@ description: How Minnow verifies SQL accuracy, PostgreSQL compatibility, crash s
 
 Minnow doesn't rely on hand-picked unit tests alone. Every change runs against differential oracles, randomized state-machine simulators, and real browsers across both OPFS and IndexedDB.
 
+```mermaid
+flowchart TB
+  Change["Every Engine Change"]
+  Matrix["Feature Matrix<br/>420 checked forms (370 supported, 50 refused)"]
+  Diff["PostgreSQL Differential<br/>Row-for-row & SQLSTATE diff vs PGlite"]
+  SLT["SQLLogicTest<br/>Node + Chromium, Firefox, WebKit (OPFS & IDB)"]
+  Sim["Interaction Simulator<br/>Seeded fast-check vs shadow model"]
+  Failover["Crash & Multi-Tab Playwright Suites<br/>Owner kills, torn roots, 0.x refusal, reindex"]
+  Docs["Live Docs & Playground CI<br/>SQL examples & TS snippets run on real builds"]
+
+  Change --> Matrix & Diff & SLT & Sim & Failover & Docs
+```
+
 ## How we test Minnow
 
 - **Machine-readable compatibility matrix:** Every supported and unsupported SQL feature is tracked in `@minnowdb/core/sql-feature-matrix.json` and rendered on the [PostgreSQL compatibility](/docs/sql/feature-matrix) page.
@@ -12,7 +25,7 @@ Minnow doesn't rely on hand-picked unit tests alone. Every change runs against d
 - **SQLLogicTest:** Thousands of database-neutral queries run in Node and in real Chromium, Firefox, and WebKit browsers over both OPFS and IndexedDB.
 - **Randomized interaction simulator:** Seeded property tests (`fast-check` + shadow model) interleave reads, writes, rollbacks, savepoints, schema migrations, index invalidations, and tight memory caps — every failure reproduces deterministically with `MINNOW_SEED`.
 - **Crash, corruption, and multi-tab failover suites:** Real-browser Playwright suites exercise abrupt worker kills, hung-owner recovery, 3+ tab failover storms, torn root slots, corrupted log headers, concurrent `checkIntegrity()`/`reindex()`, and 0.x legacy database refusal on both OPFS and IndexedDB.
-- **Live documentation checks:** The SQL examples in [Reading data](/docs/sql/select) and the home-page console run directly against the retail dataset in CI, and the TypeScript playground snippets compile and run against the published `.d.ts` declarations.
+- **Live documentation checks:** The SQL examples in [Reading data](/docs/sql/select), the other SQL guides, and the home-page console run directly against the engine in CI, and the TypeScript playground snippets compile and run against the published `.d.ts` declarations.
 
 ## Running the test suites locally
 

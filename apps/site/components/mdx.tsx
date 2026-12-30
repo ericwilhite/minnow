@@ -6,6 +6,8 @@ import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import { TypeTable } from "fumadocs-ui/components/type-table";
 import type { MDXComponents } from "mdx/types";
 import { ConcurrencyDemo } from "@/components/concurrency/single-tab-demo";
+import { DocIllustration } from "@/components/doc-illustration";
+import { Mermaid } from "@/components/mermaid";
 import { DevtoolsDemo } from "@/components/playground/devtools-demo";
 import { Playground } from "@/components/playground/playground";
 import { SqlFeatureMatrix } from "@/components/sql-feature-matrix";
@@ -40,6 +42,8 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
     TypeTable,
     ConcurrencyDemo,
     DevtoolsDemo,
+    DocIllustration,
+    Mermaid,
     Playground,
     SqlFeatureMatrix,
     ...components,

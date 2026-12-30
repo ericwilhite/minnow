@@ -5,6 +5,19 @@ description: Stream large query results as CSV or NDJSON with backpressure and c
 
 `@minnowdb/export` turns any Minnow `SELECT` query into a Web `ReadableStream<Uint8Array>` of RFC 4180 CSV or newline-delimited JSON (NDJSON). Rows stream through Minnow's bounded `cursor()` one frame at a time, so exporting 100,000 rows won't spike tab memory.
 
+```mermaid
+flowchart LR
+  Consumer["Consumer<br/>(Blob / fetch / showSaveFilePicker)"]
+  Stream["ReadableStream<br/>(highWaterMark: 0)"]
+  Cursor["db.cursor(sql, params)<br/>(opens lazily on first pull)"]
+  Encode["CSV or NDJSON Encoder<br/>(one bounded frame at a time)"]
+
+  Consumer -- "pull next chunk" --> Stream
+  Stream -- "fetch frame" --> Cursor
+  Cursor -- "columnar batch" --> Encode
+  Encode -- "UTF-8 Uint8Array" --> Consumer
+```
+
 ```bash
 npm install @minnowdb/core @minnowdb/export
 ```

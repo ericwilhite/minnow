@@ -10,12 +10,40 @@ Minnow 1.0 is designed around four straightforward ideas that work together clea
 3. **Columnar pages and vectorized execution for fast scans.**
 4. **One central memory governor that spills instead of crashing tabs.**
 
+<DocIllustration
+  kind="columns"
+  eyebrow="Columnar + MVCC"
+  title="Built from the ground up for browser storage and memory limits"
+  caption="Every layer — from tab election to compressed column segments and scratch spilling — is plain JavaScript tailored to Web Workers, Web Locks, OPFS, and IndexedDB."
+/>
+
 ## Multi-tab owner & broker
 
-```text
-  Tab A (client) ──┐
-                   ├──► SharedWorker Broker ──► Owner Worker (Tab A) ──► OPFS / IndexedDB
-  Tab B (client) ──┘          (routing)            (engine + locks)
+```mermaid
+flowchart LR
+  subgraph Pages["Open Browser Tabs"]
+    TabA["Tab A<br/>MinnowDatabaseClient"]
+    TabB["Tab B<br/>MinnowDatabaseClient"]
+  end
+
+  Broker["SharedWorker Broker<br/>(or BroadcastChannel fallback)"]
+  Locks["Web Locks API<br/>(navigator.locks)"]
+
+  subgraph Worker["Dedicated Owner Worker (hosted by one tab)"]
+    Planner["SQL Planner & Vectorized Engine"]
+    Gov["Central Memory Governor"]
+    Ledger["Exactly-Once Request Ledger"]
+  end
+
+  Store[("Extent Space + WAL<br/>OPFS (default) / IndexedDB")]
+
+  TabA & TabB --> Broker
+  TabA -. "holds host lock" .-> Locks
+  Broker -- "direct MessagePort" --> Planner
+  Planner <--> Gov
+  Planner <--> Ledger
+  Planner --> Store
+  Ledger --> Store
 ```
 
 - Tabs coordinate through Web Locks (`navigator.locks`) so only one dedicated Web Worker opens storage for a database at a time.
@@ -25,7 +53,26 @@ Minnow 1.0 is designed around four straightforward ideas that work together clea
 
 ## Storage: extent space, WAL & dual roots
 
-Both OPFS and IndexedDB implement the exact same `StorageBackend` contract:
+Both OPFS and IndexedDB implement the exact same `StorageBackend` contract. Fresh writes land in memory and the WAL for low latency, then flush asynchronously into compressed columnar segments:
+
+```mermaid
+flowchart LR
+  Write["SQL / Batch Write"]
+  WAL["Write-Ahead Log (WAL)<br/>checksummed · dual headers"]
+  Mem["Active Memtable<br/>fast point reads & writes"]
+  Flush["Background Flush"]
+  Segs["Compressed Columnar Groups<br/>+ Sorted Index Runs"]
+  Roots["Dual Root Slots (A / B)<br/>atomic checksummed swap"]
+  Compact["Background Compaction<br/>& Dead-Group Reclaim"]
+
+  Write --> WAL
+  Write --> Mem
+  Mem --> Flush
+  Flush --> Segs
+  Segs --> Roots
+  Segs --> Compact
+  Compact --> Roots
+```
 
 - **Write-ahead log (WAL):** Every commit appends a checksummed record before resolving under `"strict"` durability. On open after a crash, Minnow replays committed WAL records automatically.
 - **Dual root & log-header slots:** Publications alternate between two checksummed root slots and two log-header slots. A torn or oversized slot on crash falls back cleanly to its intact sibling.
