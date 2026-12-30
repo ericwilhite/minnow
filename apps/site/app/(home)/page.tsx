@@ -126,8 +126,9 @@ export default function HomePage() {
               <span className={styles.kicker}>Columnar storage</span>
               <h2>Just the columns you ask for.</h2>
               <p>
-                To add up every sale, Minnow can read a single compressed column of order totals. It
-                skips payment methods, dates and all the other fields in each row.
+                When a query filters or aggregates a few columns, Minnow decodes only those
+                compressed columns and skips the rest of every row — keeping analytical scans fast
+                even on wide tables.
               </p>
               <Link href="/benchmarks">
                 Compare database engines <Arrow />
@@ -140,9 +141,9 @@ export default function HomePage() {
               <span className={styles.kicker}>Shared storage</span>
               <h2>One database across tabs.</h2>
               <p>
-                Import orders in one tab while another reads the last committed snapshot. A worker
-                handles the database and saves changes in the browser’s private file system or
-                IndexedDB.
+                Write data in one tab while another queries the latest committed snapshot lock-free.
+                A single elected worker owns OPFS or IndexedDB storage and fails over automatically
+                when tabs close.
               </p>
               <Link href="/docs/engine/workers">
                 See how tabs share a worker <Arrow />
@@ -155,8 +156,8 @@ export default function HomePage() {
               <span className={styles.kicker}>Live queries</span>
               <h2>A query you can subscribe to.</h2>
               <p>
-                Show pending orders on a dashboard. When a tab commits a change to the orders table,
-                Minnow runs the query again and sends your app the new list.
+                Subscribe any SQL query directly to your UI. Whenever a tab commits a change that
+                affects the result, Minnow re-runs it and pushes the updated snapshot automatically.
               </p>
               <Link href="/docs/extensions/live-queries">
                 Subscribe to a query <Arrow />
@@ -169,8 +170,8 @@ export default function HomePage() {
               <span className={styles.kicker}>Full-text search</span>
               <h2>Rank results right in SQL.</h2>
               <p>
-                Search for “copper” across product names and brands with MATCH. Sort the results by
-                relevance with BM25, then filter by price in the same query.
+                Search across any text columns with MATCH, rank results by relevance with BM25, and
+                combine prefix autocomplete with ordinary SQL filters in one query.
               </p>
               <Link href="/docs/sql/full-text-search">
                 Explore full-text search <Arrow />

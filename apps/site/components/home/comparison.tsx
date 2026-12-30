@@ -9,11 +9,11 @@ import {
   homeRunOrder,
   homeSizes,
   queryReading,
-  type HomeSize,
   type HomeEngine,
   type HomeQuery,
   type HomeResult,
   type HomeResults,
+  type HomeSize,
 } from "@/bench/home-reads";
 import type { WorkProgress } from "@/bench/protocol";
 import { ChartBar } from "./chart-bar";
@@ -63,26 +63,7 @@ async function measure(
 
 const { samples } = recorded.results.large.minnow;
 function requestedEngines(options: RunOptions) {
-  return homeRunOrder.filter(({ id }) => {
-    if (id === "pglite") return options.includePglite;
-    if (id === "indexeddb") return options.includeIndexedDb;
-    return true;
-  });
-}
-
-function Chevron({ up = false }: { up?: boolean }) {
-  return (
-    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16">
-      <path
-        d={up ? "m3 10 5-5 5 5" : "m3 6 5 5 5-5"}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
+  return homeRunOrder.filter(({ id }) => (id === "pglite" ? options.includePglite : true));
 }
 
 export function Comparison() {
@@ -92,12 +73,8 @@ export function Comparison() {
   const [options, setOptions] = useState<RunOptions>({
     size: "small",
     includePglite: false,
-    includeIndexedDb: false,
   });
-  const [limit, setLimit] = useState(4);
   const [showLocal, setShowLocal] = useState(false);
-  const [growth, setGrowth] = useState(false);
-  const relative = !showLocal && growth;
   const [selected, select] = useState<HomeQuery>("q4");
   const [current, setCurrent] = useState<HomeEngine>();
   const [progress, setProgress] = useState("");
@@ -157,18 +134,11 @@ export function Comparison() {
   );
   const requested = showLocal ? requestedEngines(options) : homeEngines;
   const localLarge = showLocal && options.size === "large";
-  const visible = rankDatabases(
-    metric,
-    limit,
-    localLarge ? local : recorded.results.large,
-    requested,
-  );
-  const showIndexedDb = visible.some(({ id }) => id === "indexeddb");
+  const visible = rankDatabases(metric, localLarge ? local : recorded.results.large, requested);
   const charts = homeQueries.map((query) => ({
     ...query,
-    rows: chartRows(results, query.id, { relative, engines: visible }),
+    rows: chartRows(results, query.id, { engines: visible }),
   }));
-  // A failed database may be below the cutoff. Keep its reason visible at any row limit.
   const readings =
     showLocal && local
       ? requested.flatMap(({ id, name }) =>
@@ -182,49 +152,6 @@ export function Comparison() {
     ? "Stopping…"
     : progress ||
       (incomplete ? "Some timings unavailable" : `All ${String(count)} results verified`);
-
-  const last = visible.filter(({ id }) => id !== "minnow").at(-1);
-  const includedForComparison = visible.some(({ rank }) => rank > limit);
-  const rowControls = (
-    <>
-      <div className={styles.rowControls} role="group" aria-label="Visible databases">
-        {visible.length > 2 && last && (
-          <button
-            type="button"
-            aria-controls="benchmark-table"
-            title={`Hide ${last.name}`}
-            onClick={() => setLimit((count) => Math.max(2, count - 1))}
-          >
-            <Chevron up />
-            See less
-          </button>
-        )}
-        <span aria-live="polite" aria-atomic="true">
-          {visible.length} of {homeEngines.length}
-        </span>
-        {limit < homeEngines.length && (
-          <button
-            type="button"
-            aria-controls="benchmark-table"
-            title={
-              showIndexedDb
-                ? "Show all databases"
-                : "Show all databases, including IndexedDB + JavaScript"
-            }
-            onClick={() => setLimit(homeEngines.length)}
-          >
-            See more
-            <Chevron />
-          </button>
-        )}
-      </div>
-      {includedForComparison && (
-        <p className={styles.note}>
-          Minnow stays visible for comparison even when it ranks outside the top {limit}.
-        </p>
-      )}
-    </>
-  );
 
   return (
     <section className={styles.comparison} aria-label="Browser benchmark" data-panel="">
@@ -242,17 +169,6 @@ export function Comparison() {
               </button>
             ))}
           </div>
-          {metric === "Query time" && !showLocal && (
-            <label className={styles.growth}>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={growth}
-                onChange={(event) => setGrowth(event.target.checked)}
-              />
-              Show growth
-            </label>
-          )}
         </div>
         <div className={styles.controls}>
           {current ? (
@@ -284,7 +200,6 @@ export function Comparison() {
                 </button>
               )}
               <LocalRun
-                defaultIndexedDb={limit === homeEngines.length}
                 label={
                   metric !== "Query time"
                     ? "Run queries locally"
@@ -299,9 +214,7 @@ export function Comparison() {
         </div>
       </header>
       {metric !== "Query time" ? (
-        <ResourceChart metric={metric} visible={visible}>
-          {rowControls}
-        </ResourceChart>
+        <ResourceChart metric={metric} visible={visible} />
       ) : (
         <>
           <div className={styles.selector} role="group" aria-label="Choose a query">
@@ -316,7 +229,7 @@ export function Comparison() {
               </button>
             ))}
           </div>
-          <table id="benchmark-table" aria-label={relative ? "Query time growth" : metric}>
+          <table id="benchmark-table" aria-label={metric}>
             <thead>
               <tr>
                 <th scope="col">Database</th>
@@ -370,11 +283,7 @@ export function Comparison() {
                               </span>
                             ) : (
                               <ChartBar
-                                value={
-                                  relative
-                                    ? `${value.toFixed(1)}×`
-                                    : `${value < 0.05 ? "<0.1" : value.toFixed(1)} ms`
-                                }
+                                value={`${value < 0.05 ? "<0.1" : value.toFixed(1)} ms`}
                                 percent={row.percent}
                               />
                             )}
@@ -387,22 +296,12 @@ export function Comparison() {
               );
             })}
           </table>
-          {rowControls}
           <p className={styles.note}>
             {showLocal && !localLarge
               ? "Ordered by recorded total query time at 500k rows."
               : "Sorted by total time for all three queries at 500k rows."}{" "}
-            {relative
-              ? "2× means the query took twice as long on the larger dataset."
-              : "Each query has its own scale. Shorter bars are faster."}
+            Each query has its own scale. Shorter bars are faster.
           </p>
-          {showIndexedDb && (
-            <p className={styles.note}>
-              {showLocal && !options.includeIndexedDb
-                ? "Run again with IndexedDB checked to see its timings."
-                : "IndexedDB times include reading the rows and running the equivalent queries in JavaScript."}
-            </p>
-          )}
           {showLocal ? (
             <p className={styles.source}>
               Your browser · {localSize.rows.toLocaleString("en-US")} rows · One timed run after
@@ -429,21 +328,15 @@ export function Comparison() {
               <p>
                 We start a fresh browser for each of {recorded.runs} runs per database and size.
                 After warm-up, we time {samples} batches per query and take the median time per
-                execution. The bars show the mean of those medians. Growth divides the large dataset
-                time by the small dataset time before rounding. Local runs time each query once
+                execution. The bars show the mean of those medians. Local runs time each query once
                 after warm-up. We exclude setup and preparation. A result only gets a bar if it
                 matches an independent JavaScript calculation.
               </p>
               <p>
-                All five SQL engines run the statements below. Minnow and PGlite use IndexedDB with
-                relaxed durability for reads. SQLite, DuckDB and Turso use OPFS. Each worker removes
-                its temporary database when it finishes. We recorded the example in headless{" "}
+                All four SQL engines run the statements below. Minnow and PGlite use IndexedDB with
+                relaxed durability for reads. SQLite and DuckDB use OPFS. Each worker removes its
+                temporary database when it finishes. We recorded the example in headless{" "}
                 {recorded.browser}.
-              </p>
-              <p>
-                Raw IndexedDB stores one object per row. Each timed run calls <code>getAll()</code>{" "}
-                on the stores the query needs, then joins, groups and sorts the records in
-                JavaScript. No rows or lookup maps carry over between runs.
               </p>
               {homeQueries.map(({ id, description, label }) => {
                 const sql = recorded.sql[id];

@@ -92,15 +92,13 @@ Facts about this repository that are easy to get wrong:
   API reference, and the SQL feature matrix page. Do not create parallel docs directories.
 - Every published package version must appear in `apps/site/content/docs/changelog.mdx`, with its
   migration and stored-format impact. `pnpm run version:check` enforces the version entries.
-- `/benchmarks` runs live in the visitor's browser. The home page compares two dataset sizes.
-  Published times average three runs per size and database. A local run times each query
-  once after warm-up at 50,000 or 500,000 rows. PGlite is opt-in because of memory use.
-  Query rankings use the sum of the three 500k timings. A small local run keeps the recorded
-  order. Memory uses the 500k peak increase and bundle size uses gzip bytes. Rank every
-  database on each tab before taking the top four. If Minnow falls outside the visible
-  rows, it takes the last slot for comparison. Tabs share the row count. See less
-  removes one row down to two. See more shows all six and preselects raw IndexedDB for
-  the next local run.
+- `/benchmarks` runs live in the visitor's browser. The home page compares Minnow, DuckDB-Wasm,
+  SQLite Wasm, and PGlite across two dataset sizes (50,000 and 500,000 rows), showing all four
+  databases on every tab (`Query time`, `Memory`, `Bundle size`). Published times average three
+  runs per size and database. A local run times each query once after warm-up at 50,000 or
+  500,000 rows; PGlite is opt-in because of memory use. Query rankings use the sum of the three
+  500k timings (small local runs keep the recorded order), memory uses the 500k peak increase,
+  and bundle size uses gzip bytes.
   `pnpm run benchmark:sizes` refreshes the compressed bundle sizes. To refresh the query and memory measurements in
   `apps/site/components/home/recorded.json`, run `pnpm run site:build`, serve the export
   with `pnpm exec node apps/site/tests/serve-dist.mjs 4186`

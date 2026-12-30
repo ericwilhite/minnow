@@ -8,10 +8,7 @@ import {
   type HomeResult,
 } from "../home-reads";
 import { loadDriver, type LoadContext, type PreparedStatement } from "../engines/session";
-import librarySizes from "../../components/bench/library-sizes.json";
 import { cleanupPartial, newDatasetRecord } from "./datasets";
-import { withIndexedDbReads } from "./home-indexeddb";
-import { withTursoReads } from "./home-turso";
 import {
   measureRead,
   referenceAnswer,
@@ -96,7 +93,7 @@ export async function runHomeReads(requestId: string, payload: unknown): Promise
       checkCancelled();
       queries.push({
         id: query.id,
-        sql: engine === "indexeddb" ? null : query.sql,
+        sql: query.sql,
         ms: measurement.medianMs,
         verified: measurement.supported && measurement.verified,
         ...(measurement.error ? { error: measurement.error } : {}),
@@ -136,16 +133,6 @@ export async function runHomeReads(requestId: string, payload: unknown): Promise
 
   async function execute() {
     checkCancelled();
-    if (engine === "indexeddb") {
-      return withIndexedDbReads(context, (prepare) =>
-        run(prepare, "JavaScript", "IndexedDB · one object per row"),
-      );
-    }
-    if (engine === "turso") {
-      const bundle = librarySizes.engines.find((entry) => entry.id === engine);
-      if (!bundle) throw new Error("Missing Turso version");
-      return withTursoReads(context, (prepare) => run(prepare, bundle.version, "OPFS"));
-    }
     const driver = await loadDriver(engine);
     if (locks) await cleanupPartial(record, engine);
     checkCancelled();

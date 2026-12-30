@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
-import { homeSizes, type HomeSize } from "@/bench/home-reads";
-import { isArchived } from "@/lib/versions";
+import { homeEngines, homeSizes, type HomeSize } from "@/bench/home-reads";
 import sizes from "@/components/bench/library-sizes.json";
 import recorded from "./recorded.json";
 import styles from "./comparison.module.css";
@@ -8,27 +7,25 @@ import styles from "./comparison.module.css";
 export interface RunOptions {
   size: HomeSize;
   includePglite: boolean;
-  includeIndexedDb: boolean;
 }
+
+const homepageEngineIds = new Set<string>(homeEngines.map(({ id }) => id));
 
 export function LocalRun({
   label,
-  defaultIndexedDb,
   start,
 }: {
   label: string;
-  defaultIndexedDb: boolean;
   start: (options: RunOptions) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [isolated, setIsolated] = useState(true);
   const [size, choose] = useState<HomeSize>("small");
-  const [includeIndexedDb, setIncludeIndexedDb] = useState(defaultIndexedDb);
   const [includePglite, include] = useState(false);
-  const download = sizes.engines.reduce(
-    (sum, engine) => (engine.id === "pglite" && !includePglite ? sum : sum + engine.totalGzipBytes),
-    0,
-  );
+  const download = sizes.engines.reduce((sum, engine) => {
+    if (!homepageEngineIds.has(engine.id)) return sum;
+    if (engine.id === "pglite" && !includePglite) return sum;
+    return sum + engine.totalGzipBytes;
+  }, 0);
   const peak = Math.max(
     ...recorded.memory[size].pglite.map((run) => run.peakBytes - run.baselineBytes),
   );
@@ -37,8 +34,6 @@ export function LocalRun({
       <button
         type="button"
         onClick={() => {
-          setIsolated(window.crossOriginIsolated);
-          setIncludeIndexedDb(defaultIndexedDb);
           dialog.current?.showModal();
         }}
       >
@@ -47,24 +42,6 @@ export function LocalRun({
       <dialog ref={dialog} className={styles.dialog} aria-labelledby="local-run-title">
         <h3 id="local-run-title">Run in this browser</h3>
         <p>Choose one dataset. Each database runs the three queries once after warm-up.</p>
-        {!isolated && (
-          <p className={styles.reload}>
-            Turso needs cross-origin isolation.
-            {!isArchived && (
-              <>
-                {" "}
-                <button
-                  type="button"
-                  className={styles.toggle}
-                  onClick={() => window.location.reload()}
-                >
-                  Reload this page
-                </button>{" "}
-                to include it.
-              </>
-            )}
-          </p>
-        )}
         <fieldset>
           <legend>Dataset size</legend>
           {homeSizes.map(({ id, name, rows }) => (
@@ -99,19 +76,6 @@ export function LocalRun({
           PGlite used up to {(peak / 1073741824).toFixed(2)} GiB of extra renderer memory at this
           size. Leave it off if memory is limited.
         </p>
-        <label className={styles.include}>
-          <input
-            type="checkbox"
-            checked={includeIndexedDb}
-            onChange={(event) => setIncludeIndexedDb(event.target.checked)}
-            aria-describedby="indexeddb-note"
-          />
-          Include IndexedDB
-        </label>
-        <p id="indexeddb-note">
-          The browser reads individual records and runs the queries in JavaScript. Loading the large
-          dataset can take longer.
-        </p>
         <div className={styles.actions}>
           <button type="button" className={styles.toggle} onClick={() => dialog.current?.close()}>
             Cancel
@@ -120,7 +84,7 @@ export function LocalRun({
             type="button"
             onClick={() => {
               dialog.current?.close();
-              start({ size, includePglite, includeIndexedDb });
+              start({ size, includePglite });
             }}
           >
             Run benchmark · ~{Math.round(download / 1048576)} MiB

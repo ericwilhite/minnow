@@ -24,13 +24,9 @@ const sqlite = { id: "sqlite", name: "SQLite Wasm" } as const;
 const duckdb = { id: "duckdb", name: "DuckDB-Wasm" } as const;
 const pglite = { id: "pglite", name: "PGlite" } as const;
 
-const turso = { id: "turso", name: "Turso Wasm" } as const;
-const indexeddb = { id: "indexeddb", name: "IndexedDB" } as const;
-
 // Keep reruns in the recorded sequence, independent of how the charts are ordered.
-export const homeRunOrder = [minnow, sqlite, duckdb, pglite, turso, indexeddb] as const;
-const sqlEngines = [minnow, duckdb, sqlite, pglite, turso] as const;
-export const homeEngines = [...sqlEngines, indexeddb] as const;
+export const homeRunOrder = [minnow, sqlite, duckdb, pglite] as const;
+export const homeEngines = [minnow, duckdb, sqlite, pglite] as const;
 
 export const homeSizes = [
   { id: "small", name: "Small", scale: 10, rows: 50_000 },
@@ -75,25 +71,17 @@ export function queryReading(result: HomeResults[HomeEngine], selected: HomeQuer
 export function chartRows(
   series: HomeResults[],
   selected: HomeQuery,
-  {
-    relative = false,
-    engines = sqlEngines,
-  }: { relative?: boolean; engines?: ReadonlyArray<{ id: HomeEngine; name: string }> } = {},
+  { engines = homeEngines }: { engines?: ReadonlyArray<{ id: HomeEngine; name: string }> } = {},
 ) {
   const rows = series.map((results) =>
-    engines.map(({ id, name }) => {
-      return { id, name, ...queryReading(results[id], selected) };
-    }),
+    engines.map(({ id, name }) => ({ id, name, ...queryReading(results[id], selected) })),
   );
-  const points = rows.map((set) =>
-    set.map((row, index) => {
-      const base = rows[0]?.[index]?.ms;
-      const growth = base && row.ms ? row.ms / base : undefined;
-      return { ...row, growth, value: relative ? growth : row.ms };
-    }),
-  );
-  const max = Math.max(...points.flat().map(({ value }) => value ?? 0));
-  return points.map((set) =>
-    set.map((row) => ({ ...row, percent: row.value === undefined ? 0 : (row.value / max) * 100 })),
+  const max = Math.max(...rows.flat().map(({ ms }) => ms ?? 0));
+  return rows.map((set) =>
+    set.map((row) => ({
+      ...row,
+      value: row.ms,
+      percent: row.ms === undefined || max === 0 ? 0 : (row.ms / max) * 100,
+    })),
   );
 }

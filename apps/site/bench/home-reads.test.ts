@@ -10,9 +10,9 @@ import {
   type HomeResult,
 } from "./home-reads";
 
-it("compares five SQL engines and native IndexedDB without reordering the runs", () => {
+it("compares Minnow, DuckDB-Wasm, SQLite Wasm and PGlite without reordering local runs", () => {
   const ids = homeEngines.map(({ id }) => id);
-  expect(ids).toEqual(["minnow", "duckdb", "sqlite", "pglite", "turso", "indexeddb"]);
+  expect(ids).toEqual(["minnow", "duckdb", "sqlite", "pglite"]);
   expect(homeRunOrder.map(({ id }) => id).sort()).toEqual([...ids].sort());
 });
 
@@ -52,53 +52,8 @@ it("scales bars to the slowest verified time in the selected query only", () => 
     ["duckdb", 2, 10],
     ["sqlite", 0.5, 2.5],
     ["pglite", undefined, 0],
-    ["turso", undefined, 0],
-    ["indexeddb", undefined, 0],
   ]);
   expect(rows.find(({ id }) => id === "pglite")?.error).toBeTruthy();
-});
-
-it("rescales the chart to the visible engines when IndexedDB is collapsed", () => {
-  const result = (ms: number): HomeResult => ({
-    version: "test",
-    persistence: "storage",
-    samples: 7,
-    rows: 50_000,
-    queries: [{ id: "q4", ms, verified: true }],
-  });
-  const data = [{ minnow: result(1), turso: result(10), indexeddb: result(100) }];
-  const [collapsed] = chartRows(data, "q4");
-  const [expanded] = chartRows(data, "q4", { engines: homeEngines });
-  const [pair] = chartRows(data, "q4", { engines: homeEngines.slice(0, 2) });
-  expect(pair?.map((row) => row.id)).toEqual(["minnow", "duckdb"]);
-  expect(pair?.[0]?.percent).toBe(100);
-  expect(collapsed?.find(({ id }) => id === "turso")?.percent).toBe(100);
-  expect(collapsed?.find(({ id }) => id === "indexeddb")).toBeUndefined();
-  expect(expanded?.find(({ id }) => id === "turso")?.percent).toBe(10);
-  expect(expanded?.find(({ id }) => id === "indexeddb")?.percent).toBe(100);
-});
-
-it("compares growth against each database's own small result on a shared scale", () => {
-  const result = (ms: number, verified = true): HomeResult => ({
-    version: "test",
-    persistence: "storage",
-    samples: 7,
-    rows: 100,
-    queries: [{ id: "q4", ms, verified }],
-  });
-  const [small, large] = chartRows(
-    [
-      { minnow: result(2), duckdb: result(1), sqlite: result(2, false) },
-      { minnow: result(6), duckdb: result(8), sqlite: result(10) },
-    ],
-    "q4",
-    { relative: true },
-  );
-  expect(small?.[0]).toMatchObject({ growth: 1, percent: 12.5 });
-  expect(large?.[0]).toMatchObject({ growth: 3, percent: 37.5 });
-  expect(large?.[1]).toMatchObject({ growth: 8, percent: 100 });
-  expect(large?.[2]?.growth).toBeUndefined();
-  expect(large?.[2]?.percent).toBe(0);
 });
 
 it("distinguishes pending, failed and invalid measurements without drawing a false zero", () => {

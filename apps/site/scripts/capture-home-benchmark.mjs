@@ -143,7 +143,7 @@ try {
   ]) {
     results[size] = {};
     memory[size] = {};
-    for (const engine of ["minnow", "sqlite", "duckdb", "pglite", "turso", "indexeddb"]) {
+    for (const engine of ["minnow", "sqlite", "duckdb", "pglite"]) {
       const samples = [];
       for (let i = 0; i < runs; i++) {
         const sample = await sampleRun(workerUrl, {
@@ -158,10 +158,7 @@ try {
         );
         const statements = Object.fromEntries(result.queries.map((q) => [q.id, q.sql]));
         sql ??= statements;
-        assert.deepEqual(
-          statements,
-          engine === "indexeddb" ? { q4: null, q5: null, q7: null } : sql,
-        );
+        assert.deepEqual(statements, sql);
         samples.push(sample);
       }
       const first = samples[0].result;
@@ -194,7 +191,7 @@ try {
     new URL("../components/home/recorded.json", import.meta.url),
     await format(JSON.stringify(capture), { parser: "json", printWidth: 100 }),
   );
-  console.log("Recorded 36 verified averages", capture.browser, capture.cpu, capture.recordedAt);
+  console.log("Recorded 24 verified averages", capture.browser, capture.cpu, capture.recordedAt);
 } finally {
   await browser.close();
 }

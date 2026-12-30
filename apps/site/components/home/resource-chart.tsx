@@ -1,5 +1,4 @@
 import Link from "next/link";
-import type { ReactNode } from "react";
 import type { RankedDatabase } from "./ranking";
 import { ChartBar } from "./chart-bar";
 import recorded from "./recorded.json";
@@ -21,11 +20,9 @@ export function RecordedSource() {
 export function ResourceChart({
   metric,
   visible,
-  children,
 }: {
   metric: "Bundle size" | "Memory";
   visible: RankedDatabase[];
-  children: ReactNode;
 }) {
   const size = metric === "Bundle size";
   const data = visible.map(({ id, name, bundle, memory }) => ({
@@ -63,7 +60,7 @@ export function ResourceChart({
                 <td>
                   <ChartBar
                     percent={(bytes / max) * 100}
-                    value={bytes === 0 ? "0 B" : `${(bytes / 1048576).toFixed(size ? 2 : 0)} MiB`}
+                    value={`${(bytes / 1048576).toFixed(size ? 2 : 0)} MiB`}
                   />
                 </td>
               </tr>
@@ -71,7 +68,6 @@ export function ResourceChart({
           </tbody>
         ))}
       </table>
-      {children}
       <p className={styles.note}>
         {size
           ? "Includes minified JavaScript and any Wasm, worker scripts and data files."
@@ -89,18 +85,11 @@ export function ResourceChart({
             <summary>Included files</summary>
             <p>
               We bundle each engine separately. Minnow includes its OPFS storage adapter. The
-              comparison excludes the site, test data and benchmark code, including the JavaScript
-              queries for IndexedDB.
+              comparison excludes the site, test data and benchmark code.
             </p>
             {visible.map(({ id, name, bundle }) => (
               <div key={id}>
                 <h4>{name}</h4>
-                {id === "indexeddb" && (
-                  <div>The browser provides the API. No library download.</div>
-                )}
-                {id === "turso" && (
-                  <div>The JavaScript bundle includes the Wasm module and worker.</div>
-                )}
                 {bundle.assets.map((asset) => (
                   <div key={asset.name}>
                     {asset.name} · {(asset.gzipBytes / 1024).toFixed(1)} KiB
